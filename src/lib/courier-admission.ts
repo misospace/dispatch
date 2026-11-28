@@ -405,14 +405,14 @@ export async function submitAdmission(fields: AdmissionRequestFields, config: Ex
     if (name === "TimeoutError") {
       return {
         outcome: "uncertain",
-        diagnostic: `courier admission timed out after ${config.timeoutMs}ms; delivery outcome unknown`,
+        diagnostic: scrub(`courier admission timed out after ${config.timeoutMs}ms; delivery outcome unknown`),
         timeout: true,
       };
     }
     if (name === "AbortError") {
       return {
         outcome: "uncertain",
-        diagnostic: `courier admission request aborted after ${config.timeoutMs}ms; delivery outcome unknown`,
+        diagnostic: scrub(`courier admission request aborted after ${config.timeoutMs}ms; delivery outcome unknown`),
         timeout: true,
       };
     }
