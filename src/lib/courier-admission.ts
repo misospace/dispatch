@@ -196,11 +196,12 @@ function tryDecodeComponent(value: string): string {
  * anchor (normalized AND operator-typed decoded spellings), so host casing or
  * an explicit default port that the URL parser normalized away cannot spare it,
  * and query pairs are scrubbed in every ordinary serialization the value can
- * re-echo in — configured percent-encoded, fully decoded, and form-urlencoded
- * (`searchParams.set()` recomposition, where a space becomes `+`). Query pairs
- * stay delimiter-anchored (`?`/`&`), because a derived URL echo can carry a
- * configured pair behind another parameter (`?namespace=…&token=…`). Arbitrary
- * malicious re-encodings are out of scope.
+ * re-echo in — configured percent-encoded, fully decoded, and the canonical
+ * form-urlencoded derived from the parsed entries (the `searchParams.set()`
+ * recomposition, where `+` is a space). Query pairs stay delimiter-anchored
+ * (`?`/`&`), because a derived URL echo can carry a configured pair behind
+ * another parameter (`?namespace=…&token=…`). Arbitrary malicious
+ * re-encodings are out of scope.
  * Idempotent: every form holds a `:`, `@`, `?`, or `&`, and the
  * `[scrubbed-endpoint]` placeholder holds none.
  */
@@ -260,15 +261,17 @@ export function scrubEndpoint(text: string, endpoint: URL): string {
         add(`?${decodedPair}`);
         add(`&${decodedPair}`);
       }
-      // `searchParams.set()` recomposes the WHOLE query in form-urlencoded
-      // spelling (a `%20` value echoes back as `+`), which matches neither the
-      // configured nor the decoded form, so scrub that spelling at both
-      // delimiters too.
-      const recomposed = new URLSearchParams([
-        [tryDecodeComponent(pair.slice(0, separator)), tryDecodeComponent(pair.slice(separator + 1))],
-      ]).toString();
-      add(`?${recomposed}`);
-      add(`&${recomposed}`);
+    }
+    // Canonical form-urlencoded spelling derived from the PARSED entries —
+    // the exact serialization a `searchParams.set()` recomposition re-echoes
+    // (`+` parses as a space there, `~` re-encodes as `%7E`). Building this
+    // pair from raw text cannot reproduce that parse, so scrub both
+    // delimiters.
+    for (const [name, value] of endpoint.searchParams) {
+      if (!name || !value) continue;
+      const canonical = new URLSearchParams([[name, value]]).toString();
+      add(`?${canonical}`);
+      add(`&${canonical}`);
     }
   }
   let scrubbed = text;

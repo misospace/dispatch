@@ -32,7 +32,10 @@ itself.
   also removes the endpoint's origin, userinfo, and query (`scrubEndpoint`) from
   any diagnostic. Query removal covers the configured query whole and each
   configured `name=value` pair with a `?`/`&` delimiter, so a joined echo
-  (`?namespace=…&token=…`) cannot retain the query credential. The `endpoint`
+  (`?namespace=…&token=…`) cannot retain the query credential. Each pair is
+  removed in every ordinary spelling it can re-echo in: the configured bytes,
+  their percent-decoding, and the canonical form-urlencoded recomposition
+  derived from the parsed query (where `+` is a space). The `endpoint`
   argument to `redactSecret` is REQUIRED, so no diagnostic path can silently
   omit the URL scrub. Lifecycle reads build their URL from a query-less base,
   so a read never sends the configured query, and they scrub against the FULL

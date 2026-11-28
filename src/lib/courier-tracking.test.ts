@@ -320,6 +320,27 @@ describe("fetchContributionStatus", () => {
     }
   });
 
+  // `+` parses as a space and `~` re-encodes as `%7E` in a `searchParams`
+  // recomposition, so the canonical form comes from the parsed entries.
+  it("scrubs a recomposed query credential whose raw value parses differently", async () => {
+    const queryConfig = {
+      ...okConfig,
+      statusBase: new URL(SURFACE),
+      credentialSurface: new URL(`${SURFACE}?auth=demo+secret~`),
+    };
+    const echoed = new URL(`${SURFACE}/run-1?auth=demo+secret~`);
+    echoed.searchParams.set("namespace", "ns");
+    expect(echoed.search).toBe("?auth=demo+secret%7E&namespace=ns");
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError(`Failed to fetch ${echoed.href}`)));
+    const result = await fetchContributionStatus("run-1", "ns", queryConfig);
+    expect(result).toMatchObject({ outcome: "unavailable" });
+    if (result.outcome === "unavailable") {
+      expect(result.diagnostic).not.toContain("demo+secret");
+      expect(result.diagnostic).not.toContain("demo%2Bsecret");
+      expect(result.diagnostic).toContain("[scrubbed-endpoint]");
+    }
+  });
+
   // Raw-configuration echoes can keep host spellings (case, default port) that
   // the URL parser normalized away; the `@`-anchored userinfo form still scrubs.
   it("scrubs userinfo echoed with host casing or a default port the parser normalized away", async () => {

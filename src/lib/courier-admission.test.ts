@@ -209,6 +209,22 @@ describe("scrubEndpoint", () => {
     expect(scrubbed).toContain("[scrubbed-endpoint]");
   });
 
+  it("scrubs a recomposed echo whose configured value parses differently than it reads", () => {
+    // URLSearchParams parses a raw `+` as a space (decodeURIComponent does
+    // not) and re-encodes `~` as `%7E`, so the recomposition matches neither
+    // the configured pair nor its percent-decoding; the canonical form must
+    // be derived from the parsed entries.
+    const endpoint = new URL("https://courier.internal/v1/contributions?auth=demo+secret~");
+    const echoed = new URL(endpoint.href);
+    echoed.searchParams.set("namespace", "prod");
+    expect(echoed.search).toBe("?auth=demo+secret%7E&namespace=prod");
+    const scrubbed = scrubEndpoint(`request to ${echoed.href} failed`, endpoint);
+    expect(scrubbed).not.toContain("demo+secret");
+    expect(scrubbed).not.toContain("demo%2Bsecret");
+    expect(scrubbed).not.toContain("demo secret");
+    expect(scrubbed).toContain("[scrubbed-endpoint]");
+  });
+
   it("scrubs userinfo echoed in the raw host spelling the parser normalized away", () => {
     // Uppercase host and an explicit default port are normalized off
     // `endpoint.host`, so userinfo must scrub at its own `@` anchor.
