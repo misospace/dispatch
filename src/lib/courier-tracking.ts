@@ -41,15 +41,19 @@ import { courierAdmissionTimeoutMs, errorName, errorMessage, redactSecret } from
 export type CourierTrackingConfig =
   | {
       ok: true;
-      /** The configured `/v1/contributions` surface, query/hash dropped; the run segment is appended per read. */
-      statusBase: URL;
       /**
        * The FULL configured surface (query/hash as typed), scrub-only: it
        * anchors `scrubEndpoint` for every diagnostic so a query credential
        * configured for the POST surface is a scrub form even though the read
-       * never sends it. Never used to build a request.
+       * never sends it. Never used to build a request. This is the single
+       * parse of the operator's URL.
        */
       credentialSurface: URL;
+      /**
+       * `credentialSurface` with query/hash dropped; the run segment is
+       * appended per read. Derived, so it cannot drift from the scrub anchor.
+       */
+      statusBase: URL;
       /** Server-side READ-ONLY credential; only ever enters an Authorization header. */
       token: string;
       timeoutMs: number;
@@ -81,22 +85,28 @@ export function getCourierTrackingConfig(): CourierTrackingConfig {
     };
   }
 
-  let statusBase: URL;
+  // The single parse of the configured surface is the SCRUB anchor, query/hash
+  // included: a query credential configured for the POST surface stays a scrub
+  // form even though the read never sends it. `statusBase` is a DERIVED
+  // projection (query/hash dropped), so the anchor and the read base can never
+  // diverge; if the tracking surface ever gains its own configuration, both
+  // projections must derive from that one parse.
+  let credentialSurface: URL;
   try {
-    statusBase = new URL(rawUrl);
+    credentialSurface = new URL(rawUrl);
   } catch {
     return {
       ok: false,
       reason: "Courier tracking is unavailable — DISPATCH_COURIER_ADMISSION_URL is not a valid URL.",
     };
   }
-  if (statusBase.protocol !== "https:" && statusBase.protocol !== "http:") {
+  if (credentialSurface.protocol !== "https:" && credentialSurface.protocol !== "http:") {
     return {
       ok: false,
       reason: "Courier tracking is unavailable — DISPATCH_COURIER_ADMISSION_URL must be an http(s) URL.",
     };
   }
-  if (!statusBase.hostname) {
+  if (!credentialSurface.hostname) {
     return {
       ok: false,
       reason: "Courier tracking is unavailable — DISPATCH_COURIER_ADMISSION_URL has no host.",
@@ -105,12 +115,10 @@ export function getCourierTrackingConfig(): CourierTrackingConfig {
   // The status route is `<surface>/<run>`; drop any trailing slashes so the
   // run segment cannot produce `//run` (and never guess a different prefix —
   // the `/v1` prefix is the contract version).
-  statusBase.pathname = statusBase.pathname.replace(/\/+$/, "");
-  // Keep the full configured surface (query included) as the SCRUB anchor, then
-  // drop the query/hash from the construction base: a read rebuilds the query
-  // from the stored run identity and never sends the configured one, and the
-  // scrub coverage never depends on that construction behavior.
-  const credentialSurface = new URL(statusBase);
+  credentialSurface.pathname = credentialSurface.pathname.replace(/\/+$/, "");
+  // The read rebuilds the query from the stored run identity and never sends
+  // the configured one; the scrub coverage never depends on that behavior.
+  const statusBase = new URL(credentialSurface);
   statusBase.search = "";
   statusBase.hash = "";
 

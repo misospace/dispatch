@@ -99,6 +99,24 @@ describe("getCourierTrackingConfig", () => {
     }
   });
 
+  it("derives statusBase from credentialSurface so the scrub anchor and read base cannot diverge", () => {
+    setEnv({
+      DISPATCH_COURIER_ADMISSION_URL: "https://user:pw@Courier.internal:443/v1/contributions///?auth=querysecret#frag",
+    });
+    const config = getCourierTrackingConfig();
+    expect(config.ok).toBe(true);
+    if (config.ok) {
+      const derived = new URL(config.credentialSurface);
+      derived.search = "";
+      derived.hash = "";
+      expect(config.statusBase.toString()).toBe(derived.toString());
+      expect(config.statusBase.username).toBe(config.credentialSurface.username);
+      expect(config.statusBase.password).toBe(config.credentialSurface.password);
+      expect(config.statusBase.host).toBe(config.credentialSurface.host);
+      expect(config.statusBase.pathname).toBe("/v1/contributions");
+    }
+  });
+
   it("resolves a valid configuration and normalizes trailing slashes on the surface", () => {
     setEnv({ DISPATCH_COURIER_ADMISSION_URL: `${SURFACE}///` });
     const config = getCourierTrackingConfig();
