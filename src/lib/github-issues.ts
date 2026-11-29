@@ -543,18 +543,34 @@ export async function syncStatusLabels(
   }
 }
 
+export interface CloseIssueOptions {
+  /**
+   * One HTTP attempt only: no internal 429/5xx retry. For guarded closes
+   * whose caller re-verifies before every write — an internal retry would
+   * re-apply an ambiguous PATCH after a reopen it never saw (#1730 review).
+   */
+  singleAttempt?: boolean;
+}
+
 export async function closeIssue(
   repoFullName: string,
-  issueNumber: number
+  issueNumber: number,
+  options?: CloseIssueOptions
 ): Promise<void> {
   const [owner, repo] = repoFullName.split("/");
   const url = `${GITHUB_API}/repos/${owner}/${repo}/issues/${issueNumber}`;
 
-  const response = await fetchWithRetry(url, {
-    method: "PATCH",
-    headers: await getHeadersAsync(),
-    body: JSON.stringify({ state: "closed" }),
-  });
+  const response = await fetchWithRetry(
+    url,
+    {
+      method: "PATCH",
+      headers: await getHeadersAsync(),
+      body: JSON.stringify({ state: "closed" }),
+    },
+    // A PATCH timeout is never retried either (fetchWithRetry retries
+    // timeouts only for reads), so maxAttempts:1 makes this one request.
+    options?.singleAttempt ? { maxAttempts: 1 } : {},
+  );
 
   if (!response.ok) {
     const text = await response.text();

@@ -1098,7 +1098,9 @@ describe("executeAction", () => {
 
     const result = await executeAction(action, ["bug", "priority/p1"]);
 
-    expect(closeMock).toHaveBeenCalledWith("test/repo", 42);
+    // #1730 review: reconcile closes are single-attempt at the HTTP layer so
+    // no write can slip between the verification and the retry boundary.
+    expect(closeMock).toHaveBeenCalledWith("test/repo", 42, { singleAttempt: true });
     expect(result.success).toBe(true);
     expect(result.beforeLabels).toEqual(["bug", "priority/p1"]);
     expect(result.afterLabels).toEqual([]);
@@ -1222,6 +1224,7 @@ describe("executeAction", () => {
 
     expect(result.success).toBe(true);
     expect(closeMock).toHaveBeenCalledTimes(1);
+    expect(closeMock).toHaveBeenCalledWith("test/repo", 42, { singleAttempt: true });
     expect(verifyClose).toHaveBeenCalledTimes(1);
   });
 
@@ -1314,6 +1317,84 @@ describe("executeAction", () => {
     expect(result.success).toBe(false);
     expect(result.closeHeldReason).toBe(hold.message);
     expect(result.error).toBeUndefined();
+  });
+});
+
+// Fetch-level regression (#1730 review): the real closeIssue → fetchWithRetry
+// chain runs against a stubbed global fetch. The helper's internal 429/5xx
+// retry used to re-send the PATCH between the failed attempt and the next
+// verification, so a reopen landing in that window was re-closed blind. The
+// guarded close is now one HTTP request per verified attempt.
+describe("executeAction close over the real fetch layer", () => {
+  const savedToken = process.env.GITHUB_TOKEN;
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    process.env.GITHUB_TOKEN = "test-token-for-close-fetch";
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    if (savedToken === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = savedToken;
+  });
+
+  it("sends exactly one close PATCH when the PATCH 5xxes and retries are off", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 503,
+      headers: new Headers(),
+      text: async () => "server error",
+      json: async () => ({ message: "server error" }),
+    } as unknown as Response);
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await executeAction(
+      { type: "close_issue", issueNumber: 42, repoFullName: "test/repo", reason: "Fixed by merged PR #100" },
+      ["bug"],
+      { maxRetries: 0, verifyClose: async () => {} },
+    );
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("503");
+    const closePatches = fetchMock.mock.calls.filter(
+      (call) => (call[1] as RequestInit | undefined)?.method === "PATCH",
+    );
+    expect(closePatches).toHaveLength(1);
+  });
+
+  it("re-verifies once per PATCH across the outer retry when the first PATCH 5xxes", async () => {
+    // Attempt 1: PATCH 503 → outer retry → verification runs again → PATCH
+    // succeeds. Two PATCHes with two verifications: every write that reaches
+    // GitHub was preceded by its own fresh confirmation.
+    let patchCount = 0;
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      patchCount += 1;
+      const ok = patchCount >= 2;
+      return {
+        ok,
+        status: ok ? 204 : 503,
+        headers: new Headers(),
+        text: async () => (ok ? "" : "server error"),
+        json: async () => (ok ? {} : { message: "server error" }),
+      } as unknown as Response;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const verifyClose = vi.fn(async () => {});
+
+    const result = await executeAction(
+      { type: "close_issue", issueNumber: 42, repoFullName: "test/repo", reason: "Fixed by merged PR #100" },
+      ["bug"],
+      // Base delay 0 keeps the outer backoff instant for the test.
+      { maxRetries: 1, verifyClose },
+    );
+
+    expect(result.success).toBe(true);
+    expect(verifyClose).toHaveBeenCalledTimes(2);
+    const closePatches = fetchMock.mock.calls.filter(
+      (call) => (call[1] as RequestInit | undefined)?.method === "PATCH",
+    );
+    expect(closePatches).toHaveLength(2);
   });
 });
 

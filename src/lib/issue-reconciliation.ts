@@ -707,9 +707,13 @@ export async function executeAction(
         // the live state and re-confirms the reopen timeline before the
         // write. A decided hold stops the chain; a failed verification
         // stays retryable so a later attempt (or pass) re-decides.
+        // `singleAttempt` keeps exactly one HTTP request per verified attempt:
+        // an internal 429/5xx retry inside closeIssue would re-apply an
+        // ambiguous PATCH during the retry window without re-running verify
+        // (#1730 review). All retrying stays here, behind the verification.
         await retryWithBackoff(async () => {
           if (verify) await verify();
-          await githubCloseIssue(action.repoFullName, action.issueNumber);
+          await githubCloseIssue(action.repoFullName, action.issueNumber, { singleAttempt: true });
         }, maxRetries);
         result.afterLabels = [];
         result.success = true;
