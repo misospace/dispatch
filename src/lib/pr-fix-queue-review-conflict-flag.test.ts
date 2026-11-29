@@ -485,6 +485,85 @@ describe("review-feedback conflict flag (#1689)", () => {
     }
   });
 
+  it("aborts the clear when the ledger record gives up on pin contention (false without throw)", async () => {
+    // recordPrFixEvidenceBaseline answers false WITHOUT throwing when its
+    // pinned sequence write misses 3 times. Committing the marker clear on
+    // that answer would leave a cleared marker over a still-actionable
+    // baseline; the clear must treat it as a ledger failure and retry later.
+    const client = makeClient();
+    seedReviewRow(client);
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const originalUpdateMany = client.prFixQueueItem.updateMany;
+    client.prFixQueueItem.updateMany = async (args: any) => {
+      if ((args.data?.evidenceSequence as any)?.increment !== undefined) return { count: 0 };
+      return originalUpdateMany(args);
+    };
+
+    try {
+      const cleared = await clearResolvedConflictItems(client as any, {
+        repoFullName: REPO,
+        prNumber: PR,
+        mergeable: "MERGEABLE",
+        headSha: "d".repeat(40),
+      });
+
+      expect(cleared).toBe(false);
+      const after = client.items[0];
+      expect(after.conflictState, "the marker survives the aborted sweep").toBe("CONFLICTING");
+      expect(after.conflictHeadSha).toBe("b".repeat(40));
+      expect(client.ledger[0]).toMatchObject({
+        identity: conflictKey(),
+        version: `mergeable=conflicting|head=${"b".repeat(40)}`,
+        actionable: true,
+      });
+      expect(
+        client.history.filter((h: any) => String(h.note).includes("flag cleared")),
+        "no cleared-marker history on an aborted sweep",
+      ).toHaveLength(0);
+    } finally {
+      client.prFixQueueItem.updateMany = originalUpdateMany;
+      warn.mockRestore();
+    }
+  });
+
+  it("still clears when the cleared ledger baseline was already recorded (inert replay)", async () => {
+    const client = makeClient();
+    seedReviewRow(client, {
+      conflictState: "CONFLICTING",
+      conflictHeadSha: "b".repeat(40),
+      conflictFlaggedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+    });
+    const clearedVersion = computeEvidenceVersion("merge_conflict", {
+      mergeable: "MERGEABLE",
+      headSha: "d".repeat(40),
+    });
+    client.ledger.push({
+      itemId: "item-review",
+      identity: conflictKey(),
+      kind: "merge_conflict",
+      version: clearedVersion,
+      sequence: 1,
+      actionable: false,
+    });
+
+    const cleared = await clearResolvedConflictItems(client as any, {
+      repoFullName: REPO,
+      prNumber: PR,
+      mergeable: "MERGEABLE",
+      headSha: "d".repeat(40),
+    });
+
+    expect(cleared, "a stored cleared version is a satisfied baseline, not a failure").toBe(true);
+    const after = client.items[0];
+    expect(after.conflictState).toBeNull();
+    expect(after.conflictHeadSha).toBeNull();
+    expect(after.conflictFlaggedAt).toBeNull();
+    expect(client.ledger, "replay stays inert: no second ledger write").toHaveLength(1);
+    expect(after.evidenceSequence, "replay claims no new sequence").toBe(0);
+  });
+
   // ─── Hand-out read + task transport ────────────────────────────────────────
 
   it("readMergeConflictFlag reads the marker defensively and falls back to updatedAt then now", () => {

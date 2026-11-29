@@ -1260,21 +1260,37 @@ export async function clearResolvedConflictItems(
         // Stale observation: a newer conflict stamped the marker under us (or
         // the row left the review lane). Write nothing — ledger included.
         if (count !== 1) return false;
-        await recordPrFixEvidenceBaseline(tx, {
+        const evidenceKey = conditionEvidenceKey("merge_conflict", opts.repoFullName, opts.prNumber);
+        const clearedVersion = computeEvidenceVersion("merge_conflict", {
+          mergeable: opts.mergeable,
+          headSha: opts.headSha ?? null,
+        });
+        const recorded = await recordPrFixEvidenceBaseline(tx, {
           repo: opts.repoFullName,
           pr: opts.prNumber,
-          evidenceKey: conditionEvidenceKey("merge_conflict", opts.repoFullName, opts.prNumber),
+          evidenceKey,
           evidenceKind: "merge_conflict",
-          evidenceVersion: computeEvidenceVersion("merge_conflict", {
-            mergeable: opts.mergeable,
-            headSha: opts.headSha ?? null,
-          }),
+          evidenceVersion: clearedVersion,
           evidenceContentSignature: null,
           evidenceObservedAt: null,
           evidenceActionable: false,
           evidenceHeadSha: opts.headSha ?? null,
           evidenceSource: "sync",
         });
+        // A false return without a throw is NOT a recorded baseline: it means
+        // the pinned sequence write gave up (sustained contention) OR the
+        // cleared version was already stored. Only the latter may proceed —
+        // contention throws, the transaction rolls the marker back, and the
+        // next sweep re-decides — so a cleared marker never rides an absent
+        // cleared baseline.
+        if (!recorded) {
+          const prior = tx.prFixEvidence
+            ? await tx.prFixEvidence.findFirst({ where: { itemId: existing.id, identity: evidenceKey } })
+            : null;
+          if (prior?.version !== clearedVersion) {
+            throw new Error("review-conflict clear: cleared ledger baseline not recorded");
+          }
+        }
         await tx.prFixHistory.create({
           data: {
             itemId: existing.id,
