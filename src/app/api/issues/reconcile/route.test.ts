@@ -1966,7 +1966,7 @@ describe("POST — close authority and reopen gate (#1727)", () => {
       },
     ]);
     mockIssueRows([{ id: "issue-42", number: 42 }]);
-    githubMocks.fetchIssue.mockResolvedValueOnce({ state: "open", updated_at: "2026-10-03T00:05:00Z" });
+    githubMocks.fetchIssue.mockResolvedValue({ state: "open", updated_at: "2026-10-03T00:05:00Z" });
     reconciliationMocks.executeActions.mockImplementation(executeActionsStandIn);
 
     const res = await POST(authedRequest("http://localhost/api/issues/reconcile", { method: "POST", body: {} }));
@@ -1976,7 +1976,19 @@ describe("POST — close authority and reopen gate (#1727)", () => {
     expect(body.closesSkipped).toBe(1);
     const skipAudit = prismaMocks.auditRows.find((row) => row.action === "reconcile_close_skipped");
     expect(skipAudit?.notes).toContain("issue changed since this pass planned the close");
+    // #1730 review: the note carries no observation stamp — on a busy issue
+    // every pass edits it, and an embedded `updated_at` would defeat the
+    // #1363 identical-note suppression with a fresh skip row per pass.
+    expect(skipAudit?.notes).not.toMatch(/\d{4}-\d{2}-\d{2}/);
     expect(prismaMocks.auditRows.some((row) => row.action === "reconcile_close_issue")).toBe(false);
+
+    // A second pass holds the same way and the identical annotation is not
+    // re-written.
+    const second = await (
+      await POST(authedRequest("http://localhost/api/issues/reconcile", { method: "POST", body: {} }))
+    ).json();
+    expect(second.closesSkipped).toBe(1);
+    expect(prismaMocks.auditRows.filter((row) => row.action === "reconcile_close_skipped")).toHaveLength(1);
   });
 
   it("holds a close when the timeline shows a post-merge reopen at write time", async () => {

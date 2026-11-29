@@ -987,9 +987,32 @@ describe("verifyReconcileClose (#1730 review)", () => {
     );
     expect(held.retryable).toBe(false);
     expect(held.message).toContain("issue changed since this pass planned the close");
-    expect(held.message).toContain("2026-01-04T00:00:01Z");
+    // #1730 review: the note is byte-stable — no embedded observation stamp —
+    // so the #1363 identical-note suppression holds across passes on a busy
+    // issue, where every pass would otherwise move the stamp.
+    expect(held.message).not.toMatch(/\d{4}-\d{2}-\d{2}/);
     // Another attempt would re-read the same edited issue, so the chain stops.
     expect(reopenMock).not.toHaveBeenCalled();
+  });
+
+  it("emits the identical changed-snapshot hold for different post-plan edits", async () => {
+    vi.spyOn(githubModule, "fetchIssue").mockResolvedValue({
+      state: "open",
+      updated_at: "2026-01-04T09:30:00Z",
+    } as GitHubIssue);
+    vi.spyOn(githubModule, "fetchReopenAfter").mockResolvedValue(null);
+
+    const first = await caughtCloseHeld(
+      verifyReconcileClose("test/repo", 42, authority, "2026-01-04T00:00:00Z"),
+    );
+    vi.mocked(githubModule.fetchIssue).mockResolvedValue({
+      state: "open",
+      updated_at: "2026-01-05T21:15:00Z",
+    } as GitHubIssue);
+    const second = await caughtCloseHeld(
+      verifyReconcileClose("test/repo", 42, authority, "2026-01-05T00:00:00Z"),
+    );
+    expect(second.message).toBe(first.message);
   });
 
   it("proceeds when the live issue still matches the planned snapshot", async () => {

@@ -204,7 +204,11 @@ timeline *confirmation* over a cached event is not that case: the sync event
 stays as reopen evidence, so it is the gate case above and its status handling
 still runs. The linked-PR health snapshot persists either way. Identical skip annotations are
 suppressed until the shared #1363 re-emit window elapses, so a
-deliberately-reopened issue does not earn a row every pass. The merge
+deliberately-reopened issue does not earn a row every pass. Suppression needs
+stable text (#1730 review): a skip note may carry timestamps only for durable
+facts (the merge time, a timeline reopen's real time), never a per-pass
+observation stamp — a post-plan `updated_at` embedded in the note would give a
+busy issue a fresh row every pass and defeat the dedupe. The merge
 evidence still records — correlation recording stays decoupled from
 closing. The close authority per issue is the newest body-keyword merge,
 so an older merge cannot make a legitimate newer fix look like a re-close.

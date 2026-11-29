@@ -346,11 +346,14 @@ export async function verifyReconcileClose(
   const liveAtMs = live.updated_at ? Date.parse(live.updated_at) : NaN;
   if (!Number.isNaN(plannedAtMs) && !Number.isNaN(liveAtMs) && liveAtMs > plannedAtMs) {
     // Non-retryable: another attempt re-reads the same edited issue. The next
-    // pass re-plans from the current snapshot and re-decides.
-    throw new CloseHeldError(
-      `issue changed since this pass planned the close (updated_at moved to ${live.updated_at}); re-deciding on a later pass`,
-      false,
+    // pass re-plans from the current snapshot and re-decides. The note carries
+    // no stamp (#1730 review): a busy issue moves `updated_at` every pass, and
+    // an embedded value would defeat the #1363 identical-note suppression with
+    // a fresh skip row each pass. The stamps stay in the log.
+    console.warn(
+      `${repoFullName}: issue #${issueNumber} updated_at moved from ${plannedUpdatedAt} to ${live.updated_at}; close re-deciding on a later pass`,
     );
+    throw new CloseHeldError("issue changed since this pass planned the close; re-deciding on a later pass", false);
   }
 
   const mergedAtMs = authority?.merged_at ? Date.parse(authority.merged_at) : NaN;
