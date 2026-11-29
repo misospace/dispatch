@@ -12,6 +12,7 @@ import {
   shouldReclassifyStaleBacklog,
   verifyReconcileClose,
   CloseHeldError,
+  type ReopenEvidence,
 } from "./issue-reconciliation";
 import { setLaneConfig, resetLaneConfig } from "./lane-config";
 import { computeLinkedPrHealth, type LinkedPrHealth, type PrHealthInput } from "./linked-pr-health";
@@ -640,7 +641,7 @@ describe("reconcileIssue", () => {
 
     it("withholds the close when a reopen is recorded after the merge", () => {
       const mergedPrs = new Map([[42, makeMergedPr()]]);
-      const reopenEvidence = new Map([[42, new Date("2026-01-05T00:00:00Z")]]);
+      const reopenEvidence = new Map<number, ReopenEvidence>([[42, { at: new Date("2026-01-05T00:00:00Z"), source: "reopened" }]]);
 
       const result = reconcileIssue(
         { number: 42, title: "Bug fix", body: null, labels: ["status/in-review"], state: "open" },
@@ -666,11 +667,32 @@ describe("reconcileIssue", () => {
       ]);
     });
 
+    it("names a recorded close as such when no reopen was observed", () => {
+      // The withhold rests on a still-open cache row whose closedAt postdates
+      // the merge. That proves a close→reopen cycle but records no reopen time,
+      // so the note must not claim a reopen observation (#1730 review).
+      const mergedPrs = new Map([[42, makeMergedPr()]]);
+      const reopenEvidence = new Map<number, ReopenEvidence>([[42, { at: new Date("2026-01-05T00:00:00Z"), source: "recorded-close" }]]);
+
+      const result = reconcileIssue(
+        { number: 42, title: "Bug fix", body: null, labels: ["status/in-review"], state: "open" },
+        mergedPrs,
+        new Map(),
+        new Map(),
+        reopenEvidence,
+      );
+
+      expect(result.actions.some((action) => action.type === "close_issue")).toBe(false);
+      expect(result.closeSkippedReason).toContain("close recorded after merged PR #7");
+      expect(result.closeSkippedReason).toContain("close recorded 2026-01-05T00:00:00.000Z");
+      expect(result.closeSkippedReason).not.toContain("reopened after merged PR");
+    });
+
     it("does not relabel an in-progress issue whose close is withheld", () => {
       // Only in-review is reaped. An in-progress issue may have a live Workload
       // that GitHub cannot show, and resetting it would double-dispatch.
       const mergedPrs = new Map([[42, makeMergedPr()]]);
-      const reopenEvidence = new Map([[42, new Date("2026-01-05T00:00:00Z")]]);
+      const reopenEvidence = new Map<number, ReopenEvidence>([[42, { at: new Date("2026-01-05T00:00:00Z"), source: "reopened" }]]);
 
       const result = reconcileIssue(
         { number: 42, title: "Bug fix", body: null, labels: ["status/in-progress"], state: "open" },
@@ -688,7 +710,7 @@ describe("reconcileIssue", () => {
       // The reopen led to fresh work: the follow-up PR still gets its health
       // label, and the ready release stays out of the way.
       const mergedPrs = new Map([[42, makeMergedPr()]]);
-      const reopenEvidence = new Map([[42, new Date("2026-01-05T00:00:00Z")]]);
+      const reopenEvidence = new Map<number, ReopenEvidence>([[42, { at: new Date("2026-01-05T00:00:00Z"), source: "reopened" }]]);
 
       const result = reconcileIssue(
         { number: 42, title: "Bug fix", body: null, labels: ["status/ready"], state: "open" },
@@ -705,7 +727,7 @@ describe("reconcileIssue", () => {
 
     it("closes when the recorded reopen predates the merge", () => {
       const mergedPrs = new Map([[42, makeMergedPr()]]);
-      const reopenEvidence = new Map([[42, new Date("2026-01-01T00:00:00Z")]]);
+      const reopenEvidence = new Map<number, ReopenEvidence>([[42, { at: new Date("2026-01-01T00:00:00Z"), source: "reopened" }]]);
 
       const result = reconcileIssue(
         { number: 42, title: "Bug fix", body: null, labels: [], state: "open" },
@@ -725,7 +747,7 @@ describe("reconcileIssue", () => {
       // Fail closed: without a merge timestamp the reopen cannot be proven to
       // predate the merge, so a maintainer's word wins.
       const mergedPrs = new Map([[42, makeMergedPr({ merged_at: null })]]);
-      const reopenEvidence = new Map([[42, new Date("2026-01-05T00:00:00Z")]]);
+      const reopenEvidence = new Map<number, ReopenEvidence>([[42, { at: new Date("2026-01-05T00:00:00Z"), source: "reopened" }]]);
 
       const result = reconcileIssue(
         { number: 42, title: "Bug fix", body: null, labels: [], state: "open" },
@@ -794,8 +816,8 @@ describe("loadReopenEvidence (#1727)", () => {
 
     const latest = await loadReopenEvidence(client, new Map([[42, "issue-42"], [99, "issue-99"]]));
 
-    expect(latest.get(42)).toEqual(new Date("2026-01-09T00:00:00Z"));
-    expect(latest.get(99)).toEqual(new Date("2026-01-03T00:00:00Z"));
+    expect(latest.get(42)).toEqual({ at: new Date("2026-01-09T00:00:00Z"), source: "reopened" });
+    expect(latest.get(99)).toEqual({ at: new Date("2026-01-03T00:00:00Z"), source: "reopened" });
   });
 
   it("skips the query entirely when no candidate issues exist", async () => {
@@ -906,6 +928,57 @@ describe("verifyReconcileClose (#1730 review)", () => {
       expect(held.message).toContain("no usable merge time");
       expect(reopenMock).not.toHaveBeenCalled();
       vi.restoreAllMocks();
+    }
+  });
+
+  it("holds non-retryably when the issue changed after the pass planned the close, without a timeline read", async () => {
+    // #1727 review: a plan is only good for the snapshot it read. Any edit
+    // (label, assignee, body, claim, or a close→reopen pair the timeline
+    // missed) moves `updated_at`, so the pass re-decides instead of writing.
+    vi.spyOn(githubModule, "fetchIssue").mockResolvedValue({
+      state: "open",
+      updated_at: "2026-01-04T00:00:01Z",
+    } as GitHubIssue);
+    const reopenMock = vi.spyOn(githubModule, "fetchReopenAfter").mockResolvedValue(null);
+
+    const held = await caughtCloseHeld(
+      verifyReconcileClose("test/repo", 42, authority, "2026-01-04T00:00:00Z"),
+    );
+    expect(held.retryable).toBe(false);
+    expect(held.message).toContain("issue changed since this pass planned the close");
+    expect(held.message).toContain("2026-01-04T00:00:01Z");
+    // Another attempt would re-read the same edited issue, so the chain stops.
+    expect(reopenMock).not.toHaveBeenCalled();
+  });
+
+  it("proceeds when the live issue still matches the planned snapshot", async () => {
+    vi.spyOn(githubModule, "fetchIssue").mockResolvedValue({
+      state: "open",
+      updated_at: "2026-01-04T00:00:00Z",
+    } as GitHubIssue);
+    const reopenMock = vi.spyOn(githubModule, "fetchReopenAfter").mockResolvedValue(null);
+
+    await expect(
+      verifyReconcileClose("test/repo", 42, authority, "2026-01-04T00:00:00Z"),
+    ).resolves.toBeUndefined();
+    expect(reopenMock).toHaveBeenCalledWith("test/repo", 42, new Date("2026-01-03T00:00:00Z"));
+  });
+
+  it("proceeds when a snapshot stamp cannot be compared, rather than holding on a guess", async () => {
+    for (const [planned, live] of [
+      [undefined, "2026-01-04T00:00:00Z"],
+      ["2026-01-04T00:00:00Z", undefined],
+      ["not-a-date", "2026-01-04T00:00:00Z"],
+    ] as const) {
+      vi.restoreAllMocks();
+      vi.spyOn(githubModule, "fetchIssue").mockResolvedValue({
+        state: "open",
+        updated_at: live,
+      } as GitHubIssue);
+      const reopenMock = vi.spyOn(githubModule, "fetchReopenAfter").mockResolvedValue(null);
+
+      await expect(verifyReconcileClose("test/repo", 42, authority, planned)).resolves.toBeUndefined();
+      expect(reopenMock).toHaveBeenCalledTimes(1);
     }
   });
 });

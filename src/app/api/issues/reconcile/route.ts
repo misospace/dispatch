@@ -12,6 +12,7 @@ import {
   executeActions,
   verifyReconcileClose,
   type ReconciliationAction,
+  type ReopenEvidence,
 } from "@/lib/issue-reconciliation";
 import {
   lifecycleDedupeKey,
@@ -582,7 +583,7 @@ export async function POST(request: Request) {
           if (row) closeAuthorityIssueRows.set(issueNum, row);
           else uncachedCloseCandidates.push(issueNum);
         }
-        let reopenEvidence = new Map<number, Date>();
+        let reopenEvidence = new Map<number, ReopenEvidence>();
         let reopenEvidenceError: string | null = null;
         // Candidates whose reopen history cannot be read at all — held like
         // the failed-lookup case below, per issue.
@@ -627,7 +628,7 @@ export async function POST(request: Request) {
           await mapBounded(needsConfirmation, REOPEN_CONFIRM_CONCURRENCY, async ({ issueNum, mergedAtMs, cached }) => {
             try {
               const confirmed = await fetchReopenAfter(repo.fullName, issueNum, new Date(mergedAtMs));
-              if (confirmed) reopenEvidence.set(issueNum, confirmed);
+              if (confirmed) reopenEvidence.set(issueNum, { at: confirmed, source: "reopened" });
               // A clean timeline refutes a cached event's inflated upper
               // bound; for a candidate with no such event there is nothing to
               // refute, and the close proceeds.
@@ -646,8 +647,12 @@ export async function POST(request: Request) {
             }
           });
           for (const [issueNum, row] of closeAuthorityIssueRows) {
-            if (row.closedAt && (!reopenEvidence.has(issueNum) || row.closedAt > reopenEvidence.get(issueNum)!)) {
-              reopenEvidence.set(issueNum, row.closedAt);
+            const current = reopenEvidence.get(issueNum);
+            if (row.closedAt && (!current || row.closedAt > current.at)) {
+              // A still-open row carrying a close newer than the merge proves a
+              // close→reopen cycle, but its stamp is the close, not the reopen,
+              // so it is recorded as such and the skip note says so.
+              reopenEvidence.set(issueNum, { at: row.closedAt, source: "recorded-close" });
             }
           }
         }
@@ -740,6 +745,7 @@ export async function POST(request: Request) {
                       repo.fullName,
                       issue.number,
                       mergedCloseAuthority.get(issue.number),
+                      issue.updated_at,
                     ),
                 })
               : await executeActions(mappedActions, currentLabels);

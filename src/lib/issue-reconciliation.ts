@@ -233,6 +233,21 @@ type ReopenEvidenceClient = {
 };
 
 /**
+ * How a reopen-or-recorded-close observation was made. Both withhold the close;
+ * the distinction keeps the skip note honest about what was actually seen.
+ * `reopened` is an observed reopen (the lifecycle stream or the forge
+ * timeline). `recorded-close` is a still-open cache row whose `closedAt`
+ * postdates the merge: GitHub nulls `closed_at` on reopen, so the row proves a
+ * close→reopen cycle, not a reopen timestamp of its own.
+ */
+export type ReopenEvidenceSource = "reopened" | "recorded-close";
+
+export interface ReopenEvidence {
+  at: Date;
+  source: ReopenEvidenceSource;
+}
+
+/**
  * Latest authoritative reopen observation per issue, from the sync-recorded
  * `issue_reopened` lifecycle stream (#1727). Sync writes one when it sees the
  * state move closed → open, so the event outlives the cache row's `closedAt`
@@ -242,8 +257,8 @@ type ReopenEvidenceClient = {
 export async function loadReopenEvidence(
   client: ReopenEvidenceClient,
   issueIdsByNumber: Map<number, string>,
-): Promise<Map<number, Date>> {
-  const latest = new Map<number, Date>();
+): Promise<Map<number, ReopenEvidence>> {
+  const latest = new Map<number, ReopenEvidence>();
   if (issueIdsByNumber.size === 0) return latest;
 
   const numberByIssueId = new Map<string, number>();
@@ -257,7 +272,9 @@ export async function loadReopenEvidence(
     const number = numberByIssueId.get(event.issueId);
     if (number === undefined) continue;
     const prev = latest.get(number);
-    if (!prev || event.occurredAt > prev) latest.set(number, event.occurredAt);
+    if (!prev || event.occurredAt > prev.at) {
+      latest.set(number, { at: event.occurredAt, source: "reopened" });
+    }
   }
   return latest;
 }
@@ -293,13 +310,23 @@ export class CloseHeldError extends Error {
  * verification holds non-retryably. The residual window is the single
  * request between this read and the PATCH — GitHub offers no conditional
  * close; docs/issue-lifecycle-events.md documents it.
+ *
+ * `plannedUpdatedAt` is the pass-start snapshot's `updated_at`. A live
+ * `updated_at` past it means the issue was edited after the pass decided
+ * (a label, an assignee, a body edit, a claim, or a close→reopen pair the
+ * timeline read missed), so the plan is no longer the plan and the close is
+ * held for the next pass to re-decide (#1727 review: reject a changed
+ * snapshot). Missing or unparseable stamps on either side are not held:
+ * GitHub always sends `updated_at`, so the check only skips what it cannot
+ * compare.
  */
 export async function verifyReconcileClose(
   repoFullName: string,
   issueNumber: number,
   authority: { number: number; merged_at?: string | null } | null | undefined,
+  plannedUpdatedAt?: string | null,
 ): Promise<void> {
-  let live: { state: string };
+  let live: { state: string; updated_at?: string | null };
   try {
     live = await githubFetchIssue(repoFullName, issueNumber);
   } catch (error) {
@@ -309,6 +336,17 @@ export async function verifyReconcileClose(
   }
   if (live.state !== "open") {
     throw new CloseHeldError("issue already closed upstream; no close needed", false);
+  }
+
+  const plannedAtMs = plannedUpdatedAt ? Date.parse(plannedUpdatedAt) : NaN;
+  const liveAtMs = live.updated_at ? Date.parse(live.updated_at) : NaN;
+  if (!Number.isNaN(plannedAtMs) && !Number.isNaN(liveAtMs) && liveAtMs > plannedAtMs) {
+    // Non-retryable: another attempt re-reads the same edited issue. The next
+    // pass re-plans from the current snapshot and re-decides.
+    throw new CloseHeldError(
+      `issue changed since this pass planned the close (updated_at moved to ${live.updated_at}); re-deciding on a later pass`,
+      false,
+    );
   }
 
   const mergedAtMs = authority?.merged_at ? Date.parse(authority.merged_at) : NaN;
@@ -379,7 +417,7 @@ export function reconcileIssue(
   mergedPrs: Map<number, GithubPR>,
   openPrs: Map<number, GithubPR>,
   openPrHealth: Map<number, LinkedPrHealth | null> = new Map(),
-  reopenEvidenceByIssue: Map<number, Date> = new Map(),
+  reopenEvidenceByIssue: Map<number, ReopenEvidence> = new Map(),
 ): IssueReconciliationResult {
   const actions: ReconciliationAction[] = [];
   let hasOpenPr = false;
@@ -391,17 +429,25 @@ export function reconcileIssue(
   // Check for merged closing PRs
   if (issue.state === "open" && mergedPrs.has(issue.number)) {
     const mergedPr = mergedPrs.get(issue.number)!;
-    const reopenedAt = reopenEvidenceByIssue.get(issue.number) ?? null;
+    const evidence = reopenEvidenceByIssue.get(issue.number) ?? null;
     // Fail closed without a merge time: with no comparable timestamp, a
     // reopen observation cannot be proven to predate the merge — and with
     // no reopen evidence at all, silence cannot either, because the
     // confirmation that would place a reopen needs the merge as its bound
     // (#1727: missing or ambiguous reopen history withholds the close).
     const mergedAtMs = mergedPr.merged_at ? Date.parse(mergedPr.merged_at) : NaN;
-    if (reopenedAt && (Number.isNaN(mergedAtMs) || reopenedAt.getTime() > mergedAtMs)) {
+    if (evidence && (Number.isNaN(mergedAtMs) || evidence.at.getTime() > mergedAtMs)) {
+      // Name the observation the withhold rests on: a recorded close is not a
+      // reopen timestamp, and an operator reading the skip should not have to
+      // know which the cached row could and could not prove.
+      const merge = Number.isNaN(mergedAtMs) ? "unknown" : new Date(mergedAtMs).toISOString();
       closeSkippedReason =
-        `reopened after merged PR #${mergedPr.number} ` +
-        `(reopen recorded ${reopenedAt.toISOString()}, merge ${Number.isNaN(mergedAtMs) ? "unknown" : new Date(mergedAtMs).toISOString()})`;
+        evidence.source === "recorded-close"
+          ? `close recorded after merged PR #${mergedPr.number} ` +
+            `(close recorded ${evidence.at.toISOString()}, merge ${merge}); ` +
+            "the row is still open, so a reopen followed the recorded close"
+          : `reopened after merged PR #${mergedPr.number} ` +
+            `(reopen recorded ${evidence.at.toISOString()}, merge ${merge})`;
       // No close, and no early return: the reopened issue still needs its
       // status handled below, or it strands in whatever column it was in.
     } else if (Number.isNaN(mergedAtMs)) {

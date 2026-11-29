@@ -141,8 +141,12 @@ sync-recorded `issue_reopened` event, and the cached row's `closedAt`. They
 carry different precision. A cached `closedAt` newer than the merge is
 exact and conclusive — GitHub nulls `closed_at` on reopen, so a still-open
 row carrying a close after the merge proves a close→reopen cycle the merge
-does not own — and it withholds with no forge read. A lifecycle event is an
-upper bound: sync stamps `occurredAt` with the issue's `updated_at` at
+does not own — and it withholds with no forge read. The skip note names which
+of the two the pass actually saw: `reopened after merged PR #N` for an
+observed reopen, `close recorded after merged PR #N` for the cached close, so
+a recorded timestamp is never reported as a reopen observation. A lifecycle
+event is an upper bound: sync stamps `occurredAt` with the issue's
+`updated_at` at
 observation, which a comment or label edit after the actual reopen
 inflates. Everything else gets the authoritative read: the issue timeline,
 where the `reopened` activity carries its real time (`fetchReopenAfter`,
@@ -189,8 +193,15 @@ so an older merge cannot make a legitimate newer fix look like a re-close.
 Immediately before EVERY close attempt — including each retry — the
 reconciler re-confirms against the forge (#1730 review): it re-reads the live
 issue (if GitHub already closed it, the close is dropped with
-`issue already closed upstream`) and re-runs the bounded reopen timeline
-check since the merge (a post-merge reopen withholds). A read that fails
+`issue already closed upstream`), rejects a changed snapshot (a live
+`updated_at` past the pass-start listing's means the issue was edited after
+the pass decided — a label, an assignee, a body edit, a claim, or a
+close→reopen pair the timeline read missed — so the plan is stale and the
+close is held for the next pass to re-decide), and re-runs the bounded reopen
+timeline check since the merge (a post-merge reopen withholds). The snapshot
+check runs before the timeline read, so a moved issue costs one request, and
+it is skipped when either stamp is missing rather than held on a guess. A
+read that fails
 holds the close retryably, so the retry chain re-verifies instead of writing
 blind — this also settles an ambiguous earlier attempt whose PATCH may have
 applied, or a maintainer hold/reopen that landed between attempts. The
@@ -201,6 +212,13 @@ re-close stays until the next sync records the `issue_reopened` event, which
 every later pass's confirmation honors. And if the reopen evidence read
 itself fails, every close the authority names is held for a later pass (fail
 closed — waiting costs freshness, never correctness).
+
+The verification is priced on purpose (#1730 review): each close attempt
+costs one live issue read plus one bounded timeline read, and a retry repeats
+the pair. Only close-bearing issues pay it, at most `maxRetries + 1` times,
+and only after the pass already spent one timeline read per candidate. A
+write that must not override a human decision is worth two reads; skipping
+the pair on a retry is the blind-retry bug this fix removes.
 
 
 Merge recording is decoupled from the reconcile action loop: a linked merge

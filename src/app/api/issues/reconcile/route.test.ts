@@ -1309,6 +1309,11 @@ describe("POST — close authority and reopen gate (#1727)", () => {
       [expect.objectContaining({ type: "set_status", label: "status/ready" })],
       ["status/in-review"],
     );
+    // The note names what the row actually recorded: a close, not a reopen
+    // timestamp (#1730 review).
+    const skipAudit = prismaMocks.auditRows.find((row) => row.action === "reconcile_close_skipped");
+    expect(skipAudit?.notes).toContain("close recorded after merged PR #7");
+    expect(skipAudit?.notes).not.toContain("reopened after merged PR");
   });
 
   it("holds the close when the reopen-evidence read fails (fail closed)", async () => {
@@ -1818,6 +1823,36 @@ describe("POST — close authority and reopen gate (#1727)", () => {
     expect(body.closesSkipped).toBeGreaterThanOrEqual(1);
     const skipAudit = prismaMocks.auditRows.find((row) => row.action === "reconcile_close_skipped");
     expect(skipAudit?.notes).toContain("live issue recheck failed");
+    expect(prismaMocks.auditRows.some((row) => row.action === "reconcile_close_issue")).toBe(false);
+  });
+
+  it("holds a close when the issue changed between the plan and the write", async () => {
+    // #1727 review: the plan is only valid for the snapshot it read. A label,
+    // claim, or body edit after the pass listed the issue moves `updated_at`,
+    // and the write-time re-read catches it: no PATCH, a skip note, and the
+    // next pass re-decides from the current state.
+    mockBodyKeywordMerge();
+    githubMocks.fetchIssues.mockResolvedValue([
+      {
+        number: 42,
+        title: "Crash on save",
+        body: null,
+        state: "open",
+        labels: [{ name: "status/in-progress" }],
+        updated_at: "2026-10-03T00:00:00Z",
+      },
+    ]);
+    mockIssueRows([{ id: "issue-42", number: 42 }]);
+    githubMocks.fetchIssue.mockResolvedValueOnce({ state: "open", updated_at: "2026-10-03T00:05:00Z" });
+    reconciliationMocks.executeActions.mockImplementation(executeActionsStandIn);
+
+    const res = await POST(authedRequest("http://localhost/api/issues/reconcile", { method: "POST", body: {} }));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.issuesClosed).toBe(0);
+    expect(body.closesSkipped).toBe(1);
+    const skipAudit = prismaMocks.auditRows.find((row) => row.action === "reconcile_close_skipped");
+    expect(skipAudit?.notes).toContain("issue changed since this pass planned the close");
     expect(prismaMocks.auditRows.some((row) => row.action === "reconcile_close_issue")).toBe(false);
   });
 
