@@ -1,5 +1,5 @@
 import { ACTIVE_STATUS_LABELS, GitHubIssue } from "@/types";
-import { GithubPR, closeIssue as githubCloseIssue, addIssueLabel as githubAddIssueLabel, removeIssueLabel as githubRemoveIssueLabel, fetchIssue as githubFetchIssue, fetchReopenAfter as githubFetchReopenAfter } from "@/lib/github";
+import { GithubPR, closeIssue as githubCloseIssue, addIssueLabel as githubAddIssueLabel, removeIssueLabel as githubRemoveIssueLabel, fetchIssue as githubFetchIssue, fetchReopenAfter as githubFetchReopenAfter, ReopenTimelineUnboundedError } from "@/lib/github";
 import { getDefaultClaimableLane, isBacklogLane, resolveLaneId } from "@/lib/lane-config";
 import { classifyLaneByHeuristics } from "@/lib/issue-lane";
 import { LinkedPrHealth } from "@/lib/linked-pr-health";
@@ -296,6 +296,10 @@ export class CloseHeldError extends Error {
   }
 }
 
+/** Stable skip note for the terminal over-bound park (#1730 review). */
+export const REOPEN_TIMELINE_PARK_NOTE =
+  "reopen timeline exceeded the bounded confirmation window; close parked for operator action";
+
 /**
  * Re-confirm a merge-driven close against the forge immediately before the
  * write, and before EVERY retry of that write (#1730 review). The pass-start
@@ -366,6 +370,10 @@ export async function verifyReconcileClose(
     }
   } catch (error) {
     if (error instanceof CloseHeldError) throw error;
+    // The page bound is terminal, not transient: an operator close on GitHub discharges the park.
+    if (error instanceof ReopenTimelineUnboundedError) {
+      throw new CloseHeldError(REOPEN_TIMELINE_PARK_NOTE, false);
+    }
     const message = error instanceof Error ? error.message : String(error);
     console.warn(`${repoFullName}: reopen re-confirmation before close failed (${message}); close is held`);
     throw new CloseHeldError("reopen re-confirmation failed; holding close for a later pass", true);
@@ -425,6 +433,7 @@ export function reconcileIssue(
   let isClosedByMergedPr = false;
 
   let closeSkippedReason: string | null = null;
+  let withholdRestsOnRecordedClose = false;
 
   // Check for merged closing PRs
   if (issue.state === "open" && mergedPrs.has(issue.number)) {
@@ -441,6 +450,7 @@ export function reconcileIssue(
       // reopen timestamp, and an operator reading the skip should not have to
       // know which the cached row could and could not prove.
       const merge = Number.isNaN(mergedAtMs) ? "unknown" : new Date(mergedAtMs).toISOString();
+      withholdRestsOnRecordedClose = evidence.source === "recorded-close";
       closeSkippedReason =
         evidence.source === "recorded-close"
           ? `close recorded after merged PR #${mergedPr.number} ` +
@@ -547,7 +557,9 @@ export function reconcileIssue(
         repoFullName: "",
         label: "status/ready",
         reason: closeSkippedReason
-          ? "reopened after its fixing PR merged, with no open PR — releasing to ready"
+          ? withholdRestsOnRecordedClose
+            ? "fixing PR merged and a close was recorded after it, and the row is still open — releasing to ready"
+            : "reopened after its fixing PR merged, with no open PR — releasing to ready"
           : "in-review but no open or merged PR — releasing to ready",
       });
     }

@@ -119,6 +119,7 @@ vi.mock("@/lib/issue-reconciliation", async (importOriginal) => ({
 }));
 
 import { GET, POST } from "./route";
+import { ReopenTimelineUnboundedError } from "@/lib/github";
 import { resetAuthCaches } from "@/lib/auth";
 import { resetRateLimits } from "@/lib/rate-limit";
 
@@ -1745,6 +1746,29 @@ describe("POST — close authority and reopen gate (#1727)", () => {
     expect(reconciliationMocks.executeActions).not.toHaveBeenCalled();
     const skipAudit = prismaMocks.auditRows.find((row) => row.action === "reconcile_close_skipped");
     expect(skipAudit?.notes).toContain("reopen evidence unavailable");
+  });
+
+  it("parks a close whose timeline exceeds the bounded confirmation window", async () => {
+    // The over-bound hold will not resolve on its own, so its skip names the
+    // bound and the operator's escape instead of the generic retry wording.
+    mockBodyKeywordMerge();
+    githubMocks.fetchIssues.mockResolvedValue([
+      { number: 42, title: "Crash on save", body: null, state: "open", labels: [{ name: "status/in-progress" }] },
+    ]);
+    mockIssueRows([{ id: "issue-42", number: 42 }]);
+    githubMocks.fetchReopenAfter.mockRejectedValueOnce(
+      new ReopenTimelineUnboundedError("GitHub timeline for org/repo#42 exceeded the bounded reopen-confirmation window"),
+    );
+
+    const res = await POST(authedRequest("http://localhost/api/issues/reconcile", { method: "POST", body: {} }));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.issuesClosed).toBe(0);
+    expect(body.closesSkipped).toBe(1);
+    expect(reconciliationMocks.executeActions).not.toHaveBeenCalled();
+    const skipAudit = prismaMocks.auditRows.find((row) => row.action === "reconcile_close_skipped");
+    expect(skipAudit?.notes).toContain("bounded confirmation window");
+    expect(skipAudit?.notes).toContain("operator");
   });
 
   it("holds a cached candidate with no reopen evidence when the merge time is unparseable", async () => {

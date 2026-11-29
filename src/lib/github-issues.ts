@@ -98,15 +98,29 @@ export async function fetchIssue(
 const REOPEN_TIMELINE_MAX_PAGES = 5;
 
 /**
+ * The bounded read could not reach the end of the timeline (#1727). Terminal
+ * for the reconciler: more pages are unbounded cost, and a transient failure
+ * retry is wasted — the close parks for operator action (an operator close on
+ * GitHub settles the candidate; the next pass sees it closed upstream).
+ */
+export class ReopenTimelineUnboundedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ReopenTimelineUnboundedError";
+  }
+}
+
+/**
  * Confirm a reopen against the issue timeline: the latest `reopened` activity
  * strictly after `since`, or null when the bounded read holds none (#1727).
  * A sync-recorded `issue_reopened` event stamps `occurredAt` with the issue's
  * `updated_at` at observation — an upper bound a comment can inflate past a
  * merge — so the timeline is the authoritative reopen time the reconciler
  * checks before withholding a close. Throws when the timeline cannot be read
- * to completion (API failure or more pages than the bound) or carries a
- * `reopened` event with no usable `created_at`: neither proves "no reopen",
- * and the caller fails closed.
+ * to completion (API failure, or more pages than the bound — the latter as
+ * `ReopenTimelineUnboundedError`, the terminal park) or carries a `reopened`
+ * event with no usable `created_at`: neither proves "no reopen", and the
+ * caller fails closed.
  */
 export async function fetchReopenAfter(
   repoFullName: string,
@@ -141,7 +155,7 @@ export async function fetchReopenAfter(
     url = getNextLink(response);
   }
   if (url !== null) {
-    throw new Error(
+    throw new ReopenTimelineUnboundedError(
       `GitHub timeline for ${repoFullName}#${issueNumber} exceeded the bounded reopen-confirmation window`,
     );
   }

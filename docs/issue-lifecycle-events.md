@@ -161,7 +161,13 @@ is never treated as "no reopen happened." A confirmed reopen moves the
 evidence to the authoritative timestamp; the absence of one refutes an
 inflated event stamp and lets the close proceed; a timeline that cannot be
 read to completion holds the close (fail closed) — missing or ambiguous
-reopen history never buys the bare merge authority a close. With that
+reopen history never buys the bare merge authority a close. A transient read
+failure and a timeline longer than the page bound are both held, but they are
+not the same answer: the over-bound skip says so
+(`reopen timeline exceeded the bounded confirmation window`), because paging
+further is unbounded cost and this hold will not resolve on its own. The
+operator's escape is closing the issue on GitHub: the next pass sees it closed
+and stops asking. With that
 confirmation, the contract holds: a reopen that predates the merge does not
 suppress, and one that postdates it withholds the close for that
 issue — no close is written, the pass records a `reconcile_close_skipped`
@@ -174,7 +180,9 @@ a close on evidence does not freeze the issue: a reopen the gate honors is
 a maintainer asserting the work is unfinished, so the pass still runs that
 issue's ordinary status handling — an open PR is health-labeled, and an issue
 left in `status/in-review` with no open PR is released to `status/ready`, the
-same release that frees an issue whose PR vanished. Without that fall-through a
+same release that frees an issue whose PR vanished; the release reason names
+the observation the withhold rests on (an observed reopen, or a recorded close
+on a row GitHub still reports open). Without that fall-through a
 deliberately reopened issue sat in `in-review` forever: claimed-looking, so the
 queue skipped it, with nothing left to advance it. A withhold resting on no
 evidence at all writes no label — the lifecycle-stream read itself failed,

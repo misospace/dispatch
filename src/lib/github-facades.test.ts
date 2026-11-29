@@ -29,6 +29,7 @@ describe("github domain modules expose expected exports", () => {
 
   it("github-issues exports issue/label/comment symbols", () => {
     expect(Object.keys(Issues).sort()).toEqual([
+      "ReopenTimelineUnboundedError",
       "addIssueComment",
       "addIssueLabel",
       "closeIssue",
@@ -107,6 +108,7 @@ describe("github domain modules expose expected exports", () => {
     const expected = [
       "getGitHubToken", "__resetGitHubAppState", "fetchPaginated", "validateGitHubToken",
       "fetchIssues", "fetchIssue", "updateIssueLabels", "fetchIssueComments", "fetchReopenAfter",
+      "ReopenTimelineUnboundedError",
       "addIssueComment", "addIssueLabel", "updateIssueComment",
       "updateIssueTitleAndBody", "removeIssueLabel", "syncStatusLabels", "closeIssue",
       "fetchRepo", "fetchWorkflows", "fetchWorkflowRuns", "fetchRecentRunsAllWorkflows",

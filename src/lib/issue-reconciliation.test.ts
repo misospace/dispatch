@@ -16,6 +16,7 @@ import {
 } from "./issue-reconciliation";
 import { setLaneConfig, resetLaneConfig } from "./lane-config";
 import { computeLinkedPrHealth, type LinkedPrHealth, type PrHealthInput } from "./linked-pr-health";
+import { ReopenTimelineUnboundedError } from "./github";
 import type { GithubPR } from "./github";
 import type { GitHubIssue } from "@/types";
 
@@ -686,6 +687,11 @@ describe("reconcileIssue", () => {
       expect(result.closeSkippedReason).toContain("close recorded after merged PR #7");
       expect(result.closeSkippedReason).toContain("close recorded 2026-01-05T00:00:00.000Z");
       expect(result.closeSkippedReason).not.toContain("reopened after merged PR");
+      // The ready release names the basis too: a recorded close is not an
+      // observed reopen (#1730 review).
+      const release = result.actions.find((action) => action.type === "set_status");
+      expect(release?.reason).toContain("a close was recorded after it");
+      expect(release?.reason).not.toContain("reopened after its fixing PR merged");
     });
 
     it("does not relabel an in-progress issue whose close is withheld", () => {
@@ -912,6 +918,20 @@ describe("verifyReconcileClose (#1730 review)", () => {
     const held = await caughtCloseHeld(verifyReconcileClose("test/repo", 42, authority));
     expect(held.retryable).toBe(true);
     expect(held.message).toContain("reopen re-confirmation failed");
+  });
+
+  it("holds non-retryably when the timeline exceeds the bounded window", async () => {
+    // Paging further is unbounded cost, so the park is terminal and its note
+    // names the bound for the operator instead of retrying the same read.
+    vi.spyOn(githubModule, "fetchIssue").mockResolvedValue({ state: "open" } as GitHubIssue);
+    const reopenMock = vi
+      .spyOn(githubModule, "fetchReopenAfter")
+      .mockRejectedValue(new ReopenTimelineUnboundedError("exceeded the bounded reopen-confirmation window"));
+
+    const held = await caughtCloseHeld(verifyReconcileClose("test/repo", 42, authority));
+    expect(held.retryable).toBe(false);
+    expect(held.message).toContain("bounded confirmation window");
+    expect(reopenMock).toHaveBeenCalledTimes(1);
   });
 
   it("holds non-retryably when the authority carries no usable merge time, without a timeline read", async () => {

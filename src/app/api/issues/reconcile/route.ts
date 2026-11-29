@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { errorResponse } from "@/lib/api-errors";
 import { prisma } from "@/lib/prisma";
-import { fetchPullRequests, fetchClosedPullRequests, fetchIssues, fetchReopenAfter, fetchLinkedPrHealthInput, getGitHubToken } from "@/lib/github";
+import { fetchPullRequests, fetchClosedPullRequests, fetchIssues, fetchReopenAfter, fetchLinkedPrHealthInput, getGitHubToken, ReopenTimelineUnboundedError } from "@/lib/github";
 import { getSyncRepos } from "@/lib/config";
 import {
   extractFixingIssueNumbers,
@@ -11,6 +11,7 @@ import {
   shouldReclassifyStaleBacklog,
   executeActions,
   verifyReconcileClose,
+  REOPEN_TIMELINE_PARK_NOTE,
   type ReconciliationAction,
   type ReopenEvidence,
 } from "@/lib/issue-reconciliation";
@@ -588,6 +589,9 @@ export async function POST(request: Request) {
         // Candidates whose reopen history cannot be read at all — held like
         // the failed-lookup case below, per issue.
         const reopenUnreadable = new Set<number>();
+        // Over-bound subset: retrying cannot shrink the timeline, so the
+        // skip names the bound and the operator escape (#1730 review).
+        const reopenUnbounded = new Set<number>();
         if (closeAuthorityIssueRows.size > 0 || uncachedCloseCandidates.length > 0) {
           if (closeAuthorityIssueRows.size > 0) {
             const idsByNumber = new Map<number, string>();
@@ -644,6 +648,7 @@ export async function POST(request: Request) {
                 `${repo.fullName}: reopen confirmation for #${issueNum} unavailable (${message}); close stays held`,
               );
               reopenUnreadable.add(issueNum);
+              if (error instanceof ReopenTimelineUnboundedError) reopenUnbounded.add(issueNum);
             }
           });
           for (const [issueNum, row] of closeAuthorityIssueRows) {
@@ -707,13 +712,16 @@ export async function POST(request: Request) {
           // A candidate whose timeline confirmation failed is held per issue:
           // an unreadable history proves nothing either way, so no close and
           // no labels (a gate withhold already named in `reconcileIssue`
-          // keeps its more specific reason).
+          // keeps its more specific reason). The over-bound subset names the
+          // bound in its skip, because it will not resolve on its own.
           if (
             !closeSkippedReason &&
             reopenUnreadable.has(issue.number) &&
             result.actions.some((a) => a.type === "close_issue")
           ) {
-            closeSkippedReason = "reopen evidence unavailable; holding close for a later pass";
+            closeSkippedReason = reopenUnbounded.has(issue.number)
+              ? REOPEN_TIMELINE_PARK_NOTE
+              : "reopen evidence unavailable; holding close for a later pass";
           }
           // Every close attempt re-confirms against the forge immediately
           // before its write (#1730 review): live state plus the bounded reopen

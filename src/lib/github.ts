@@ -23,6 +23,7 @@ export {
   syncStatusLabels,
   closeIssue,
   fetchReopenAfter,
+  ReopenTimelineUnboundedError,
 } from "./github-issues";
 
 export {

@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { GitHubIssue } from "@/types";
-import { fetchCollaboratorPermission, fetchIssue, fetchIssueLabels, fetchIssueNativeBlockers, fetchIssues, fetchReopenAfter, repoLabelExists } from "./github-issues";
+import { fetchCollaboratorPermission, fetchIssue, fetchIssueLabels, fetchIssueNativeBlockers, fetchIssues, fetchReopenAfter, repoLabelExists, ReopenTimelineUnboundedError } from "./github-issues";
 
 const fetchWithRetry = vi.fn();
 const fetchPaginated = vi.fn();
@@ -453,7 +453,11 @@ describe("fetchReopenAfter", () => {
   it("throws when the timeline exceeds the bounded page window", async () => {
     fetchWithRetry.mockResolvedValue(okTimeline([], "https://api.github.com/next"));
 
-    await expect(fetchReopenAfter("acme/app", 42, since)).rejects.toThrow(/bounded reopen-confirmation window/);
+    // Typed as the terminal park: paging further is unbounded cost, so the
+    // caller names the bound for the operator instead of retrying forever.
+    const error = await fetchReopenAfter("acme/app", 42, since).catch((caught) => caught);
+    expect(error).toBeInstanceOf(ReopenTimelineUnboundedError);
+    expect((error as Error).message).toMatch(/bounded reopen-confirmation window/);
     expect(fetchWithRetry).toHaveBeenCalledTimes(5);
   });
 });
