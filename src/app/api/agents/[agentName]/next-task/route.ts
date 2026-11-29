@@ -867,8 +867,14 @@ export async function GET(
           // and the rebase-before-review-fixes instruction appended to the
           // reasons. A REBASE-lane hand-out (the rebase IS the work) never
           // carries it, even when a stale marker survives a lane flip.
+          // #1689 review: keyed on the DISPATCHED lane (the attempt stamp, the
+          // same derivation settlement and the ownership gate above use), not
+          // the mutable `type` — a row dispatched as REBASE whose type later
+          // flipped to REVIEW_FEEDBACK mid-attempt must still ship the plain
+          // rebase hand-out, and the mirror flip keeps its review instruction.
           const reviewConflict =
-            !modelAssistRebase && confirmed.type === "REVIEW_FEEDBACK"
+            !modelAssistRebase &&
+            (confirmed.attemptType ?? dispatchedLane) === "REVIEW_FEEDBACK"
               ? confirmed.mergeConflict
               : null;
           const taskReasons = modelAssistRebase

@@ -458,7 +458,15 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         const assignedEvidenceSequence = (snapshot.evidenceSequence ?? 0) + 1;
 
         const data = {
-          lane: resolvedLane,
+          // #1689 review: the collapse keeps the review row's stored lane. The
+          // REBASE observation skips the #1503 raise arm (mechanical exception),
+          // so without this the enqueue's own lane argument would silently
+          // move a live ESCALATED review row to the ordinary lane — the same
+          // "no lane flip" the type/reason/feedback suppression guarantees.
+          lane:
+            reviewFeedbackConflictCollapse && !recovery
+              ? (snapshot.lane ?? resolvedLane)
+              : resolvedLane,
           // #1675: when the observed conflict is the SAME episode already
           // transferred onto the fix lane, the REBASE type write is
           // suppressed — the row keeps the lane the transfer gave it, so the

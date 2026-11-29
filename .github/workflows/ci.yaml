@@ -258,6 +258,54 @@ jobs:
           # table is also compared against the structure snapshot taken
           # before the migration ran.
           npx prisma db execute --file scripts/verify-pr-fix-queue-item-structure-presence-stamp.sql
+      # The #1689 review-conflict flag migration against a COPY OF THE
+      # PRODUCTION SCHEMA: the database already carries the production schema
+      # and production-shaped PrFixQueueItem rows, rewound to the
+      # pre-migration state, so the migration is exercised the way a
+      # production instance would run it — real rows in the table, not an
+      # empty database. The verification proves the three additive columns
+      # landed, the pre-existing rows survived with their values intact, and
+      # the marker back-fills nothing: a pre-existing row keeps a NULL
+      # conflictState/conflictHeadSha/conflictFlaggedAt, because the marker
+      # records an OBSERVED CONFLICTING observation and a back-filled value
+      # would hand every legacy review row a conflict that was never seen.
+      #
+      # Scope: the migration touches PrFixQueueItem only, so the structural
+      # comparison covers that table only.
+      - name: Create the production copy for the review-conflict flag migration
+        run: echo 'CREATE DATABASE dispatch_production_copy_prfix_conflict;' | npx prisma db execute --stdin
+      - name: Verify the review-conflict flag migration on a copy of the production schema
+        env:
+          DATABASE_URL: "postgresql://test:test@localhost:5432/dispatch_production_copy_prfix_conflict"
+        run: |
+          # Mark the flag migration as applied WITHOUT running it: the deploy
+          # below then applies every OTHER migration and leaves PrFixQueueItem
+          # in its true pre-migration shape. The migration itself runs later,
+          # for the FIRST time, against the seeded production-shaped rows. A
+          # migration that damaged the table would otherwise do its damage
+          # before the "before" picture was taken.
+          #
+          # This requires the flag migration to be the LAST migration that
+          # touches PrFixQueueItem: a later migration that reads or indexes
+          # the marker columns would fail here, because the marker says the
+          # migration ran while its columns do not exist yet. Such a
+          # migration must move this exercise's marker to include it.
+          npx prisma migrate resolve --applied 20261129000000_add_pr_fix_review_conflict_flag
+          npm run db:deploy
+          npx prisma db execute --file scripts/seed-production-copy-pr-fix-queue.sql
+          # Record the table's structure BEFORE the migration runs, so the
+          # verification can prove the migration changed nothing beyond
+          # adding its three columns.
+          npx prisma db execute --file scripts/snapshot-pr-fix-queue-item-structure-review-conflict.sql
+          # Remove the migration record so the next deploy runs the migration.
+          npx prisma db execute --file scripts/revert-add-pr-fix-review-conflict-flag-migration.sql
+          npm run db:deploy
+          npx prisma db execute --file scripts/verify-add-pr-fix-review-conflict-flag-migration.sql
+          # The verification above inspects the columns the migration adds and
+          # the rows it must not touch. It cannot see a migration that damaged
+          # anything ELSE on the table, so the live table is also compared
+          # against the structure snapshot taken before the migration ran.
+          npx prisma db execute --file scripts/verify-pr-fix-queue-item-structure-review-conflict.sql
 
   database-integration:
     name: Database integration

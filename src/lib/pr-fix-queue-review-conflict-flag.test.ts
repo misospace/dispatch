@@ -286,6 +286,30 @@ describe("review-feedback conflict flag (#1689)", () => {
     expect(after.conflictFlaggedAt ?? null).toBeNull();
   });
 
+  it("keeps the row's stored lane on a collapse: an ESCALATED review row is not silently lowered (#1689 review, #1503)", async () => {
+    const client = makeClient();
+    seedReviewRow(client, { lane: "ESCALATED" });
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.lane, "the REBASE observation skips the #1503 raise arm, so the collapse must not write its own lane either").toBe("ESCALATED");
+    expect(after.type).toBe("REVIEW_FEEDBACK");
+    expect(after.status).toBe("QUEUED");
+    expect(after.conflictState).toBe("CONFLICTING");
+  });
+
+  it("keeps the row's stored lane on a collapse of a held (PARKED) review row", async () => {
+    const client = makeClient();
+    seedReviewRow(client, { lane: "ESCALATED", status: "PARKED", outcome: "no_progress", disposedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)) });
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.lane).toBe("ESCALATED");
+    expect(after.type).toBe("REVIEW_FEEDBACK");
+  });
+
   // ─── Clear-side sweep ──────────────────────────────────────────────────────
 
   it("clears the three marker columns when a flagged review row is observed non-CONFLICTING, leaving status untouched", async () => {
