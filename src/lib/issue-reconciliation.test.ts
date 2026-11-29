@@ -10,10 +10,13 @@ import {
   executeAction,
   executeActions,
   shouldReclassifyStaleBacklog,
+  verifyReconcileClose,
+  CloseHeldError,
 } from "./issue-reconciliation";
 import { setLaneConfig, resetLaneConfig } from "./lane-config";
 import { computeLinkedPrHealth, type LinkedPrHealth, type PrHealthInput } from "./linked-pr-health";
 import type { GithubPR } from "./github";
+import type { GitHubIssue } from "@/types";
 
 /** Build a LinkedPrHealth fixture from partial PrHealthInput overrides via the canonical computer. */
 function buildHealth(overrides: Partial<PrHealthInput> = {}): LinkedPrHealth | null {
@@ -816,6 +819,97 @@ describe("loadReopenEvidence (#1727)", () => {
   });
 });
 
+// #1730 review: the pre-write re-verification each close attempt runs through.
+// A failed read holds retryably (the next attempt re-decides); an answered
+// verification (closed upstream, reopened after the merge) holds non-retryably.
+describe("verifyReconcileClose (#1730 review)", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const authority = { number: 7, merged_at: "2026-01-03T00:00:00Z" };
+
+  async function caughtCloseHeld(promise: Promise<unknown>): Promise<CloseHeldError> {
+    try {
+      await promise;
+    } catch (error) {
+      expect(error).toBeInstanceOf(CloseHeldError);
+      return error as CloseHeldError;
+    }
+    throw new Error("expected verifyReconcileClose to hold the close");
+  }
+
+  it("resolves when the live issue is open and the timeline holds no post-merge reopen", async () => {
+    const fetchIssueMock = vi
+      .spyOn(githubModule, "fetchIssue")
+      .mockResolvedValue({ state: "open" } as GitHubIssue);
+    const reopenMock = vi.spyOn(githubModule, "fetchReopenAfter").mockResolvedValue(null);
+
+    await expect(verifyReconcileClose("test/repo", 42, authority)).resolves.toBeUndefined();
+    expect(fetchIssueMock).toHaveBeenCalledWith("test/repo", 42);
+    // The bounded timeline read is anchored at the merge, as a Date.
+    expect(reopenMock).toHaveBeenCalledWith("test/repo", 42, new Date("2026-01-03T00:00:00Z"));
+  });
+
+  it("holds non-retryably when the live issue already closed upstream", async () => {
+    vi.spyOn(githubModule, "fetchIssue").mockResolvedValue({ state: "closed" } as GitHubIssue);
+    const reopenMock = vi.spyOn(githubModule, "fetchReopenAfter").mockResolvedValue(null);
+
+    const held = await caughtCloseHeld(verifyReconcileClose("test/repo", 42, authority));
+    expect(held.retryable).toBe(false);
+    expect(held.message).toContain("already closed upstream");
+    // The answer is final: no timeline read is owed for an issue already closed.
+    expect(reopenMock).not.toHaveBeenCalled();
+  });
+
+  it("holds non-retryably when the timeline re-confirms a post-merge reopen", async () => {
+    vi.spyOn(githubModule, "fetchIssue").mockResolvedValue({ state: "open" } as GitHubIssue);
+    const reopenedAt = new Date("2026-01-05T12:00:00Z");
+    const reopenMock = vi.spyOn(githubModule, "fetchReopenAfter").mockResolvedValue(reopenedAt);
+
+    const held = await caughtCloseHeld(verifyReconcileClose("test/repo", 42, authority));
+    expect(held.retryable).toBe(false);
+    expect(held.message).toContain("reopened after merged PR #7");
+    expect(held.message).toContain(reopenedAt.toISOString());
+    // The merge time reaches the read as a Date bound, not a raw string.
+    expect(reopenMock).toHaveBeenCalledWith("test/repo", 42, new Date("2026-01-03T00:00:00Z"));
+  });
+
+  it("holds retryably when the live issue re-read fails", async () => {
+    vi.spyOn(githubModule, "fetchIssue").mockRejectedValue(new Error("github 502"));
+
+    const held = await caughtCloseHeld(verifyReconcileClose("test/repo", 42, authority));
+    expect(held.retryable).toBe(true);
+    expect(held.message).toContain("live issue recheck failed");
+  });
+
+  it("holds retryably when the reopen re-confirmation read fails", async () => {
+    vi.spyOn(githubModule, "fetchIssue").mockResolvedValue({ state: "open" } as GitHubIssue);
+    vi.spyOn(githubModule, "fetchReopenAfter").mockRejectedValue(new Error("timeline 403"));
+
+    const held = await caughtCloseHeld(verifyReconcileClose("test/repo", 42, authority));
+    expect(held.retryable).toBe(true);
+    expect(held.message).toContain("reopen re-confirmation failed");
+  });
+
+  it("holds non-retryably when the authority carries no usable merge time, without a timeline read", async () => {
+    // Without a `since` bound there is nothing to ask: a missing or garbage
+    // merged_at cannot re-confirm the close, and retrying would not change that.
+    for (const merged_at of [null, undefined, "not-a-date"]) {
+      vi.spyOn(githubModule, "fetchIssue").mockResolvedValue({ state: "open" } as GitHubIssue);
+      const reopenMock = vi.spyOn(githubModule, "fetchReopenAfter").mockResolvedValue(null);
+
+      const held = await caughtCloseHeld(
+        verifyReconcileClose("test/repo", 42, { number: 7, merged_at }),
+      );
+      expect(held.retryable).toBe(false);
+      expect(held.message).toContain("no usable merge time");
+      expect(reopenMock).not.toHaveBeenCalled();
+      vi.restoreAllMocks();
+    }
+  });
+});
+
 describe("executeAction", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -937,6 +1031,117 @@ describe("executeAction", () => {
     expect(result.success).toBe(false);
     expect(result.error).toContain("Forbidden");
     expect(result.afterLabels).toEqual(["bug"]);
+  });
+
+  // #1730 review: the verification hook runs before EVERY close attempt, so a
+  // retry after an ambiguous PATCH re-reads the live state instead of writing
+  // blind, and a decided hold stops the chain.
+  it("verifies before the close and closes once when the verification resolves", async () => {
+    const closeMock = vi.spyOn(githubModule, "closeIssue").mockResolvedValue(undefined);
+    const verifyClose = vi.fn(async () => {});
+    const action = {
+      type: "close_issue" as const,
+      issueNumber: 42,
+      repoFullName: "test/repo",
+      reason: "Fixed by merged PR #100",
+    };
+
+    const result = await executeAction(action, ["bug"], { verifyClose });
+
+    expect(result.success).toBe(true);
+    expect(closeMock).toHaveBeenCalledTimes(1);
+    expect(verifyClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("re-verifies before every retry: a transient close failure re-runs the hook", async () => {
+    const closeMock = vi
+      .spyOn(githubModule, "closeIssue")
+      .mockRejectedValueOnce(new Error("API rate limit"))
+      .mockResolvedValue(undefined);
+    const verifyClose = vi.fn(async () => {});
+    const action = {
+      type: "close_issue" as const,
+      issueNumber: 42,
+      repoFullName: "test/repo",
+      reason: "Fixed by merged PR #100",
+    };
+
+    const result = await executeAction(action, ["bug"], { maxRetries: 1, verifyClose });
+
+    expect(result.success).toBe(true);
+    expect(closeMock).toHaveBeenCalledTimes(2);
+    // Once per attempt — the retry after the ambiguous PATCH must not write blind.
+    expect(verifyClose).toHaveBeenCalledTimes(2);
+  });
+
+  it("recovers when a retryable verification failure clears on the next attempt", async () => {
+    const closeMock = vi.spyOn(githubModule, "closeIssue").mockResolvedValue(undefined);
+    const verifyClose = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new CloseHeldError("live issue recheck failed; holding close for a later pass", true),
+      )
+      .mockResolvedValue(undefined);
+    const action = {
+      type: "close_issue" as const,
+      issueNumber: 42,
+      repoFullName: "test/repo",
+      reason: "Fixed by merged PR #100",
+    };
+
+    const result = await executeAction(action, ["bug"], { maxRetries: 1, verifyClose });
+
+    // A retryable hold re-decides on the next attempt, and the close then proceeds once.
+    expect(result.success).toBe(true);
+    expect(closeMock).toHaveBeenCalledTimes(1);
+    expect(verifyClose).toHaveBeenCalledTimes(2);
+    expect(result.closeHeldReason).toBeUndefined();
+    expect(result.error).toBeUndefined();
+  });
+
+  it("holds the close without writing when the verification answers (non-retryable)", async () => {
+    const closeMock = vi.spyOn(githubModule, "closeIssue").mockResolvedValue(undefined);
+    const hold = new CloseHeldError("issue already closed upstream; no close needed", false);
+    const verifyClose = vi.fn(async () => {
+      throw hold;
+    });
+    const action = {
+      type: "close_issue" as const,
+      issueNumber: 42,
+      repoFullName: "test/repo",
+      reason: "Fixed by merged PR #100",
+    };
+
+    const result = await executeAction(action, ["bug"], { maxRetries: 1, verifyClose });
+
+    // A decided hold stops the chain: one verification, zero writes.
+    expect(verifyClose).toHaveBeenCalledTimes(1);
+    expect(closeMock).not.toHaveBeenCalled();
+    expect(result.success).toBe(false);
+    expect(result.closeHeldReason).toBe(hold.message);
+    // A held close is a skip, not a failed write: no error rides along.
+    expect(result.error).toBeUndefined();
+  });
+
+  it("holds the close without writing when a retryable verification failure exhausts retries", async () => {
+    const closeMock = vi.spyOn(githubModule, "closeIssue").mockResolvedValue(undefined);
+    const hold = new CloseHeldError("live issue recheck failed; holding close for a later pass", true);
+    const verifyClose = vi.fn(async () => {
+      throw hold;
+    });
+    const action = {
+      type: "close_issue" as const,
+      issueNumber: 42,
+      repoFullName: "test/repo",
+      reason: "Fixed by merged PR #100",
+    };
+
+    const result = await executeAction(action, ["bug"], { maxRetries: 0, verifyClose });
+
+    expect(closeMock).not.toHaveBeenCalled();
+    expect(result.success).toBe(false);
+    expect(result.closeHeldReason).toBe(hold.message);
+    expect(result.error).toBeUndefined();
   });
 });
 

@@ -1156,6 +1156,41 @@ describe("POST — close authority and reopen gate (#1727)", () => {
     );
   }
 
+  // Stand-in for the real executeActions (#1730 review): a close_issue action
+  // runs the per-attempt verifyClose hook the route passes, and reports a
+  // held close the way the real executor does — success false, no error,
+  // closeHeldReason set — so the route's held-close skip path is exercised
+  // end to end against the real verifyReconcileClose.
+  async function executeActionsStandIn(
+    rawActions: unknown,
+    rawLabels: unknown,
+    options?: { verifyClose?: () => Promise<void> },
+  ) {
+    const actions = rawActions as Array<Record<string, any>>;
+    const labels = rawLabels as string[];
+    const results: Array<Record<string, any>> = [];
+    for (const action of actions) {
+      if (action.type === "close_issue") {
+        try {
+          await options?.verifyClose?.();
+        } catch (error) {
+          results.push({
+            action,
+            success: false,
+            beforeLabels: labels,
+            afterLabels: labels,
+            closeHeldReason: error instanceof Error ? error.message : String(error),
+          });
+          continue;
+        }
+        results.push({ action, success: true, beforeLabels: labels, afterLabels: [] });
+      } else {
+        results.push({ action, success: true, beforeLabels: labels, afterLabels: labels });
+      }
+    }
+    return results;
+  }
+
   it("records branch evidence without ever closing from branch correlation alone", async () => {
     // A merged PR that names the issue only through its branch pattern is
     // correlation, not completion evidence: the merge records, the issue
@@ -1324,9 +1359,12 @@ describe("POST — close authority and reopen gate (#1727)", () => {
     const body = await res.json();
     expect(body.issuesClosed).toBe(1);
     expect(body.closesSkipped).toBe(0);
+    // #1730 review: a close-bearing list is handed to executeActions with the
+    // per-attempt verification hook, not pre-filtered by a route-level glance.
     expect(reconciliationMocks.executeActions).toHaveBeenCalledWith(
       [expect.objectContaining({ type: "close_issue", issueNumber: 42 })],
       expect.any(Array),
+      expect.objectContaining({ verifyClose: expect.any(Function) }),
     );
   });
 
@@ -1574,8 +1612,9 @@ describe("POST — close authority and reopen gate (#1727)", () => {
 
   it("closes a close candidate with no cached row when the timeline holds no post-merge reopen", async () => {
     // The timeline read answers: nothing reopened after the merge, so the
-    // uncached candidate closes like any other — with the live recheck still
-    // adjacent to the write.
+    // uncached candidate closes like any other — the live recheck now runs
+    // per attempt inside the verifyClose hook (#1730 review), so the route
+    // hands the close to executeActions instead of glancing at it itself.
     mockBodyKeywordMerge();
     githubMocks.fetchIssues.mockResolvedValue([
       { number: 42, title: "Crash on save", body: null, state: "open", labels: [{ name: "status/in-progress" }] },
@@ -1596,8 +1635,13 @@ describe("POST — close authority and reopen gate (#1727)", () => {
     const body = await res.json();
     expect(body.issuesClosed).toBe(1);
     expect(body.closesSkipped).toBe(0);
+    // One pass-start confirmation; the write-time re-read is the hook's job.
     expect(githubMocks.fetchReopenAfter).toHaveBeenCalledTimes(1);
-    expect(githubMocks.fetchIssue).toHaveBeenCalledWith("org/repo", 42);
+    expect(reconciliationMocks.executeActions).toHaveBeenCalledWith(
+      [expect.objectContaining({ type: "close_issue", issueNumber: 42 })],
+      expect.any(Array),
+      expect.objectContaining({ verifyClose: expect.any(Function) }),
+    );
   });
 
   it("holds a close candidate with no cached row when its timeline is unreadable", async () => {
@@ -1723,8 +1767,10 @@ describe("POST — close authority and reopen gate (#1727)", () => {
   });
 
   it("skips a close the live issue already closed upstream", async () => {
-    // The pass-start snapshot said open; the live re-read says otherwise.
-    // Our close is redundant — it is dropped, recorded, and GitHub is not
+    // #1730 review: the live recheck is no longer a route-level glance that
+    // pre-filters the action — the close reaches executeActions with a
+    // verifyClose hook, and the hook answers "already closed upstream".
+    // Our close is redundant: it is held, recorded, and GitHub is not
     // written for this issue.
     mockBodyKeywordMerge();
     githubMocks.fetchIssues.mockResolvedValue([
@@ -1732,36 +1778,77 @@ describe("POST — close authority and reopen gate (#1727)", () => {
     ]);
     mockIssueRows([{ id: "issue-42", number: 42 }]);
     githubMocks.fetchIssue.mockResolvedValueOnce({ state: "closed" });
+    reconciliationMocks.executeActions.mockImplementation(executeActionsStandIn);
 
     const res = await POST(authedRequest("http://localhost/api/issues/reconcile", { method: "POST", body: {} }));
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.issuesClosed).toBe(0);
-    expect(body.closesSkipped).toBe(1);
-    expect(reconciliationMocks.executeActions).not.toHaveBeenCalled();
+    expect(body.closesSkipped).toBeGreaterThanOrEqual(1);
+    // The close is handed to executeActions together with the hook — no
+    // route-level pre-filtering anymore.
+    expect(reconciliationMocks.executeActions).toHaveBeenCalledWith(
+      expect.arrayContaining([expect.objectContaining({ type: "close_issue", issueNumber: 42 })]),
+      expect.any(Array),
+      expect.objectContaining({ verifyClose: expect.any(Function) }),
+    );
     const skipAudit = prismaMocks.auditRows.find((row) => row.action === "reconcile_close_skipped");
     expect(skipAudit?.notes).toContain("already closed upstream");
     expect(skipAudit?.issueId).toBe("issue-42");
+    // A held close is a skip, not a failed write: no generic close audit row.
+    expect(prismaMocks.auditRows.some((row) => row.action === "reconcile_close_issue")).toBe(false);
   });
 
   it("holds a close when the live issue re-read fails", async () => {
-    // Writing blind is not an option: the close is held and the next pass
-    // retries. The note is stable text; the raw error stays in the log.
+    // Writing blind is not an option: the hook's failed read holds the close
+    // retryably and the next pass retries. The note is stable text; the raw
+    // error stays in the log.
     mockBodyKeywordMerge();
     githubMocks.fetchIssues.mockResolvedValue([
       { number: 42, title: "Crash on save", body: null, state: "open", labels: [{ name: "status/in-progress" }] },
     ]);
     mockIssueRows([{ id: "issue-42", number: 42 }]);
     githubMocks.fetchIssue.mockRejectedValueOnce(new Error("github 502"));
+    reconciliationMocks.executeActions.mockImplementation(executeActionsStandIn);
+
+    const res = await POST(authedRequest("http://localhost/api/issues/reconcile", { method: "POST", body: {} }));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.issuesClosed).toBe(0);
+    expect(body.closesSkipped).toBeGreaterThanOrEqual(1);
+    const skipAudit = prismaMocks.auditRows.find((row) => row.action === "reconcile_close_skipped");
+    expect(skipAudit?.notes).toContain("live issue recheck failed");
+    expect(prismaMocks.auditRows.some((row) => row.action === "reconcile_close_issue")).toBe(false);
+  });
+
+  it("holds a close when the timeline shows a post-merge reopen at write time", async () => {
+    // #1730 review: the pass-start confirmation is minutes stale by write
+    // time. A reopen landing after it is invisible to the gate but caught by
+    // the verifyClose re-read: the first fetchReopenAfter call (the bounded
+    // confirmation pool) answers clean, the second (inside the hook, at the
+    // merge-bound) confirms the reopen.
+    mockBodyKeywordMerge();
+    githubMocks.fetchIssues.mockResolvedValue([
+      { number: 42, title: "Crash on save", body: null, state: "open", labels: [{ name: "status/in-progress" }] },
+    ]);
+    mockIssueRows([{ id: "issue-42", number: 42 }]);
+    // lifecycleEventFindMany stays empty: no local evidence to narrow it.
+    let reopenReads = 0;
+    githubMocks.fetchReopenAfter.mockImplementation(async () => {
+      reopenReads += 1;
+      return reopenReads === 1 ? null : new Date("2026-10-04T12:00:00Z");
+    });
+    reconciliationMocks.executeActions.mockImplementation(executeActionsStandIn);
 
     const res = await POST(authedRequest("http://localhost/api/issues/reconcile", { method: "POST", body: {} }));
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.issuesClosed).toBe(0);
     expect(body.closesSkipped).toBe(1);
-    expect(reconciliationMocks.executeActions).not.toHaveBeenCalled();
     const skipAudit = prismaMocks.auditRows.find((row) => row.action === "reconcile_close_skipped");
-    expect(skipAudit?.notes).toContain("live issue recheck failed");
+    expect(skipAudit?.notes).toContain("reopened after merged PR");
+    expect(skipAudit?.notes).toContain("2026-10-04T12:00:00.000Z");
+    expect(prismaMocks.auditRows.some((row) => row.action === "reconcile_close_issue")).toBe(false);
   });
 
   it("falls back to repo+number for the skip audit of an unsynced issue", async () => {
@@ -1773,9 +1860,11 @@ describe("POST — close authority and reopen gate (#1727)", () => {
     ]);
     prismaMocks.issueFindMany.mockResolvedValue([]);
     // The uncached candidate first owes its bounded timeline read (#1730
-    // review); a clean timeline lets the close reach the live recheck.
+    // review); a clean timeline lets the close reach the write-time hook,
+    // whose live re-read then fails.
     githubMocks.fetchReopenAfter.mockResolvedValueOnce(null);
     githubMocks.fetchIssue.mockRejectedValueOnce(new Error("github 502"));
+    reconciliationMocks.executeActions.mockImplementation(executeActionsStandIn);
 
     const res = await POST(authedRequest("http://localhost/api/issues/reconcile", { method: "POST", body: {} }));
     expect(res.status).toBe(200);

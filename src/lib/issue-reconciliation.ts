@@ -1,5 +1,5 @@
 import { ACTIVE_STATUS_LABELS, GitHubIssue } from "@/types";
-import { GithubPR, closeIssue as githubCloseIssue, addIssueLabel as githubAddIssueLabel, removeIssueLabel as githubRemoveIssueLabel } from "@/lib/github";
+import { GithubPR, closeIssue as githubCloseIssue, addIssueLabel as githubAddIssueLabel, removeIssueLabel as githubRemoveIssueLabel, fetchIssue as githubFetchIssue, fetchReopenAfter as githubFetchReopenAfter } from "@/lib/github";
 import { getDefaultClaimableLane, isBacklogLane, resolveLaneId } from "@/lib/lane-config";
 import { classifyLaneByHeuristics } from "@/lib/issue-lane";
 import { LinkedPrHealth } from "@/lib/linked-pr-health";
@@ -188,6 +188,12 @@ export interface ExecutedAction {
   action: ReconciliationAction;
   success: boolean;
   error?: string;
+  /**
+   * Why a close never reached GitHub because the pre-write verification held
+   * it (#1730 review). A held close is not a failed write: the caller records
+   * a skip annotation, not an error, and the next pass re-decides.
+   */
+  closeHeldReason?: string;
   beforeLabels: string[];
   afterLabels: string[];
 }
@@ -254,6 +260,78 @@ export async function loadReopenEvidence(
     if (!prev || event.occurredAt > prev) latest.set(number, event.occurredAt);
   }
   return latest;
+}
+
+/**
+ * A close held by the pre-write verification (#1730 review). `retryable`
+ * separates a verification that could not run — a failed read, where the
+ * next attempt may re-verify — from one that answered (closed upstream, or
+ * reopened after the merge), where another attempt would only write over
+ * the answer.
+ */
+export class CloseHeldError extends Error {
+  constructor(
+    message: string,
+    readonly retryable: boolean,
+  ) {
+    super(message);
+    this.name = "CloseHeldError";
+  }
+}
+
+/**
+ * Re-confirm a merge-driven close against the forge immediately before the
+ * write, and before EVERY retry of that write (#1730 review). The pass-start
+ * confirmation is minutes stale by close time; a single pre-close glance that
+ * never repeats leaves the retry chain writing blind: an ambiguous PATCH (a
+ * timed-out attempt may already have applied) followed by a maintainer
+ * close→reopen, or a hold/reopen landing between attempts, would be closed
+ * over unobserved. So each attempt re-reads the live state and re-runs the
+ * bounded reopen timeline check since the merge; a failed read holds
+ * retryably (fail closed — the next attempt re-verifies, and an ambiguous
+ * earlier PATCH is settled by this read either way), an answered
+ * verification holds non-retryably. The residual window is the single
+ * request between this read and the PATCH — GitHub offers no conditional
+ * close; docs/issue-lifecycle-events.md documents it.
+ */
+export async function verifyReconcileClose(
+  repoFullName: string,
+  issueNumber: number,
+  authority: { number: number; merged_at?: string | null } | null | undefined,
+): Promise<void> {
+  let live: { state: string };
+  try {
+    live = await githubFetchIssue(repoFullName, issueNumber);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(`${repoFullName}: live issue recheck before close failed (${message}); close is held`);
+    throw new CloseHeldError("live issue recheck failed; holding close for a later pass", true);
+  }
+  if (live.state !== "open") {
+    throw new CloseHeldError("issue already closed upstream; no close needed", false);
+  }
+
+  const mergedAtMs = authority?.merged_at ? Date.parse(authority.merged_at) : NaN;
+  if (Number.isNaN(mergedAtMs)) {
+    throw new CloseHeldError(
+      `merged PR #${authority?.number ?? "?"} carries no usable merge time; cannot re-confirm the close does not override a reopen`,
+      false,
+    );
+  }
+  try {
+    const reopenedAt = await githubFetchReopenAfter(repoFullName, issueNumber, new Date(mergedAtMs));
+    if (reopenedAt) {
+      throw new CloseHeldError(
+        `reopened after merged PR #${authority!.number} (reopen observed ${reopenedAt.toISOString()}); close held`,
+        false,
+      );
+    }
+  } catch (error) {
+    if (error instanceof CloseHeldError) throw error;
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(`${repoFullName}: reopen re-confirmation before close failed (${message}); close is held`);
+    throw new CloseHeldError("reopen re-confirmation failed; holding close for a later pass", true);
+  }
 }
 
 /**
@@ -469,6 +547,10 @@ async function retryWithBackoff<T>(
       lastError = error instanceof Error ? error : new Error(String(error));
       const message = lastError.message.toLowerCase();
 
+      // A verification that answered (not one that failed to run) ends the
+      // chain: retrying a decided close would write over the answer.
+      if (error instanceof CloseHeldError && !error.retryable) throw lastError;
+
       // Don't retry on non-transient errors
       if (
         message.includes("404") ||
@@ -501,7 +583,7 @@ async function retryWithBackoff<T>(
 export async function executeAction(
   action: ReconciliationAction,
   currentLabels: string[],
-  options?: { maxRetries?: number },
+  options?: { maxRetries?: number; verifyClose?: () => Promise<void> },
 ): Promise<ExecutedAction> {
   const result: ExecutedAction = {
     action,
@@ -514,11 +596,21 @@ export async function executeAction(
 
   try {
     switch (action.type) {
-      case "close_issue":
-        await retryWithBackoff(() => githubCloseIssue(action.repoFullName, action.issueNumber), maxRetries);
+      case "close_issue": {
+        const verify = options?.verifyClose;
+        // Verification runs INSIDE the retry chain (#1730 review): every
+        // attempt — including a retry after an ambiguous PATCH — re-reads
+        // the live state and re-confirms the reopen timeline before the
+        // write. A decided hold stops the chain; a failed verification
+        // stays retryable so a later attempt (or pass) re-decides.
+        await retryWithBackoff(async () => {
+          if (verify) await verify();
+          await githubCloseIssue(action.repoFullName, action.issueNumber);
+        }, maxRetries);
         result.afterLabels = [];
         result.success = true;
         break;
+      }
 
       case "add_label": {
         const label = action.label;
@@ -564,6 +656,12 @@ export async function executeAction(
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown error";
+    if (error instanceof CloseHeldError) {
+      // The verification (or its failure) held the close: no write reached
+      // GitHub, so this is a skip for the caller to annotate, not a failure.
+      result.closeHeldReason = message;
+      return result;
+    }
     result.error = message;
     console.error(`Failed to execute ${action.type} on ${action.repoFullName}#${action.issueNumber}:`, message);
   }
@@ -577,7 +675,7 @@ export async function executeAction(
 export async function executeActions(
   actions: ReconciliationAction[],
   currentLabels: string[],
-  options?: { maxRetries?: number },
+  options?: { maxRetries?: number; verifyClose?: () => Promise<void> },
 ): Promise<ExecutedAction[]> {
   const results: ExecutedAction[] = [];
   let labels = [...currentLabels];

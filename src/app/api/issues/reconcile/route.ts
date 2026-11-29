@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { errorResponse } from "@/lib/api-errors";
 import { prisma } from "@/lib/prisma";
-import { fetchPullRequests, fetchClosedPullRequests, fetchIssues, fetchIssue, fetchReopenAfter, fetchLinkedPrHealthInput, getGitHubToken } from "@/lib/github";
+import { fetchPullRequests, fetchClosedPullRequests, fetchIssues, fetchReopenAfter, fetchLinkedPrHealthInput, getGitHubToken } from "@/lib/github";
 import { getSyncRepos } from "@/lib/config";
 import {
   extractFixingIssueNumbers,
@@ -10,6 +10,7 @@ import {
   classifyLaneByHeuristics,
   shouldReclassifyStaleBacklog,
   executeActions,
+  verifyReconcileClose,
   type ReconciliationAction,
 } from "@/lib/issue-reconciliation";
 import {
@@ -709,31 +710,10 @@ export async function POST(request: Request) {
           ) {
             closeSkippedReason = "reopen evidence unavailable; holding close for a later pass";
           }
-          // The gate above is only as fresh as the pass-start snapshot, so
-          // re-read the live issue immediately before the close write
-          // (#1727 review): an upstream close makes ours redundant, and a
-          // failed read means we would be writing blind. This read costs one
-          // request per issue actually being closed and deliberately stays
-          // adjacent to the write rather than joining the parallel evidence
-          // pass above, where it would shrink nothing. The residual window
-          // between this read and the PATCH is documented in
-          // docs/issue-lifecycle-events.md.
-
-          if (
-            !closeSkippedReason &&
-            result.actions.some((a) => a.type === "close_issue")
-          ) {
-            try {
-              const live = await fetchIssue(repo.fullName, issue.number);
-              if (live.state !== "open") {
-                closeSkippedReason = "issue already closed upstream; no close needed";
-              }
-            } catch (error) {
-              const message = error instanceof Error ? error.message : String(error);
-              console.warn(`${repo.fullName}: live issue recheck before close failed (${message}); close is held`);
-              closeSkippedReason = "live issue recheck failed; holding close for a later pass";
-            }
-          }
+          // Every close attempt re-confirms against the forge immediately
+          // before its write (#1730 review): live state plus the bounded reopen
+          // timeline since the merge, per attempt — so a retry after an
+          // ambiguous PATCH cannot write over a close→reopen made in between.
           const actions = closeSkippedReason
             ? result.actions.filter((a) => a.type !== "close_issue")
             : result.actions;
@@ -750,13 +730,35 @@ export async function POST(request: Request) {
 
           // Execute actions against GitHub
           if (actions.length > 0) {
-            const executed = await executeActions(
-              actions.map((a) => ({ ...a, repoFullName: repo.fullName })),
-              currentLabels,
-            );
+            const mappedActions = actions.map((a) => ({ ...a, repoFullName: repo.fullName }));
+            // Only a close-bearing action list gets the per-attempt
+            // verification hook; label-only paths keep the 2-arg call shape.
+            const executed = actions.some((a) => a.type === "close_issue")
+              ? await executeActions(mappedActions, currentLabels, {
+                  verifyClose: () =>
+                    verifyReconcileClose(
+                      repo.fullName,
+                      issue.number,
+                      mergedCloseAuthority.get(issue.number),
+                    ),
+                })
+              : await executeActions(mappedActions, currentLabels);
 
             // Log each executed action to audit with real label deltas
             for (const exec of executed) {
+              // A held close is a skip to annotate, not a failed write: no
+              // request reached GitHub, so it never earns the generic audit row.
+              if (exec.action.type === "close_issue" && exec.closeHeldReason) {
+                totalClosesSkipped++;
+                await recordCloseSkippedAudit({
+                  repoFullName: repo.fullName,
+                  issueId: existingIssue?.id ?? null,
+                  issueNumber: exec.action.issueNumber,
+                  labels: currentLabels,
+                  reason: exec.closeHeldReason,
+                });
+                continue;
+              }
               const labelsChanged = exec.action.type === "close_issue"
                 ? exec.beforeLabels.length > 0
                 : exec.beforeLabels.join(",") !== exec.afterLabels.join(",");

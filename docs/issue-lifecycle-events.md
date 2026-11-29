@@ -186,20 +186,21 @@ evidence still records — correlation recording stays decoupled from
 closing. The close authority per issue is the newest body-keyword merge,
 so an older merge cannot make a legitimate newer fix look like a re-close.
 
-Immediately before the close write, the reconciler re-reads the live issue
-(#1727 review): if GitHub already closed it, the close is dropped and
-skipped with `issue already closed upstream`; if the read fails, the close
-is held for a later pass rather than written blind. The residual race is
-deliberate and accepted: a maintainer who closes or reopens the issue
-*between the live re-read and the close request* is not observed by this
-pass. GitHub offers no conditional close, so that window cannot be closed
-from the client; it is one request wide, and an erroneous re-close stays
-until the next sync records the `issue_reopened` event, which every later
-pass's confirmation honors. A timeline that changes between the confirmation
-read and the live re-read is the same accepted window. And if the reopen
-evidence read itself fails, every close the authority names is held for a
-later pass (fail closed — waiting costs freshness, never
-correctness).
+Immediately before EVERY close attempt — including each retry — the
+reconciler re-confirms against the forge (#1730 review): it re-reads the live
+issue (if GitHub already closed it, the close is dropped with
+`issue already closed upstream`) and re-runs the bounded reopen timeline
+check since the merge (a post-merge reopen withholds). A read that fails
+holds the close retryably, so the retry chain re-verifies instead of writing
+blind — this also settles an ambiguous earlier attempt whose PATCH may have
+applied, or a maintainer hold/reopen that landed between attempts. The
+residual race stays deliberate and accepted: a maintainer who closes or
+reopens the issue in the single request between the verification read and the
+PATCH is not observed; GitHub offers no conditional close; an erroneous
+re-close stays until the next sync records the `issue_reopened` event, which
+every later pass's confirmation honors. And if the reopen evidence read
+itself fails, every close the authority names is held for a later pass (fail
+closed — waiting costs freshness, never correctness).
 
 
 Merge recording is decoupled from the reconcile action loop: a linked merge
