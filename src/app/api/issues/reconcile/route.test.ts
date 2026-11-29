@@ -40,10 +40,11 @@ const { mocks, prismaMocks, githubMocks, configMocks, reconciliationMocks } = vi
     // #1727 review: live re-read before a close — open by default so close
     // suites keep closing.
     fetchIssue: vi.fn(async () => ({ state: "open" } as any)),
-    // #1727 review: reopen confirmation over the timeline. Default confirms
-    // the lifecycle event, keeping the fail-closed reading for suites that
-    // pin a post-merge reopen; inflation/refutation tests override it.
-    fetchReopenAfter: vi.fn(async () => new Date("2026-12-31T00:00:00Z") as any),
+    // #1727 review: reopen confirmation over the timeline. Every close
+    // candidate owes this read, so the default answers "clean timeline"
+    // (nothing reopened after the merge) and keeps close suites closing;
+    // suites that pin a post-merge reopen override it with the time.
+    fetchReopenAfter: vi.fn(async () => null as any),
     // The credential check in front of the no-tracked-repos reap (#1652
     // review): resolves by default so the reap runs; the skip test rejects it.
     getGitHubToken: vi.fn(async () => "test-token"),
@@ -1091,6 +1092,10 @@ describe("POST — close authority and reopen gate (#1727)", () => {
     vi.clearAllMocks();
     prismaMocks.lifecycleRows.length = 0;
     prismaMocks.auditRows.length = 0;
+    // clearAllMocks keeps permanent implementations, so re-assert the
+    // clean-timeline default here: a suite that pins a confirmed reopen
+    // must not leak into the tests after it.
+    githubMocks.fetchReopenAfter.mockResolvedValue(null);
     mocks.acquireLock.mockResolvedValue({ locked: true, runId: "test-run" });
     mocks.releaseLock.mockResolvedValue(undefined);
     mocks.reconcileDeletedPrFixItems.mockResolvedValue({ checked: 0, markedStale: 0, errored: 0 });
@@ -1193,7 +1198,8 @@ describe("POST — close authority and reopen gate (#1727)", () => {
       { number: 42, title: "Crash on save", body: null, state: "open", labels: [{ name: "status/in-review" }] },
     ]);
     mockIssueRows([{ id: "issue-42", number: 42 }]);
-    // Sync observed the maintainer's reopen on 2026-10-05, after the merge.
+    // Sync observed the maintainer's reopen on 2026-10-05, after the merge;
+    // the timeline confirmation carries the same authoritative time.
     prismaMocks.lifecycleRows.push({
       kind: "issue_reopened",
       source: "sync",
@@ -1202,6 +1208,7 @@ describe("POST — close authority and reopen gate (#1727)", () => {
       dedupeKey: "sync|org/repo|42|issue_reopened|2026-10-05",
       occurredAt: new Date("2026-10-05T00:00:00Z"),
     });
+    githubMocks.fetchReopenAfter.mockResolvedValue(new Date("2026-10-05T00:00:00Z"));
 
     const first = await (
       await POST(authedRequest("http://localhost/api/issues/reconcile", { method: "POST", body: {} }))
@@ -1631,7 +1638,88 @@ describe("POST — close authority and reopen gate (#1727)", () => {
     expect(githubMocks.fetchReopenAfter).not.toHaveBeenCalled();
     expect(reconciliationMocks.executeActions).not.toHaveBeenCalled();
     const skipAudit = prismaMocks.auditRows.find((row) => row.action === "reconcile_close_skipped");
+    expect(skipAudit?.notes).toContain("no usable merge time");
+  });
+
+  it("holds a cached candidate with no local reopen evidence when the timeline confirms a reopen", async () => {
+    // The blocker shape: a close and a reopen completed inside one sync
+    // interval, so sync never observed the closed state — no lifecycle
+    // event, and GitHub nulled `closed_at` before the cache re-read. The
+    // cache says "open, quiet"; only the forge timeline carries the
+    // reopen, and a cached row is not evidence of complete lifecycle
+    // coverage (#1727). The read runs, the reopen comes back confirmed,
+    // and the close fails closed.
+    mockBodyKeywordMerge();
+    githubMocks.fetchIssues.mockResolvedValue([
+      { number: 42, title: "Crash on save", body: null, state: "open", labels: [{ name: "status/in-review" }] },
+    ]);
+    mockIssueRows([{ id: "issue-42", number: 42 }]);
+    githubMocks.fetchReopenAfter.mockResolvedValueOnce(new Date("2026-10-03T00:00:00Z"));
+
+    const res = await POST(authedRequest("http://localhost/api/issues/reconcile", { method: "POST", body: {} }));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.issuesClosed).toBe(0);
+    expect(body.closesSkipped).toBe(1);
+    expect(githubMocks.fetchReopenAfter).toHaveBeenCalledWith(
+      "org/repo",
+      42,
+      new Date("2026-10-02T08:00:00Z"),
+    );
+    const skipAudit = prismaMocks.auditRows.find((row) => row.action === "reconcile_close_skipped");
+    expect(skipAudit?.notes).toContain("reopened after merged PR #7");
+    expect(skipAudit?.notes).toContain("2026-10-03T00:00:00.000Z");
+    // The confirmed reopen is the gate case: the in-review issue is
+    // released to ready rather than parked.
+    expect(reconciliationMocks.executeActions).toHaveBeenCalledWith(
+      [expect.objectContaining({ type: "set_status", label: "status/ready" })],
+      ["status/in-review"],
+    );
+  });
+
+  it("holds a cached candidate with no local reopen evidence when its timeline is unreadable", async () => {
+    // Fail closed without a cache-row exception: an unreadable confirmation
+    // proves nothing either way, so the bare merge authority gets no close
+    // and no label, and the next pass retries.
+    mockBodyKeywordMerge();
+    githubMocks.fetchIssues.mockResolvedValue([
+      { number: 42, title: "Crash on save", body: null, state: "open", labels: [{ name: "status/in-progress" }] },
+    ]);
+    mockIssueRows([{ id: "issue-42", number: 42 }]);
+    githubMocks.fetchReopenAfter.mockRejectedValueOnce(new Error("timeline 403"));
+
+    const res = await POST(authedRequest("http://localhost/api/issues/reconcile", { method: "POST", body: {} }));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.issuesClosed).toBe(0);
+    expect(body.closesSkipped).toBe(1);
+    expect(reconciliationMocks.executeActions).not.toHaveBeenCalled();
+    const skipAudit = prismaMocks.auditRows.find((row) => row.action === "reconcile_close_skipped");
     expect(skipAudit?.notes).toContain("reopen evidence unavailable");
+  });
+
+  it("holds a cached candidate with no reopen evidence when the merge time is unparseable", async () => {
+    // The gate used to reject an invalid merge time only when a reopen
+    // existed to compare: a quiet cache row let an unorderable merge close
+    // anyway (#1730 review). With no `since` bound nothing can be
+    // confirmed, so the close waits fail-closed without a timeline read —
+    // and with no reopen observed, no label rides along either, not even
+    // the in-review release: an ambiguity withhold writes nothing.
+    mockBodyKeywordMerge({ merged_at: "not-a-date" });
+    githubMocks.fetchIssues.mockResolvedValue([
+      { number: 42, title: "Crash on save", body: null, state: "open", labels: [{ name: "status/in-review" }] },
+    ]);
+    mockIssueRows([{ id: "issue-42", number: 42 }]);
+
+    const res = await POST(authedRequest("http://localhost/api/issues/reconcile", { method: "POST", body: {} }));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.issuesClosed).toBe(0);
+    expect(body.closesSkipped).toBe(1);
+    expect(githubMocks.fetchReopenAfter).not.toHaveBeenCalled();
+    expect(reconciliationMocks.executeActions).not.toHaveBeenCalled();
+    const skipAudit = prismaMocks.auditRows.find((row) => row.action === "reconcile_close_skipped");
+    expect(skipAudit?.notes).toContain("no usable merge time");
   });
 
   it("skips a close the live issue already closed upstream", async () => {
@@ -1728,6 +1816,7 @@ describe("POST — close authority and reopen gate (#1727)", () => {
       dedupeKey: "sync|org/repo|42|issue_reopened|2026-10-05",
       occurredAt: new Date("2026-10-05T00:00:00Z"),
     });
+    githubMocks.fetchReopenAfter.mockResolvedValue(new Date("2026-10-05T00:00:00Z"));
 
     const res = await POST(authedRequest("http://localhost/api/issues/reconcile", { method: "POST", body: {} }));
     expect(res.status).toBe(200);

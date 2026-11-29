@@ -284,10 +284,13 @@ export interface ReconciliationResult {
  * `mergedPrs` carries only close-authority PRs (body Fixes/Closes/Resolves
  * keywords — correlation by branch name alone never reaches this function as
  * close evidence). `reopenEvidenceByIssue` is the latest authoritative
- * reopen-or-recorded-close observation per issue number; the caller refines
- * the sync event's upper-bound timestamp against the forge timeline before
- * passing it in. When the evidence postdates the authority PR's merge, the
- * close is withheld and reported in `closeSkippedReason`. Withholding the
+ * reopen-or-recorded-close observation per issue number; the caller
+ * confirms every close candidate against the forge timeline before passing
+ * it in, and a candidate whose confirmation came back unreadable stays in
+ * the caller's unreadable set — its emitted close is never executed. When
+ * the evidence postdates the authority PR's merge — or the merge carries no
+ * usable time to order against — the close is withheld and reported in
+ * `closeSkippedReason`. Withholding the
  * close does not freeze the issue: a maintainer reopen asserts the work is
  * unfinished, so the open-PR health paths still run — otherwise an issue
  * parked in `status/in-review` with no open PR would stay invisible to every
@@ -312,7 +315,10 @@ export function reconcileIssue(
     const mergedPr = mergedPrs.get(issue.number)!;
     const reopenedAt = reopenEvidenceByIssue.get(issue.number) ?? null;
     // Fail closed without a merge time: with no comparable timestamp, a
-    // reopen observation cannot be proven to predate the merge.
+    // reopen observation cannot be proven to predate the merge — and with
+    // no reopen evidence at all, silence cannot either, because the
+    // confirmation that would place a reopen needs the merge as its bound
+    // (#1727: missing or ambiguous reopen history withholds the close).
     const mergedAtMs = mergedPr.merged_at ? Date.parse(mergedPr.merged_at) : NaN;
     if (reopenedAt && (Number.isNaN(mergedAtMs) || reopenedAt.getTime() > mergedAtMs)) {
       closeSkippedReason =
@@ -320,6 +326,22 @@ export function reconcileIssue(
         `(reopen recorded ${reopenedAt.toISOString()}, merge ${Number.isNaN(mergedAtMs) ? "unknown" : new Date(mergedAtMs).toISOString()})`;
       // No close, and no early return: the reopened issue still needs its
       // status handled below, or it strands in whatever column it was in.
+    } else if (Number.isNaN(mergedAtMs)) {
+      closeSkippedReason =
+        `merged PR #${mergedPr.number} carries no usable merge time; ` +
+        "cannot confirm the close does not override a reopen";
+      // A withhold resting on pure ambiguity: no reopen was observed, so
+      // this is the no-evidence case, not the gate case — no status label
+      // either, and no fall-through claiming a reopen that never was.
+      return {
+        issueNumber: issue.number,
+        repoFullName: "",
+        actions: [],
+        hasOpenPr: false,
+        openPrNeedsWork: false,
+        isClosedByMergedPr: false,
+        closeSkippedReason,
+      };
     } else {
       actions.push({
         type: "close_issue",

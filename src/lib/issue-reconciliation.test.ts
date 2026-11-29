@@ -749,7 +749,28 @@ describe("reconcileIssue", () => {
 
       expect(result.actions).toHaveLength(1);
       expect(result.actions[0]?.type).toBe("close_issue");
+      expect(result.isClosedByMergedPr).toBe(true);
       expect(result.closeSkippedReason ?? null).toBeNull();
+    });
+
+    it("withholds the close when the merge time is unusable even with no reopen recorded", () => {
+      // Silence is not proof: with no merge time to order against, the
+      // caller cannot confirm the absence of a reopen, so an unorderable
+      // merge never closes (#1727 fail-closed). And because no reopen was
+      // observed, no status label rides along either — an in-review issue
+      // is not falsely claimed to have been reopened.
+      for (const merged_at of [null, "not-a-date"]) {
+        const result = reconcileIssue(
+          { number: 42, title: "Bug fix", body: null, labels: ["status/in-review"], state: "open" },
+          new Map([[42, makeMergedPr({ merged_at })]]),
+          new Map(),
+          new Map(),
+          new Map(),
+        );
+
+        expect(result.actions).toEqual([]);
+        expect(result.closeSkippedReason).toContain("no usable merge time");
+      }
     });
   });
 });
