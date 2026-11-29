@@ -1,5 +1,5 @@
 import { ACTIVE_STATUS_LABELS, GitHubIssue } from "@/types";
-import { GithubPR, closeIssue as githubCloseIssue, addIssueLabel as githubAddIssueLabel, removeIssueLabel as githubRemoveIssueLabel, fetchIssue as githubFetchIssue, fetchReopenAfter as githubFetchReopenAfter, ReopenTimelineUnboundedError } from "@/lib/github";
+import { GithubPR, closeIssue as githubCloseIssue, addIssueLabel as githubAddIssueLabel, removeIssueLabel as githubRemoveIssueLabel, fetchIssue as githubFetchIssue, fetchReopenAfter as githubFetchReopenAfter, ReopenTimelineTerminalError, ReopenTimelineUnreadableError } from "@/lib/github";
 import { getDefaultClaimableLane, isBacklogLane, resolveLaneId } from "@/lib/lane-config";
 import { classifyLaneByHeuristics } from "@/lib/issue-lane";
 import { LinkedPrHealth } from "@/lib/linked-pr-health";
@@ -300,6 +300,29 @@ export class CloseHeldError extends Error {
 export const REOPEN_TIMELINE_PARK_NOTE =
   "reopen timeline exceeded the bounded confirmation window; close parked for operator action";
 
+/** Stable skip note for a timeline entry that can never be placed (#1730 review). */
+export const REOPEN_TIMELINE_UNREADABLE_NOTE =
+  "reopen timeline carries an entry with no usable timestamp; close parked for operator action";
+
+/**
+ * Stable skip note for a close authority that cannot be ordered (#1730 review):
+ * several merged pull requests name the issue and one carries no parseable
+ * `merged_at`, so "newest" is not knowable and no merge earns the close.
+ */
+export const CLOSE_AUTHORITY_AMBIGUOUS_MERGE_NOTE =
+  "several merged pull requests name this issue and one carries no usable merge time; cannot tell which merge is newest, so the close waits for the operator";
+
+/**
+ * Stable audit note for the mirror repair (#1730 review): a cached `closedAt`
+ * newer than the merge, on a row GitHub reports open and whose bounded timeline
+ * read found no post-merge reopen. `Issue.closedAt` can be a locally stamped
+ * value (sync's fallback for a close GitHub sent without `closed_at`, the
+ * groomer, an agent close report), so the forge read refutes it and the field
+ * is cleared rather than withholding every pass forever.
+ */
+export const REOPEN_CLOSE_CACHE_CLEARED_NOTE =
+  "cached close refuted by the forge timeline on an open issue; mirror cleared so the close follows its normal evidence";
+
 /**
  * Re-confirm a merge-driven close against the forge immediately before the
  * write, and before EVERY retry of that write (#1730 review). The pass-start
@@ -373,9 +396,16 @@ export async function verifyReconcileClose(
     }
   } catch (error) {
     if (error instanceof CloseHeldError) throw error;
-    // The page bound is terminal, not transient: an operator close on GitHub discharges the park.
-    if (error instanceof ReopenTimelineUnboundedError) {
-      throw new CloseHeldError(REOPEN_TIMELINE_PARK_NOTE, false);
+    // A terminal park, not a transient failure: paging further is unbounded cost
+    // and an unplaceable entry stays unplaceable, so an operator close on
+    // GitHub is what discharges either one.
+    if (error instanceof ReopenTimelineTerminalError) {
+      throw new CloseHeldError(
+        error instanceof ReopenTimelineUnreadableError
+          ? REOPEN_TIMELINE_UNREADABLE_NOTE
+          : REOPEN_TIMELINE_PARK_NOTE,
+        false,
+      );
     }
     const message = error instanceof Error ? error.message : String(error);
     console.warn(`${repoFullName}: reopen re-confirmation before close failed (${message}); close is held`);
@@ -421,8 +451,12 @@ export interface ReconciliationResult {
  * health/status paths: a reopen asserts the work is unfinished, and an
  * unorderable merge leaves an open PR's own health as live evidence either way
  * (#1730 review). What only an observed decision may trigger is the
- * in-review-with-no-open-PR release to ready — an unorderable merge releases
+ * in-review-with-no-PR release to ready — an unorderable merge releases
  * nothing, because silence about a reopen is not evidence one happened.
+ * `ambiguousAuthorities` names issues that several merged PRs claim with close
+ * keywords while at least one of those merges has no parseable time: the
+ * newest merge is unknowable, so it withholds like an unreadable merge time
+ * and keeps the same fall-through.
  */
 export function reconcileIssue(
   issue: { number: number; title: string; body: string | null; labels: string[]; state: string },
@@ -430,6 +464,7 @@ export function reconcileIssue(
   openPrs: Map<number, GithubPR>,
   openPrHealth: Map<number, LinkedPrHealth | null> = new Map(),
   reopenEvidenceByIssue: Map<number, ReopenEvidence> = new Map(),
+  ambiguousAuthorities: ReadonlySet<number> = new Set(),
 ): IssueReconciliationResult {
   const actions: ReconciliationAction[] = [];
   let hasOpenPr = false;
@@ -467,10 +502,15 @@ export function reconcileIssue(
             `(reopen recorded ${evidence.at.toISOString()}, merge ${merge})`;
       // No close, and no early return: the reopened issue still needs its
       // status handled below, or it strands in whatever column it was in.
-    } else if (Number.isNaN(mergedAtMs)) {
-      closeSkippedReason =
-        `merged PR #${mergedPr.number} carries no usable merge time; ` +
-        "cannot confirm the close does not override a reopen";
+    } else if (Number.isNaN(mergedAtMs) || ambiguousAuthorities.has(issue.number)) {
+      // Two ways the merge cannot be ordered: its own time is unreadable, or
+      // several merged PRs name this issue and one of them is (#1730 review).
+      // Either way no confirmation bound exists and no merge is provably the
+      // newest, so the close waits.
+      closeSkippedReason = Number.isNaN(mergedAtMs)
+        ? `merged PR #${mergedPr.number} carries no usable merge time; ` +
+          "cannot confirm the close does not override a reopen"
+        : CLOSE_AUTHORITY_AMBIGUOUS_MERGE_NOTE;
       withholdBasis = "unorderable-merge";
       // No close, and no early return (#1730 review): an issue that also has an
       // open PR must not lose that pass's open-PR health/status handling. Only

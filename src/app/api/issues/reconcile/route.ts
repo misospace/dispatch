@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { errorResponse } from "@/lib/api-errors";
 import { prisma } from "@/lib/prisma";
-import { fetchPullRequests, fetchClosedPullRequests, fetchIssues, fetchReopenAfter, fetchLinkedPrHealthInput, getGitHubToken, ReopenTimelineUnboundedError } from "@/lib/github";
+import { fetchPullRequests, fetchClosedPullRequests, fetchIssues, fetchReopenAfter, fetchLinkedPrHealthInput, getGitHubToken, ReopenTimelineTerminalError, ReopenTimelineUnreadableError } from "@/lib/github";
 import { getSyncRepos } from "@/lib/config";
 import {
   extractFixingIssueNumbers,
@@ -12,6 +12,8 @@ import {
   executeActions,
   verifyReconcileClose,
   REOPEN_TIMELINE_PARK_NOTE,
+  REOPEN_TIMELINE_UNREADABLE_NOTE,
+  REOPEN_CLOSE_CACHE_CLEARED_NOTE,
   type ReconciliationAction,
   type ReopenEvidence,
 } from "@/lib/issue-reconciliation";
@@ -84,6 +86,16 @@ async function runDeletedPrFixReap(): Promise<{ checked: number; markedStale: nu
 function mergeTimeMs(pr: { merged_at?: string | null }): number {
   const ms = pr.merged_at ? Date.parse(pr.merged_at) : NaN;
   return Number.isNaN(ms) ? -1 : ms;
+}
+
+/**
+ * True when a merged PR carries no `merged_at` GitHub can parse. Kept separate
+ * from `mergeTimeMs`, whose `-1` fallback is only a sort tie-breaker: an
+ * unorderable merge must be *detectable*, because when several merges name the
+ * same issue the sort result decides which one closes it (#1730 review).
+ */
+function hasUnusableMergeTime(pr: { merged_at?: string | null }): boolean {
+  return !pr.merged_at || Number.isNaN(Date.parse(pr.merged_at));
 }
 
 /**
@@ -481,6 +493,12 @@ export async function POST(request: Request) {
         // title-only match neither closes an issue nor records a merge for it.
         const mergedCloseAuthority = new Map<number, typeof allPrs[number]>();
         const mergedPrLinkEvidence = new Map<number, PrMergeObservation[]>();
+        // Qualifying body-keyword merges per issue, and the subset whose
+        // `merged_at` cannot be parsed. More than one qualifying merge with an
+        // unparseable among them means "newest" is not knowable, so the close
+        // fails closed instead of trusting the dated contender (#1730 review).
+        const qualifyingMergeCount = new Map<number, number>();
+        const unorderableMergeIssues = new Set<number>();
         const recordLinkEvidence = (num: number, pr: (typeof allPrs)[number], linkSource: string) => {
           const existing = mergedPrLinkEvidence.get(num);
           if (existing?.some((obs) => obs.prNumber === pr.number)) return;
@@ -502,6 +520,8 @@ export async function POST(request: Request) {
             if (!incumbent || mergeTimeMs(pr) > mergeTimeMs(incumbent)) {
               mergedCloseAuthority.set(num, pr);
             }
+            qualifyingMergeCount.set(num, (qualifyingMergeCount.get(num) ?? 0) + 1);
+            if (hasUnusableMergeTime(pr)) unorderableMergeIssues.add(num);
             recordLinkEvidence(num, pr, "body-keyword");
           }
           // 2. Branch name pattern: correlation only (#1727). It records link
@@ -514,6 +534,15 @@ export async function POST(request: Request) {
             if (!isNaN(issueNum)) recordLinkEvidence(issueNum, pr, "branch-name");
           }
         }
+
+        // An issue several merged PRs claim with close keywords, where at least
+        // one of those merges has no parseable time: the newest merge is
+        // unknowable, so it gets the unorderable-merge withhold (#1730 review).
+        const ambiguousAuthorities = new Set<number>(
+          [...qualifyingMergeCount]
+            .filter(([issueNum, count]) => count > 1 && unorderableMergeIssues.has(issueNum))
+            .map(([issueNum]) => issueNum),
+        );
 
         // Map open PRs to issues by branch name pattern
         const openPrToIssue = new Map<number, typeof allPrs[number]>();
@@ -588,9 +617,14 @@ export async function POST(request: Request) {
         // Candidates whose reopen history cannot be read at all — held like
         // the failed-lookup case below, per issue.
         const reopenUnreadable = new Set<number>();
-        // Over-bound subset: retrying cannot shrink the timeline, so the
-        // skip names the bound and the operator escape (#1730 review).
-        const reopenUnbounded = new Set<number>();
+        // Over-bound and unplaceable-entry subsets: retrying cannot shrink the
+        // timeline or date the entry, so the skip names the park and the
+        // operator escape instead of the generic retry wording (#1730 review).
+        const reopenTerminalNote = new Map<number, string>();
+        // Candidates whose only withhold basis was a cached `closedAt` that the
+        // authoritative read refuted; the mirror is repaired below.
+        const refutedCachedCloses = new Map<number, { issueId: string; closedAt: Date }>();
+        const cleanTimelineReads = new Set<number>();
         if (closeAuthorityIssueRows.size > 0 || uncachedCloseCandidates.length > 0) {
           if (closeAuthorityIssueRows.size > 0) {
             const idsByNumber = new Map<number, string>();
@@ -628,15 +662,16 @@ export async function POST(request: Request) {
           await mapBounded(needsConfirmation, REOPEN_CONFIRM_CONCURRENCY, async ({ issueNum, mergedAtMs, cached }) => {
             try {
               const confirmed = await fetchReopenAfter(repo.fullName, issueNum, new Date(mergedAtMs));
-              if (confirmed) reopenEvidence.set(issueNum, { at: confirmed, source: "reopened" });
-              // A clean timeline refutes a cached event's inflated upper
-              // bound; for a candidate with no such event there is nothing to
-              // refute, and the close proceeds. A durable recorded close is
-              // not refuted this way — the loop below re-applies it, because
-              // an open row carrying a post-merge close is only coherent with
-              // a reopen, and a read that cannot see it means the row has not
-              // converged yet.
-              else if (cached) reopenEvidence.delete(issueNum);
+              if (confirmed) {
+                reopenEvidence.set(issueNum, { at: confirmed, source: "reopened" });
+              } else {
+                cleanTimelineReads.add(issueNum);
+                // A clean timeline refutes a cached event's inflated upper
+                // bound; for a candidate with no such event there is nothing to
+                // refute, and the close proceeds. A cached close is judged
+                // below, where the row's own provenance is known.
+                if (cached) reopenEvidence.delete(issueNum);
+              }
             } catch (error) {
               // Fail closed: an unreadable or over-bound timeline cannot prove
               // no reopen followed the merge. A cached event's upper bound
@@ -648,16 +683,96 @@ export async function POST(request: Request) {
                 `${repo.fullName}: reopen confirmation for #${issueNum} unavailable (${message}); close stays held`,
               );
               reopenUnreadable.add(issueNum);
-              if (error instanceof ReopenTimelineUnboundedError) reopenUnbounded.add(issueNum);
+              // Any terminal park gets a park note: an unclassified future
+              // subclass defaults to "parked", never to the transient retry.
+              if (error instanceof ReopenTimelineTerminalError) {
+                reopenTerminalNote.set(
+                  issueNum,
+                  error instanceof ReopenTimelineUnreadableError
+                    ? REOPEN_TIMELINE_UNREADABLE_NOTE
+                    : REOPEN_TIMELINE_PARK_NOTE,
+                );
+              }
             }
           });
           for (const [issueNum, row] of closeAuthorityIssueRows) {
             const current = reopenEvidence.get(issueNum);
-            if (row.closedAt && (!current || row.closedAt > current.at)) {
-              // A still-open row carrying a close newer than the merge proves a
-              // close→reopen cycle, but its stamp is the close, not the reopen,
-              // so it is recorded as such and the skip note says so.
-              reopenEvidence.set(issueNum, { at: row.closedAt, source: "recorded-close" });
+            const cachedCloseAt = row.closedAt;
+            // An observed reopen newer than the cached close already carries the
+            // stronger fact; nothing to add.
+            if (!cachedCloseAt || (current && cachedCloseAt <= current.at)) continue;
+            if (cleanTimelineReads.has(issueNum)) {
+              // The bounded read found no reopen after the merge and GitHub
+              // reports the issue open, so the cached close is the mirror's,
+              // not the forge's: sync stamps `new Date()` when a closed issue
+              // carries no `closed_at`, and the groomer and an agent close
+              // report write local stamps too. Declining every pass on it would
+              // strand a legitimate close, so the read refutes it, the row is
+              // repaired below, and the close follows its normal evidence
+              // (#1730 review).
+              refutedCachedCloses.set(issueNum, { issueId: row.id, closedAt: cachedCloseAt });
+              continue;
+            }
+            // The read could not answer, so the recorded close stays the
+            // strongest fact this pass holds.
+            reopenEvidence.set(issueNum, { at: cachedCloseAt, source: "recorded-close" });
+          }
+          // Repair the mirror before any close write below: GitHub reports these
+          // issues open, and `closedAt` is the field that was stale. A close
+          // that succeeds here is re-stamped at the next sync with the forge's
+          // own `closed_at`. The write is a compare-and-set pinned to the value
+          // this pass observed, so a concurrent sync re-stamp is never clobbered.
+          // The annotation follows a committed clear, never precedes it, so the
+          // trail cannot claim a clear that did not happen; it is best-effort
+          // like every other reconcile annotation. A failed or empty clear keeps
+          // the withhold, because the pass could not converge the evidence it
+          // withheld on.
+          for (const [issueNum, refuted] of refutedCachedCloses) {
+            if (ambiguousAuthorities.has(issueNum)) {
+              // No close will be attempted this pass, so the stale field is
+              // left alone rather than cleared for a decision that waits.
+              reopenEvidence.set(issueNum, { at: refuted.closedAt, source: "recorded-close" });
+              continue;
+            }
+            const holdAgain = () =>
+              reopenEvidence.set(issueNum, { at: refuted.closedAt, source: "recorded-close" });
+            try {
+              const cleared = await prisma.issue.updateMany({
+                where: { id: refuted.issueId, closedAt: refuted.closedAt },
+                data: { closedAt: null },
+              });
+              if (cleared.count === 0) {
+                console.warn(
+                  `${repo.fullName}: cached close on #${issueNum} moved before the repair; close stays held`,
+                );
+                holdAgain();
+                continue;
+              }
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error);
+              console.warn(
+                `${repo.fullName}: stale cached close on #${issueNum} could not be cleared (${message}); close stays held`,
+              );
+              holdAgain();
+              continue;
+            }
+            try {
+              await prisma.auditLog.create({
+                data: {
+                  actor: "reconciler",
+                  action: "reconcile_stale_close_cleared",
+                  repoFullName: repo.fullName,
+                  issueId: refuted.issueId,
+                  issueNumber: issueNum,
+                  success: true,
+                  notes: REOPEN_CLOSE_CACHE_CLEARED_NOTE,
+                },
+              });
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error);
+              console.warn(
+                `${repo.fullName}: the mirror repair on #${issueNum} cleared the field but could not be annotated (${message})`,
+              );
             }
           }
         }
@@ -683,6 +798,7 @@ export async function POST(request: Request) {
             openPrToIssue,
             linkedPrHealthByIssue,
             reopenEvidence,
+            ambiguousAuthorities,
           );
 
           // #1727: a withheld close means no close write and no merge-driven
@@ -712,16 +828,17 @@ export async function POST(request: Request) {
           // A candidate whose timeline confirmation failed is held per issue:
           // an unreadable history proves nothing either way, so no close and
           // no labels (a gate withhold already named in `reconcileIssue`
-          // keeps its more specific reason). The over-bound subset names the
-          // bound in its skip, because it will not resolve on its own.
+          // keeps its more specific reason). The terminal subset — over the page
+          // bound, or carrying an unplaceable reopen entry — names the park in
+          // its skip, because retrying cannot resolve it.
           if (
             !closeSkippedReason &&
             reopenUnreadable.has(issue.number) &&
             result.actions.some((a) => a.type === "close_issue")
           ) {
-            closeSkippedReason = reopenUnbounded.has(issue.number)
-              ? REOPEN_TIMELINE_PARK_NOTE
-              : "reopen evidence unavailable; holding close for a later pass";
+            closeSkippedReason =
+              reopenTerminalNote.get(issue.number) ??
+              "reopen evidence unavailable; holding close for a later pass";
           }
           // Every close attempt re-confirms against the forge immediately
           // before its write (#1730 review): live state plus the bounded reopen

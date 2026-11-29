@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { GitHubIssue } from "@/types";
-import { fetchCollaboratorPermission, fetchIssue, fetchIssueLabels, fetchIssueNativeBlockers, fetchIssues, fetchReopenAfter, repoLabelExists, ReopenTimelineUnboundedError } from "./github-issues";
+import { fetchCollaboratorPermission, fetchIssue, fetchIssueLabels, fetchIssueNativeBlockers, fetchIssues, fetchReopenAfter, repoLabelExists, ReopenTimelineUnboundedError, ReopenTimelineUnreadableError } from "./github-issues";
 
 const fetchWithRetry = vi.fn();
 const fetchPaginated = vi.fn();
@@ -424,12 +424,19 @@ describe("fetchReopenAfter", () => {
     await expect(fetchReopenAfter("acme/app", 42, since)).resolves.toBeNull();
   });
 
-  it("throws when a reopened activity carries no usable created_at", async () => {
-    // Skipping it would refute a real reopen; unreadable data is an
-    // incomplete read, and the caller fails closed.
+  it("rejects with ReopenTimelineUnreadableError when a reopened activity carries no usable created_at", async () => {
+    // Skipping it would refute a real reopen; the entry cannot be placed and
+    // the `since` hint is not proof it predates the merge, so the read is
+    // terminal (park for the operator), not a retryable transport failure.
     fetchWithRetry.mockResolvedValue(okTimeline([{ event: "reopened" }]));
 
-    await expect(fetchReopenAfter("acme/app", 42, since)).rejects.toThrow(/without a usable created_at/);
+    const error = await fetchReopenAfter("acme/app", 42, since).catch((caught) => caught);
+    expect(error).toBeInstanceOf(ReopenTimelineUnreadableError);
+    expect((error as Error).message).toMatch(/without a usable created_at/);
+    // The modern timeline-events route, not the deprecated /events one.
+    const requestedUrl = new URL(String(fetchWithRetry.mock.calls[0][0]));
+    expect(requestedUrl.pathname).toBe("/repos/acme/app/issues/42/timeline");
+    expect(requestedUrl.pathname).not.toMatch(/\/events$/);
   });
 
   it("follows rel=next pages until the end", async () => {

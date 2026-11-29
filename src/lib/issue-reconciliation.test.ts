@@ -12,11 +12,13 @@ import {
   shouldReclassifyStaleBacklog,
   verifyReconcileClose,
   CloseHeldError,
+  REOPEN_TIMELINE_UNREADABLE_NOTE,
+  CLOSE_AUTHORITY_AMBIGUOUS_MERGE_NOTE,
   type ReopenEvidence,
 } from "./issue-reconciliation";
 import { setLaneConfig, resetLaneConfig } from "./lane-config";
 import { computeLinkedPrHealth, type LinkedPrHealth, type PrHealthInput } from "./linked-pr-health";
-import { ReopenTimelineUnboundedError } from "./github";
+import { ReopenTimelineUnboundedError, ReopenTimelineUnreadableError } from "./github";
 import type { GithubPR } from "./github";
 import type { GitHubIssue } from "@/types";
 
@@ -824,6 +826,25 @@ describe("reconcileIssue", () => {
         expect(result.actions.map((action) => action.label)).toEqual(["status/in-review"]);
       }
     });
+
+    it("withholds the close like an unorderable merge when the close authority is ambiguous", () => {
+      // Several merged PRs name the issue and one has no parseable time: the
+      // newest merge is unknowable, so the caller marks the issue ambiguous and
+      // the gate withholds with the stable operator note. Nothing rode along:
+      // no reopen was observed, so no ready release either (#1730 review).
+      const result = reconcileIssue(
+        { number: 42, title: "Bug fix", body: null, labels: ["status/in-review"], state: "open" },
+        new Map([[42, makeMergedPr()]]),
+        new Map(),
+        new Map(),
+        new Map(),
+        new Set([42]),
+      );
+
+      expect(result.actions.some((action) => action.type === "close_issue")).toBe(false);
+      expect(result.closeSkippedReason).toBe(CLOSE_AUTHORITY_AMBIGUOUS_MERGE_NOTE);
+      expect(result.actions).toEqual([]);
+    });
   });
 });
 
@@ -953,6 +974,20 @@ describe("verifyReconcileClose (#1730 review)", () => {
     expect(held.retryable).toBe(false);
     expect(held.message).toContain("bounded confirmation window");
     expect(reopenMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("holds non-retryably when the timeline carries an unplaceable reopen entry", async () => {
+    // Same terminal split as the over-bound park: an entry with no usable
+    // created_at cannot be placed now or on retry, so the note names the
+    // operator park instead of the transient retry wording.
+    vi.spyOn(githubModule, "fetchIssue").mockResolvedValue({ state: "open" } as GitHubIssue);
+    vi.spyOn(githubModule, "fetchReopenAfter").mockRejectedValue(
+      new ReopenTimelineUnreadableError("carries a reopen without a usable created_at"),
+    );
+
+    const held = await caughtCloseHeld(verifyReconcileClose("test/repo", 42, authority));
+    expect(held.retryable).toBe(false);
+    expect(held.message).toBe(REOPEN_TIMELINE_UNREADABLE_NOTE);
   });
 
   it("holds non-retryably when the authority carries no usable merge time, without a timeline read", async () => {

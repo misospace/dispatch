@@ -98,15 +98,39 @@ export async function fetchIssue(
 const REOPEN_TIMELINE_MAX_PAGES = 5;
 
 /**
- * The bounded read could not reach the end of the timeline (#1727). Terminal
- * for the reconciler: more pages are unbounded cost, and a transient failure
- * retry is wasted — the close parks for operator action (an operator close on
- * GitHub settles the candidate; the next pass sees it closed upstream).
+ * The bounded read could not answer the reopen question, and retrying cannot
+ * (#1727). Terminal for the reconciler: the close parks for operator action
+ * (an operator close on GitHub settles the candidate; the next pass sees it
+ * closed upstream). Distinct from a plain transport failure, which the next
+ * pass may well resolve.
  */
-export class ReopenTimelineUnboundedError extends Error {
+export class ReopenTimelineTerminalError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ReopenTimelineTerminalError";
+  }
+}
+
+/** The timeline outgrew the bounded page window (#1727). */
+export class ReopenTimelineUnboundedError extends ReopenTimelineTerminalError {
   constructor(message: string) {
     super(message);
     this.name = "ReopenTimelineUnboundedError";
+  }
+}
+
+/**
+ * The timeline carries a `reopened` event with no usable `created_at` (#1730
+ * review). The entry cannot be placed against the merge and cannot be
+ * dismissed: the request's `since` hint is not a documented filter on this
+ * route, so it is no proof the reopen predates the merge. The reopen history is
+ * unreadable rather than transiently unreachable, and a retry re-reads the same
+ * unplaceable entry.
+ */
+export class ReopenTimelineUnreadableError extends ReopenTimelineTerminalError {
+  constructor(message: string) {
+    super(message);
+    this.name = "ReopenTimelineUnreadableError";
   }
 }
 
@@ -116,11 +140,13 @@ export class ReopenTimelineUnboundedError extends Error {
  * A sync-recorded `issue_reopened` event stamps `occurredAt` with the issue's
  * `updated_at` at observation — an upper bound a comment can inflate past a
  * merge — so the timeline is the authoritative reopen time the reconciler
- * checks before withholding a close. Throws when the timeline cannot be read
- * to completion (API failure, or more pages than the bound — the latter as
- * `ReopenTimelineUnboundedError`, the terminal park) or carries a `reopened`
- * event with no usable `created_at`: neither proves "no reopen", and the
- * caller fails closed.
+ * checks before withholding a close. Throws when the timeline cannot answer: a
+ * transport failure (retryable by the next pass), or a terminal park as
+ * `ReopenTimelineTerminalError` — more pages than the bound
+ * (`ReopenTimelineUnboundedError`), or a `reopened` event with no usable
+ * `created_at` (`ReopenTimelineUnreadableError`). Neither proves "no reopen",
+ * and neither gets better on retry, so the caller parks the close for the
+ * operator instead of re-asking every pass.
  */
 export async function fetchReopenAfter(
   repoFullName: string,
@@ -128,6 +154,12 @@ export async function fetchReopenAfter(
   since: Date,
 ): Promise<Date | null> {
   const [owner, repo] = repoFullName.split("/");
+  // The "List timeline events for an issue" route: its `reopened` event type is
+  // documented as available to the timeline endpoint (see
+  // docs.github.com/rest/using-the-rest-api/issue-event-types), not only to the
+  // deprecated `/events` route. `since` is not a documented parameter there, so
+  // the strictly-after compare below is the bound that counts; it is kept as a
+  // server-side hint only.
   let url: string | null =
     `${GITHUB_API}/repos/${owner}/${repo}/issues/${issueNumber}/timeline?since=${since.toISOString()}&per_page=100`;
   let latest: Date | null = null;
@@ -141,13 +173,15 @@ export async function fetchReopenAfter(
       if (event.event !== "reopened") continue;
       const at = event.created_at ? new Date(event.created_at) : null;
       // A reopen with no usable `created_at` cannot be placed relative to the
-      // merge, and the query's `since` bound is not proof it predates it.
-      // Skipping it would refute a real reopen, so it counts as unreadable
-      // data: throw, and the caller keeps the withhold. That hold is audited
-      // and re-decided every pass — the alternative is silently re-closing
-      // over a maintainer.
+      // merge, and the query's `since` hint is not proof it predates it.
+      // Skipping it would refute a real reopen, so the read is terminal: the
+      // caller parks the close for the operator instead of re-reading the same
+      // unplaceable entry every pass. The alternative is re-closing over a
+      // maintainer.
       if (!at || Number.isNaN(at.getTime())) {
-        throw new Error(`GitHub timeline for ${repoFullName}#${issueNumber} carries a reopen without a usable created_at`);
+        throw new ReopenTimelineUnreadableError(
+          `GitHub timeline for ${repoFullName}#${issueNumber} carries a reopen without a usable created_at`,
+        );
       }
       if (at.getTime() <= since.getTime()) continue;
       if (!latest || at > latest) latest = at;
