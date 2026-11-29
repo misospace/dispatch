@@ -414,11 +414,12 @@ export interface ReconciliationResult {
  * the caller's unreadable set — its emitted close is never executed. When
  * the evidence postdates the authority PR's merge — or the merge carries no
  * usable time to order against — the close is withheld and reported in
- * `closeSkippedReason`. Withholding the
- * close does not freeze the issue: a maintainer reopen asserts the work is
- * unfinished, so the open-PR health paths still run — otherwise an issue
- * parked in `status/in-review` with no open PR would stay invisible to every
- * worker with nothing left to advance it.
+ * `closeSkippedReason`. Withholding the close never skips the open-PR
+ * health/status paths: a reopen asserts the work is unfinished, and an
+ * unorderable merge leaves an open PR's own health as live evidence either way
+ * (#1730 review). What only an observed decision may trigger is the
+ * in-review-with-no-open-PR release to ready — an unorderable merge releases
+ * nothing, because silence about a reopen is not evidence one happened.
  */
 export function reconcileIssue(
   issue: { number: number; title: string; body: string | null; labels: string[]; state: string },
@@ -433,7 +434,10 @@ export function reconcileIssue(
   let isClosedByMergedPr = false;
 
   let closeSkippedReason: string | null = null;
-  let withholdRestsOnRecordedClose = false;
+  // What the withhold rests on. `unorderable-merge` is not a maintainer
+  // decision: no reopen was observed, only a merge whose time cannot be
+  // placed, and the in-review release below must not claim otherwise.
+  let withholdBasis: ReopenEvidenceSource | "unorderable-merge" | null = null;
 
   // Check for merged closing PRs
   if (issue.state === "open" && mergedPrs.has(issue.number)) {
@@ -450,7 +454,7 @@ export function reconcileIssue(
       // reopen timestamp, and an operator reading the skip should not have to
       // know which the cached row could and could not prove.
       const merge = Number.isNaN(mergedAtMs) ? "unknown" : new Date(mergedAtMs).toISOString();
-      withholdRestsOnRecordedClose = evidence.source === "recorded-close";
+      withholdBasis = evidence.source;
       closeSkippedReason =
         evidence.source === "recorded-close"
           ? `close recorded after merged PR #${mergedPr.number} ` +
@@ -464,18 +468,11 @@ export function reconcileIssue(
       closeSkippedReason =
         `merged PR #${mergedPr.number} carries no usable merge time; ` +
         "cannot confirm the close does not override a reopen";
-      // A withhold resting on pure ambiguity: no reopen was observed, so
-      // this is the no-evidence case, not the gate case — no status label
-      // either, and no fall-through claiming a reopen that never was.
-      return {
-        issueNumber: issue.number,
-        repoFullName: "",
-        actions: [],
-        hasOpenPr: false,
-        openPrNeedsWork: false,
-        isClosedByMergedPr: false,
-        closeSkippedReason,
-      };
+      withholdBasis = "unorderable-merge";
+      // No close, and no early return (#1730 review): an issue that also has an
+      // open PR must not lose that pass's open-PR health/status handling. Only
+      // the in-review release stays suppressed below — nothing here proves a
+      // reopen happened.
     } else {
       actions.push({
         type: "close_issue",
@@ -551,17 +548,23 @@ export function reconcileIssue(
       // a running Workload that has not opened its PR yet looks identical from
       // GitHub, and resetting it would double-dispatch. Only the bridge can see
       // Workloads, so in-progress staleness stays its job.
-      actions.push({
-        type: "set_status",
-        issueNumber: issue.number,
-        repoFullName: "",
-        label: "status/ready",
-        reason: closeSkippedReason
-          ? withholdRestsOnRecordedClose
-            ? "fixing PR merged and a close was recorded after it, and the row is still open — releasing to ready"
-            : "reopened after its fixing PR merged, with no open PR — releasing to ready"
-          : "in-review but no open or merged PR — releasing to ready",
-      });
+      //
+      // An unorderable merge releases nothing: no reopen was observed, and
+      // re-dispatching on ambiguity is not the fail-closed answer — the skip
+      // note is what the operator acts on.
+      if (withholdBasis !== "unorderable-merge") {
+        actions.push({
+          type: "set_status",
+          issueNumber: issue.number,
+          repoFullName: "",
+          label: "status/ready",
+          reason: closeSkippedReason
+            ? withholdBasis === "recorded-close"
+              ? "fixing PR merged and a close was recorded after it, and the row is still open — releasing to ready"
+              : "reopened after its fixing PR merged, with no open PR — releasing to ready"
+            : "in-review but no open or merged PR — releasing to ready",
+        });
+      }
     }
   }
 

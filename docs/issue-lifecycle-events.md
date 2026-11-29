@@ -185,10 +185,14 @@ the observation the withhold rests on (an observed reopen, or a recorded close
 on a row GitHub still reports open). Without that fall-through a
 deliberately reopened issue sat in `in-review` forever: claimed-looking, so the
 queue skipped it, with nothing left to advance it. A withhold resting on no
-evidence at all writes no label — the lifecycle-stream read itself failed,
-a candidate's timeline confirmation came back unreadable, or the merge has
-no usable time to order against — because there an override cannot be told
-apart from a legitimate fix. A failed
+observation at all releases nothing to `status/ready` — the lifecycle-stream
+read itself failed, a candidate's timeline confirmation came back unreadable,
+or the merge has no usable time to order against — because there an override
+cannot be told apart from a legitimate fix, and those passes write no label.
+The unorderable merge is the exception that keeps its open PR: the close stays
+withheld and the ready release stays suppressed, but a linked open PR still
+earns its health label, because that label reports the PR rather than a
+maintainer decision nobody observed (#1730 review). A failed
 timeline *confirmation* over a cached event is not that case: the sync event
 stays as reopen evidence, so it is the gate case above and its status handling
 still runs. The linked-PR health snapshot persists either way. Identical skip annotations are

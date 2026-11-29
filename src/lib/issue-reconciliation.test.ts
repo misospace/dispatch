@@ -803,6 +803,27 @@ describe("reconcileIssue", () => {
         expect(result.closeSkippedReason).toContain("no usable merge time");
       }
     });
+
+    it("keeps open-PR health handling when the merge time is unusable", () => {
+      // The withhold answers a question about the close, not about the open PR:
+      // a follow-up PR still earns its health label. An issue parked behind an
+      // unorderable merge must not lose that pass's status handling (#1730
+      // review), while the close itself stays withheld.
+      for (const merged_at of [null, "not-a-date"]) {
+        const result = reconcileIssue(
+          { number: 42, title: "Bug fix", body: null, labels: ["status/ready"], state: "open" },
+          new Map([[42, makeMergedPr({ merged_at })]]),
+          new Map([[42, makeMergedPr({ number: 11, merged_at: null, state: "open" })]]),
+          new Map([[42, buildHealth()]]),
+          new Map(),
+        );
+
+        expect(result.actions.some((action) => action.type === "close_issue")).toBe(false);
+        expect(result.closeSkippedReason).toContain("no usable merge time");
+        expect(result.hasOpenPr).toBe(true);
+        expect(result.actions.map((action) => action.label)).toEqual(["status/in-review"]);
+      }
+    });
   });
 });
 

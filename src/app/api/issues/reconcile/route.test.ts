@@ -1795,6 +1795,69 @@ describe("POST — close authority and reopen gate (#1727)", () => {
     expect(skipAudit?.notes).toContain("no usable merge time");
   });
 
+  it("still runs open-PR health handling for a close withheld on an unorderable merge time", async () => {
+    // The ambiguity withhold covers the close only. An issue that also has an
+    // open PR keeps that pass's health/status handling, so an unorderable merge
+    // does not park the issue untracked for the whole pass (#1730 review).
+    mockBodyKeywordMerge({ merged_at: "not-a-date" });
+    githubMocks.fetchPullRequests.mockResolvedValue([
+      {
+        number: 11,
+        state: "open",
+        title: "Follow-up fix",
+        body: null,
+        merged_at: null,
+        draft: false,
+        url: "https://api.github.com/repos/org/repo/pulls/11",
+        html_url: "https://github.com/org/repo/pull/11",
+        head: { ref: "issue-42-followup", sha: "head-sha-11" },
+      },
+    ]);
+    githubMocks.fetchLinkedPrHealthInput.mockResolvedValue({
+      url: "https://github.com/org/repo/pull/11",
+      number: 11,
+      state: "open",
+      draft: false,
+      mergedAt: null,
+      mergeStateStatus: "CLEAN",
+      reviewDecision: null,
+      checkFailures: [],
+    });
+    githubMocks.fetchIssues.mockResolvedValue([
+      { number: 42, title: "Crash on save", body: null, state: "open", labels: [{ name: "status/ready" }] },
+    ]);
+    mockIssueRows([{ id: "issue-42", number: 42 }]);
+    reconciliationMocks.executeActions.mockResolvedValueOnce([
+      {
+        action: {
+          type: "set_status",
+          issueNumber: 42,
+          repoFullName: "org/repo",
+          label: "status/in-review",
+          reason: "Open PR #11 is healthy/pending",
+        },
+        success: true,
+        beforeLabels: ["status/ready"],
+        afterLabels: ["status/in-review"],
+      },
+    ]);
+
+    const res = await POST(authedRequest("http://localhost/api/issues/reconcile", { method: "POST", body: {} }));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.issuesClosed).toBe(0);
+    expect(body.closesSkipped).toBe(1);
+    expect(githubMocks.fetchReopenAfter).not.toHaveBeenCalled();
+    const withholdAudit = prismaMocks.auditRows.filter((row) => row.action === "reconcile_close_skipped");
+    expect(withholdAudit).toHaveLength(1);
+    expect(withholdAudit[0]?.notes).toContain("no usable merge time");
+    // The withhold stripped the close, not the open PR's status handling.
+    expect(reconciliationMocks.executeActions).toHaveBeenCalledWith(
+      [expect.objectContaining({ type: "set_status", label: "status/in-review" })],
+      ["status/ready"],
+    );
+  });
+
   it("skips a close the live issue already closed upstream", async () => {
     // #1730 review: the live recheck is no longer a route-level glance that
     // pre-filters the action — the close reaches executeActions with a
