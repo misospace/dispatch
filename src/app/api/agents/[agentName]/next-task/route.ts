@@ -10,12 +10,12 @@ import {
 } from "@/lib/agent-task";
 import { isBacklogLane, prFixLaneForRequest } from "@/lib/lane-config";
 import { fetchAgentQueueData } from "@/lib/agent-queue-fetch";
-import { agentAlreadyHanded, agentHandoutToken, backfillPrFixClaimant, createLinkedPrFixItem, enforcePrFixHandoutLaneExclusivity, evaluatePrFixHandoutOwnership, handoutReceipt, hasInFlightRebaseHandout, isHeadRepoOfBaseRepo, isRebaseLaneAgent, isRebaseModelLaneAgent, linkedIssueEscalationClassified, linkedIssueEscalationClassifiedLocked, newHandoutToken, normalizeQueueRepo, prFixOwnershipMode, storedEscalatedParentClass, withHandoutLaneExclusivityFence, withRebaseLaneAdmission, type LinkedIssueEscalationClassification, type PrFixQueueClient } from "@/lib/pr-fix-queue";
+import { agentAlreadyHanded, agentHandoutToken, backfillPrFixClaimant, createLinkedPrFixItem, enforcePrFixHandoutLaneExclusivity, evaluatePrFixHandoutOwnership, handoutReceipt, hasInFlightRebaseHandout, isHeadRepoOfBaseRepo, isRebaseLaneAgent, isRebaseModelLaneAgent, linkedIssueEscalationClassified, linkedIssueEscalationClassifiedLocked, newHandoutToken, normalizeQueueRepo, prFixOwnershipMode, rebaseModelWorkerReachable, storedEscalatedParentClass, withHandoutLaneExclusivityFence, withRebaseLaneAdmission, type LinkedIssueEscalationClassification, type PrFixQueueClient } from "@/lib/pr-fix-queue";
 import { prFixOwnershipEvidence } from "@/lib/pr-fix-ownership";
 import { fetchPullRequestLabels, fetchPullRequestHeadSha, fetchPullRequestHeadRepo } from "@/lib/github";
 import { NEEDS_HUMAN_LABEL } from "@/lib/pr-fix-surfacing";
 import { CONFLICTING_STATUSES } from "@/lib/linked-pr-health";
-import { rebaseModelAssistFeedback, rebaseModelTransport, rebaseWorkItem, type RebaseSemanticConflictContext } from "@/lib/pr-fix-rebase";
+import { rebaseModelAssistFeedback, rebaseModelHandoutBlock, rebaseModelOfferEligible, rebaseWorkItem, type RebaseSemanticConflictContext } from "@/lib/pr-fix-rebase";
 import {
   buildIntakeAck,
   parseIntakeRequest,
@@ -532,6 +532,24 @@ export async function GET(
     // through the idle reason: a deterministic-only consumer must see the
     // lane hold model-required work rather than silently receive it.
     let rebaseModelDeferredCount = 0;
+    // #1676 review: of those deferrals, how many have NO reachable model phase
+    // on this deployment at all — the model pool is undeclared, or the parent
+    // classification blocks the model path for every poll (including a parent
+    // that flipped to frontier AFTER the episode was accepted for model repair).
+    // Those rows are not merely waiting for a different poller: no report will
+    // ever route them to the ordinary fix-pr fallback, so the idle reason names
+    // the operator decision instead of implying an automatic one.
+    let modelPhaseStalledCount = 0;
+    // One builder for the operator-visible hold text: the rebase-only intake
+    // path and the ordinary queue tail report the same disposition, and the
+    // stalled clause is what separates a wait for a different poller from a
+    // model phase that no poll can be granted.
+    const modelHoldReason = (): string | null => {
+      if (rebaseModelDeferredCount === 0) return null;
+      const deferred = `${rebaseModelDeferredCount} model-required rebase candidate${rebaseModelDeferredCount === 1 ? "" : "s"} deferred: not authorized for model-assisted rebase on this poll (${REBASE_MODEL_EXECUTOR_CAPABILITY}:${REBASE_MODEL_EXECUTOR_CAPABILITY_VERSION} + DISPATCH_REBASE_MODEL_AGENTS, or the parent classification gates the model-capable path, #1674)`;
+      if (modelPhaseStalledCount === 0) return deferred;
+      return `${deferred}; ${modelPhaseStalledCount} of them hold a model phase NO poll can be granted (the parent verifies frontier-classified, or DISPATCH_REBASE_MODEL_AGENTS names no agent that is also in DISPATCH_REBASE_AGENTS): an OPERATOR hold, because the ordinary fix-pr fallback is reached only by a model-authorized refusal and never runs by itself here. Name a worker in both pools or take the decision with POST /api/pr-fix-queue/mark — Dispatch records no model failure and moves no ownership for it (#1676)`;
+    };
 
     // The caller's lane decides whether it may consume PR-fix work at all
     // (#1046): `null` means a configured lane with no PR-fix equivalent (e.g.
@@ -808,39 +826,53 @@ export async function GET(
            return null;
          }
 
-         const reasons = [...new Set([confirmed.reason, ...confirmed.feedback].filter(Boolean))];
-         // #1674: a REBASE hand-out to a poll granted the
-         // `rebase-model-executor:1` capability (whose agent is in the
-         // operator model-worker pool — the gate below defers every other
-         // model-required item) ships the MODEL-ASSIST instruction wall in
-         // place of the mechanical refusal wall: the mechanical rules stay
-         // the fast path, and a conflict outside them runs one bounded
-         // model-assisted resolution attempt on the lane's configured
-         // coordinator. The persisted row (and every deterministic-only
-         // consumer's task) keeps the mechanical wall unchanged. The versioned
-         // transport block carries the granted capability identity and the
-         // item's bounded semantic-conflict context, so a real model call is
-         // possible for a semantic case.
-         // #1674 review (TOCTOU, second pass): the model-capable decision is
-         // the parent classification read with `SELECT ... FOR SHARE` INSIDE
-         // the REBASE admission transaction (`lockedParentClass`), not the
-         // pre-admission lookup. The mechanical REBASE exemption from #1503
-         // lane exclusivity authorizes DETERMINISTIC work only — it is not a
-         // frontier bypass for the local model. Capability + pool + a
-         // NOT_ESCALATED locked read are all required; ESCALATED, UNKNOWN and
-         // a missing locked decision all ship the persisted mechanical wall
-         // with no `rebaseModel` block, so a parent flip cannot cross into
-         // model authorization. `null` means this hand-out never qualified for
-         // the model path (non-REBASE lane, or a model-incapable poll), so no
-         // read is issued at all.
-         const modelAssistRebase =
-           dispatchedLane === "REBASE" &&
-           negotiation.rebaseModelExecutorGranted &&
-           isRebaseModelLaneAgent(agentName) &&
-           lockedParentClass === "NOT_ESCALATED";
-         const taskReasons = modelAssistRebase
-           ? [confirmed.reason, ...rebaseModelAssistFeedback()]
-           : reasons;
+          const reasons = [...new Set([confirmed.reason, ...confirmed.feedback].filter(Boolean))];
+          // #1674: a MODEL-REQUIRED REBASE hand-out to a poll granted the
+          // `rebase-model-executor:1` capability (whose agent is in the
+          // operator model-worker pool) ships the MODEL-ASSIST instruction wall
+          // in place of the mechanical refusal wall: the mechanical rules stay
+          // the fast path, and a conflict outside them runs one bounded
+          // model-assisted resolution attempt on the lane's configured
+          // coordinator. The persisted row (and every deterministic-only
+          // consumer's task) keeps the mechanical wall unchanged. The versioned
+          // transport block carries the granted capability identity and the
+          // item's bounded semantic-conflict context, so a real model call is
+          // possible for a semantic case.
+          // #1676 review (the one-model-attempt budget): the marker is what
+          // makes this offer model-authorized, and it is written only by the
+          // model-phase settlement. A fresh, marker-free REBASE episode is
+          // therefore mechanical-only EVEN for a pool member, so its refusal
+          // still has its model phase ahead of it; granting the wall on that
+          // first offer would let it consume the episode's single model
+          // authorization while the settlement router, reading no persisted
+          // context, minted a second authorized model attempt.
+          // #1674 review (TOCTOU, second pass): the model-capable decision is
+          // the parent classification read with `SELECT ... FOR SHARE` INSIDE
+          // the REBASE admission transaction (`lockedParentClass`), not the
+          // pre-admission lookup. The mechanical REBASE exemption from #1503
+          // lane exclusivity authorizes DETERMINISTIC work only — it is not a
+          // frontier bypass for the local model. Marker + capability + pool + a
+          // NOT_ESCALATED locked read are all required; ESCALATED, UNKNOWN and
+          // a missing locked decision all ship the persisted mechanical wall
+          // with no `rebaseModel` block, so a parent flip cannot cross into
+          // model authorization. `null` means this hand-out never qualified for
+          // the model path (non-REBASE lane, a mechanical-only offer, or a
+          // model-incapable poll), so no read is issued at all. The decision
+          // reads the queue projection: a push landing after that read can ship
+          // one offer whose context is already superseded, and the settlement's
+          // remote-head check declines that attempt's refusal to the safe hold
+          // rather than opening a phase on it.
+          const modelAssist =
+            dispatchedLane === "REBASE"
+              ? rebaseModelHandoutBlock(candidate, {
+                  capabilityGranted: negotiation.rebaseModelExecutorGranted,
+                  inModelPool: isRebaseModelLaneAgent(agentName),
+                  parentClass: lockedParentClass,
+                })
+              : null;
+          const taskReasons = modelAssist
+            ? [confirmed.reason, ...rebaseModelAssistFeedback()]
+            : reasons;
           return createFollowupPrTask({
             agentName,
             lane: confirmed.lane ?? undefined,
@@ -853,11 +885,9 @@ export async function GET(
             // inline on `prFixItem` below for every hand-out (#1582).
             ownership: negotiation.prOwnershipEvidenceGranted ? liveOwnership.evidence : undefined,
             // #1674: the versioned model-assist transport block — granted
-            // REBASE hand-outs only. Every other hand-out stays
+            // MODEL-REQUIRED hand-outs only. Every other hand-out stays
             // byte-identical to the pre-#1674 shape.
-            ...(modelAssistRebase
-              ? { rebaseModel: rebaseModelTransport(candidate.semanticConflict ?? null) }
-              : {}),
+            ...(modelAssist ? { rebaseModel: modelAssist } : {}),
             pullRequest: {
              repoFullName: candidate.repo,
              number: candidate.pr,
@@ -962,13 +992,28 @@ export async function GET(
             // the model path. The classification read runs only for a
             // model-authorized poll: an unauthorized poll's disposition is
             // exactly what it was before this gate, at the same cost.
-            const modelAuthorized =
-              negotiation.rebaseModelExecutorGranted && isRebaseModelLaneAgent(agentName);
+            const modelAuthorized = rebaseModelOfferEligible(candidate, {
+              capabilityGranted: negotiation.rebaseModelExecutorGranted,
+              inModelPool: isRebaseModelLaneAgent(agentName),
+            });
             const modelParentClass = modelAuthorized
               ? await rebaseModelParentClass(asPrFixQueueClient(prisma), candidate)
               : null;
             if (!modelAuthorized || modelParentClass !== "NOT_ESCALATED") {
               rebaseModelDeferredCount += 1;
+              // A poll that merely lacks the grant or the pool slot leaves the
+              // row reachable for another poller, and an UNKNOWN classification
+              // may be a read failure that self-heals on the next poll. Only a
+              // verified frontier parent, or two pools with no worker in common,
+              // leaves the row reachable for NO poller — and no future report
+              // will route it onward. That is the stalled disposition the idle
+              // reason names (#1676 review).
+              if (
+                (modelAuthorized && modelParentClass === "ESCALATED") ||
+                !rebaseModelWorkerReachable()
+              ) {
+                modelPhaseStalledCount += 1;
+              }
               console.info(
                 !modelAuthorized
                   ? `[next-task-pr-fix] deferring model-required REBASE ${candidate.repo}#${candidate.pr}: this poll is not authorized for model-assisted rebase (${REBASE_MODEL_EXECUTOR_CAPABILITY}:${REBASE_MODEL_EXECUTOR_CAPABILITY_VERSION} not granted, or agent ${agentName} is not in the model worker pool DISPATCH_REBASE_MODEL_AGENTS, #1674)`
@@ -993,12 +1038,27 @@ export async function GET(
              // guarantee the #1503 fence relies on. A model-required row that
              // no longer reads NOT_ESCALATED here is DEFERRED, never
              // downgraded to the mechanical wall it cannot be executed under.
-             const lockedParentClass =
-               negotiation.rebaseModelExecutorGranted && isRebaseModelLaneAgent(agentName)
-                 ? await rebaseModelParentClassLocked(tx, candidate)
-                 : null;
-             if (candidate.semanticConflict != null && lockedParentClass !== "NOT_ESCALATED") {
-               rebaseModelDeferredCount += 1;
+             // The read is issued only for an offer that could actually ship the
+             // model wall (#1676 review): a mechanical-only offer needs no
+             // frontier decision, and a mechanical attempt never spends the
+             // episode's single model authorization.
+             const lockedParentClass = rebaseModelOfferEligible(candidate, {
+               capabilityGranted: negotiation.rebaseModelExecutorGranted,
+               inModelPool: isRebaseModelLaneAgent(agentName),
+             })
+               ? await rebaseModelParentClassLocked(tx, candidate)
+               : null;
+              if (candidate.semanticConflict != null && lockedParentClass !== "NOT_ESCALATED") {
+                rebaseModelDeferredCount += 1;
+                // The row already carries the model-required marker, so a verified
+                // frontier parent here is the post-phase flip: the episode was
+                // accepted for model repair while its parent verified
+                // NOT_ESCALATED, and nothing else dispatches it or reports onward to
+                // the ordinary fallback. UNKNOWN is left out of the stall count — a
+                // failed locked read may heal on the next poll.
+                if (lockedParentClass === "ESCALATED") {
+                  modelPhaseStalledCount += 1;
+                }
                console.info(
                  `[next-task-pr-fix] deferring model-required REBASE ${candidate.repo}#${candidate.pr}: the locked parent classification at issuance is ${lockedParentClass === "ESCALATED" ? "frontier-owned (ESCALATED)" : "of unverifiable classification (UNKNOWN, fail closed)"}; model-assisted rebase must not use the mechanical REBASE exception as a frontier bypass (#1674)`,
                );
@@ -1089,9 +1149,7 @@ export async function GET(
       const deferredNote = rebaseDeferredCount > 0
         ? `${rebaseDeferredCount} rebase candidate${rebaseDeferredCount === 1 ? "" : "s"} deferred`
         : null;
-      const modelNote = rebaseModelDeferredCount > 0
-        ? `${rebaseModelDeferredCount} model-required rebase candidate${rebaseModelDeferredCount === 1 ? "" : "s"} deferred: not authorized for model-assisted rebase on this poll (${REBASE_MODEL_EXECUTOR_CAPABILITY}:${REBASE_MODEL_EXECUTOR_CAPABILITY_VERSION} + DISPATCH_REBASE_MODEL_AGENTS, or the parent classification gates the model-capable path, #1674)`
-        : null;
+      const modelNote = modelHoldReason();
       const notes = [deferredNote, modelNote].filter(Boolean).join("; ");
       return respond(createIdleTask(
         `No rebase work available (rebase-only intake${notes ? `; ${notes}` : ""})`,
@@ -1339,9 +1397,7 @@ export async function GET(
     // for model-assisted rebase. The item stays QUEUED for an authorized
     // poll; the note keeps the hold visible instead of pretending the
     // candidate did not exist.
-    const rebaseModelNote = rebaseModelDeferredCount > 0
-      ? `${rebaseModelDeferredCount} model-required rebase candidate${rebaseModelDeferredCount === 1 ? "" : "s"} deferred: not authorized for model-assisted rebase on this poll (${REBASE_MODEL_EXECUTOR_CAPABILITY}:${REBASE_MODEL_EXECUTOR_CAPABILITY_VERSION} + DISPATCH_REBASE_MODEL_AGENTS, or the parent classification gates the model-capable path, #1674)`
-      : null;
+    const rebaseModelNote = modelHoldReason();
 
     if (withheldQueue.length > 0) {
       // #1506/#1562: tell a grooming-admission hold apart from a park — an

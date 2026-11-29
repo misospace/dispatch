@@ -85,18 +85,28 @@ import { rebaseExecutorAgentNames, rebaseExecutorClaimantExclusion, rebaseModelW
  *         model-worker pool can pick it up (#1674's hand-out gates) and it
  *         receives the model wall plus this context.
  *      b. ORDINARY FIX-PR FALLBACK — a refusal that arrives while the CURRENT
- *         episode already carries the persisted context proves a
- *         model-authorized attempt ran and could not resolve it (the mechanical
- *         refusal is not that proof), so it transfers to one ordinary fix
- *         attempt under the existing attempt budgets. A deployment with no
- *         model worker declared, or a parent the model path may not touch
+ *         episode already carries the persisted context proves the episode's ONE
+ *         model-authorized attempt was issued and could not resolve the conflict
+ *         (the mechanical refusal is not that proof), so it transfers to one
+ *         ordinary fix attempt under the existing attempt budgets. A deployment
+ *         with no model worker declared, or a parent the model path may not touch
  *         (ESCALATED, or UNKNOWN fail-closed), takes this fallback on the FIRST
  *         refusal — the pre-#1676 shape — and the exclusive lane survives it,
  *         so a deterministic failure never becomes a frontier bypass.
+ *    The marker is the episode's WHOLE model budget, and the issuance side is
+ *    what makes that true: `rebaseModelHandoutBlock` grants the model wall
+ *    and its transport ONLY on a marker-carrying offer, so a fresh episode's
+ *    first REBASE attempt is mechanical-only even for a poll the operator named
+ *    in the model pool. Read the other way, the marker proves authorization, not
+ *    invocation — it never claims a model actually ran, and it is never inferred
+ *    from a report's free text.
  *    Both markers are episode-scoped: the persisted context counts only while it
  *    matches the row's current head knowledge (`scopedRebaseSemanticConflict`),
  *    and the model-phase write clears `rebaseEpisodeTransferred` because the
- *    episode it names has NOT transferred. A NEW episode (new head) therefore
+ *    episode it names has NOT transferred. The fallback write CONSUMES the
+ *    context: it is the terminal repair stage for that episode, and a residual
+ *    marker would let a head that later returns to the same commit resume a
+ *    phase whose attempt was already spent. A NEW episode (new head) therefore
  *    re-decides instead of inheriting the old phase or a stale context.
  *
  * Failure classification: ONLY an explicit, well-formed, in-bounds
@@ -407,12 +417,15 @@ export async function transferRebaseEpisodeToFix(
       };
     }
     // #1676 phase routing. The persisted context, scoped to THIS episode, is the
-    // only proof that a model-authorized attempt already ran: a deterministic
-    // refusal never sets it, so the first accepted refusal of an episode goes to
-    // the model phase whenever the deployment declares a model-rebase worker and
-    // the parent is not frontier-classified. Every other combination (no pool
-    // declared, ESCALATED, UNKNOWN, or a refusal whose episode already carries
-    // the context) lands on the ordinary fix-pr path below.
+    // only proof that the episode's ONE model-authorized attempt is the one
+    // reporting: a deterministic refusal never sets it, and the issuance side
+    // (`rebaseModelHandoutBlock`) ships the model wall on no offer that
+    // lacks it — so a marker-free refusal is always the mechanical attempt, and
+    // the first accepted refusal of an episode goes to the model phase whenever
+    // the deployment declares a model-rebase worker and the parent is not
+    // frontier-classified. Every other combination (no pool declared, ESCALATED,
+    // UNKNOWN, or a refusal whose episode already carries the context) lands on
+    // the ordinary fix-pr path below.
     const modelPhasePending = scopedRebaseSemanticConflict(row) !== null;
     const transportContext = semanticConflictFromRefusal({
       baseRef: input.refusal.baseRef,
@@ -537,7 +550,7 @@ export async function transferRebaseEpisodeToFix(
       ? `Agent reported a non-mechanical (semantic) conflict from the mechanical rebase attempt; the consecutive-stagnation budget is exhausted at ${nextStagnation} (PR_FIX_MAX_STAGNATION=${maxPrFixStagnation()}), so the REBASE hand-off is declined and the row parks instead (#1675, #1676, #1543). Receipt settled: ${owned}. Episode: ${episodeId}.`
       : modelRepair
         ? `Agent reported a non-mechanical (semantic) conflict from the mechanical rebase attempt; the exact rebase receipt/generation (${input.generation}) is settled and the bounded conflict context is persisted, so the episode is now MODEL-REQUIRED and offered only to a poll granted ${REBASE_MODEL_EXECUTOR_CAPABILITY}:1 whose agent is in DISPATCH_REBASE_MODEL_AGENTS (#1676). Episode: ${episodeId}. Conflicting files: ${filesReported}.`
-        : `Agent reported a non-mechanical (semantic) conflict from the mechanical rebase attempt; the exact rebase receipt/generation (${input.generation}) is settled and ONE ordinary fix attempt is authorized with the bounded refusal evidence (#1675). ${modelPhasePending ? "The authorized model-assisted rebase attempt also refused this episode (or the model phase is no longer reachable), so the ordinary fix-pr fallback applies (#1676)." : "No model-rebase worker is authorized for this episode on this deployment, so it goes directly to the ordinary fix-pr fallback (#1676)."} Episode: ${episodeId}. Conflicting files: ${filesReported}.${claimantTransition?.note ?? ""}`;
+        : `Agent reported a non-mechanical (semantic) conflict from the mechanical rebase attempt; the exact rebase receipt/generation (${input.generation}) is settled and ONE ordinary fix attempt is authorized with the bounded refusal evidence (#1675). ${modelPhasePending ? "This episode's one authorized model-assisted rebase attempt refused it as well, so the ordinary fix-pr fallback applies (#1676)." : "No model-rebase worker is authorized for this episode on this deployment, so it goes directly to the ordinary fix-pr fallback (#1676)."} Episode: ${episodeId}. Conflicting files: ${filesReported}.${claimantTransition?.note ?? ""}`;
     const cappedData: Record<string, unknown> = {
       status: "PARKED",
       // #1503: a bounded-exhaustion park never demotes the exclusive lane.
@@ -674,6 +687,20 @@ export async function transferRebaseEpisodeToFix(
       stagnationCount: nextStagnation,
       // The fresh attempt's baseline is the verified, unchanged remote head.
       attemptHeadSha: remoteHead,
+      // `headSha` rides the same verified value, exactly as the model-phase
+      // write does: the episode identity derives from the attempt baseline while
+      // the context scoping derives from the freshest head knowledge, so leaving
+      // the two columns apart would make them disagree about which episode this
+      // is. The remote head was verified above, so this is a truth, not a guess.
+      headSha: remoteHead,
+      // The model-phase marker is CONSUMED by this write: the episode now sits
+      // on its ordinary repair attempt, so it must not keep the MODEL-REQUIRED
+      // marker. The fallback is the terminal repair stage for this episode — a
+      // residual marker would outlive the phase it describes, keep the row
+      // model-gated in any read that ignores `type`, and let a later REBASE
+      // observation of the same episode resume a model phase that already spent
+      // its one authorized attempt.
+      semanticConflict: null,
       outcome: null,
       decisionDetail: null,
       postDispatchEvidenceKeys: [],
@@ -724,10 +751,10 @@ export async function transferRebaseEpisodeToFix(
  * refusal evidence. Bounded like every other feedback entry (uniqueAppend
  * caps the list; each line is bounded here).
  */
-function buildTransferFeedback(refusal: RebaseRefusalContext, episodeId: string, modelAttempted: boolean): string[] {
+function buildTransferFeedback(refusal: RebaseRefusalContext, episodeId: string, modelPhasePending: boolean): string[] {
   const lines = [
-    modelAttempted
-      ? `The authorized model-assisted rebase attempt refused this conflict episode ${episodeId}; this is the single authorized ordinary repair attempt for it (#1676, #1675).`
+    modelPhasePending
+      ? `This episode's ONE authorized model-assisted rebase attempt refused it (conflict episode ${episodeId}); this is the single authorized ordinary repair attempt for it (#1676, #1675).`
       : `The mechanical rebase lane refused this conflict as NON-MECHANICAL and this is the single authorized repair attempt for conflict episode ${episodeId} (#1675).`,
     `Bounded refusal evidence — conflicting files: ${
       refusal.conflictingFiles.length ? refusal.conflictingFiles.join(", ") : "none reported"

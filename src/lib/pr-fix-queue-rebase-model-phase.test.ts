@@ -58,7 +58,7 @@ vi.mock("./github-prs", () => ({
 // keep the import alive without touching a real database.
 vi.mock("@/lib/prisma", () => ({ prisma: {} }));
 
-import { rebaseWorkItem, isMechanicalRebaseInstruction, semanticConflictFromRefusal, scopedRebaseSemanticConflict } from "./pr-fix-rebase";
+import { rebaseWorkItem, isMechanicalRebaseInstruction, isRebaseModelRequired, rebaseModelHandoutBlock, semanticConflictFromRefusal, scopedRebaseSemanticConflict } from "./pr-fix-rebase";
 import { conditionEvidenceKey } from "./pr-fix-evidence";
 import {
   parseRebaseRefusal,
@@ -493,11 +493,11 @@ describe("model phase already pending: the refusal proves a model attempt ran (#
     expect(row.rebaseEpisodeId).toBe(episodeId);
     // FIRST feedback line attributes the episode to the model-assisted attempt
     // (the mechanical-only wall was dropped from the retained feedback).
-    expect(row.feedback[0]).toContain("The authorized model-assisted rebase attempt refused this conflict episode");
+    expect(row.feedback[0]).toContain("This episode's ONE authorized model-assisted rebase attempt refused it (conflict episode");
     expect(row.feedback[0]).toContain(episodeId);
     expect(row.feedback.some((line: string) => isMechanicalRebaseInstruction(line))).toBe(false);
     const transfer = client.history.find((h: any) => h.action === "rebase_transfer");
-    expect(transfer.note).toContain("The authorized model-assisted rebase attempt also refused this episode");
+    expect(transfer.note).toContain("This episode's one authorized model-assisted rebase attempt refused it as well");
     expect(client.history.filter((h: any) => h.action === "rebase_model_repair")).toHaveLength(0);
   });
 });
@@ -797,10 +797,10 @@ describe("model_repair clears the stale transferred flag and re-anchors headSha 
     expect(after.handoutReceipts).toEqual([]);
     expect(after.agentHandouts).toEqual([]);
     // The first feedback line attributes the episode to the model attempt.
-    expect(after.feedback[0]).toContain("The authorized model-assisted rebase attempt refused this conflict episode");
+    expect(after.feedback[0]).toContain("This episode's ONE authorized model-assisted rebase attempt refused it (conflict episode");
     expect(after.feedback[0]).toContain(rebaseEpisodeIdentity(REPO, PR, BRANCH, NEW_HEAD));
     const transfer = client.history.find((h: any) => h.action === "rebase_transfer");
-    expect(transfer.note).toContain("The authorized model-assisted rebase attempt also refused this episode");
+    expect(transfer.note).toContain("This episode's one authorized model-assisted rebase attempt refused it as well");
   });
 });
 
@@ -956,5 +956,102 @@ describe("#1615 claimant survives the model phase and transitions on the fallbac
         fixType: after.attemptType ?? after.type,
       }).decision,
     ).toBe("eligible");
+  });
+});
+
+// ─── 12. One model authorization per unchanged episode, end to end ───────────
+
+/**
+ * The #1676 review blocker: the issuance side and the settlement side must agree
+ * that an unchanged conflict episode gets ONE model-authorized attempt. This
+ * chains the real settlement writer with the REAL issuance predicate
+ * (`rebaseModelHandoutBlock`, the function the next-task route calls) over one
+ * row, with a poll that is model-capable from the outset: mechanical offer →
+ * receipt-bound mechanical refusal → the single model offer → receipt-bound
+ * model refusal → ordinary fallback → nothing left to authorize.
+ */
+describe("one model authorization per unchanged episode: issuance → refusal → next issuance (#1676 review)", () => {
+  const MODEL_AGENT = MODEL_POOL;
+  const MODEL_TOKEN = "hnd_c33d000000000a1";
+  const CAPABLE_POLL = {
+    capabilityGranted: true,
+    inModelPool: true,
+    parentClass: "NOT_ESCALATED" as const,
+  };
+  /** The queue projection's model-required signal (`handout.ts` reads it this way). */
+  const asProjected = (row: any) => ({ ...row, semanticConflict: scopedRebaseSemanticConflict(row) });
+
+  beforeEach(() => {
+    vi.stubEnv("DISPATCH_REBASE_MODEL_AGENTS", MODEL_POOL);
+  });
+
+  it("holds the model wall off the fresh offer, grants it once, then consumes it", async () => {
+    const client = makeClient();
+    const fresh = seedRebaseRow(client);
+
+    // (1) Issuance of the FIRST attempt, to a poll that is fully model-authorized:
+    // mechanical-only. The episode has spent nothing, so nothing may spend it.
+    expect(rebaseModelHandoutBlock(asProjected(fresh), CAPABLE_POLL)).toBeNull();
+
+    // (2) The mechanical attempt refuses with the exact live receipt.
+    const first = await transferRebaseEpisodeToFix(client, transferInput(client));
+    expect(first.action).toBe("model_repair");
+    const modelPhase = client.items[0];
+    // The phase write pins both head columns to the one verified head, so the
+    // attempt-baseline and freshest-head derivations of the episode agree.
+    expect(modelPhase.headSha).toBe(HEAD);
+    expect(modelPhase.attemptHeadSha).toBe(HEAD);
+
+    // (3) The next issuance is the episode's SINGLE model-authorized offer, and
+    // it carries the context the model worker needs.
+    const grant = rebaseModelHandoutBlock(asProjected(modelPhase), CAPABLE_POLL);
+    expect(grant).toEqual({
+      capability: "rebase-model-executor",
+      version: 1,
+      semanticConflict: EXPECTED_CONTEXT,
+    });
+
+    // (4) Dispatch that authorized offer, then settle its refusal on its own
+    // exact receipt: the ordinary fallback, not a second model phase.
+    modelPhase.attemptType = "REBASE";
+    modelPhase.dispatchedGeneration = GENERATION + 1;
+    modelPhase.dispatchedAt = new Date(Date.UTC(2026, 10, 21, 9, 0, 0));
+    modelPhase.agentHandouts = [`${MODEL_AGENT}@${GENERATION + 1}`];
+    modelPhase.handoutAcks = [`${MODEL_AGENT}@${GENERATION + 1}`];
+    modelPhase.handoutAckTimes = [new Date(Date.UTC(2026, 10, 21, 9, 0, 5)).toISOString()];
+    modelPhase.handoutReceipts = [`${MODEL_TOKEN}@${MODEL_AGENT}@${GENERATION + 1}`];
+
+    const second = await transferRebaseEpisodeToFix(
+      client,
+      transferInput(client, { generation: GENERATION + 1, agentName: MODEL_AGENT, handoutToken: MODEL_TOKEN }),
+    );
+    expect(second.action).toBe("transferred");
+    const ordinary = client.items[0];
+    expect(ordinary.type).toBe("OTHER");
+    // The marker is CONSUMED by the terminal stage, and both head columns stay
+    // on the verified head.
+    expect(ordinary.semanticConflict).toBeNull();
+    expect(ordinary.headSha).toBe(HEAD);
+    expect(ordinary.attemptHeadSha).toBe(HEAD);
+
+    // (5) Nothing left to authorize: the same fully-authorized poll gets no model
+    // offer for this episode a third time.
+    expect(rebaseModelHandoutBlock(asProjected(ordinary), CAPABLE_POLL)).toBeNull();
+    expect(isRebaseModelRequired(asProjected(ordinary))).toBe(false);
+    expect(client.history.filter((h: any) => h.action === "rebase_model_repair")).toHaveLength(1);
+    expect(client.history.filter((h: any) => h.action === "rebase_transfer")).toHaveLength(1);
+  });
+
+  it("a NEW head re-decides instead of inheriting a spent model authorization", async () => {
+    const client = makeClient();
+    seedRebaseRow(client);
+    expect((await transferRebaseEpisodeToFix(client, transferInput(client))).action).toBe("model_repair");
+    const modelPhase = client.items[0];
+
+    // A push lands: the stored context now keys a superseded episode, so the row
+    // is mechanical again — including for the model-capable poll.
+    const pushed = { ...modelPhase, headSha: "e".repeat(40) };
+    expect(scopedRebaseSemanticConflict(pushed)).toBeNull();
+    expect(rebaseModelHandoutBlock(asProjected(pushed), CAPABLE_POLL)).toBeNull();
   });
 });

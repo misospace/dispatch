@@ -97,7 +97,12 @@ ONE bounded model-assisted attempt per episode, no delegation, and no silent
 substitution of another provider; publication authority is unchanged (the
 existing approved branch, `--force-with-lease`, the repo's own checks).
 
-Three gates authorize model execution, and ALL must pass:
+Three gates authorize model execution on a MODEL-REQUIRED item, and ALL must
+pass. An item without a persisted semantic-conflict context is a mechanical
+offer and passes none of them: it ships the mechanical wall and no
+`rebaseModel` block, whatever the poll looks like (#1676 review — see
+[the model-repair phase](#the-model-repair-phase-and-the-ordinary-fallback-1676)
+for why that is the episode's model budget).
 
 1. The negotiation: the poll declared `rebase-model-executor` at exactly version 1 and Dispatch granted it.
 2. The operator pool: the agent name is in `DISPATCH_REBASE_MODEL_AGENTS` — the operator-declared list of workers whose lane is configured for the one coordinator model, concurrency one (the shared rebase-lane admission), no delegation. Fail closed like `DISPATCH_REBASE_AGENTS`: unset or empty admits nobody; a bare `*` is the explicit opt-in.
@@ -112,14 +117,16 @@ Three gates authorize model execution, and ALL must pass:
    escalation-classified row before the hand-out commits. A model-REQUIRED item
    defers in that case; an initially-mechanical
    item still takes the deterministic REBASE exception, but with the
-   mechanical wall only. This is the same ordering guarantee the #1503 lane
-   fence uses: a parent flip either commits before the locked read (it sees the
-   frontier lane) or blocks on the share lock until the hand-out commits.
+   mechanical wall only — and Dispatch issues no locked read for it, because a
+   mechanical offer grants nothing for the classification to withhold. This is
+   the same ordering guarantee the #1503 lane fence uses: a parent flip either
+   commits before the locked read (it sees the frontier lane) or blocks on the
+   share lock until the hand-out commits.
 
 ### What changes for an authorized poll
 
-A REBASE hand-out to an authorized poll carries two things a
-deterministic-only consumer never sees:
+A MODEL-REQUIRED REBASE hand-out to an authorized poll carries two things every
+other hand-out never has:
 
 - The MODEL-ASSIST instruction wall replaces the mechanical refusal wall in
   `reasons`. The mechanical wall says "do NOT resolve it yourself"; the model
@@ -144,15 +151,21 @@ deterministic-only consumer never sees:
 `semanticConflict` is the item's bounded semantic-conflict context (base ref,
 conflicted paths, bounded reason — the shape of the mechanical attempt's
 structured refusal). The accepted mechanical refusal persists it (#1676, see
-[the model-repair phase](#the-model-repair-phase-and-the-ordinary-fallback-1676));
-an item without one ships `semanticConflict: null`. The context is transport
-evidence, never an authorization.
+[the model-repair phase](#the-model-repair-phase-and-the-ordinary-fallback-1676)).
+An item without one is a mechanical offer and ships no block at all: the block
+exists only for a MODEL-REQUIRED item, so a consumer never has to decide whether
+a granted hand-out actually carries a case for its model. The context is
+transport evidence, never an authorization.
 
 ### What never changes
 
 - A deterministic-only consumer (no model grant, or outside the model pool)
   keeps receiving ordinary mechanical REBASE items with the mechanical wall,
   byte-identical to the pre-#1674 shape, and no `rebaseModel` field.
+- A mechanical item keeps that same shape when the poll IS model-capable. Model
+  authorization attaches to the episode's model phase, never to a worker: an
+  operator who names a model worker does not thereby route every rebase through
+  it.
 - A MODEL-REQUIRED item — a REBASE row that carries a semantic-conflict
   context — is never offered to a consumer that fails either gate. The
   candidate defers (stays QUEUED for an authorized poll) with a distinct
@@ -191,11 +204,26 @@ section puts the authorized model attempt in front of that ordinary attempt.
    context. The named model worker must ALSO be in `DISPATCH_REBASE_AGENTS`:
    the mechanical pool gates every REBASE hand-out, and the model pool only
    widens what an eligible hand-out may do.
+   **This phase is entered once per episode.** The stored context is the
+   episode's whole model budget, because it is also the only thing that grants
+   the model wall: a fresh, marker-free REBASE offer is mechanical-only even to a
+   poll in the model pool. Without that rule the first (mechanical) attempt could
+   consume the episode's model authorization while the settlement, reading no
+   stored context, still saw a mechanical refusal and opened a second authorized
+   model attempt.
+   Reclaiming a dead model worker re-dispatches that SAME authorized offer — the
+   budget is one model phase per episode, not one dispatch of it.
+   The one exception is an operator act: a bounded-exhaustion park (#1543) keeps
+   the stored context as evidence of what the episode already cost, and an
+   operator requeue of that parked row deliberately re-arms the model phase.
+   Nothing automatic takes a parked episode back to a model grant.
 2. **Ordinary fix-pr fallback.** A refusal that arrives while the CURRENT
-   episode already carries the stored context proves that a model-authorized
-   worker ran and could not resolve the conflict. Dispatch then transfers the
-   episode to one ordinary fix attempt, exactly as #1675 does, under the
-   existing attempt budgets.
+   episode already carries the stored context proves that episode's one
+   model-authorized attempt was issued and could not resolve the conflict.
+   Dispatch then transfers the episode to one ordinary fix attempt, exactly as
+   #1675 does, under the existing attempt budgets, and CLEARS the context: the
+   fallback is the terminal repair stage for that episode, so the marker does not
+   outlive the phase it describes.
 
 Dispatch takes the fallback on the FIRST refusal in three cases:
 
@@ -215,6 +243,12 @@ Dispatch takes the fallback on the FIRST refusal in three cases:
   marking the row model-required, and it is never transported as current
   evidence. Nothing bounces among deterministic rebase, model rebase, and
   fix-pr for unchanged episode evidence.
+- The stored context proves AUTHORIZATION, never invocation. It is written by
+  Dispatch's own settlement and read by the grant, so it says the episode's one
+  model-authorized attempt exists (and, once the fallback ran, that it was
+  spent). It is never read as evidence that a model call happened, that one
+  failed, or that a transport problem stopped it — Dispatch records no such claim
+  anywhere, and it never infers a conflict from a report's free text.
 - The routing never crosses a frontier boundary. The model phase keeps the row's
   lane, and the fallback re-derives it with `releaseLaneFromParentClass`, which
   never demotes an exclusive lane. The transferred row is ordinary work, so its
@@ -249,6 +283,21 @@ ordinary poll names the deferred count (#1674). The operator ends the wait by
 running the authorized poller, or by taking the human decision themselves with
 `POST /api/pr-fix-queue/mark` (a `BLOCKED` or `PARKED` hold, which the standard
 needs-human and requeue paths already handle).
+
+A model-required row can also reach a state where NO poll can be granted its
+model phase: the linked parent later verifies `ESCALATED`, or
+`DISPATCH_REBASE_MODEL_AGENTS` names no agent that `DISPATCH_REBASE_AGENTS` also
+admits (the mechanical pool gates every REBASE hand-out, so a model worker
+outside it can never be dispatched). That is not the ordinary fallback arriving,
+and it is not a model failure — the ordinary fallback is reached only by a
+model-authorized refusal, and here nothing will ever report. Dispatch therefore
+leaves the row exactly as it is (no hand-out, no attempt burn, no claimant or
+ownership move, no synthetic model-failure record) and says so in the idle
+reason, which names those rows as an OPERATOR hold and points at the two
+endings: name a worker in both pools so an authorized poll can take the episode,
+or take the decision with `POST /api/pr-fix-queue/mark`. An `UNKNOWN`
+classification is deliberately NOT named this way — a failed classification read
+may heal on the next poll, so it stays an ordinary deferral.
 
 ## The acknowledgment
 

@@ -67,8 +67,9 @@ export function rebaseWorkItem(stateLabel: string): {
  *
  * Dispatch does not detect conflicts itself. The mechanical executor's accepted
  * refusal is the producer (#1676): the episode writer persists this context on
- * the row (`semanticConflict`), which is what marks the row MODEL-REQUIRED. A
- * row without one reads as `null` and ships `semanticConflict: null`.
+ * the row (`semanticConflict`), which is what marks the row MODEL-REQUIRED and
+ * grants the model wall on its offer. A row without one is a mechanical offer:
+ * it carries no `rebaseModel` block at all.
  */
 export interface RebaseSemanticConflictContext {
   /** The base ref the mechanical rebase stopped on. */
@@ -136,6 +137,63 @@ export function isRebaseModelRequired(row: { semanticConflict?: RebaseSemanticCo
 }
 
 /**
+ * The poll-side half of the model-assist rule: this row is MODEL-REQUIRED and
+ * this poll clears the two identity gates (the granted negotiation + the
+ * operator pool). The parent classification is deliberately NOT part of it,
+ * because the read that decides it runs under the issuance share lock AFTER
+ * this test; the third gate composes in `rebaseModelHandoutBlock`.
+ */
+export function rebaseModelOfferEligible(
+  row: { semanticConflict?: RebaseSemanticConflictContext | null },
+  gates: { capabilityGranted: boolean; inModelPool: boolean },
+): boolean {
+  return isRebaseModelRequired(row) && gates.capabilityGranted && gates.inModelPool;
+}
+
+/**
+ * The ONE rule that authorizes a model-assisted REBASE hand-out (#1676 review):
+ * it returns the versioned transport block a granted offer ships, or `null`
+ * when the offer stays mechanical-only.
+ *
+ * The model wall and the `rebaseModel` transport block ship only on a
+ * MODEL-REQUIRED offer — a row whose persisted context still describes its
+ * CURRENT episode. The marker is written solely by the model-phase settlement
+ * (`pr-fix-queue/rebase-transfer.ts`), so it doubles as the episode's whole
+ * model budget: while it is absent the episode has no authorized model attempt
+ * and its REBASE offer is mechanical-only even for a poll the operator named in
+ * `DISPATCH_REBASE_MODEL_AGENTS`; while it is present the offer IS the episode's
+ * single model-authorized attempt, and the refusal that consumes it is what the
+ * router reads as "model authorization spent". Granting the wall on a
+ * marker-free offer instead lets that first attempt burn the budget while the
+ * router still classifies the episode as mechanical, minting a second
+ * authorized model attempt and breaking #1676's one-model-attempt-per-episode.
+ *
+ * All three #1674 gates stay required: the granted negotiation, the operator
+ * pool, and the parent classification. `parentClass` must be the LOCKED read
+ * (`SELECT ... FOR SHARE` at issuance), never the fail-fast pre-lookup, so the
+ * frontier boundary the mechanical REBASE exception opens stays closed for
+ * model work. Keeping it a caller-supplied fact is what makes this a pure
+ * predicate testable on both sides of the hand-out.
+ */
+export function rebaseModelHandoutBlock(
+  row: { semanticConflict?: RebaseSemanticConflictContext | null },
+  gates: {
+    capabilityGranted: boolean;
+    inModelPool: boolean;
+    parentClass: "NOT_ESCALATED" | "ESCALATED" | "UNKNOWN" | null;
+  },
+): RebaseModelAssist | null {
+  const semanticConflict = row.semanticConflict;
+  if (!rebaseModelOfferEligible(row, gates) || gates.parentClass !== "NOT_ESCALATED") return null;
+  if (semanticConflict == null) return null;
+  return {
+    capability: REBASE_MODEL_EXECUTOR_CAPABILITY,
+    version: REBASE_MODEL_EXECUTOR_CAPABILITY_VERSION,
+    semanticConflict,
+  };
+}
+
+/**
  * The stable conflict-episode identity: a pure function of the AUTHORITATIVE
  * PR/base/head/ref state Dispatch itself holds. `branch` is the head ref,
  * `headSha` the conflicting head. Null branches/heads fold to a literal
@@ -168,8 +226,17 @@ export function rebaseEpisodeIdentity(
  * model-required gate and starve the concurrency-1 rebase lane, or ship a stale
  * file list to the model worker. `headSha` leads because ingestion refreshes it
  * on every observation; `attemptHeadSha` is the fallback the episode writer
- * itself verified against.
- */
+ * itself verified against. The episode settlement derives its own identity from
+ * the ATTEMPT baseline (that is the head its refusal describes and the head the
+ * transfer verifies the remote against), and both of its writes pin the two
+ * columns to the same verified head, so the two orders agree in every state
+ * they create.
+ *
+ * This scoped read is also the proof the phase router keys on (#1676): present
+ * means the episode's one model-authorized attempt was issued and is reporting;
+ * absent means it has not been issued yet. It proves AUTHORIZATION, never that
+ * a model call happened. See `rebaseModelHandoutBlock`.
+  */
 export function scopedRebaseSemanticConflict(row: {
   repo?: string | null;
   pr?: number | null;
@@ -260,31 +327,23 @@ export function rebaseModelAssistFeedback(): string[] {
 }
 
 /**
- * The versioned transport block shipped on a REBASE hand-out to a poll
- * granted `rebase-model-executor:1` (with the operator pool check). It
- * carries the granted capability identity and the item's bounded
- * semantic-conflict context, so the consumer can execute the model-assisted
- * contract on this exact episode. Absent from every other hand-out: a
- * deterministic-only consumer's task stays byte-identical.
+ * The versioned transport block shipped on a MODEL-REQUIRED REBASE hand-out
+ * that cleared all three gates. It carries the granted capability identity and
+ * the episode's bounded semantic-conflict context, so the consumer can execute
+ * the model-assisted contract on this exact episode. Absent from every other
+ * hand-out: a deterministic-only consumer's task, and every mechanical-only
+ * offer to a model-capable poll, stay byte-identical to the pre-#1674 shape.
  */
 export interface RebaseModelAssist {
   capability: typeof REBASE_MODEL_EXECUTOR_CAPABILITY;
   version: typeof REBASE_MODEL_EXECUTOR_CAPABILITY_VERSION;
-  /** The item's bounded semantic-conflict context; null until one is persisted. */
-  semanticConflict: RebaseSemanticConflictContext | null;
-}
-
-/**
- * Build the transport block for one granted REBASE hand-out. The capability
- * identity comes from the negotiation module's constants, so the ack's
- * granted verdict and the transport block cannot drift apart.
- */
-export function rebaseModelTransport(semanticConflict: RebaseSemanticConflictContext | null): RebaseModelAssist {
-  return {
-    capability: REBASE_MODEL_EXECUTOR_CAPABILITY,
-    version: REBASE_MODEL_EXECUTOR_CAPABILITY_VERSION,
-    semanticConflict,
-  };
+  /**
+   * The episode's bounded semantic-conflict context. Never null: the block
+   * exists only for a MODEL-REQUIRED offer, so a consumer never has to guess
+   * whether a granted hand-out actually carries a case for its model
+   * (#1676 review).
+   */
+  semanticConflict: RebaseSemanticConflictContext;
 }
 
 /**

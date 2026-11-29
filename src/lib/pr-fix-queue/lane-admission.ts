@@ -100,6 +100,30 @@ export function rebaseModelWorkerPoolDeclared(
 }
 
 /**
+ * Whether ANY agent could ever be granted a model-assisted REBASE hand-out
+ * (#1676 review). A model worker needs BOTH pools: `DISPATCH_REBASE_AGENTS`
+ * gates every REBASE hand-out and the model pool only widens what an eligible
+ * hand-out may do, so a model pool that names nobody, or that names only agents
+ * the mechanical pool excludes, leaves the model phase unreachable for every
+ * poll. Distinct from `rebaseModelWorkerPoolDeclared` (a deployment-level
+ * "is a worker named?" question the settlement router asks before it spends the
+ * parent read) — this one asks whether the operator's two pools still have a
+ * worker in common, which is what separates a deferral that waits for a poller
+ * from a hold that waits for the operator.
+ */
+export function rebaseModelWorkerReachable(): boolean {
+  const modelPool = parseRebaseModelAgentPool(process.env.DISPATCH_REBASE_MODEL_AGENTS);
+  if (modelPool !== null && modelPool.size === 0) return false;
+  if (modelPool === null) return true;
+  const rebasePool = parseRebaseAgentPool(process.env.DISPATCH_REBASE_AGENTS);
+  if (rebasePool === null) return true;
+  for (const name of modelPool) {
+    if (rebasePool.has(name)) return true;
+  }
+  return false;
+}
+
+/**
  * #1615: the operator-declared rebase-executor pool as a plain lowercase
  * name set, for CLAIMANT classification (distinct from lane eligibility).
  * A rebase executor is a mechanical-rebase worker by contract (#1327), so
