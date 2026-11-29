@@ -560,17 +560,16 @@ export async function POST(request: Request) {
         // lifecycle coverage, so a close and reopen that both completed
         // inside one sync interval are invisible locally — no
         // `issue_reopened` event, no newer `closedAt` — while the forge
-        // timeline carries the `reopened` activity with its real time. The
-        // one decisive local fact is a cached `closedAt` newer than the
-        // merge: GitHub nulls `closed_at` on reopen, so a still-open row
+        // timeline carries the `reopened` activity with its real time.
+        // A cached `closedAt` newer than the merge is the strongest local
+        // fact (GitHub nulls `closed_at` on reopen, so a still-open row
         // carrying that close proves a close→reopen cycle the merge does not
-        // own (conclusive withhold, no read needed). Everything else — an
-        // event that outstamps the merge (its `occurredAt` is an
-        // `updated_at` upper bound), or no local history at all (never
-        // synced, or pruned after its close and reopened since) — gets the
-        // bounded timeline read, and an unreadable read holds the close
-        // instead of letting the bare merge authority through (#1730
-        // review).
+        // own) and it withholds on its own — but it is still read, so no
+        // open close candidate is decided on cache alone and the read carries
+        // the reopen's real time into the skip note. A refuting read does not
+        // authorize the close either: that pairing is only coherent with a
+        // reopen, so the row is unconverged and the pass declines and lets
+        // sync settle it (#1730 review).
         const openIssueNumbers = new Set(
           issues.filter((i) => i.state === "open").map((i) => i.number),
         );
@@ -606,27 +605,24 @@ export async function POST(request: Request) {
               );
             }
           }
-          // Every open close candidate whose cached evidence is not already
-          // conclusive gets the authoritative bounded timeline read. A
-          // sync-recorded `issue_reopened` stamps `occurredAt` with the
+          // Every open close candidate gets the authoritative bounded timeline
+          // read. A sync-recorded `issue_reopened` stamps `occurredAt` with the
           // issue's `updated_at` at observation — an upper bound a comment or
-          // label edit inflates — so the timeline (where the `reopened`
-          // activity carries its real time) confirms, refutes, or holds it;
-          // a candidate with a quiet cache has nothing that could show a
-          // same-interval close→reopen cycle, so the same read is its only
-          // evidence. Only a cached close newer than the merge skips the
-          // read, and only an unparseable merge time skips it too: with no
-          // `since` bound there is nothing to ask, and `reconcileIssue`
-          // fails closed on it. The reads are independent, so they run
-          // through a small pool: a repo whose window holds many keyword
-          // merges shortens without opening one GitHub request per candidate
-          // at once.
+          // label edit inflates past a merge — so the timeline (where the
+          // `reopened` activity carries its real time) confirms, refutes, or
+          // holds it; a candidate with a quiet cache has nothing that could
+          // show a same-interval close→reopen cycle, so the same read is its
+          // only evidence. The one candidate that cannot be read is an
+          // unparseable merge time: with no `since` bound there is nothing to
+          // ask, and `reconcileIssue` fails closed on it. The reads are
+          // independent, so they run through a small pool: a repo whose window
+          // holds many keyword merges shortens without opening one GitHub
+          // request per candidate at once.
           const needsConfirmation: Array<{ issueNum: number; mergedAtMs: number; cached: boolean }> = [];
           for (const issueNum of [...closeAuthorityIssueRows.keys(), ...uncachedCloseCandidates]) {
             const mergedAtRaw = mergedCloseAuthority.get(issueNum)?.merged_at;
             const mergedAtMs = mergedAtRaw ? Date.parse(mergedAtRaw) : NaN;
             if (Number.isNaN(mergedAtMs)) continue;
-            if ((closeAuthorityIssueRows.get(issueNum)?.closedAt?.getTime() ?? 0) > mergedAtMs) continue;
             needsConfirmation.push({ issueNum, mergedAtMs, cached: closeAuthorityIssueRows.has(issueNum) });
           }
           await mapBounded(needsConfirmation, REOPEN_CONFIRM_CONCURRENCY, async ({ issueNum, mergedAtMs, cached }) => {
@@ -635,7 +631,11 @@ export async function POST(request: Request) {
               if (confirmed) reopenEvidence.set(issueNum, { at: confirmed, source: "reopened" });
               // A clean timeline refutes a cached event's inflated upper
               // bound; for a candidate with no such event there is nothing to
-              // refute, and the close proceeds.
+              // refute, and the close proceeds. A durable recorded close is
+              // not refuted this way — the loop below re-applies it, because
+              // an open row carrying a post-merge close is only coherent with
+              // a reopen, and a read that cannot see it means the row has not
+              // converged yet.
               else if (cached) reopenEvidence.delete(issueNum);
             } catch (error) {
               // Fail closed: an unreadable or over-bound timeline cannot prove

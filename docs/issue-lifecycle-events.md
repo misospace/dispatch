@@ -138,11 +138,16 @@ Dispatch writes the close. Local evidence narrows the question but never
 answers it alone: a cache row does not establish complete lifecycle
 coverage. Two cached observations can prove an override happened: a
 sync-recorded `issue_reopened` event, and the cached row's `closedAt`. They
-carry different precision. A cached `closedAt` newer than the merge is
-exact and conclusive — GitHub nulls `closed_at` on reopen, so a still-open
+carry different precision. A cached `closedAt` newer than the merge is the
+strongest local fact — GitHub nulls `closed_at` on reopen, so a still-open
 row carrying a close after the merge proves a close→reopen cycle the merge
-does not own — and it withholds with no forge read. The skip note names which
-of the two the pass actually saw: `reopened after merged PR #N` for an
+does not own — and it withholds on its own. It is still read: no open close
+candidate is decided on cache alone, and the timeline carries the reopen's
+real time into the skip note rather than the close's stamp. A read that finds
+no post-merge reopen does not flip that withhold into a close either — that
+pairing is only coherent with a reopen, so the row has not converged and the
+pass declines and lets sync settle it. The skip note names
+which of the two the pass actually saw: `reopened after merged PR #N` for an
 observed reopen, `close recorded after merged PR #N` for the cached close, so
 a recorded timestamp is never reported as a reopen observation. A lifecycle
 event is an upper bound: sync stamps `occurredAt` with the issue's
@@ -173,9 +178,11 @@ suppress, and one that postdates it withholds the close for that
 issue — no close is written, the pass records a `reconcile_close_skipped`
 audit row (keyed to the cached `issueId` when one exists, so it rides the
 #1363 composite index), and the response counts it in `closesSkipped`.
-A merge whose `merged_at` cannot be parsed fails closed the same way: with
-no merge time there is no `since` bound to confirm against, so silence —
-local or on the timeline — proves nothing, and the close waits. Withholding
+A merge whose `merged_at` cannot be parsed is the one candidate that gets no
+read: with no merge time there is no `since` bound to confirm against, so
+silence — local or on the timeline — proves nothing, and the close waits. It
+is the only confirmation skip left, and it is a withhold, so no close is ever
+written on a skipped confirmation. Withholding
 a close on evidence does not freeze the issue: a reopen the gate honors is
 a maintainer asserting the work is unfinished, so the pass still runs that
 issue's ordinary status handling — an open PR is health-labeled, and an issue

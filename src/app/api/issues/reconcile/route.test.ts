@@ -1568,20 +1568,56 @@ describe("POST — close authority and reopen gate (#1727)", () => {
     expect(submitted?.map((action) => action.label)).toEqual(["status/ready"]);
   });
 
-  it("does not consult the timeline when a cached close already proves the override", async () => {
-    // closedAt after the merge is exact evidence: the reopen necessarily came
-    // later, so no forge confirmation is owed.
+  it("confirms a cached close against the timeline and names the reopen it observes", async () => {
+    // A cached post-merge close already withholds, but it is still read: no
+    // open close candidate is decided on cache alone (#1730 review), and the
+    // timeline carries the reopen's real time into the skip note instead of
+    // the close's stamp.
     mockBodyKeywordMerge();
     githubMocks.fetchIssues.mockResolvedValue([
       { number: 42, title: "Crash on save", body: null, state: "open", labels: [{ name: "status/in-review" }] },
     ]);
     mockIssueRows([{ id: "issue-42", number: 42, closedAt: new Date("2026-10-04T00:00:00Z") }]);
+    githubMocks.fetchReopenAfter.mockResolvedValueOnce(new Date("2026-10-05T06:00:00Z"));
 
     const res = await POST(authedRequest("http://localhost/api/issues/reconcile", { method: "POST", body: {} }));
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.closesSkipped).toBe(1);
-    expect(githubMocks.fetchReopenAfter).not.toHaveBeenCalled();
+    expect(githubMocks.fetchReopenAfter).toHaveBeenCalledWith(
+      "org/repo",
+      42,
+      new Date("2026-10-02T08:00:00Z"),
+    );
+    const skipAudit = prismaMocks.auditRows.find((row) => row.action === "reconcile_close_skipped");
+    expect(skipAudit?.notes).toContain("reopened after merged PR #7");
+    expect(skipAudit?.notes).toContain("2026-10-05T06:00:00.000Z");
+  });
+
+  it("keeps a cached close withheld when the timeline shows no post-merge reopen", async () => {
+    // A refuting read never buys the merge authority a close over a durable
+    // recorded close: an open row carrying a post-merge close is only coherent
+    // with a reopen, so the row has not converged and this pass declines.
+    mockBodyKeywordMerge();
+    githubMocks.fetchIssues.mockResolvedValue([
+      { number: 42, title: "Crash on save", body: null, state: "open", labels: [{ name: "status/in-review" }] },
+    ]);
+    mockIssueRows([{ id: "issue-42", number: 42, closedAt: new Date("2026-10-04T00:00:00Z") }]);
+    githubMocks.fetchReopenAfter.mockResolvedValueOnce(null);
+
+    const res = await POST(authedRequest("http://localhost/api/issues/reconcile", { method: "POST", body: {} }));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.closesSkipped).toBe(1);
+    expect(body.issuesClosed).toBe(0);
+    expect(githubMocks.fetchReopenAfter).toHaveBeenCalledTimes(1);
+    const submitted = reconciliationMocks.executeActions.mock.calls[0]?.[0] as
+      | Array<{ type: string; label?: string }>
+      | undefined;
+    expect(submitted?.map((action) => action.type)).toEqual(["set_status"]);
+    expect(submitted?.map((action) => action.label)).toEqual(["status/ready"]);
+    const skipAudit = prismaMocks.auditRows.find((row) => row.action === "reconcile_close_skipped");
+    expect(skipAudit?.notes).toContain("close recorded after merged PR #7");
   });
 
   it("confirms a close candidate with no cached row against the timeline and holds on a confirmed reopen", async () => {
