@@ -1220,6 +1220,59 @@ export async function clearResolvedConflictItems(
 
   if (!existing) return false;
 
+  // #1689: a live REVIEW_FEEDBACK row carries the conflict as a marker, not
+  // as a REBASE item. Any non-CONFLICTING observation clears the marker
+  // columns and leaves the row (its type, status and review instruction)
+  // exactly as it was. The durable merge_conflict baseline on THIS item is
+  // recorded cleared first, same ORDER-MATTERS rule as the REBASE settle
+  // below: a contradiction between the ledger and the PR outlives a crash
+  // worse than a stale marker that the next sweep re-clears.
+  if (existing.type === "REVIEW_FEEDBACK") {
+    if (
+      existing.conflictState == null &&
+      existing.conflictHeadSha == null &&
+      existing.conflictFlaggedAt == null
+    ) {
+      return false;
+    }
+    try {
+      await recordPrFixEvidenceBaseline(client, {
+        repo: opts.repoFullName,
+        pr: opts.prNumber,
+        evidenceKey: conditionEvidenceKey("merge_conflict", opts.repoFullName, opts.prNumber),
+        evidenceKind: "merge_conflict",
+        evidenceVersion: computeEvidenceVersion("merge_conflict", {
+          mergeable: opts.mergeable,
+          headSha: opts.headSha ?? null,
+        }),
+        evidenceContentSignature: null,
+        evidenceObservedAt: null,
+        evidenceActionable: false,
+        evidenceHeadSha: opts.headSha ?? null,
+        evidenceSource: "sync",
+      });
+    } catch (error) {
+      console.warn("[pr-followup-ingestion] review-conflict flag clear ledger record failed", {
+        repo: opts.repoFullName,
+        pr: opts.prNumber,
+        errorType: error instanceof Error ? error.name : typeof error,
+      });
+    }
+    await client.prFixQueueItem.update({
+      where: { id: existing.id },
+      data: { conflictState: null, conflictHeadSha: null, conflictFlaggedAt: null },
+    });
+    await client.prFixHistory.create({
+      data: {
+        itemId: existing.id,
+        action: "mark",
+        status: existing.status,
+        note: `PR is now ${opts.mergeable} — review-feedback conflict flag cleared (#1689).`,
+      },
+    });
+    return true;
+  }
+
   // Only clear if it is a conflicts item and still queued. New items are
   // type REBASE (#1327); MERGE_CONFLICT covers legacy rows the fix loop may
   // still hold. A #1675 transferred repair row is typed as an ordinary fix

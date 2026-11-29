@@ -270,6 +270,22 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           snapshot.status === "PARKED" ||
           snapshot.status === "WAITING_EXTERNAL";
 
+        // #1689: review feedback supersedes the mechanical rebase lane. A
+        // CONFLICTING observation of a PR whose row already holds a
+        // NON-TERMINAL REVIEW_FEEDBACK item collapses into that row: the
+        // type/reason/feedback writes are suppressed (no lane flip, no
+        // mechanical instruction wall on a review hand-out) and the conflict
+        // is recorded as a structured marker (state + observed head + stamp)
+        // that hand-outs carry with a rebase-before-review-fixes instruction.
+        // FIXED keeps its existing treatment (a re-conflict reopens on the
+        // mechanical lane, #1575); a terminal row is sticky and inert.
+        const isNonTerminalStatus =
+          snapshot.status === "QUEUED" || isDispositionedStatus;
+        const reviewFeedbackConflictCollapse =
+          type === "REBASE" &&
+          snapshot.type === "REVIEW_FEEDBACK" &&
+          isNonTerminalStatus;
+
         // #1253: fresh actionable evidence = a NEW ledger transition that is
         // actionable by kind. `isKnownEvidence` already covers
         // version-unchanged replays, repeated review text, and
@@ -452,12 +468,16 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           // fix-lane attempt would hand the next fix hand-out mechanical
           // rebase instructions). Any other type/reason/feedback write
           // (non-REBASE observations, new episodes) is unchanged.
-          ...(transferredEpisodeReobserved ? {} : { type }),
+          ...(transferredEpisodeReobserved || reviewFeedbackConflictCollapse ? {} : { type }),
           status: resolvedStatus,
-          reason: transferredEpisodeReobserved ? snapshot.reason ?? input.reason : input.reason,
-          feedback: transferredEpisodeReobserved
-            ? snapshot.feedback ?? []
-            : uniqueAppend(snapshot.feedback ?? [], input.feedback, 12),
+          reason:
+            transferredEpisodeReobserved || reviewFeedbackConflictCollapse
+              ? snapshot.reason ?? input.reason
+              : input.reason,
+          feedback:
+            transferredEpisodeReobserved || reviewFeedbackConflictCollapse
+              ? snapshot.feedback ?? []
+              : uniqueAppend(snapshot.feedback ?? [], input.feedback, 12),
           evidenceKeys: nextEvidenceKeys,
           // #1098: the item URL is identity — write-once. Backfill it only
           // while empty; never overwrite an existing URL with a re-enqueue's
@@ -562,6 +582,16 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           // write succeeds, with `assignedEvidenceSequence`; the item only
           // carries the atomic counter bump here.
           ...(isNewLedgerTransition ? { evidenceSequence: { increment: 1 } } : {}),
+          // #1689: the collapse records the structured conflict marker on the
+          // review row. A non-actionable conflict version never stamps (the
+          // clear-side sweep retires the marker, not the ledger baseline).
+          ...(reviewFeedbackConflictCollapse && input.evidenceActionable !== false
+            ? {
+                conflictState: "CONFLICTING",
+                conflictHeadSha: input.headSha ?? null,
+                conflictFlaggedAt: now,
+              }
+            : {}),
           ...metadataPatch(input),
         };
 
@@ -578,6 +608,8 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           // Audit-only fields for the history note below.
           transferredEpisodeReobserved,
           observedRebaseEpisodeId,
+          // #1689: audit-only — the conflict collapsed into the review row.
+          reviewFeedbackConflictCollapse,
           // #1134: the append above is computed from THIS snapshot's key list,
           // so the write must be pinned on exactly that list. The
           // isFreshAttempt reset-to-[] is mutually exclusive with the append
@@ -785,6 +817,8 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // (re-)entered — otherwise a repeat observation looks like it
         // silently ignored the mechanical lane.
         historyData.note = `Repeat observation of conflict episode ${decided.observedRebaseEpisodeId ?? "unknown"}: the episode is already transferred onto the fix lane, so the REBASE type write was suppressed (#1675).`;
+      } else if (decided.reviewFeedbackConflictCollapse) {
+        historyData.note = `CONFLICTING observation collapsed into the live REVIEW_FEEDBACK row (#1689): the row keeps its review type and instruction wall, and the conflict marker records head ${input.headSha ?? "unknown"}.`;
       } else if (decided.reopenFixStale) {
         historyData.note = `Reopened: PR head SHA unchanged since FIXED (${snapshot.headSha}); re-detected evidence on a no-progress tombstone (#940).`;
       } else if (decided.statusNote && decided.recoveryNote) {
