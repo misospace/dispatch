@@ -10,7 +10,7 @@
 // `readMergeConflictFlag` and transport it as `followup-pr.mergeConflict`.
 //
 // Fake-client based, mirroring pr-fix-queue-rebase-reopen.test.ts.
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 
 import { enqueuePrFixItem, type PrFixQueueClient } from "./pr-fix-queue";
 import { clearResolvedConflictItems } from "./pr-followup-ingestion";
@@ -148,7 +148,26 @@ function makeClient(): PrFixQueueClient & { items: any[]; ledger: any[]; history
         return row;
       },
     },
-    $transaction: async (fn: any) => fn(client),
+    // Snapshot/restore on throw so an aborted transaction really writes
+    // nothing in the fake, the way Postgres rolls the statements back.
+    $transaction: async (fn: any) => {
+      const snapshot = {
+        items: structuredClone(items),
+        ledger: structuredClone(ledger),
+        history: structuredClone(history),
+      };
+      try {
+        return await fn(client);
+      } catch (error) {
+        items.length = 0;
+        items.push(...snapshot.items);
+        ledger.length = 0;
+        ledger.push(...snapshot.ledger);
+        history.length = 0;
+        history.push(...snapshot.history);
+        throw error;
+      }
+    },
   };
   return client;
 }
@@ -364,6 +383,106 @@ describe("review-feedback conflict flag (#1689)", () => {
     expect(after.conflictState).toBe("CONFLICTING");
     expect(after.conflictHeadSha).toBe("b".repeat(40));
     expect(after.conflictFlaggedAt).toBeInstanceOf(Date);
+  });
+
+  it("does not erase a newer conflict that commits mid-sweep: the marker-fenced clear gives up", async () => {
+    // The interleaving the fence exists for: the sweep reads the marker at
+    // head b, then a newer CONFLICTING ingestion at head e commits (marker +
+    // actionable ledger baseline) before the clear's write lands. The stale
+    // clear must miss its pin and write NOTHING — the newer marker and its
+    // actionable baseline survive, and the next sweep re-decides from them.
+    const client = makeClient();
+    seedReviewRow(client);
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+    expect(client.items[0].conflictHeadSha).toBe("b".repeat(40));
+
+    // Model Prisma's materialized reads: a row returned by a find is a
+    // snapshot, not a live pointer a concurrent write mutates in place.
+    const originalFindUnique = client.prFixQueueItem.findUnique;
+    client.prFixQueueItem.findUnique = async (args: any) => {
+      const row = await originalFindUnique(args);
+      return row ? structuredClone(row) : null;
+    };
+    // The clear's marker-nulling write is the rendezvous point: land the
+    // newer conflict just before it, the way a concurrent committed
+    // transaction lands before Postgres re-checks the UPDATE predicate. Both
+    // write shapes are hooked so an unfenced clear is caught the same way.
+    let interleaved = false;
+    const landNewerConflict = async () => {
+      if (interleaved) return;
+      interleaved = true;
+      await enqueuePrFixItem(client, conflictEnqueueInput("e".repeat(40)) as any);
+    };
+    const originalUpdateMany = client.prFixQueueItem.updateMany;
+    client.prFixQueueItem.updateMany = async (args: any) => {
+      if (args.data?.conflictState === null) await landNewerConflict();
+      return originalUpdateMany(args);
+    };
+    const originalUpdate = client.prFixQueueItem.update;
+    client.prFixQueueItem.update = async (args: any) => {
+      if (args.data?.conflictState === null) await landNewerConflict();
+      return originalUpdate(args);
+    };
+
+    const cleared = await clearResolvedConflictItems(client as any, {
+      repoFullName: REPO,
+      prNumber: PR,
+      mergeable: "MERGEABLE",
+      headSha: "d".repeat(40),
+    });
+
+    expect(interleaved).toBe(true);
+    expect(cleared, "a stale observation must not clear a newer marker").toBe(false);
+    expect(client.items).toHaveLength(1);
+    const after = client.items[0];
+    expect(after.conflictState).toBe("CONFLICTING");
+    expect(after.conflictHeadSha, "the newer conflict's marker survives").toBe("e".repeat(40));
+    expect(after.type).toBe("REVIEW_FEEDBACK");
+    expect(client.ledger[0]).toMatchObject({
+      identity: conflictKey(),
+      version: `mergeable=conflicting|head=${"e".repeat(40)}`,
+      actionable: true,
+    });
+    expect(
+      client.history.filter((h: any) => String(h.note).includes("flag cleared")),
+      "no cleared-marker history on a given-up sweep",
+    ).toHaveLength(0);
+  });
+
+  it("leaves the marker in place when the cleared ledger record fails (no clear on ledger failure)", async () => {
+    const client = makeClient();
+    seedReviewRow(client, {
+      conflictState: "CONFLICTING",
+      conflictHeadSha: "b".repeat(40),
+      conflictFlaggedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    (client.prFixEvidence as NonNullable<PrFixQueueClient["prFixEvidence"]>).upsert = async () => {
+      throw new Error("ledger unavailable");
+    };
+
+    try {
+      const cleared = await clearResolvedConflictItems(client as any, {
+        repoFullName: REPO,
+        prNumber: PR,
+        mergeable: "MERGEABLE",
+        headSha: "d".repeat(40),
+      });
+
+      // The whole transaction rolled back: marker intact, no history — the
+      // next sweep retries the clear against a live marker instead of leaving
+      // a cleared marker over an actionable baseline.
+      expect(cleared).toBe(false);
+      const after = client.items[0];
+      expect(after.conflictState).toBe("CONFLICTING");
+      expect(after.conflictHeadSha).toBe("b".repeat(40));
+      expect(client.history).toHaveLength(0);
+      expect(
+        warn.mock.calls.some((call) => JSON.stringify(call[0]).includes("review-conflict flag clear aborted")),
+      ).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   // ─── Hand-out read + task transport ────────────────────────────────────────
