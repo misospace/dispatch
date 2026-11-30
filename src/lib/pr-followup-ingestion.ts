@@ -1220,6 +1220,99 @@ export async function clearResolvedConflictItems(
 
   if (!existing) return false;
 
+  // #1689: a live REVIEW_FEEDBACK row carries the conflict as a marker, not
+  // as a REBASE item. Any non-CONFLICTING observation clears the marker
+  // columns and leaves the row (its type, status and review instruction)
+  // exactly as it was.
+  //
+  // The clear runs as ONE fenced transaction, not a read → ledger → clear
+  // sequence: a CONFLICTING ingestion can commit a NEWER marker (new head,
+  // new stamp, actionable ledger baseline) in that gap, and an unfenced clear
+  // would erase it and mark the conflict evidence cleared under a live
+  // conflict — exactly the #1689 refresh/clear inversion. The marker clear is
+  // pinned on the exact marker identity this observation saw (and the review
+  // type); a re-stamp in the gap misses the pin and the whole write is given
+  // up, so the next sweep re-decides from the fresh row. The cleared ledger
+  // baseline rides the same transaction: a ledger failure aborts the clear
+  // (the marker stays and the next sweep retries) instead of leaving a
+  // cleared marker over an actionable baseline, and the item-before-ledger
+  // order matches the enqueue writer's lock order.
+  if (existing.type === "REVIEW_FEEDBACK") {
+    if (
+      existing.conflictState == null &&
+      existing.conflictHeadSha == null &&
+      existing.conflictFlaggedAt == null
+    ) {
+      return false;
+    }
+    try {
+      return await client.$transaction(async (tx) => {
+        const { count } = await tx.prFixQueueItem.updateMany({
+          where: {
+            id: existing.id,
+            type: "REVIEW_FEEDBACK",
+            conflictState: existing.conflictState,
+            conflictHeadSha: existing.conflictHeadSha,
+            conflictFlaggedAt: existing.conflictFlaggedAt,
+          },
+          data: { conflictState: null, conflictHeadSha: null, conflictFlaggedAt: null },
+        });
+        // Stale observation: a newer conflict stamped the marker under us (or
+        // the row left the review lane). Write nothing — ledger included.
+        if (count !== 1) return false;
+        const evidenceKey = conditionEvidenceKey("merge_conflict", opts.repoFullName, opts.prNumber);
+        const clearedVersion = computeEvidenceVersion("merge_conflict", {
+          mergeable: opts.mergeable,
+          headSha: opts.headSha ?? null,
+        });
+        const recorded = await recordPrFixEvidenceBaseline(tx, {
+          repo: opts.repoFullName,
+          pr: opts.prNumber,
+          evidenceKey,
+          evidenceKind: "merge_conflict",
+          evidenceVersion: clearedVersion,
+          evidenceContentSignature: null,
+          evidenceObservedAt: null,
+          evidenceActionable: false,
+          evidenceHeadSha: opts.headSha ?? null,
+          evidenceSource: "sync",
+        });
+        // A false return without a throw is NOT a recorded baseline: it means
+        // the pinned sequence write gave up (sustained contention) OR the
+        // cleared version was already stored. Only the latter may proceed —
+        // contention throws, the transaction rolls the marker back, and the
+        // next sweep re-decides — so a cleared marker never rides an absent
+        // cleared baseline.
+        if (!recorded) {
+          const prior = tx.prFixEvidence
+            ? await tx.prFixEvidence.findFirst({ where: { itemId: existing.id, identity: evidenceKey } })
+            : null;
+          if (prior?.version !== clearedVersion) {
+            throw new Error("review-conflict clear: cleared ledger baseline not recorded");
+          }
+        }
+        await tx.prFixHistory.create({
+          data: {
+            itemId: existing.id,
+            action: "mark",
+            status: existing.status,
+            note: `PR is now ${opts.mergeable} — review-feedback conflict flag cleared (#1689).`,
+          },
+        });
+        return true;
+      });
+    } catch (error) {
+      // Nothing was committed (the transaction rolled back): the marker
+      // survives and the next sweep retries the clear.
+      console.warn("[pr-followup-ingestion] review-conflict flag clear aborted", {
+        repo: opts.repoFullName,
+        pr: opts.prNumber,
+        errorType: error instanceof Error ? error.name : typeof error,
+      });
+      return false;
+    }
+  }
+
   // Only clear if it is a conflicts item and still queued. New items are
   // type REBASE (#1327); MERGE_CONFLICT covers legacy rows the fix loop may
   // still hold. A #1675 transferred repair row is typed as an ordinary fix

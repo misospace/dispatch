@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { normalizePrFixType } from "@/types";
+import { type PrFixMergeConflictFlag } from "../agent-task";
 import { prFixOwnershipEvidence } from "../pr-fix-ownership";
 import { readRebaseSemanticConflict } from "../pr-fix-rebase";
 import { type PrFixQueueClient } from "./client";
@@ -323,6 +324,35 @@ function deriveIdleReason(item: any): string | null {
   return "stale-acknowledged-handout";
 }
 
+/**
+ * #1689: read the row's live merge-conflict marker defensively. A marker
+ * exists only when `conflictState` is the literal "CONFLICTING"; the head
+ * normalizes to null when absent, and the stamp falls back to `updatedAt`
+ * then now (an unparseable stamp never throws). Rows without a marker read
+ * as null, and every hand-out/listing projection stays pre-#1689.
+ */
+export function readMergeConflictFlag(row: {
+  conflictState?: unknown;
+  conflictHeadSha?: unknown;
+  conflictFlaggedAt?: unknown;
+  updatedAt?: unknown;
+}): PrFixMergeConflictFlag | null {
+  if (row.conflictState !== "CONFLICTING") return null;
+  const observedHeadSha =
+    typeof row.conflictHeadSha === "string" && row.conflictHeadSha.trim() !== ""
+      ? row.conflictHeadSha
+      : null;
+  const stamp = row.conflictFlaggedAt ?? row.updatedAt;
+  const stampMs =
+    stamp instanceof Date
+      ? stamp.getTime()
+      : typeof stamp === "string" || typeof stamp === "number"
+        ? Date.parse(String(stamp)) || Number(stamp)
+        : NaN;
+  const flaggedAt = new Date(Number.isNaN(stampMs) ? Date.now() : stampMs).toISOString();
+  return { observedHeadSha, flaggedAt };
+}
+
 export function toAgentQueuePrFixItem(item: any) {
  const fixType = normalizePrFixType(item.type);
  return {
@@ -386,6 +416,11 @@ export function toAgentQueuePrFixItem(item: any) {
     // agent is in the operator model-worker pool may receive it, and the
     // granted hand-out transports the context to the model worker.
     semanticConflict: readRebaseSemanticConflict(item),
+    // #1689: live merge-conflict marker on a review row (CONFLICTING
+    // observation collapsed into a non-terminal REVIEW_FEEDBACK item).
+    // Additive on queue listings; the next-task hand-out re-reads it from
+    // the confirming snapshot.
+    mergeConflict: readMergeConflictFlag(item),
     queuedAt: item.queuedAt,
     updatedAt: item.updatedAt,
     rankingReason: `queued PR review-fix item (${fixType})`,
