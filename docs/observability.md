@@ -418,6 +418,37 @@ Allowlist the observed values and bucket the rest as `unknown`; never label by
 in [§6](#6-alert-catalogue); consumers may add other windows but must keep
 cardinality bounded.
 
+### 4.11 Reconciliation close gating (#1727)
+
+The reconciler closes an issue only when a merged pull request names it in the
+issue body and no reopen postdates that merge. Two audit actions carry the
+cases where it did not write a close. Both are observation rows with
+`success = true`, so neither appears in `dispatch_audit_failures_in_window`
+(§4.10) and neither is an alert.
+
+| Signal | Kind | Unit | Source | Dimensions | Semantics |
+|---|---|---|---|---|---|
+| `reconcile_close_skipped` | audit row (observation) | count | `AuditLog` with `actor = "reconciler"` and `action = "reconcile_close_skipped"`; keyed to `issueId` when the issue is synced, otherwise to repo plus number | `notes` (stable withhold text) | The close was withheld and no close write reached GitHub. The same pass counts the item in the reconcile response field `closesSkipped` (`src/app/api/issues/reconcile/route.ts:1096`). An identical note repeats only after the #1363 re-emit window, so an ongoing withhold does not add a row every pass |
+| `reconcile_stale_close_cleared` | audit row (observation) | count | `AuditLog` with `actor = "reconciler"` and `action = "reconcile_stale_close_cleared"` | — | A cached `Issue.closedAt` postdated the merge on an issue GitHub reports open, and the bounded timeline read found no reopen after the merge. The mirror field was cleared and the close follows its normal evidence again. The row is written only after that clear committed |
+
+Both names start with `reconcile_`, so `foldAuditAction`
+(`src/lib/observability-signals.ts:191`) already places them in the single
+allowlisted `reconcile` bucket of the `action` dimension. A consumer that wants
+the counts without metric labels queries `AuditLog` directly.
+
+**Long-history park (operator action).** The reopen confirmation reads the
+issue timeline through `fetchReopenAfter` (`src/lib/github-issues.ts:151`), and
+that read stops at 5 pages of 100 events. GitHub serves the route oldest first,
+so the bound counts from the oldest event. An issue with more than about 500
+timeline events reaches the bound before it reaches the recent events. The close
+then parks with the note `reopen timeline exceeded the bounded confirmation
+window; close parked for operator action`, and it stays parked: more pages are
+unbounded cost, and the next pass reads the same bound. Close the issue on
+GitHub to discharge it. The next pass sees it closed upstream and stops asking.
+A `reopened` entry with no usable `created_at` parks the same way, with the note
+`reopen timeline carries an entry with no usable timestamp; close parked for
+operator action`, because that entry cannot be placed against the merge.
+
 ---
 
 ## 5. Dashboard view specification

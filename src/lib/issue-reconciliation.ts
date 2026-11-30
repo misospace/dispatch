@@ -1,5 +1,5 @@
 import { ACTIVE_STATUS_LABELS, GitHubIssue } from "@/types";
-import { GithubPR, closeIssue as githubCloseIssue, addIssueLabel as githubAddIssueLabel, removeIssueLabel as githubRemoveIssueLabel } from "@/lib/github";
+import { GithubPR, closeIssue as githubCloseIssue, addIssueLabel as githubAddIssueLabel, removeIssueLabel as githubRemoveIssueLabel, fetchIssue as githubFetchIssue, fetchReopenAfter as githubFetchReopenAfter, ReopenTimelineTerminalError, ReopenTimelineUnreadableError } from "@/lib/github";
 import { getDefaultClaimableLane, isBacklogLane, resolveLaneId } from "@/lib/lane-config";
 import { classifyLaneByHeuristics } from "@/lib/issue-lane";
 import { LinkedPrHealth } from "@/lib/linked-pr-health";
@@ -188,6 +188,12 @@ export interface ExecutedAction {
   action: ReconciliationAction;
   success: boolean;
   error?: string;
+  /**
+   * Why a close never reached GitHub because the pre-write verification held
+   * it (#1730 review). A held close is not a failed write: the caller records
+   * a skip annotation, not an error, and the next pass re-decides.
+   */
+  closeHeldReason?: string;
   beforeLabels: string[];
   afterLabels: string[];
 }
@@ -202,6 +208,225 @@ export interface IssueReconciliationResult {
   hasOpenPr: boolean;
   openPrNeedsWork: boolean;
   isClosedByMergedPr: boolean;
+  /**
+   * Why a close was withheld (#1727): the merge stayed correlated to the
+   * issue, but a recorded reopen/close observation postdates it, so closing
+   * would override a maintainer. The caller logs the skip and never closes;
+   * the issue's other status handling still applies.
+   */
+  closeSkippedReason?: string | null;
+}
+
+// ─── Reopen Evidence (#1727) ─────────────────────────────────────────────────
+
+/**
+ * Client shape for reading reopen observations. Structurally satisfied by
+ * Prisma, the same way `LifecycleEventClient` is.
+ */
+type ReopenEvidenceClient = {
+  issueLifecycleEvent: {
+    findMany(args: {
+      where: { issueId: { in: string[] }; kind: string };
+      select: { issueId: true; occurredAt: true };
+    }): Promise<Array<{ issueId: string; occurredAt: Date }>>;
+  };
+};
+
+/**
+ * How a reopen-or-recorded-close observation was made. Both withhold the close;
+ * the distinction keeps the skip note honest about what was actually seen.
+ * `reopened` is an observed reopen (the lifecycle stream or the forge
+ * timeline). `recorded-close` is a still-open cache row whose `closedAt`
+ * postdates the merge: GitHub nulls `closed_at` on reopen, so the row proves a
+ * close→reopen cycle, not a reopen timestamp of its own.
+ */
+export type ReopenEvidenceSource = "reopened" | "recorded-close";
+
+export interface ReopenEvidence {
+  at: Date;
+  source: ReopenEvidenceSource;
+}
+
+/**
+ * Latest authoritative reopen observation per issue, from the sync-recorded
+ * `issue_reopened` lifecycle stream (#1727). Sync writes one when it sees the
+ * state move closed → open, so the event outlives the cache row's `closedAt`
+ * (the sync upsert nulls it on reopen) and is the durable evidence that a
+ * maintainer reopened an issue the reconciler closed on a merge.
+ */
+export async function loadReopenEvidence(
+  client: ReopenEvidenceClient,
+  issueIdsByNumber: Map<number, string>,
+): Promise<Map<number, ReopenEvidence>> {
+  const latest = new Map<number, ReopenEvidence>();
+  if (issueIdsByNumber.size === 0) return latest;
+
+  const numberByIssueId = new Map<string, number>();
+  for (const [number, issueId] of issueIdsByNumber) numberByIssueId.set(issueId, number);
+
+  const events = await client.issueLifecycleEvent.findMany({
+    where: { issueId: { in: [...issueIdsByNumber.values()] }, kind: "issue_reopened" },
+    select: { issueId: true, occurredAt: true },
+  });
+  for (const event of events) {
+    const number = numberByIssueId.get(event.issueId);
+    if (number === undefined) continue;
+    const prev = latest.get(number);
+    if (!prev || event.occurredAt > prev.at) {
+      latest.set(number, { at: event.occurredAt, source: "reopened" });
+    }
+  }
+  return latest;
+}
+
+/**
+ * A close held by the pre-write verification (#1730 review). `retryable`
+ * separates a verification that could not run — a failed read, where the
+ * next attempt may re-verify — from one that answered (closed upstream, or
+ * reopened after the merge), where another attempt would only write over
+ * the answer.
+ */
+export class CloseHeldError extends Error {
+  constructor(
+    message: string,
+    readonly retryable: boolean,
+  ) {
+    super(message);
+    this.name = "CloseHeldError";
+  }
+}
+
+/** Stable skip note for the terminal over-bound park (#1730 review). */
+export const REOPEN_TIMELINE_PARK_NOTE =
+  "reopen timeline exceeded the bounded confirmation window; close parked for operator action";
+
+/** Stable skip note for a timeline entry that can never be placed (#1730 review). */
+export const REOPEN_TIMELINE_UNREADABLE_NOTE =
+  "reopen timeline carries an entry with no usable timestamp; close parked for operator action";
+
+/**
+ * Stable skip note for a close authority that cannot be ordered (#1730 review):
+ * several merged pull requests name the issue and one carries no parseable
+ * `merged_at`, so "newest" is not knowable and no merge earns the close.
+ */
+export const CLOSE_AUTHORITY_AMBIGUOUS_MERGE_NOTE =
+  "several merged pull requests name this issue and one carries no usable merge time; cannot tell which merge is newest, so the close waits for the operator";
+
+/**
+ * Stable audit note for the mirror repair (#1730 review): a cached `closedAt`
+ * newer than the merge, on a row GitHub reports open and whose bounded timeline
+ * read found no post-merge reopen. `Issue.closedAt` can be a locally stamped
+ * value (sync's fallback for a close GitHub sent without `closed_at`, the
+ * groomer, an agent close report), so the forge read refutes it and the field
+ * is cleared rather than withholding every pass forever.
+ */
+export const REOPEN_CLOSE_CACHE_CLEARED_NOTE =
+  "cached close refuted by the forge timeline on an open issue; mirror cleared so the close follows its normal evidence";
+
+/**
+ * Re-confirm a merge-driven close against the forge before EVERY write attempt
+ * (#1730 review). The pass-start confirmation is minutes stale by close time;
+ * a single pre-close glance that never repeats leaves the retry chain writing
+ * blind: an ambiguous PATCH (a timed-out attempt may already have applied)
+ * followed by a maintainer close→reopen, or a hold/reopen landing between
+ * attempts, would be closed over unobserved. So each attempt re-runs the
+ * bounded reopen timeline check since the merge, then — last, immediately
+ * before the single-attempt PATCH — re-reads the live snapshot, so a hold or
+ * edit landing while the timeline paginates cannot slip past an already-known
+ * check. A failed read holds retryably (fail closed — the next attempt
+ * re-verifies, and an ambiguous earlier PATCH is settled by this read either
+ * way); an answered verification holds non-retryably. The residual window is
+ * the single request between this final read and the PATCH — GitHub offers no
+ * conditional close; docs/issue-lifecycle-events.md documents it.
+ *
+ * `plannedUpdatedAt` is the pass-start snapshot's `updated_at`. The close is
+ * authorized only when the live snapshot still matches it (#1727 review): a
+ * stamp that moved means the issue was edited after the pass decided (a label,
+ * an assignee, a body edit, a claim, or a close→reopen pair the timeline read
+ * missed) and the plan is no longer the plan. A stamp that cannot be compared
+ * (either side missing or unparseable) is unverifiable current state, so it
+ * fails closed too — a clean reopen timeline establishes only reopen history,
+ * not that labels/claim/hold or the closing plan still match.
+ */
+export async function verifyReconcileClose(
+  repoFullName: string,
+  issueNumber: number,
+  authority: { number: number; merged_at?: string | null } | null | undefined,
+  plannedUpdatedAt?: string | null,
+): Promise<void> {
+  // Merge authority must be orderable before anything is asked of the forge:
+  // without a `since` bound there is nothing to ask, and a retry would not
+  // change that, so this short-circuits with no timeline read.
+  const mergedAtMs = authority?.merged_at ? Date.parse(authority.merged_at) : NaN;
+  if (Number.isNaN(mergedAtMs)) {
+    throw new CloseHeldError(
+      `merged PR #${authority?.number ?? "?"} carries no usable merge time; cannot re-confirm the close does not override a reopen`,
+      false,
+    );
+  }
+
+  // Bounded reopen-timeline confirmation runs before the final snapshot read,
+  // so a hold or edit landing during timeline pagination is caught by the last
+  // live read below rather than slipping past an already-known check.
+  try {
+    const reopenedAt = await githubFetchReopenAfter(repoFullName, issueNumber, new Date(mergedAtMs));
+    if (reopenedAt) {
+      throw new CloseHeldError(
+        `reopened after merged PR #${authority!.number} (reopen observed ${reopenedAt.toISOString()}); close held`,
+        false,
+      );
+    }
+  } catch (error) {
+    if (error instanceof CloseHeldError) throw error;
+    // A terminal park, not a transient failure: paging further is unbounded cost
+    // and an unplaceable entry stays unplaceable, so an operator close on
+    // GitHub is what discharges either one.
+    if (error instanceof ReopenTimelineTerminalError) {
+      throw new CloseHeldError(
+        error instanceof ReopenTimelineUnreadableError
+          ? REOPEN_TIMELINE_UNREADABLE_NOTE
+          : REOPEN_TIMELINE_PARK_NOTE,
+        false,
+      );
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(`${repoFullName}: reopen re-confirmation before close failed (${message}); close is held`);
+    throw new CloseHeldError("reopen re-confirmation failed; holding close for a later pass", true);
+  }
+
+  // Final live snapshot read, the last thing before the single-attempt PATCH.
+  let live: { state: string; updated_at?: string | null };
+  try {
+    live = await githubFetchIssue(repoFullName, issueNumber);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(`${repoFullName}: live issue recheck before close failed (${message}); close is held`);
+    throw new CloseHeldError("live issue recheck failed; holding close for a later pass", true);
+  }
+  if (live.state !== "open") {
+    throw new CloseHeldError("issue already closed upstream; no close needed", false);
+  }
+
+  const plannedAtMs = plannedUpdatedAt ? Date.parse(plannedUpdatedAt) : NaN;
+  const liveAtMs = live.updated_at ? Date.parse(live.updated_at) : NaN;
+  // Fail closed on unverifiable state (#1727 review): a stamp that cannot be
+  // compared is not a clean snapshot. The note carries no stamp (#1730 review):
+  // an embedded value would defeat the #1363 identical-note suppression. The
+  // stamps stay in the log.
+  if (Number.isNaN(plannedAtMs) || Number.isNaN(liveAtMs)) {
+    console.warn(
+      `${repoFullName}: issue #${issueNumber} snapshot cannot be compared (planned ${plannedUpdatedAt ?? "missing"} vs live ${live.updated_at ?? "missing"}); close held fail-closed`,
+    );
+    throw new CloseHeldError("issue snapshot cannot be verified; holding close for a later pass", false);
+  }
+  if (liveAtMs !== plannedAtMs) {
+    // Non-retryable: another attempt re-reads the same edited issue. The next
+    // pass re-plans from the current snapshot and re-decides.
+    console.warn(
+      `${repoFullName}: issue #${issueNumber} updated_at moved from ${plannedUpdatedAt} to ${live.updated_at}; close re-deciding on a later pass`,
+    );
+    throw new CloseHeldError("issue changed since this pass planned the close; re-deciding on a later pass", false);
+  }
 }
 
 /**
@@ -221,40 +446,109 @@ export interface ReconciliationResult {
 
 /**
  * Reconcile a single issue against PR state.
- * 
+ *
  * Checks:
- * 1. Has a merged PR that fixes this issue? → close it
+ * 1. Has a merged PR that closes this issue? → close it, unless a recorded
+ *    reopen/close observation postdates the merge (#1727): a merged PR is
+ *    completion evidence for the close it caused, never a standing license to
+ *    re-close an issue a maintainer reopened.
  * 2. Does an open PR exist for this issue? → check health, update lane
+ *
+ * `mergedPrs` carries only close-authority PRs (body Fixes/Closes/Resolves
+ * keywords — correlation by branch name alone never reaches this function as
+ * close evidence). `reopenEvidenceByIssue` is the latest authoritative
+ * reopen-or-recorded-close observation per issue number; the caller
+ * confirms every close candidate against the forge timeline before passing
+ * it in, and a candidate whose confirmation came back unreadable stays in
+ * the caller's unreadable set — its emitted close is never executed. When
+ * the evidence postdates the authority PR's merge — or the merge carries no
+ * usable time to order against — the close is withheld and reported in
+ * `closeSkippedReason`. Withholding the close never skips the open-PR
+ * health/status paths: a reopen asserts the work is unfinished, and an
+ * unorderable merge leaves an open PR's own health as live evidence either way
+ * (#1730 review). What only an observed decision may trigger is the
+ * in-review-with-no-PR release to ready — an unorderable merge releases
+ * nothing, because silence about a reopen is not evidence one happened.
+ * `ambiguousAuthorities` names issues that several merged PRs claim with close
+ * keywords while at least one of those merges has no parseable time: the
+ * newest merge is unknowable, so it withholds like an unreadable merge time
+ * and keeps the same fall-through.
  */
 export function reconcileIssue(
   issue: { number: number; title: string; body: string | null; labels: string[]; state: string },
   mergedPrs: Map<number, GithubPR>,
   openPrs: Map<number, GithubPR>,
   openPrHealth: Map<number, LinkedPrHealth | null> = new Map(),
+  reopenEvidenceByIssue: Map<number, ReopenEvidence> = new Map(),
+  ambiguousAuthorities: ReadonlySet<number> = new Set(),
 ): IssueReconciliationResult {
   const actions: ReconciliationAction[] = [];
   let hasOpenPr = false;
   let openPrNeedsWork = false;
   let isClosedByMergedPr = false;
 
-  // Check for merged fixing PRs
+  let closeSkippedReason: string | null = null;
+  // What the withhold rests on. `unorderable-merge` is not a maintainer
+  // decision: no reopen was observed, only a merge whose time cannot be
+  // placed, and the in-review release below must not claim otherwise.
+  let withholdBasis: ReopenEvidenceSource | "unorderable-merge" | null = null;
+
+  // Check for merged closing PRs
   if (issue.state === "open" && mergedPrs.has(issue.number)) {
     const mergedPr = mergedPrs.get(issue.number)!;
-    actions.push({
-      type: "close_issue",
-      issueNumber: issue.number,
-      repoFullName: "", // caller provides this
-      reason: `Fixed by merged PR #${mergedPr.number} (${mergedPr.title})`,
-    });
-    isClosedByMergedPr = true;
-    return {
-      issueNumber: issue.number,
-      repoFullName: "",
-      actions,
-      hasOpenPr: false,
-      openPrNeedsWork: false,
-      isClosedByMergedPr: true,
-    };
+    const evidence = reopenEvidenceByIssue.get(issue.number) ?? null;
+    // Fail closed without a merge time: with no comparable timestamp, a
+    // reopen observation cannot be proven to predate the merge — and with
+    // no reopen evidence at all, silence cannot either, because the
+    // confirmation that would place a reopen needs the merge as its bound
+    // (#1727: missing or ambiguous reopen history withholds the close).
+    const mergedAtMs = mergedPr.merged_at ? Date.parse(mergedPr.merged_at) : NaN;
+    if (evidence && (Number.isNaN(mergedAtMs) || evidence.at.getTime() > mergedAtMs)) {
+      // Name the observation the withhold rests on: a recorded close is not a
+      // reopen timestamp, and an operator reading the skip should not have to
+      // know which the cached row could and could not prove.
+      const merge = Number.isNaN(mergedAtMs) ? "unknown" : new Date(mergedAtMs).toISOString();
+      withholdBasis = evidence.source;
+      closeSkippedReason =
+        evidence.source === "recorded-close"
+          ? `close recorded after merged PR #${mergedPr.number} ` +
+            `(close recorded ${evidence.at.toISOString()}, merge ${merge}); ` +
+            "the row is still open, so a reopen followed the recorded close"
+          : `reopened after merged PR #${mergedPr.number} ` +
+            `(reopen recorded ${evidence.at.toISOString()}, merge ${merge})`;
+      // No close, and no early return: the reopened issue still needs its
+      // status handled below, or it strands in whatever column it was in.
+    } else if (Number.isNaN(mergedAtMs) || ambiguousAuthorities.has(issue.number)) {
+      // Two ways the merge cannot be ordered: its own time is unreadable, or
+      // several merged PRs name this issue and one of them is (#1730 review).
+      // Either way no confirmation bound exists and no merge is provably the
+      // newest, so the close waits.
+      closeSkippedReason = Number.isNaN(mergedAtMs)
+        ? `merged PR #${mergedPr.number} carries no usable merge time; ` +
+          "cannot confirm the close does not override a reopen"
+        : CLOSE_AUTHORITY_AMBIGUOUS_MERGE_NOTE;
+      withholdBasis = "unorderable-merge";
+      // No close, and no early return (#1730 review): an issue that also has an
+      // open PR must not lose that pass's open-PR health/status handling. Only
+      // the in-review release stays suppressed below — nothing here proves a
+      // reopen happened.
+    } else {
+      actions.push({
+        type: "close_issue",
+        issueNumber: issue.number,
+        repoFullName: "", // caller provides this
+        reason: `Fixed by merged PR #${mergedPr.number} (${mergedPr.title})`,
+      });
+      isClosedByMergedPr = true;
+      return {
+        issueNumber: issue.number,
+        repoFullName: "",
+        actions,
+        hasOpenPr: false,
+        openPrNeedsWork: false,
+        isClosedByMergedPr: true,
+      };
+    }
   }
 
   // Check for open PRs referencing this issue
@@ -305,17 +599,31 @@ export function reconcileIssue(
       // the branch) and nothing will ever advance this issue: it is claimed, so
       // the queue skips it, and no Workload backs it. Release it to ready.
       //
+      // The same release serves the #1727 withhold: there a merged PR exists but
+      // the maintainer's reopen voided it as completion, so an in-review issue
+      // with no open PR is unfinished work no worker can see.
+      //
       // Deliberately scoped to in-review only. in-progress is NOT reaped here:
       // a running Workload that has not opened its PR yet looks identical from
       // GitHub, and resetting it would double-dispatch. Only the bridge can see
       // Workloads, so in-progress staleness stays its job.
-      actions.push({
-        type: "set_status",
-        issueNumber: issue.number,
-        repoFullName: "",
-        label: "status/ready",
-        reason: "in-review but no open or merged PR — releasing to ready",
-      });
+      //
+      // An unorderable merge releases nothing: no reopen was observed, and
+      // re-dispatching on ambiguity is not the fail-closed answer — the skip
+      // note is what the operator acts on.
+      if (withholdBasis !== "unorderable-merge") {
+        actions.push({
+          type: "set_status",
+          issueNumber: issue.number,
+          repoFullName: "",
+          label: "status/ready",
+          reason: closeSkippedReason
+            ? withholdBasis === "recorded-close"
+              ? "fixing PR merged and a close was recorded after it, and the row is still open — releasing to ready"
+              : "reopened after its fixing PR merged, with no open PR — releasing to ready"
+            : "in-review but no open or merged PR — releasing to ready",
+        });
+      }
     }
   }
 
@@ -326,6 +634,7 @@ export function reconcileIssue(
     hasOpenPr,
     openPrNeedsWork,
     isClosedByMergedPr,
+    closeSkippedReason,
   };
 }
 
@@ -357,6 +666,10 @@ async function retryWithBackoff<T>(
     } catch (error) {
       lastError = error instanceof Error ? error : new Error(String(error));
       const message = lastError.message.toLowerCase();
+
+      // A verification that answered (not one that failed to run) ends the
+      // chain: retrying a decided close would write over the answer.
+      if (error instanceof CloseHeldError && !error.retryable) throw lastError;
 
       // Don't retry on non-transient errors
       if (
@@ -390,7 +703,7 @@ async function retryWithBackoff<T>(
 export async function executeAction(
   action: ReconciliationAction,
   currentLabels: string[],
-  options?: { maxRetries?: number },
+  options?: { maxRetries?: number; verifyClose?: () => Promise<void> },
 ): Promise<ExecutedAction> {
   const result: ExecutedAction = {
     action,
@@ -403,11 +716,25 @@ export async function executeAction(
 
   try {
     switch (action.type) {
-      case "close_issue":
-        await retryWithBackoff(() => githubCloseIssue(action.repoFullName, action.issueNumber), maxRetries);
+      case "close_issue": {
+        const verify = options?.verifyClose;
+        // Verification runs INSIDE the retry chain (#1730 review): every
+        // attempt — including a retry after an ambiguous PATCH — re-reads
+        // the live state and re-confirms the reopen timeline before the
+        // write. A decided hold stops the chain; a failed verification
+        // stays retryable so a later attempt (or pass) re-decides.
+        // `singleAttempt` keeps exactly one HTTP request per verified attempt:
+        // an internal 429/5xx retry inside closeIssue would re-apply an
+        // ambiguous PATCH during the retry window without re-running verify
+        // (#1730 review). All retrying stays here, behind the verification.
+        await retryWithBackoff(async () => {
+          if (verify) await verify();
+          await githubCloseIssue(action.repoFullName, action.issueNumber, { singleAttempt: true });
+        }, maxRetries);
         result.afterLabels = [];
         result.success = true;
         break;
+      }
 
       case "add_label": {
         const label = action.label;
@@ -453,6 +780,12 @@ export async function executeAction(
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown error";
+    if (error instanceof CloseHeldError) {
+      // The verification (or its failure) held the close: no write reached
+      // GitHub, so this is a skip for the caller to annotate, not a failure.
+      result.closeHeldReason = message;
+      return result;
+    }
     result.error = message;
     console.error(`Failed to execute ${action.type} on ${action.repoFullName}#${action.issueNumber}:`, message);
   }
@@ -466,7 +799,7 @@ export async function executeAction(
 export async function executeActions(
   actions: ReconciliationAction[],
   currentLabels: string[],
-  options?: { maxRetries?: number },
+  options?: { maxRetries?: number; verifyClose?: () => Promise<void> },
 ): Promise<ExecutedAction[]> {
   const results: ExecutedAction[] = [];
   let labels = [...currentLabels];

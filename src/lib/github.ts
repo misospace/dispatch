@@ -22,6 +22,10 @@ export {
   removeIssueLabel,
   syncStatusLabels,
   closeIssue,
+  fetchReopenAfter,
+  ReopenTimelineTerminalError,
+  ReopenTimelineUnboundedError,
+  ReopenTimelineUnreadableError,
 } from "./github-issues";
 
 export {
