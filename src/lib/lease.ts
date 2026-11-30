@@ -224,13 +224,6 @@ export async function upsertLease(params: {
 // ─── Lease expiry helpers ────────────────────────────────────────────────────
 
 /**
- * Check whether a lease is expired relative to the given reference time.
- */
-export function isLeaseExpired(lease: { expiredAt: Date }, now: Date = new Date()): boolean {
-  return lease.expiredAt <= now;
-}
-
-/**
  * Find all active (non-expired) leases for the given issue.
  * Returns an empty array if no active leases exist.
  */

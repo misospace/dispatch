@@ -355,68 +355,6 @@ export async function finishAgentWork(client: AgentWorkClient, input: FinishAgen
   });
 }
 
-export async function getActiveWorkByAgent(client: AgentWorkClient, agentName: string) {
-  return client.agentWork.findMany({
-    where: { agentName, state: { in: ["CLAIMED", "IN_PROGRESS", "BLOCKED"] } },
-    orderBy: { lastHeartbeatAt: "desc" },
-  });
-}
-
-/**
- * Legacy simplified reclaim (transaction-only, no claim release). The live
- * sweeper is `sweepStaleWork` (`stale-work.ts`); this predicate mirrors its
- * per-state gate (#1316): `CLAIMED`/`IN_PROGRESS` rows are heartbeat-gated,
- * while a `BLOCKED` row is gated on its park deadline only — reclaimable
- * once `leaseExpiresAt` elapsed or when it never had one (NULL) — so a
- * parked blocked claim is never destroyed here either.
- *
- * NOT updated for #1418: the canonical reclaim gate is `activeStateFamilies`
- * in `stale-work.ts`, whose `CLAIMED`/`IN_PROGRESS` arm no longer reclaims on
- * heartbeat silence alone while the execution lease is still live. This copy
- * still encodes the pre-#1418 OR-shape and has no production caller — if it
- * is ever re-wired, defer to `activeStateFamilies` rather than extending this
- * mirror, or the renewed-lease liveness shield silently regresses.
- */
-function reclaimGateClauses(cutoff: Date) {
-  return [
-    {
-      state: { in: ["CLAIMED", "IN_PROGRESS"] },
-      OR: [{ lastHeartbeatAt: { lt: cutoff } }, { leaseExpiresAt: { lt: cutoff } }],
-    },
-    {
-      state: "BLOCKED",
-      OR: [{ leaseExpiresAt: { lt: cutoff } }, { leaseExpiresAt: null }],
-    },
-  ];
-}
-
-export async function releaseStaleWork(client: AgentWorkClient, maxAgeMs: number) {
-  const cutoff = new Date(Date.now() - maxAgeMs);
-  return client.$transaction(async (tx) => {
-    const stale = await tx.agentWork.findMany({
-      where: {
-        OR: reclaimGateClauses(cutoff),
-      },
-    });
-
-    for (const work of stale) {
-      const updated = await tx.agentWork.updateMany({
-        where: {
-          id: work.id,
-          OR: reclaimGateClauses(cutoff),
-        },
-        data: { state: "STALE", leaseExpiresAt: new Date() },
-      });
-      if (updated.count !== 1) continue;
-      await tx.agentWorkHistory.create({
-        data: { workId: work.id, action: "stale" },
-      });
-    }
-
-    return stale;
-  });
-}
-
 /**
  * Find and delete AgentWork records for the given issue that have no
  * matching active Lease. This covers the crash/oom-kill scenario where an
