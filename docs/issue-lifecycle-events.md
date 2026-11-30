@@ -243,9 +243,14 @@ single-attempt PATCH (if GitHub already closed it, the close is dropped with
 `updated_at` that does not match the pass-start listing's means the issue was
 edited after the pass decided: a label, an assignee, a body edit, a claim, or a
 close→reopen pair the timeline read missed, so the plan is stale and the close
-is held for the next pass to re-decide). The live snapshot check runs AFTER the
-timeline read on purpose, so a hold or edit that lands while the timeline
-paginates is caught by this last read rather than slipping past an already-known
+is held for the next pass to re-decide). That withhold costs the losing pass
+only: every pass re-lists its issues, so the next pass plans from the stamp the
+writer moved and a legitimate close proceeds. Only a writer landing inside the
+listing→PATCH window on every pass keeps deferring a close, and the operator's
+escape is the same one as the terminal parks — close the issue on GitHub, which
+the next pass observes. The live snapshot check runs AFTER the timeline read on
+purpose, so a hold or edit that lands while the timeline paginates is caught by
+this last read rather than slipping past an already-known
 check; and a stamp that cannot be compared — either side missing or unparseable
 — fails closed too, because a clean reopen timeline establishes only reopen
 history, not that the labels/claim/hold or closing plan still match (#1727

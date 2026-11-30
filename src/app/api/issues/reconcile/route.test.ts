@@ -2326,6 +2326,44 @@ describe("POST — close authority and reopen gate (#1727)", () => {
     expect(prismaMocks.auditRows.filter((row) => row.action === "reconcile_close_skipped")).toHaveLength(1);
   });
 
+  it("closes on the next pass once the listing carries the moved stamp", async () => {
+    // #1730 review: the changed-snapshot withhold costs the pass that lost the
+    // race, not the close. Every pass re-lists issues, so the next pass plans
+    // from the stamp the writer moved and the guard compares equal stamps.
+    mockBodyKeywordMerge();
+    const listedAt = "2026-10-03T00:00:00Z";
+    const movedAt = "2026-10-03T00:05:00Z";
+    let snapshot = listedAt;
+    githubMocks.fetchIssues.mockImplementation(async () => [
+      {
+        number: 42,
+        title: "Crash on save",
+        body: null,
+        state: "open",
+        labels: [{ name: "status/in-progress" }],
+        updated_at: snapshot,
+      },
+    ]);
+    mockIssueRows([{ id: "issue-42", number: 42 }]);
+    githubMocks.fetchIssue.mockResolvedValue({ state: "open", updated_at: movedAt });
+    reconciliationMocks.executeActions.mockImplementation(executeActionsStandIn);
+
+    const first = await (
+      await POST(authedRequest("http://localhost/api/issues/reconcile", { method: "POST", body: {} }))
+    ).json();
+    expect(first.issuesClosed).toBe(0);
+    expect(first.closesSkipped).toBe(1);
+
+    // The writer's edit is now the snapshot the pass starts from.
+    snapshot = movedAt;
+    const next = await (
+      await POST(authedRequest("http://localhost/api/issues/reconcile", { method: "POST", body: {} }))
+    ).json();
+    expect(next.issuesClosed).toBe(1);
+    expect(next.closesSkipped).toBe(0);
+    expect(prismaMocks.auditRows.some((row) => row.action === "reconcile_close_issue")).toBe(true);
+  });
+
   it("holds a close when the timeline shows a post-merge reopen at write time", async () => {
     // #1730 review: the pass-start confirmation is minutes stale by write
     // time. A reopen landing after it is invisible to the gate but caught by
