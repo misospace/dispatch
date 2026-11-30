@@ -186,7 +186,8 @@ page bound (`reopen timeline exceeded the bounded confirmation window`), or a
 merge (`reopen timeline carries an entry with no usable timestamp`). Each gets
 its own skip text, because paging or retrying cannot resolve either one. The
 operator's escape is closing the issue on GitHub: the next pass sees it closed
-and stops asking. With that
+and stops asking. `docs/observability.md` §4.11 lists both audit actions and
+this operator action for monitoring consumers. With that
 confirmation, the contract holds: a reopen that predates the merge does not
 suppress, and one that postdates it withholds the close for that
 issue — no close is written, the pass records a `reconcile_close_skipped`
