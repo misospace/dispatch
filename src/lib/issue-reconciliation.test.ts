@@ -1077,6 +1077,7 @@ describe("verifyReconcileClose (#1730 review)", () => {
     // A clean reopen timeline establishes only reopen history, not that the
     // issue's labels/claim/hold or closing plan still match. Unverifiable
     // current state holds; it does not authorize the write.
+    const notes = new Set<string>();
     for (const [planned, live] of [
       [undefined, "2026-01-04T00:00:00Z"],
       ["2026-01-04T00:00:00Z", undefined],
@@ -1092,7 +1093,12 @@ describe("verifyReconcileClose (#1730 review)", () => {
       const held = await caughtCloseHeld(verifyReconcileClose("test/repo", 42, authority, planned));
       expect(held.retryable).toBe(false);
       expect(held.message).toContain("snapshot cannot be verified");
+      // The note must stay identical across passes (#1363 suppression): an
+      // embedded stamp would re-emit a skip row every pass.
+      expect(held.message).not.toMatch(/\d/);
+      notes.add(held.message);
     }
+    expect(notes.size).toBe(1);
   });
 });
 
