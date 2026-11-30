@@ -912,24 +912,31 @@ describe("verifyReconcileClose (#1730 review)", () => {
   it("resolves when the live issue is open and the timeline holds no post-merge reopen", async () => {
     const fetchIssueMock = vi
       .spyOn(githubModule, "fetchIssue")
-      .mockResolvedValue({ state: "open" } as GitHubIssue);
+      .mockResolvedValue({ state: "open", updated_at: "2026-01-04T00:00:00Z" } as GitHubIssue);
     const reopenMock = vi.spyOn(githubModule, "fetchReopenAfter").mockResolvedValue(null);
 
-    await expect(verifyReconcileClose("test/repo", 42, authority)).resolves.toBeUndefined();
+    await expect(
+      verifyReconcileClose("test/repo", 42, authority, "2026-01-04T00:00:00Z"),
+    ).resolves.toBeUndefined();
     expect(fetchIssueMock).toHaveBeenCalledWith("test/repo", 42);
     // The bounded timeline read is anchored at the merge, as a Date.
     expect(reopenMock).toHaveBeenCalledWith("test/repo", 42, new Date("2026-01-03T00:00:00Z"));
   });
 
   it("holds non-retryably when the live issue already closed upstream", async () => {
-    vi.spyOn(githubModule, "fetchIssue").mockResolvedValue({ state: "closed" } as GitHubIssue);
+    vi.spyOn(githubModule, "fetchIssue").mockResolvedValue({
+      state: "closed",
+      updated_at: "2026-01-04T00:00:00Z",
+    } as GitHubIssue);
+    // #1730 review: the live snapshot read moved to the final check after the
+    // bounded timeline read, so the timeline is consulted before the close is
+    // refused as already-closed.
     const reopenMock = vi.spyOn(githubModule, "fetchReopenAfter").mockResolvedValue(null);
 
-    const held = await caughtCloseHeld(verifyReconcileClose("test/repo", 42, authority));
+    const held = await caughtCloseHeld(verifyReconcileClose("test/repo", 42, authority, "2026-01-04T00:00:00Z"));
     expect(held.retryable).toBe(false);
     expect(held.message).toContain("already closed upstream");
-    // The answer is final: no timeline read is owed for an issue already closed.
-    expect(reopenMock).not.toHaveBeenCalled();
+    expect(reopenMock).toHaveBeenCalledTimes(1);
   });
 
   it("holds non-retryably when the timeline re-confirms a post-merge reopen", async () => {
@@ -946,6 +953,7 @@ describe("verifyReconcileClose (#1730 review)", () => {
   });
 
   it("holds retryably when the live issue re-read fails", async () => {
+    vi.spyOn(githubModule, "fetchReopenAfter").mockResolvedValue(null);
     vi.spyOn(githubModule, "fetchIssue").mockRejectedValue(new Error("github 502"));
 
     const held = await caughtCloseHeld(verifyReconcileClose("test/repo", 42, authority));
@@ -1007,10 +1015,12 @@ describe("verifyReconcileClose (#1730 review)", () => {
     }
   });
 
-  it("holds non-retryably when the issue changed after the pass planned the close, without a timeline read", async () => {
+  it("holds non-retryably when the issue changed after the pass planned the close", async () => {
     // #1727 review: a plan is only good for the snapshot it read. Any edit
     // (label, assignee, body, claim, or a close→reopen pair the timeline
     // missed) moves `updated_at`, so the pass re-decides instead of writing.
+    // #1730 review: this is the final snapshot check, so it runs after the
+    // bounded timeline read — a hold/edit during pagination is caught here.
     vi.spyOn(githubModule, "fetchIssue").mockResolvedValue({
       state: "open",
       updated_at: "2026-01-04T00:00:01Z",
@@ -1026,8 +1036,8 @@ describe("verifyReconcileClose (#1730 review)", () => {
     // so the #1363 identical-note suppression holds across passes on a busy
     // issue, where every pass would otherwise move the stamp.
     expect(held.message).not.toMatch(/\d{4}-\d{2}-\d{2}/);
-    // Another attempt would re-read the same edited issue, so the chain stops.
-    expect(reopenMock).not.toHaveBeenCalled();
+    // The timeline read precedes the final snapshot hold.
+    expect(reopenMock).toHaveBeenCalledTimes(1);
   });
 
   it("emits the identical changed-snapshot hold for different post-plan edits", async () => {
@@ -1063,21 +1073,25 @@ describe("verifyReconcileClose (#1730 review)", () => {
     expect(reopenMock).toHaveBeenCalledWith("test/repo", 42, new Date("2026-01-03T00:00:00Z"));
   });
 
-  it("proceeds when a snapshot stamp cannot be compared, rather than holding on a guess", async () => {
+  it("holds non-retryably when a snapshot stamp cannot be compared, failing closed (#1727 review)", async () => {
+    // A clean reopen timeline establishes only reopen history, not that the
+    // issue's labels/claim/hold or closing plan still match. Unverifiable
+    // current state holds; it does not authorize the write.
     for (const [planned, live] of [
       [undefined, "2026-01-04T00:00:00Z"],
       ["2026-01-04T00:00:00Z", undefined],
       ["not-a-date", "2026-01-04T00:00:00Z"],
     ] as const) {
       vi.restoreAllMocks();
+      vi.spyOn(githubModule, "fetchReopenAfter").mockResolvedValue(null);
       vi.spyOn(githubModule, "fetchIssue").mockResolvedValue({
         state: "open",
         updated_at: live,
       } as GitHubIssue);
-      const reopenMock = vi.spyOn(githubModule, "fetchReopenAfter").mockResolvedValue(null);
 
-      await expect(verifyReconcileClose("test/repo", 42, authority, planned)).resolves.toBeUndefined();
-      expect(reopenMock).toHaveBeenCalledTimes(1);
+      const held = await caughtCloseHeld(verifyReconcileClose("test/repo", 42, authority, planned));
+      expect(held.retryable).toBe(false);
+      expect(held.message).toContain("snapshot cannot be verified");
     }
   });
 });

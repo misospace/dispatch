@@ -324,28 +324,29 @@ export const REOPEN_CLOSE_CACHE_CLEARED_NOTE =
   "cached close refuted by the forge timeline on an open issue; mirror cleared so the close follows its normal evidence";
 
 /**
- * Re-confirm a merge-driven close against the forge immediately before the
- * write, and before EVERY retry of that write (#1730 review). The pass-start
- * confirmation is minutes stale by close time; a single pre-close glance that
- * never repeats leaves the retry chain writing blind: an ambiguous PATCH (a
- * timed-out attempt may already have applied) followed by a maintainer
- * close→reopen, or a hold/reopen landing between attempts, would be closed
- * over unobserved. So each attempt re-reads the live state and re-runs the
- * bounded reopen timeline check since the merge; a failed read holds
- * retryably (fail closed — the next attempt re-verifies, and an ambiguous
- * earlier PATCH is settled by this read either way), an answered
- * verification holds non-retryably. The residual window is the single
- * request between this read and the PATCH — GitHub offers no conditional
- * close; docs/issue-lifecycle-events.md documents it.
+ * Re-confirm a merge-driven close against the forge before EVERY write attempt
+ * (#1730 review). The pass-start confirmation is minutes stale by close time;
+ * a single pre-close glance that never repeats leaves the retry chain writing
+ * blind: an ambiguous PATCH (a timed-out attempt may already have applied)
+ * followed by a maintainer close→reopen, or a hold/reopen landing between
+ * attempts, would be closed over unobserved. So each attempt re-runs the
+ * bounded reopen timeline check since the merge, then — last, immediately
+ * before the single-attempt PATCH — re-reads the live snapshot, so a hold or
+ * edit landing while the timeline paginates cannot slip past an already-known
+ * check. A failed read holds retryably (fail closed — the next attempt
+ * re-verifies, and an ambiguous earlier PATCH is settled by this read either
+ * way); an answered verification holds non-retryably. The residual window is
+ * the single request between this final read and the PATCH — GitHub offers no
+ * conditional close; docs/issue-lifecycle-events.md documents it.
  *
- * `plannedUpdatedAt` is the pass-start snapshot's `updated_at`. A live
- * `updated_at` past it means the issue was edited after the pass decided
- * (a label, an assignee, a body edit, a claim, or a close→reopen pair the
- * timeline read missed), so the plan is no longer the plan and the close is
- * held for the next pass to re-decide (#1727 review: reject a changed
- * snapshot). Missing or unparseable stamps on either side are not held:
- * GitHub always sends `updated_at`, so the check only skips what it cannot
- * compare.
+ * `plannedUpdatedAt` is the pass-start snapshot's `updated_at`. The close is
+ * authorized only when the live snapshot still matches it (#1727 review): a
+ * stamp that moved means the issue was edited after the pass decided (a label,
+ * an assignee, a body edit, a claim, or a close→reopen pair the timeline read
+ * missed) and the plan is no longer the plan. A stamp that cannot be compared
+ * (either side missing or unparseable) is unverifiable current state, so it
+ * fails closed too — a clean reopen timeline establishes only reopen history,
+ * not that labels/claim/hold or the closing plan still match.
  */
 export async function verifyReconcileClose(
   repoFullName: string,
@@ -353,32 +354,9 @@ export async function verifyReconcileClose(
   authority: { number: number; merged_at?: string | null } | null | undefined,
   plannedUpdatedAt?: string | null,
 ): Promise<void> {
-  let live: { state: string; updated_at?: string | null };
-  try {
-    live = await githubFetchIssue(repoFullName, issueNumber);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.warn(`${repoFullName}: live issue recheck before close failed (${message}); close is held`);
-    throw new CloseHeldError("live issue recheck failed; holding close for a later pass", true);
-  }
-  if (live.state !== "open") {
-    throw new CloseHeldError("issue already closed upstream; no close needed", false);
-  }
-
-  const plannedAtMs = plannedUpdatedAt ? Date.parse(plannedUpdatedAt) : NaN;
-  const liveAtMs = live.updated_at ? Date.parse(live.updated_at) : NaN;
-  if (!Number.isNaN(plannedAtMs) && !Number.isNaN(liveAtMs) && liveAtMs > plannedAtMs) {
-    // Non-retryable: another attempt re-reads the same edited issue. The next
-    // pass re-plans from the current snapshot and re-decides. The note carries
-    // no stamp (#1730 review): a busy issue moves `updated_at` every pass, and
-    // an embedded value would defeat the #1363 identical-note suppression with
-    // a fresh skip row each pass. The stamps stay in the log.
-    console.warn(
-      `${repoFullName}: issue #${issueNumber} updated_at moved from ${plannedUpdatedAt} to ${live.updated_at}; close re-deciding on a later pass`,
-    );
-    throw new CloseHeldError("issue changed since this pass planned the close; re-deciding on a later pass", false);
-  }
-
+  // Merge authority must be orderable before anything is asked of the forge:
+  // without a `since` bound there is nothing to ask, and a retry would not
+  // change that, so this short-circuits with no timeline read.
   const mergedAtMs = authority?.merged_at ? Date.parse(authority.merged_at) : NaN;
   if (Number.isNaN(mergedAtMs)) {
     throw new CloseHeldError(
@@ -386,6 +364,10 @@ export async function verifyReconcileClose(
       false,
     );
   }
+
+  // Bounded reopen-timeline confirmation runs before the final snapshot read,
+  // so a hold or edit landing during timeline pagination is caught by the last
+  // live read below rather than slipping past an already-known check.
   try {
     const reopenedAt = await githubFetchReopenAfter(repoFullName, issueNumber, new Date(mergedAtMs));
     if (reopenedAt) {
@@ -410,6 +392,40 @@ export async function verifyReconcileClose(
     const message = error instanceof Error ? error.message : String(error);
     console.warn(`${repoFullName}: reopen re-confirmation before close failed (${message}); close is held`);
     throw new CloseHeldError("reopen re-confirmation failed; holding close for a later pass", true);
+  }
+
+  // Final live snapshot read, the last thing before the single-attempt PATCH.
+  let live: { state: string; updated_at?: string | null };
+  try {
+    live = await githubFetchIssue(repoFullName, issueNumber);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(`${repoFullName}: live issue recheck before close failed (${message}); close is held`);
+    throw new CloseHeldError("live issue recheck failed; holding close for a later pass", true);
+  }
+  if (live.state !== "open") {
+    throw new CloseHeldError("issue already closed upstream; no close needed", false);
+  }
+
+  const plannedAtMs = plannedUpdatedAt ? Date.parse(plannedUpdatedAt) : NaN;
+  const liveAtMs = live.updated_at ? Date.parse(live.updated_at) : NaN;
+  // Fail closed on unverifiable state (#1727 review): a stamp that cannot be
+  // compared is not a clean snapshot. The note carries no stamp (#1730 review):
+  // an embedded value would defeat the #1363 identical-note suppression. The
+  // stamps stay in the log.
+  if (Number.isNaN(plannedAtMs) || Number.isNaN(liveAtMs)) {
+    console.warn(
+      `${repoFullName}: issue #${issueNumber} snapshot cannot be compared (planned ${plannedUpdatedAt ?? "missing"} vs live ${live.updated_at ?? "missing"}); close held fail-closed`,
+    );
+    throw new CloseHeldError("issue snapshot cannot be verified; holding close for a later pass", false);
+  }
+  if (liveAtMs !== plannedAtMs) {
+    // Non-retryable: another attempt re-reads the same edited issue. The next
+    // pass re-plans from the current snapshot and re-decides.
+    console.warn(
+      `${repoFullName}: issue #${issueNumber} updated_at moved from ${plannedUpdatedAt} to ${live.updated_at}; close re-deciding on a later pass`,
+    );
+    throw new CloseHeldError("issue changed since this pass planned the close; re-deciding on a later pass", false);
   }
 }
 

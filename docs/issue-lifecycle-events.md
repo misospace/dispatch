@@ -234,22 +234,26 @@ is withheld with its own stable skip text and no label rides along (#1730
 review). A single unorderable merge already withholds the same way.
 
 Immediately before EVERY close attempt — including each retry — the
-reconciler re-confirms against the forge (#1730 review): it re-reads the live
-issue (if GitHub already closed it, the close is dropped with
-`issue already closed upstream`), rejects a changed snapshot (a live
-`updated_at` past the pass-start listing's means the issue was edited after
-the pass decided — a label, an assignee, a body edit, a claim, or a
-close→reopen pair the timeline read missed — so the plan is stale and the
-close is held for the next pass to re-decide), and re-runs the bounded reopen
-timeline check since the merge (a post-merge reopen withholds). The snapshot
-check runs before the timeline read, so a moved issue costs one request, and
-it is skipped when either stamp is missing rather than held on a guess. A
-read that fails
+reconciler re-confirms against the forge (#1730 review): it re-runs the bounded
+reopen timeline check since the merge (a post-merge reopen withholds), then
+re-reads the live issue as the final check immediately before the
+single-attempt PATCH (if GitHub already closed it, the close is dropped with
+`issue already closed upstream`, and a changed snapshot withholds — a live
+`updated_at` that does not match the pass-start listing's means the issue was
+edited after the pass decided: a label, an assignee, a body edit, a claim, or a
+close→reopen pair the timeline read missed, so the plan is stale and the close
+is held for the next pass to re-decide). The live snapshot check runs AFTER the
+timeline read on purpose, so a hold or edit that lands while the timeline
+paginates is caught by this last read rather than slipping past an already-known
+check; and a stamp that cannot be compared — either side missing or unparseable
+— fails closed too, because a clean reopen timeline establishes only reopen
+history, not that the labels/claim/hold or closing plan still match (#1727
+review). A read that fails
 holds the close retryably, so the retry chain re-verifies instead of writing
 blind — this also settles an ambiguous earlier attempt whose PATCH may have
 applied, or a maintainer hold/reopen that landed between attempts. The
 residual race stays deliberate and accepted: a maintainer who closes or
-reopens the issue in the single request between the verification read and the
+reopens the issue in the single request between this final live read and the
 PATCH is not observed; GitHub offers no conditional close; an erroneous
 re-close stays until the next sync records the `issue_reopened` event, which
 every later pass's confirmation honors. And if the reopen evidence read
