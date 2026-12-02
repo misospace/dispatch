@@ -81,6 +81,29 @@ describe("getSourceOfferUrl", () => {
     expect(warn.mock.calls.flat().join(" ")).not.toContain("javascript:");
   });
 
+  it("ignores a value with an embedded newline fail-closed (URL parser would strip it and retarget the host)", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    process.env.DISPATCH_SOURCE_OFFER_URL = "https://good.example\n@evil.example/path";
+    const mod = await import("./dispatch-env");
+    expect(mod.getSourceOfferUrl()).toBeUndefined();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls.flat().join(" ")).not.toContain("evil.example");
+  });
+
+  it("ignores values with an embedded tab or other control character fail-closed", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const mod = await import("./dispatch-env");
+    for (const url of [
+      "https://good.example\t@evil.example",
+      "https://good.example\u0000/path",
+      "https://good.example\u007f/path",
+    ]) {
+      mod.resetCaches();
+      process.env.DISPATCH_SOURCE_OFFER_URL = url;
+      expect(mod.getSourceOfferUrl()).toBeUndefined();
+    }
+  });
+
   it("treats a whitespace-only value as unset", async () => {
     process.env.DISPATCH_SOURCE_OFFER_URL = "   ";
     const mod = await import("./dispatch-env");

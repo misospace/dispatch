@@ -56,9 +56,12 @@ let _warnedInvalidSourceOfferUrl = false;
  * (never an unmodified upstream branch), and it must carry no secrets.
  *
  * Non-http(s) values are ignored fail-closed (the footer could otherwise
- * render a `javascript:` or `data:` link) with a one-time warning that names
- * the env var only. A trailing slash is stripped only when the slash cannot
- * be inside a query or fragment.
+ * render a `javascript:` or `data:` link), as are values containing ASCII
+ * control characters: the browser's URL parser strips tab/newline anywhere in
+ * the input, so `https://good.example\n@evil.example` would otherwise render
+ * a link whose host is `evil.example`. Both rejections warn once and name the
+ * env var only. A trailing slash is stripped only when the slash cannot be
+ * inside a query or fragment.
  *
  * Resolution order:
  * 1. DISPATCH_SOURCE_OFFER_URL
@@ -70,7 +73,9 @@ export function getSourceOfferUrl(): string | undefined {
 
   const url = process.env.DISPATCH_SOURCE_OFFER_URL?.trim();
   if (!url) return undefined;
-  if (!/^https?:\/\//i.test(url)) {
+  // C0 controls + DEL: the URL parser strips tab/newline anywhere in the input,
+  // so a prefix-only check lets `https://good.example\n@evil.example` retarget the host.
+  if (!/^https?:\/\//i.test(url) || /[\u0000-\u001F\u007F]/.test(url)) {
     if (!_warnedInvalidSourceOfferUrl) {
       _warnedInvalidSourceOfferUrl = true;
       console.warn(
