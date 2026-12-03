@@ -118,11 +118,6 @@ vi.mock("@/lib/prisma", () => ({
 
 vi.mock("@/lib/dispatch-env", () => makeDispatchEnvMock("test-token"));
 
-vi.mock("@/lib/agent-work", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/agent-work")>()),
-  releaseStaleWork: vi.fn(async () => []),
-}));
-
 vi.mock("@/lib/ownership-reconciliation", () => ({
   // #1254: operator release supersedes pending reconciler intents; the fake
   // records nothing.

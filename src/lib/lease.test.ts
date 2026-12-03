@@ -56,7 +56,7 @@ vi.mock("@/lib/next-action", () => ({
 }));
 
 import { Prisma } from "@prisma/client";
-import { upsertLease, isLeaseExpired, findActiveLeasesForIssue, releaseLease, releaseLeaseIfUnchanged, releaseExpiredLeases, resolveActiveWork, findLeasedIssueIds, calculateLeaseExpiry, DEFAULT_LEASE_TTL_MS } from "./lease";
+import { upsertLease, findActiveLeasesForIssue, releaseLease, releaseLeaseIfUnchanged, releaseExpiredLeases, resolveActiveWork, findLeasedIssueIds, calculateLeaseExpiry, DEFAULT_LEASE_TTL_MS } from "./lease";
 
 function makeNow() { return new Date(); }
 function makeLease(overrides: Partial<any> = {}) {
@@ -81,24 +81,6 @@ describe("calculateLeaseExpiry", () => {
     const after = Date.now();
     expect(expiry.getTime() - before).toBeGreaterThanOrEqual(DEFAULT_LEASE_TTL_MS - 2);
     expect(expiry.getTime() - before).toBeLessThanOrEqual(DEFAULT_LEASE_TTL_MS + 2);
-  });
-});
-
-describe("isLeaseExpired", () => {
-  it("returns true when expiredAt is in the past", () => {
-    const lease = { expiredAt: new Date(Date.now() - 1000) };
-    expect(isLeaseExpired(lease)).toBe(true);
-  });
-
-  it("returns false when expiredAt is in the future", () => {
-    const lease = { expiredAt: new Date(Date.now() + 1000) };
-    expect(isLeaseExpired(lease)).toBe(false);
-  });
-
-  it("returns true when expiredAt equals now (at boundary)", () => {
-    const now = new Date();
-    const lease = { expiredAt: now };
-    expect(isLeaseExpired(lease, now)).toBe(true);
   });
 });
 

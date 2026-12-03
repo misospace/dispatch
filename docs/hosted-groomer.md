@@ -121,9 +121,8 @@ Two paths must keep carrying the id, and tests cover both:
 - `src/lib/groomer/llm.ts` sends it on the planning call, its `json_object`
   fallback, every retry, and the repair turn.
 
-One-shot calls stay unpinned on purpose. The lesson feed
-(`src/lib/lesson-feed.ts`) makes a single stateless call per fix outcome, so it
-sends no session id and keeps normal per-request routing.
+One-shot calls stay unpinned on purpose: any caller outside these two paths
+sends no session id and keeps LiteLLM's normal per-request routing.
 
 ## Endpoint
 

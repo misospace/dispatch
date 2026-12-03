@@ -124,7 +124,7 @@ Dispatch can optionally run issue grooming itself by calling an OpenAI-compatibl
 | `DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS` | No | The model's real context window in tokens. Derives the exploration budget from it and ignores the preset. Recommended for self-hosted models. |
 | `DISPATCH_GROOMER_DRY_RUN` | No | Defaults to `true`; when true, returns a mutation plan without GitHub or DB writes. Legacy boolean view of `DISPATCH_GROOMER_MODE`. |
 | `DISPATCH_GROOMER_MODE` | No | Off/observe/auto rollout mode (#1542). `observe` runs the full assessment with zero external writes and records a durable `would_act`/`would_noop`/`would_refuse`/`assessment_unavailable` disposition on the run; `auto` writes; `off` disables. Unset maps from `DISPATCH_GROOMER_DRY_RUN` (`true` → `observe`, `false` → `auto`); an explicit mode wins over the dry-run boolean. |
-| `DISPATCH_LLM_RESPONSE_FORMAT` | No | Defaults to `true`: the groomer and lesson feed send `response_format` (`json_schema`, falling back to `json_object`). Set `false` for backends that implement neither; the prompts still demand JSON and the output is still validated. |
+| `DISPATCH_LLM_RESPONSE_FORMAT` | No | Defaults to `true`: the hosted groomer sends `response_format` (`json_schema`, falling back to `json_object`). Set `false` for backends that implement neither; the prompts still demand JSON and the output is still validated. |
 | `DISPATCH_GROOMER_REPO_CONTEXT_ENABLED` | No | Enables bounded GitHub API repository context. Defaults to `false`. |
 | `DISPATCH_GROOMER_MAX_CONTEXT_FILES` | No | Maximum files included in repository context. Defaults to `5`. |
 | `DISPATCH_GROOMER_MAX_SEARCHES` | No | Maximum GitHub code searches per grooming run. Defaults to `3`. |
@@ -168,10 +168,10 @@ Note that `require` differs from libpq here. In libpq it means encrypt without v
 ### Auth, Triage, Queue, and Webhooks
 
 These variables tune the OIDC callback, the operator-UI triage surface, the queue
-view, the inbound webhook handlers (PR followup, issue labels), and the lesson feed.
+view, and the inbound webhook handlers (PR followup, issue labels).
 Most have safe defaults and can be omitted in small deployments.
 
-The lesson feed shares `DISPATCH_LLM_API_KEY` and `DISPATCH_LLM_BASE_URL` with the hosted groomer; `OPENAI_API_KEY` and `OPENAI_BASE_URL` are retained only as legacy fallbacks.
+The legacy lesson feed extension is retired: `src/lib/lesson-feed.ts`, `DISPATCH_LESSON_FEED_*`, and the `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENAI_MODEL` fallbacks have been removed. The pr-fix queue stopped firing the feed automatically (#970) and no replacement machinery ships with Dispatch.
 
 | Variable | Required | Description |
 |----------|----------|-------------|
@@ -187,11 +187,6 @@ The lesson feed shares `DISPATCH_LLM_API_KEY` and `DISPATCH_LLM_BASE_URL` with t
 | `WEBHOOK_GATEWAY_MODE` | No | When set to `true`, disables the built-in signature check because an upstream API gateway has already verified the request. Must be the literal string `"true"` or `"false"` (parsed as a string, not a boolean). |
 | `PR_FOLLOWUP_BOT_IDENTITIES` | No | Comma-separated bot logins whose PR events are ingested (default `github-actions[bot]`). Example: `github-actions[bot],dependabot[bot]`. |
 | `PR_FOLLOWUP_BRANCH_OWNERS` | No | Comma-separated GitHub logins considered the canonical owner of a followup branch. Used to suppress "needs author" nudges. |
-| `OPENAI_API_KEY` | Conditional | Legacy OpenAI API key fallback for the lesson feed. Ignored when `DISPATCH_LLM_API_KEY` is set. |
-| `OPENAI_BASE_URL` | No | Legacy OpenAI-compatible base URL fallback for the lesson feed. Ignored when `DISPATCH_LLM_BASE_URL` is set. |
-| `DISPATCH_LESSON_FEED_MODEL` | No | Model for the lesson feed. Takes precedence over `DISPATCH_GROOMER_MODEL` and `OPENAI_MODEL`. |
-| `OPENAI_MODEL` | No | Legacy model fallback for the lesson feed. Ignored when `DISPATCH_LESSON_FEED_MODEL` or `DISPATCH_GROOMER_MODEL` is set. |
-| `DISPATCH_LESSON_FEED_ENABLED` | No | Opt-in gate for the lesson feed (#970). When unset, or anything other than the literal string `"true"`, `extractLessonFromFixOutcome()` in `src/lib/lesson-feed.ts` returns `no_lesson` without making any LLM call. The pr-fix queue no longer fires the feed automatically — deployments that want their own downstream (dedupe via `lessonAlreadyCovered` + open an AGENTS.md PR) must enable this env var and wire the call themselves. |
 | `DISPATCH_AGENT_NAME` | No | Display name used by the agent when posting heartbeats. Defaults to the host's `HOSTNAME` env var. |
 | `DISPATCH_CLOSED_ISSUE_RETENTION_DAYS` | No | Days that a closed issue is kept before `/api/issues/prune-closed` is allowed to remove it. Defaults to `30`. |
 | `DISPATCH_DONE_RETENTION_DAYS` | No | Days that a done issue is kept before the issue list endpoint filters it out. Defaults to `7`. |

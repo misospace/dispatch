@@ -6,7 +6,7 @@ function mutatedItem(result: MarkPrFixResult): any {
   return result.item;
 }
 
-const { surfacingMocks, lessonFeedMocks, githubPrsMocks } = vi.hoisted(() => ({
+const { surfacingMocks, githubPrsMocks } = vi.hoisted(() => ({
   surfacingMocks: {
     surfacePrFixBlocked: vi.fn().mockResolvedValue({ labelApplied: true, commentPosted: true, errors: [] }),
     surfacePrFixParked: vi.fn().mockResolvedValue({ commentPosted: true, commentUpdated: false, skippedTerminal: false, errors: [] }),
@@ -16,9 +16,6 @@ const { surfacingMocks, lessonFeedMocks, githubPrsMocks } = vi.hoisted(() => ({
       const passed = text.matchAll(/https:\/\/[^\s"'<>]+/g);
       return Array.from(passed).map((m) => m[0]);
     }),
-  },
-  lessonFeedMocks: {
-    extractLessonFromFixOutcome: vi.fn().mockResolvedValue({ kind: "no_lesson" as const }),
   },
   githubPrsMocks: {
     fetchPullRequestMergeState: vi.fn(async (_repo: string, _pr: number): Promise<{ mergeableState: string | null; mergeable: boolean | null }> => ({ mergeableState: null, mergeable: null })),
@@ -33,10 +30,6 @@ vi.mock("./pr-fix-surfacing", () => ({
   surfacePrFixRequeued: surfacingMocks.surfacePrFixRequeued,
   surfacePrFixUnblocked: surfacingMocks.surfacePrFixUnblocked,
   extractUrlsFromText: surfacingMocks.extractUrlsFromText,
-}));
-
-vi.mock("./lesson-feed", () => ({
-  extractLessonFromFixOutcome: lessonFeedMocks.extractLessonFromFixOutcome,
 }));
 
 vi.mock("./github-prs", () => ({
@@ -1196,78 +1189,6 @@ describe("pr-fix surfacing integration", () => {
     await markPrFixItem(client, { repo: "org/repo", pr: 50, status: "FIXED" });
 
     expect(surfacingMocks.surfacePrFixBlocked).not.toHaveBeenCalled();
-  });
-});
-
-describe("pr-fix lesson feed trigger removed (#970)", () => {
-  // Issue #970: markPrFixItem previously fired extractLessonFromFixOutcome on
-  // every clean QUEUED -> FIXED transition with feedback.length >= 2, but the
-  // only consumer of the result was a console.info line. Every qualifying
-  // transition burned an LLM call whose output was discarded. The trigger
-  // block and the `lesson-feed` import were removed from pr-fix-queue.ts;
-  // `extractLessonFromFixOutcome` still lives in src/lib/lesson-feed.ts but
-  // is opt-in via DISPATCH_LESSON_FEED_ENABLED. These tests guard against
-  // the trigger being re-introduced.
-  let client: ReturnType<typeof makeClient>;
-
-  beforeEach(() => {
-    client = makeClient();
-    surfacingMocks.surfacePrFixBlocked.mockClear();
-    lessonFeedMocks.extractLessonFromFixOutcome.mockClear();
-  });
-
-  it("does not invoke extractLessonFromFixOutcome on QUEUED -> FIXED with feedback.length >= 2", async () => {
-    await enqueuePrFixItem(client, {
-      repo: "org/repo",
-      pr: 60,
-      lane: "NORMAL",
-      reason: "ci failure",
-      feedback: "first attempt",
-      evidenceKey: "k1",
-    });
-    await enqueuePrFixItem(client, {
-      repo: "org/repo",
-      pr: 60,
-      lane: "NORMAL",
-      reason: "ci failure",
-      feedback: "second attempt",
-      evidenceKey: "k2",
-    });
-    lessonFeedMocks.extractLessonFromFixOutcome.mockClear();
-
-    await markPrFixItem(client, { repo: "org/repo", pr: 60, status: "FIXED" });
-
-    // The pre-#970 trigger was fire-and-forget (void + .then); wait a
-    // microtask in case anything sneaks back in asynchronously.
-    await new Promise((r) => setTimeout(r, 0));
-    expect(lessonFeedMocks.extractLessonFromFixOutcome).not.toHaveBeenCalled();
-  });
-
-  it("does not invoke extractLessonFromFixOutcome on BLOCKED -> FIXED with feedback.length >= 2", async () => {
-    // Same regression guard but starting from BLOCKED — the original trigger
-    // also ran on every FIXED transition regardless of the prior status.
-    await enqueuePrFixItem(client, {
-      repo: "org/repo",
-      pr: 61,
-      lane: "NEEDS_HUMAN",
-      reason: "needs human",
-      feedback: "first",
-      evidenceKey: "k1",
-    });
-    await enqueuePrFixItem(client, {
-      repo: "org/repo",
-      pr: 61,
-      lane: "NEEDS_HUMAN",
-      reason: "needs human",
-      feedback: "second",
-      evidenceKey: "k2",
-    });
-    lessonFeedMocks.extractLessonFromFixOutcome.mockClear();
-
-    await markPrFixItem(client, { repo: "org/repo", pr: 61, status: "FIXED" });
-
-    await new Promise((r) => setTimeout(r, 0));
-    expect(lessonFeedMocks.extractLessonFromFixOutcome).not.toHaveBeenCalled();
   });
 });
 

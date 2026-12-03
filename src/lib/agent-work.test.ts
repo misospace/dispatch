@@ -6,8 +6,6 @@ import {
   startAgentWork,
   checkpointAgentWork,
   finishAgentWork,
-  getActiveWorkByAgent,
-  releaseStaleWork,
 } from "./agent-work";
 import { CURRENT_CLAIM_WORK_ORDER_BY } from "./worker-ownership";
 
@@ -545,40 +543,6 @@ describe("finishAgentWork", () => {
     expect(result).toBeNull();
     expect(otherIssue.state).toBe("IN_PROGRESS");
     expect(tx.agentWork.update).not.toHaveBeenCalled();
-  });
-});
-
-describe("releaseStaleWork", () => {
-  it("marks work as STALE when heartbeat is old", async () => {
-    const tx = createMockTransaction();
-    const oldDate = new Date(Date.now() - 10 * 60 * 1000); // 10 minutes ago
-    tx.agentWork.findMany.mockResolvedValue([{ id: "stale-work", state: "IN_PROGRESS", lastHeartbeatAt: oldDate }]);
-
-    const result = await releaseStaleWork(tx, 5 * 60 * 1000); // 5 minute threshold
-
-    expect(result).toHaveLength(1);
-    // Per-state gate (#1316): heartbeat-gated CLAIMED/IN_PROGRESS rows, and
-    // BLOCKED rows gated on the park deadline only — a parked BLOCKED row
-    // (future expiry) is never selected or terminalized here.
-    const perStateGate = [
-      {
-        state: { in: ["CLAIMED", "IN_PROGRESS"] },
-        OR: [{ lastHeartbeatAt: { lt: expect.any(Date) } }, { leaseExpiresAt: { lt: expect.any(Date) } }],
-      },
-      {
-        state: "BLOCKED",
-        OR: [{ leaseExpiresAt: { lt: expect.any(Date) } }, { leaseExpiresAt: null }],
-      },
-    ];
-    expect(tx.agentWork.findMany).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { OR: perStateGate } }),
-    );
-    expect(tx.agentWork.updateMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: expect.objectContaining({ OR: perStateGate }),
-        data: expect.objectContaining({ state: "STALE" }),
-      }),
-    );
   });
 });
 
