@@ -67,6 +67,12 @@ const { mocks, matchRow, applyData } = vi.hoisted(() => {
       return false;
     }
     if (where.attemptEvidenceWatermark === null && row.attemptEvidenceWatermark != null) return false;
+    // #1676 re-review: the model-phase append pins the authority read-set the
+    // gate decided on (linked issue + head/episode identity); enforce that
+    // equality like any other scalar so the pin's miss is observable.
+    for (const key of ["issue", "headSha", "attemptHeadSha", "rebaseEpisodeId"] as const) {
+      if (key in where && (row[key] ?? null) !== (where[key] ?? null)) return false;
+    }
     if (
       Array.isArray(where.postDispatchEvidenceKeys?.equals) &&
       JSON.stringify(row.postDispatchEvidenceKeys ?? []) !== JSON.stringify(where.postDispatchEvidenceKeys.equals)
@@ -1460,6 +1466,78 @@ describe("stale-candidate model-phase races (#1676 re-review)", () => {
     expect(row.dispatchedGeneration).toBe(2);
     expect(row.dispatchedAt).not.toBeNull();
     expect(warn.mock.calls.flat().join(" ")).toContain("stamp rollback did not apply");
+    info.mockRestore();
+    warn.mockRestore();
+  });
+
+  // #1676 re-review (parent-relink authority): locking the queue-read issue
+  // cannot authorize a row that enqueue has since moved to another parent at
+  // the same generation. The model wall must be compared against the
+  // confirming row's live `issue`, and pinned (with the head/episode identity)
+  // on the append, so neither the snapshot window nor the append window can
+  // ship it.
+  it("a parent relink before the confirming read refuses the model-phase hand-out (#1676 re-review)", async () => {
+    process.env.DISPATCH_REBASE_MODEL_AGENTS = AGENT;
+    // Model-required row linked to NORMAL issue 7; the poll's queue read (and
+    // both parent classification reads) see that identity.
+    const row = { ...modelRequiredRebaseRow(108), issue: 7 };
+    mocks.prFixRows.push(row);
+    mocks.issueFindFirst.mockResolvedValue({ currentLane: "local" });
+    mocks.issueFindFirstLocked.mockResolvedValue({ currentLane: "local" });
+    const raced = raceRowOnConfirmRead(row.id, (live: any) => {
+      live.issue = 8; // enqueue-side relink to the frontier parent, same generation
+    });
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const body = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
+
+    expect(raced()).toBe(true);
+    expect(body.type).toBe("idle");
+    // Issue 7's NOT_ESCALATED lock never authorizes issue 8's row: no model
+    // wall, no hand-out, no receipt — the episode's model stage stays unspent.
+    expect("rebaseModel" in body).toBe(false);
+    expect(row.agentHandouts).toEqual([]);
+    expect(row.handoutReceipts).toEqual([]);
+    // The refused pass rolls back its own dispatch stamp (#1676 review).
+    expect(row.dispatchedGeneration).toBeNull();
+    expect(row.dispatchedAt).toBeNull();
+    const logs = info.mock.calls.flat().join(" ");
+    expect(logs).toContain("enqueue-side relink");
+    expect(logs).toContain("org/repo#108");
+    info.mockRestore();
+    warn.mockRestore();
+  });
+
+  it("a parent relink landing after the confirming snapshot misses the model-phase append pin (#1676 re-review)", async () => {
+    process.env.DISPATCH_REBASE_MODEL_AGENTS = AGENT;
+    const row = { ...modelRequiredRebaseRow(109), issue: 7 };
+    mocks.prFixRows.push(row);
+    mocks.issueFindFirst.mockResolvedValue({ currentLane: "local" });
+    mocks.issueFindFirstLocked.mockResolvedValue({ currentLane: "local" });
+    // The relink commits between the confirming snapshot and the append: the
+    // hand-out append (the only write pushing agentHandouts) sees the row
+    // already under the new parent, so its authority pin must miss.
+    mocks.prFixUpdateMany.mockImplementation(async (args: any) => {
+      if (Array.isArray(args?.data?.agentHandouts?.push)) row.issue = 8;
+      const target = mocks.prFixRows.find((candidate: any) => matchRow(candidate, args.where));
+      if (!target) return { count: 0 };
+      applyData(target, args.data);
+      return { count: 1 };
+    });
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const body = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
+
+    expect(body.type).toBe("idle");
+    // The confirmed snapshot saw issue 7, so no drift refusal fired; the
+    // append's conditional pin is what keeps the wall off the relinked row.
+    expect(row.agentHandouts).toEqual([]);
+    expect(row.handoutReceipts).toEqual([]);
+    // The pin miss is this pass's own refused issuance: its stamp rides back.
+    expect(row.dispatchedGeneration).toBeNull();
+    expect(row.dispatchedAt).toBeNull();
     info.mockRestore();
     warn.mockRestore();
   });
