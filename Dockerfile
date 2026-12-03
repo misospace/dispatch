@@ -9,6 +9,22 @@ FROM base AS prod-deps
 WORKDIR /app
 COPY package.json package-lock.json* ./
 RUN npm ci --omit=dev
+# Prisma Studio is dead weight in shipped images -- the runner only runs
+# `prisma migrate deploy`/`validate` -- and its UI dependency elkjs 0.11.1 is
+# EPL-2.0, pinned by every @prisma/studio-core release; no Prisma stable drops
+# it (#1723). A plain `rm -rf` is not enough: prisma's cli.js requires
+# @prisma/studio-core/data/{bff,mysql2,node-sqlite,postgresjs} eagerly at
+# startup, so deleting the package breaks `prisma migrate deploy` on boot.
+# Replace Studio with an empty-export stub covering exactly those four
+# subpaths, then delete elkjs; `prisma studio` inside an image fails with
+# module-not-found by design (docs/licensing.md). This layer becomes a no-op
+# once a Prisma stable ships without studio-core and can be dropped then; the
+# "Assert runner image ships no elkjs" step in .github/workflows/image.yaml is
+# the guard either way.
+RUN rm -rf node_modules/@prisma/studio-core node_modules/elkjs \
+    && mkdir -p node_modules/@prisma/studio-core/data \
+    && printf '{"name":"@prisma/studio-core","version":"0.0.0-stub","license":"Apache-2.0"}\n' > node_modules/@prisma/studio-core/package.json \
+    && for s in bff mysql2 node-sqlite postgresjs; do printf 'module.exports = {};\n' > node_modules/@prisma/studio-core/data/$s.js; done
 
 # Production-only dependency tree for the MCP image: the app's full production
 # closure (@modelcontextprotocol/sdk, zod, next, prisma + transitive), plus tsx
@@ -36,6 +52,13 @@ RUN npm ci --omit=dev
 # image.yaml is the guard if npm's behavior drifts.
 RUN node -e 'const f="./package.json",p=require(f);const range=p.devDependencies&&p.devDependencies.tsx;if(!range)throw new Error("tsx missing from devDependencies (#1173)");p.dependencies=p.dependencies||{};p.dependencies.tsx=range;delete p.devDependencies;require("fs").writeFileSync(f,JSON.stringify(p,null,2)+"\n")' \
     && npm install --no-save --no-audit --no-fund
+# Same Studio/elkjs removal as prod-deps above (#1723), and it must run last:
+# the npm install above reifies studio-core from the unchanged lock. This image
+# never runs the Prisma CLI, so the stub is pure recipe parity.
+RUN rm -rf node_modules/@prisma/studio-core node_modules/elkjs \
+    && mkdir -p node_modules/@prisma/studio-core/data \
+    && printf '{"name":"@prisma/studio-core","version":"0.0.0-stub","license":"Apache-2.0"}\n' > node_modules/@prisma/studio-core/package.json \
+    && for s in bff mysql2 node-sqlite postgresjs; do printf 'module.exports = {};\n' > node_modules/@prisma/studio-core/data/$s.js; done
 
 FROM base AS builder
 WORKDIR /app

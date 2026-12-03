@@ -472,6 +472,18 @@ model PrFixQueueItem {
   // (`scopedRebaseSemanticConflict`), which treats a context left from a
   // superseded head as none.
   semanticConflict           Json?
+  // #1689: merge-conflict marker on a live REVIEW_FEEDBACK row. Review
+  // feedback supersedes the mechanical rebase lane, so a CONFLICTING
+  // observation of a PR whose row already holds non-terminal review feedback
+  // collapses into that row instead of rewriting its type/reason/feedback.
+  // The collapse records this structured flag (state + observed head +
+  // stamp); hand-outs of the row carry it plus a rebase-before-review-fixes
+  // instruction. Cleared when a sweep observes the PR no longer CONFLICTING
+  // (clearResolvedConflictItems). Written only by the enqueue-side collapse
+  // in pr-fix-queue/enqueue.ts.
+  conflictState              String?
+  conflictHeadSha            String?
+  conflictFlaggedAt          DateTime?
   author                   String?
   // #1569: ORIGINAL CLAIMANT of the PR-fix work — the agent/owner identity
   // that owned the work when the row was ingested. Distinct boundaries:

@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { describe, expect, it, vi, beforeEach } from "vitest";
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
 import { renderToString } from "react-dom/server";
 import React from "react";
@@ -47,6 +47,7 @@ vi.mock("next/link", () => ({
 }));
 
 import RootLayout from "./layout";
+import { resetCaches } from "@/lib/dispatch-env";
 
 describe("RootLayout app shell", () => {
   beforeEach(() => {
@@ -194,6 +195,44 @@ describe("RootLayout app shell", () => {
       </RootLayout>,
     );
     expect(screen.getByText(versionLabel)).toBeInTheDocument();
+  });
+});
+
+describe("AGPL §13 source-offer footer link (dispatch#1721)", () => {
+  beforeEach(() => {
+    delete process.env.DISPATCH_SOURCE_OFFER_URL;
+    resetCaches();
+  });
+  afterEach(() => {
+    delete process.env.DISPATCH_SOURCE_OFFER_URL;
+    resetCaches();
+  });
+
+  it("renders a Source code footer link when DISPATCH_SOURCE_OFFER_URL is set", () => {
+    process.env.DISPATCH_SOURCE_OFFER_URL =
+      "https://code.example.com/dispatch-source/tree/abc1234";
+    const { container } = render(
+      <RootLayout>
+        <span />
+      </RootLayout>,
+    );
+    const link = container.querySelector("footer a");
+    expect(link?.textContent).toBe("Source code");
+    expect(link?.getAttribute("href")).toBe(
+      "https://code.example.com/dispatch-source/tree/abc1234",
+    );
+    expect(link?.getAttribute("target")).toBe("_blank");
+    expect(link?.getAttribute("rel")).toBe("noopener noreferrer");
+  });
+
+  it("omits the footer entirely when DISPATCH_SOURCE_OFFER_URL is unset", () => {
+    const { container } = render(
+      <RootLayout>
+        <span />
+      </RootLayout>,
+    );
+    expect(container.querySelector("footer")).toBeNull();
+    expect(screen.queryByText("Source code")).toBeNull();
   });
 });
 

@@ -3771,6 +3771,134 @@ describe("GET /api/agents/[agentName]/next-task", () => {
       expect(mocks.findLeasedIssueIds).not.toHaveBeenCalled();
     });
   });
+
+  it("ships a flagged REVIEW_FEEDBACK hand-out with the conflict flag and the rebase instruction (#1689)", async () => {
+    const flagged = {
+      ...prFixRow(14),
+      type: "REVIEW_FEEDBACK",
+      reason: "Review feedback needs fixes",
+      feedback: ["rename the helper"],
+      conflictState: "CONFLICTING",
+      conflictHeadSha: "b".repeat(40),
+      conflictFlaggedAt: new Date("2026-11-08T13:00:00.000Z"),
+    };
+    mocks.prFixFindMany.mockResolvedValue([flagged]);
+    mocks.prFixFindUnique.mockImplementation(async ({ where }: any) =>
+      where.id === flagged.id ? flagged : null,
+    );
+    const body = await (
+      await GET(request(exclusionUrl()), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })
+    ).json();
+    expect(body.type).toBe("followup-pr");
+    expect(body.prFixItem.fixType).toBe("REVIEW_FEEDBACK");
+    expect(body.mergeConflict).toEqual({
+      observedHeadSha: "b".repeat(40),
+      flaggedAt: "2026-11-08T13:00:00.000Z",
+    });
+    expect(body.reasons[0]).toBe("Review feedback needs fixes");
+    expect(
+      body.reasons.some(
+        (entry: string) =>
+          entry.includes("Merge conflict flag") &&
+          entry.includes("b".repeat(40)) &&
+          entry.includes("rebase"),
+      ),
+    ).toBe(true);
+  });
+
+  it("omits the conflict fields from an unflagged review hand-out (#1689)", async () => {
+    const plain = {
+      ...prFixRow(15),
+      type: "REVIEW_FEEDBACK",
+      reason: "Review feedback needs fixes",
+      feedback: [],
+    };
+    mocks.prFixFindMany.mockResolvedValue([plain]);
+    mocks.prFixFindUnique.mockImplementation(async ({ where }: any) =>
+      where.id === plain.id ? plain : null,
+    );
+    const body = await (
+      await GET(request(exclusionUrl()), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })
+    ).json();
+    expect(body.type).toBe("followup-pr");
+    expect("mergeConflict" in body).toBe(false);
+    expect(body.reasons).toEqual(["Review feedback needs fixes"]);
+  });
+
+  it("keeps a REBASE-dispatched hand-out plain when the type flipped to REVIEW_FEEDBACK mid-attempt (#1689 review)", async () => {
+    // The attempt was issued on the mechanical rebase lane (attemptType
+    // stamped REBASE); a later re-observation rewrote the mutable type to
+    // REVIEW_FEEDBACK while the live conflict marker stayed. The hand-out is
+    // still the REBASE lane — it must not ship the review conflict flag or
+    // the rebase-before-review-fixes instruction.
+    const row: any = {
+      ...prFixRow(16),
+      type: "REVIEW_FEEDBACK",
+      attemptType: "REBASE",
+      reason: "Review feedback needs fixes",
+      feedback: ["rename the helper"],
+      conflictState: "CONFLICTING",
+      conflictHeadSha: "c".repeat(40),
+      conflictFlaggedAt: new Date("2026-11-08T14:00:00.000Z"),
+    };
+    mocks.prFixFindMany.mockImplementation(async () => [row]);
+    mocks.prFixFindUnique.mockImplementation(async ({ where }: any) =>
+      where.id === row.id ? { ...row } : null,
+    );
+    const body = await (
+      await GET(request(capableExclusionUrl()), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })
+    ).json();
+    expect(body.type).toBe("followup-pr");
+    expect(body.prFixItem.fixType).toBe("REBASE");
+    expect("mergeConflict" in body).toBe(false);
+    expect(
+      body.reasons.some((entry: string) => entry.includes("Merge conflict flag")),
+    ).toBe(false);
+  });
+
+  it("ships the conflict flag on a REVIEW_FEEDBACK-dispatched hand-out after the type flipped to REBASE (#1689 review)", async () => {
+    // The mirror flip: the attempt was issued as review feedback, a later
+    // CONFLICTING re-observation rewrote the mutable type. The dispatched
+    // lane is still REVIEW_FEEDBACK, so the hand-out keeps the flag and the
+    // rebase-before-review-fixes instruction.
+    const row: any = {
+      ...prFixRow(17),
+      type: "REBASE",
+      attemptType: "REVIEW_FEEDBACK",
+      reason: "Review feedback needs fixes",
+      feedback: [],
+      conflictState: "CONFLICTING",
+      conflictHeadSha: "d".repeat(40),
+      conflictFlaggedAt: new Date("2026-11-08T15:00:00.000Z"),
+    };
+    mocks.prFixFindMany.mockImplementation(async () => [row]);
+    mocks.prFixFindUnique.mockImplementation(async ({ where }: any) =>
+      where.id === row.id ? { ...row } : null,
+    );
+    const body = await (
+      await GET(request(exclusionUrl()), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })
+    ).json();
+    expect(body.type).toBe("followup-pr");
+    expect(body.prFixItem.fixType).toBe("REVIEW_FEEDBACK");
+    expect(body.mergeConflict).toEqual({
+      observedHeadSha: "d".repeat(40),
+      flaggedAt: "2026-11-08T15:00:00.000Z",
+    });
+    expect(
+      body.reasons.some(
+        (entry: string) =>
+          entry.includes("Merge conflict flag") && entry.includes("d".repeat(40)),
+      ),
+    ).toBe(true);
+  });
 });
 
 describe("GET /api/agents/[agentName]/next-task — bound worker scope (#1129)", () => {

@@ -7,6 +7,7 @@ import { MobileNav } from "@/components/mobile-nav";
 import { AuthControls } from "@/components/auth-controls";
 import { GitHubLink } from "@/components/github-link";
 import { getVersionLabel } from "@/lib/version";
+import { getSourceOfferUrl } from "@/lib/dispatch-env";
 
 const inter = Inter({ subsets: ["latin"] });
 
@@ -37,6 +38,9 @@ export default function RootLayout({
 }: {
   children: React.ReactNode
 }) {
+  // AGPL §13: prominently offer the deployed version's source when the
+  // operator configured an offer URL (dispatch#1721). Omitted when unset.
+  const sourceOfferUrl = getSourceOfferUrl();
   return (
     <html lang="en" suppressHydrationWarning>
       <head>
@@ -116,6 +120,20 @@ Attention
             </div>
           </header>
           <main className="flex-1 mx-auto w-full max-w-screen-2xl px-4 sm:px-6 lg:px-8 py-6">{children}</main>
+          {sourceOfferUrl && (
+            <footer className="border-t bg-card">
+              <div className="mx-auto w-full max-w-screen-2xl px-4 sm:px-6 lg:px-8 py-3">
+                <a
+                  href={sourceOfferUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-sm text-muted-foreground hover:text-foreground"
+                >
+                  Source code
+                </a>
+              </div>
+            </footer>
+          )}
         </div>
       </body>
     </html>

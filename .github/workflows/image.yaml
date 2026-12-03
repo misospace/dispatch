@@ -99,6 +99,30 @@ jobs:
           docker run --rm --env DATABASE_URL=postgresql://localhost:5432/dispatch --entrypoint ./node_modules/.bin/prisma "$IMAGE" --version
           docker run --rm --env DATABASE_URL=postgresql://localhost:5432/dispatch --entrypoint ./node_modules/.bin/prisma "$IMAGE" validate
 
+      # #1723: elkjs 0.11.1 (EPL-2.0) reached the shipped images through
+      # prisma -> @prisma/studio-core. The Dockerfile prod-deps stage stubs
+      # Studio and deletes elkjs; the find over /app catches a nested duplicate
+      # or a next-traced copy, and stays green as a regression guard if a
+      # future Prisma stable drops studio-core on its own.
+      - name: Assert runner image ships no elkjs
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          IMAGE="$(printf '%s\n' "$TAGS" | head -n1)"
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            docker pull "$IMAGE"
+          fi
+          echo "Asserting no elkjs in image: $IMAGE"
+          docker run --rm --entrypoint sh "$IMAGE" -c '
+            hits=$(find /app -type d -name elkjs)
+            if [ -n "$hits" ]; then
+              echo "elkjs present in runner image:"
+              printf "%s\n" "$hits"
+              exit 1
+            fi
+          '
+
       # Trivy is the release gate, so this action is pinned to a commit SHA on
       # purpose: a floating tag (e.g. if upstream retagged it with a compromise)
       # must not reach a release build. Renovate's github-tags datasource cannot
@@ -228,4 +252,26 @@ jobs:
               fi
             done
             exit "$rc"
+          '
+
+      # #1723, same contract as the runner image: the mcp-deps stage deletes
+      # elkjs 0.11.1 (EPL-2.0) after reifying the prisma -> @prisma/studio-core
+      # chain. Find over /app so a nested duplicate cannot hide from the check.
+      - name: Assert MCP image ships no elkjs
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          IMAGE="$(printf '%s\n' "$TAGS" | head -n1)"
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            docker pull "$IMAGE"
+          fi
+          echo "Asserting no elkjs in image: $IMAGE"
+          docker run --rm --entrypoint sh "$IMAGE" -c '
+            hits=$(find /app -type d -name elkjs)
+            if [ -n "$hits" ]; then
+              echo "elkjs present in MCP image:"
+              printf "%s\n" "$hits"
+              exit 1
+            fi
           '

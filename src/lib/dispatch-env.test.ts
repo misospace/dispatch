@@ -6,6 +6,7 @@ import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 
 function clearAll() {
   delete process.env.DISPATCH_URL;
+  delete process.env.DISPATCH_SOURCE_OFFER_URL;
   delete process.env.DISPATCH_AGENT_TOKEN;
   delete process.env.DISPATCH_MAINTAINER_TOKEN;
   delete process.env.DISPATCH_WORKER_TOKEN;
@@ -34,6 +35,84 @@ describe("getDispatchUrl", () => {
   it("returns undefined when DISPATCH_URL is not set", async () => {
     const mod = await import("./dispatch-env");
     expect(mod.getDispatchUrl()).toBeUndefined();
+  });
+});
+
+describe("getSourceOfferUrl", () => {
+  beforeEach(() => {
+    clearAll();
+    vi.resetModules();
+  });
+  afterEach(() => { clearAll(); });
+
+  it("returns DISPATCH_SOURCE_OFFER_URL when set", async () => {
+    process.env.DISPATCH_SOURCE_OFFER_URL =
+      "https://code.example.com/dispatch-source/tree/v0.2.1-mod1";
+    const mod = await import("./dispatch-env");
+    expect(mod.getSourceOfferUrl()).toBe(
+      "https://code.example.com/dispatch-source/tree/v0.2.1-mod1",
+    );
+  });
+
+  it("strips trailing slashes from DISPATCH_SOURCE_OFFER_URL", async () => {
+    process.env.DISPATCH_SOURCE_OFFER_URL = "https://code.example.com/source//";
+    const mod = await import("./dispatch-env");
+    expect(mod.getSourceOfferUrl()).toBe("https://code.example.com/source");
+  });
+
+  it("keeps a trailing slash that sits inside a query or fragment", async () => {
+    process.env.DISPATCH_SOURCE_OFFER_URL =
+      "https://code.example.com/source?path=repo/";
+    let mod = await import("./dispatch-env");
+    expect(mod.getSourceOfferUrl()).toBe("https://code.example.com/source?path=repo/");
+    mod.resetCaches();
+    process.env.DISPATCH_SOURCE_OFFER_URL = "https://code.example.com/source#/tree/";
+    mod = await import("./dispatch-env");
+    expect(mod.getSourceOfferUrl()).toBe("https://code.example.com/source#/tree/");
+  });
+
+  it("ignores a non-http(s) value fail-closed and warns without the value", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    process.env.DISPATCH_SOURCE_OFFER_URL = "javascript:alert(1)";
+    const mod = await import("./dispatch-env");
+    expect(mod.getSourceOfferUrl()).toBeUndefined();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toContain("DISPATCH_SOURCE_OFFER_URL");
+    expect(warn.mock.calls.flat().join(" ")).not.toContain("javascript:");
+  });
+
+  it("ignores a value with an embedded newline fail-closed (URL parser would strip it and retarget the host)", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    process.env.DISPATCH_SOURCE_OFFER_URL = "https://good.example\n@evil.example/path";
+    const mod = await import("./dispatch-env");
+    expect(mod.getSourceOfferUrl()).toBeUndefined();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls.flat().join(" ")).not.toContain("evil.example");
+  });
+
+  it("ignores values with an embedded tab or other control character fail-closed", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const mod = await import("./dispatch-env");
+    for (const url of [
+      "https://good.example\t@evil.example",
+      "https://good.example\u0000/path",
+      "https://good.example\u007f/path",
+    ]) {
+      mod.resetCaches();
+      process.env.DISPATCH_SOURCE_OFFER_URL = url;
+      expect(mod.getSourceOfferUrl()).toBeUndefined();
+    }
+  });
+
+  it("treats a whitespace-only value as unset", async () => {
+    process.env.DISPATCH_SOURCE_OFFER_URL = "   ";
+    const mod = await import("./dispatch-env");
+    expect(mod.getSourceOfferUrl()).toBeUndefined();
+  });
+
+  it("returns undefined when DISPATCH_SOURCE_OFFER_URL is not set", async () => {
+    const mod = await import("./dispatch-env");
+    expect(mod.getSourceOfferUrl()).toBeUndefined();
   });
 });
 

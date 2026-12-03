@@ -119,7 +119,9 @@ observer — reconcile, and the backfill — so the same physical merge observed
 twice lands on one row. The reconciler records one `pr_merged` per *linked*
 merged PR (#1203), each with its `linkSource`. Link evidence comes only from
 an explicit correlation — a body Fixes/Closes/Resolves keyword or a
-branch-name pattern. PR titles are never consulted, for links or for the
+branch-name pattern. Correlation is not completion: only the body keyword
+closes an issue (#1727). A branch-name match records the merge link and
+never drives a close. PR titles are never consulted, for links or for the
 close decision: a merged PR that only names an issue in its title neither
 closes it nor records a merge for it. When a caller supplies no evidence
 list at all, the PR that actually drove a recorded close is still noted,
@@ -128,6 +130,149 @@ the observed action rather than a text guess. The dedupe stamp is
 canonicalized so a `Date` and GitHub's second-precision string form of the
 same merge produce the same key, keeping reconcile, sync, and backfill on
 one row per physical merge.
+
+A merge is completion evidence for the close it caused, not a standing
+license to close (#1727). Every close candidate — an open issue the newest
+body-keyword merge names — passes a bounded lifecycle confirmation before
+Dispatch writes the close. Local evidence narrows the question but never
+answers it alone: a cache row does not establish complete lifecycle
+coverage. Two cached observations can prove an override happened: a
+sync-recorded `issue_reopened` event, and the cached row's `closedAt`. They
+carry different precision. A cached `closedAt` newer than the merge is the
+strongest local fact — GitHub nulls `closed_at` on reopen, so a still-open
+row carrying a close after the merge proves a close→reopen cycle the merge does
+not own — and it withholds on its own. It is still read: no open close
+candidate is decided on cache alone, and the timeline carries the reopen's
+real time into the skip note rather than the close's stamp. A read that finds
+no post-merge reopen refutes that cached close instead of arguing with it
+(#1730 review). `Issue.closedAt` is a mirror field, and several writers stamp
+it locally: sync falls back to `new Date()` when GitHub closes an issue without
+a `closed_at`, the hosted groomer stamps one, and an agent close report stamps
+one. So a still-open row with a post-merge close and a clean timeline is a
+mirror that never converged, not proof of a maintainer. The pass clears the
+field with a write pinned to the value it read, so a sync that re-stamped the
+row in between is not overwritten, and it records
+`reconcile_stale_close_cleared` only after that write committed. If the write
+fails or clears no row, the withhold stays in force for the pass. If the read
+cannot answer, the recorded close remains the strongest fact and keeps
+withholding. The skip note names
+which of the two the pass actually saw: `reopened after merged PR #N` for an
+observed reopen, `close recorded after merged PR #N` for the cached close, so
+a recorded timestamp is never reported as a reopen observation. A lifecycle
+event is an upper bound: sync stamps `occurredAt` with the issue's
+`updated_at` at
+observation, which a comment or label edit after the actual reopen
+inflates. Everything else gets the authoritative read: the issue timeline,
+where the `reopened` activity carries its real time (`fetchReopenAfter`,
+bounded to 5 pages of events after the merge; the reads are independent, so
+they run through a pool of at most four). GitHub documents no `since` filter on
+that route, so the code applies the strictly-after compare itself and keeps
+`since` only as a server-side hint. The page bound therefore counts pages from
+the oldest event, which is why a very long timeline reaches it. That includes a candidate whose
+cache shows nothing at all, which is what covers a close and a reopen that
+both complete inside one sync interval: sync never saw the closed state, so
+there is no event and no newer `closedAt`, but the timeline carries the
+reopen. It also includes a candidate with no cached row at all (never
+synced, or pruned after its close and reopened since) — a missing cache row
+is never treated as "no reopen happened." A confirmed reopen moves the
+evidence to the authoritative timestamp; the absence of one refutes an
+inflated event stamp and lets the close proceed; a timeline that cannot be
+read to completion holds the close (fail closed) — missing or ambiguous
+reopen history never buys the bare merge authority a close. A transient read
+failure and a terminal read are both held, but they are not the same answer. A
+terminal read is one that cannot get better on retry: a timeline longer than the
+page bound (`reopen timeline exceeded the bounded confirmation window`), or a
+`reopened` entry with no usable `created_at`, which cannot be placed against the
+merge (`reopen timeline carries an entry with no usable timestamp`). Each gets
+its own skip text, because paging or retrying cannot resolve either one. The
+operator's escape is closing the issue on GitHub: the next pass sees it closed
+and stops asking. `docs/observability.md` §4.11 lists both audit actions and
+this operator action for monitoring consumers. With that
+confirmation, the contract holds: a reopen that predates the merge does not
+suppress, and one that postdates it withholds the close for that
+issue — no close is written, the pass records a `reconcile_close_skipped`
+audit row (keyed to the cached `issueId` when one exists, so it rides the
+#1363 composite index), and the response counts it in `closesSkipped`.
+A merge whose `merged_at` cannot be parsed is the one candidate that gets no
+read: with no merge time there is no `since` bound to confirm against, so
+silence — local or on the timeline — proves nothing, and the close waits. It
+is the only confirmation skip left, and it is a withhold, so no close is ever
+written on a skipped confirmation. Withholding
+a close on evidence does not freeze the issue: a reopen the gate honors is
+a maintainer asserting the work is unfinished, so the pass still runs that
+issue's ordinary status handling — an open PR is health-labeled, and an issue
+left in `status/in-review` with no open PR is released to `status/ready`, the
+same release that frees an issue whose PR vanished; the release reason names
+the observation the withhold rests on (an observed reopen, or a recorded close
+on a row GitHub still reports open). Without that fall-through a
+deliberately reopened issue sat in `in-review` forever: claimed-looking, so the
+queue skipped it, with nothing left to advance it. A withhold resting on no
+observation at all releases nothing to `status/ready` — the lifecycle-stream
+read itself failed, a candidate's timeline confirmation came back unreadable,
+or the merge has no usable time to order against — because there an override
+cannot be told apart from a legitimate fix, and those passes write no label.
+The unorderable merge is the exception that keeps its open PR: the close stays
+withheld and the ready release stays suppressed, but a linked open PR still
+earns its health label, because that label reports the PR rather than a
+maintainer decision nobody observed (#1730 review). A failed
+timeline *confirmation* over a cached event is not that case: the sync event
+stays as reopen evidence, so it is the gate case above and its status handling
+still runs. The linked-PR health snapshot persists either way. Identical skip annotations are
+suppressed until the shared #1363 re-emit window elapses, so a
+deliberately-reopened issue does not earn a row every pass. Suppression needs
+stable text (#1730 review): a skip note may carry timestamps only for durable
+facts (the merge time, a timeline reopen's real time), never a per-pass
+observation stamp — a post-plan `updated_at` embedded in the note would give a
+busy issue a fresh row every pass and defeat the dedupe. The merge
+evidence still records — correlation recording stays decoupled from
+closing. The close authority per issue is the newest body-keyword merge,
+so an older merge cannot make a legitimate newer fix look like a re-close.
+That ordering needs every qualifying merge to carry a parseable time. When
+several merged pull requests name one issue and any of them has no usable
+`merged_at`, "newest" is not knowable and the undated merge could postdate the
+reopen the pass is looking for, so no merge gets to be the authority: the close
+is withheld with its own stable skip text and no label rides along (#1730
+review). A single unorderable merge already withholds the same way.
+
+Immediately before EVERY close attempt — including each retry — the
+reconciler re-confirms against the forge (#1730 review): it re-runs the bounded
+reopen timeline check since the merge (a post-merge reopen withholds), then
+re-reads the live issue as the final check immediately before the
+single-attempt PATCH (if GitHub already closed it, the close is dropped with
+`issue already closed upstream`, and a changed snapshot withholds — a live
+`updated_at` that does not match the pass-start listing's means the issue was
+edited after the pass decided: a label, an assignee, a body edit, a claim, or a
+close→reopen pair the timeline read missed, so the plan is stale and the close
+is held for the next pass to re-decide). That withhold costs the losing pass
+only: every pass re-lists its issues, so the next pass plans from the stamp the
+writer moved and a legitimate close proceeds. Only a writer landing inside the
+listing→PATCH window on every pass keeps deferring a close, and the operator's
+escape is the same one as the terminal parks — close the issue on GitHub, which
+the next pass observes. The live snapshot check runs AFTER the timeline read on
+purpose, so a hold or edit that lands while the timeline paginates is caught by
+this last read rather than slipping past an already-known
+check; and a stamp that cannot be compared — either side missing or unparseable
+— fails closed too, because a clean reopen timeline establishes only reopen
+history, not that the labels/claim/hold or closing plan still match (#1727
+review). A read that fails
+holds the close retryably, so the retry chain re-verifies instead of writing
+blind — this also settles an ambiguous earlier attempt whose PATCH may have
+applied, or a maintainer hold/reopen that landed between attempts. The
+residual race stays deliberate and accepted: a maintainer who closes or
+reopens the issue in the single request between this final live read and the
+PATCH is not observed; GitHub offers no conditional close; an erroneous
+re-close stays until the next sync records the `issue_reopened` event, which
+every later pass's confirmation honors. And if the reopen evidence read
+itself fails, every close the authority names is held for a later pass (fail
+closed — waiting costs freshness, never correctness).
+
+The verification is priced on purpose (#1730 review): each close attempt
+costs one live issue read plus one bounded timeline read, and a retry repeats
+the pair. Only close-bearing issues pay it, at most `maxRetries + 1` times,
+and only after the pass already spent one timeline read per candidate. A
+write that must not override a human decision is worth two reads; skipping
+the pair on a retry is the blind-retry bug this fix removes.
+
 
 Merge recording is decoupled from the reconcile action loop: a linked merge
 records whether the issue is open or closed and whether the close action

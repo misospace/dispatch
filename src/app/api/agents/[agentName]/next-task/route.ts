@@ -7,15 +7,16 @@ import {
   createIdleTask,
   createImplementTask,
   createFollowupPrTask,
+  type PrFixMergeConflictFlag,
 } from "@/lib/agent-task";
 import { isBacklogLane, prFixLaneForRequest } from "@/lib/lane-config";
 import { fetchAgentQueueData } from "@/lib/agent-queue-fetch";
-import { agentAlreadyHanded, agentHandoutToken, backfillPrFixClaimant, createLinkedPrFixItem, enforcePrFixHandoutLaneExclusivity, evaluatePrFixHandoutOwnership, handoutReceipt, hasInFlightRebaseHandout, isHeadRepoOfBaseRepo, isRebaseLaneAgent, isRebaseModelLaneAgent, linkedIssueEscalationClassified, linkedIssueEscalationClassifiedLocked, newHandoutToken, normalizeQueueRepo, prFixOwnershipMode, rebaseModelWorkerReachable, storedEscalatedParentClass, withHandoutLaneExclusivityFence, withRebaseLaneAdmission, type LinkedIssueEscalationClassification, type PrFixQueueClient } from "@/lib/pr-fix-queue";
+import { agentAlreadyHanded, agentHandoutToken, backfillPrFixClaimant, createLinkedPrFixItem, enforcePrFixHandoutLaneExclusivity, evaluatePrFixHandoutOwnership, handoutReceipt, hasInFlightRebaseHandout, isHeadRepoOfBaseRepo, isRebaseLaneAgent, isRebaseModelLaneAgent, linkedIssueEscalationClassified, linkedIssueEscalationClassifiedLocked, newHandoutToken, normalizeQueueRepo, prFixOwnershipMode, readMergeConflictFlag, rebaseModelWorkerReachable, storedEscalatedParentClass, withHandoutLaneExclusivityFence, withRebaseLaneAdmission, type LinkedIssueEscalationClassification, type PrFixQueueClient } from "@/lib/pr-fix-queue";
 import { prFixOwnershipEvidence } from "@/lib/pr-fix-ownership";
 import { fetchPullRequestLabels, fetchPullRequestHeadSha, fetchPullRequestHeadRepo } from "@/lib/github";
 import { NEEDS_HUMAN_LABEL } from "@/lib/pr-fix-surfacing";
 import { CONFLICTING_STATUSES } from "@/lib/linked-pr-health";
-import { rebaseModelAssistFeedback, rebaseModelHandoutBlock, rebaseModelOfferEligible, rebaseWorkItem, type RebaseSemanticConflictContext } from "@/lib/pr-fix-rebase";
+import { rebaseModelAssistFeedback, rebaseModelHandoutBlock, rebaseModelOfferEligible, rebaseWorkItem, reviewFeedbackRebaseInstruction, type RebaseSemanticConflictContext } from "@/lib/pr-fix-rebase";
 import {
   buildIntakeAck,
   parseIntakeRequest,
@@ -73,6 +74,12 @@ type PrFixCandidate = {
    * the granted hand-out transports the context to the model worker.
    */
   semanticConflict?: RebaseSemanticConflictContext | null;
+  /**
+   * #1689: live merge-conflict marker on a non-terminal REVIEW_FEEDBACK row
+   * (a CONFLICTING observation collapsed into the review row). The hand-out
+   * re-reads it from the confirming snapshot; this is the listing mirror.
+   */
+  mergeConflict?: { observedHeadSha: string | null; flaggedAt: string } | null;
 };
 
 /**
@@ -153,7 +160,7 @@ async function rebaseModelParentClassLocked(
    agentName: string,
    excluded: (repo: string, pr: number, generation: number) => boolean,
    client: PrFixQueueClient = asPrFixQueueClient(prisma),
- ): Promise<{ generation: number; reason: string; feedback: string[]; lane: string | null; attemptType: PrFixType | undefined; claimant: string | null; claimantSource: string | null; author: string | null } | null> {
+  ): Promise<{ generation: number; reason: string; feedback: string[]; lane: string | null; attemptType: PrFixType | undefined; type: PrFixType | null; mergeConflict: PrFixMergeConflictFlag | null; claimant: string | null; claimantSource: string | null; author: string | null } | null> {
    let dispatchReason = candidate.reason;
    let dispatchFeedback = candidate.feedback;
    let dispatchLane = candidate.lane ?? null;
@@ -163,6 +170,11 @@ async function rebaseModelParentClassLocked(
    let dispatchClaimant: string | null = candidate.claimant ?? null;
    let dispatchClaimantSource: string | null = candidate.claimantSource ?? null;
    let dispatchAuthor: string | null = candidate.author ?? null;
+   // #1689: the row's type and live merge-conflict marker, tracked from the
+   // SAME confirming snapshot so a hand-out flags only the row it ships.
+   // The catch fallback keeps the listing mirror taken when the poll began.
+   let dispatchType: PrFixType | null = candidate.fixType ?? null;
+   let dispatchMergeConflict: PrFixMergeConflictFlag | null = candidate.mergeConflict ?? null;
    // #1327 review: the DISPATCHED lane as persisted — `attemptType` (stamped
    // on the first hand-out of the generation and immutable after), falling
    // back to the row's `type` only for rows stamped before the column
@@ -248,6 +260,11 @@ async function rebaseModelParentClassLocked(
            // mutable type.
            attemptType: true,
            type: true,
+            // #1689: the live merge-conflict marker, read in the same
+            // snapshot as the payload it annotates.
+            conflictState: true,
+            conflictHeadSha: true,
+            conflictFlaggedAt: true,
           // #1249: read the durable ledger counter in the SAME snapshot as the
           // payload it bounds. Reading it separately would let a transition
           // recorded in between raise the watermark past evidence this hand-out
@@ -266,9 +283,14 @@ async function rebaseModelParentClassLocked(
        dispatchFeedback = fresh.feedback ?? [];
        dispatchLane = fresh.lane ?? null;
        // #1569: ownership pair + PR author from the SAME confirming snapshot.
-       dispatchClaimant = fresh.claimant ?? null;
-       dispatchClaimantSource = fresh.claimantSource ?? null;
-       dispatchAuthor = fresh.author ?? null;
+        dispatchClaimant = fresh.claimant ?? null;
+        dispatchClaimantSource = fresh.claimantSource ?? null;
+        dispatchAuthor = fresh.author ?? null;
+        // #1689: re-derive the type + conflict flag from the confirming
+        // snapshot; a row without a live marker never ships the flag, even
+        // if the listing snapshot still held a stale one.
+        dispatchType = fresh.type != null ? normalizePrFixType(String(fresh.type)) : null;
+        dispatchMergeConflict = readMergeConflictFlag(fresh);
        dispatchAttemptType =
          fresh.attemptType != null || fresh.type != null
            ? normalizePrFixType(String(fresh.attemptType ?? fresh.type))
@@ -317,7 +339,7 @@ async function rebaseModelParentClassLocked(
    if (confirmedGeneration !== null && newlyDispatchedGeneration === confirmedGeneration) {
      await stampAttemptEvidenceWatermark(candidate.id, confirmedGeneration, dispatchEvidenceSequence, client);
    }
-    return { generation: confirmedGeneration, reason: dispatchReason, feedback: dispatchFeedback, lane: dispatchLane, attemptType: dispatchAttemptType, claimant: dispatchClaimant, claimantSource: dispatchClaimantSource, author: dispatchAuthor };
+    return { generation: confirmedGeneration, reason: dispatchReason, feedback: dispatchFeedback, lane: dispatchLane, attemptType: dispatchAttemptType, type: dispatchType, mergeConflict: dispatchMergeConflict, claimant: dispatchClaimant, claimantSource: dispatchClaimantSource, author: dispatchAuthor };
  }
 
 /**
@@ -870,9 +892,26 @@ export async function GET(
                   parentClass: lockedParentClass,
                 })
               : null;
+          // #1689: a REVIEW_FEEDBACK hand-out whose row carries the live
+          // merge-conflict marker ships both signals: the structured flag
+          // and the rebase-before-review-fixes instruction appended to the
+          // reasons. A REBASE-lane hand-out (the rebase IS the work) never
+          // carries it, even when a stale marker survives a lane flip.
+          // #1689 review: keyed on the DISPATCHED lane (the attempt stamp, the
+          // same derivation settlement and the ownership gate above use), not
+          // the mutable `type` — a row dispatched as REBASE whose type later
+          // flipped to REVIEW_FEEDBACK mid-attempt must still ship the plain
+          // rebase hand-out, and the mirror flip keeps its review instruction.
+          const reviewConflict =
+            !modelAssist &&
+            (confirmed.attemptType ?? dispatchedLane) === "REVIEW_FEEDBACK"
+              ? confirmed.mergeConflict
+              : null;
           const taskReasons = modelAssist
             ? [confirmed.reason, ...rebaseModelAssistFeedback()]
-            : reasons;
+            : reviewConflict
+              ? [...reasons, reviewFeedbackRebaseInstruction(reviewConflict.observedHeadSha)]
+              : reasons;
           return createFollowupPrTask({
             agentName,
             lane: confirmed.lane ?? undefined,
@@ -888,6 +927,8 @@ export async function GET(
             // MODEL-REQUIRED hand-outs only. Every other hand-out stays
             // byte-identical to the pre-#1674 shape.
             ...(modelAssist ? { rebaseModel: modelAssist } : {}),
+            // #1689: structured conflict flag on the review hand-out.
+            ...(reviewConflict ? { mergeConflict: reviewConflict } : {}),
             pullRequest: {
              repoFullName: candidate.repo,
              number: candidate.pr,

@@ -4,6 +4,7 @@
  * Supported env vars: DISPATCH_URL, DISPATCH_AGENT_TOKEN,
  *                     DISPATCH_MAINTAINER_TOKEN, DISPATCH_WORKER_TOKEN,
  *                     DISPATCH_WORKER_TOKENS, DISPATCH_AGENT_NAME,
+ *                     DISPATCH_SOURCE_OFFER_URL,
  *                     DISPATCH_AUTH_MODE, DISPATCH_AUTH_USERNAME,
  *                     DISPATCH_AUTH_PASSWORD
  *
@@ -40,6 +41,51 @@ export function getDispatchUrl(): string | undefined {
   const url = process.env.DISPATCH_URL;
   _cachedUrl = url ? url.replace(/\/+$/, "") : undefined;
   return _cachedUrl;
+}
+
+// ---------------------------------------------------------------------------
+// AGPL §13 source-offer URL (public footer link)
+// ---------------------------------------------------------------------------
+
+let _cachedSourceOfferUrl: string | undefined;
+let _warnedInvalidSourceOfferUrl = false;
+
+/**
+ * Resolve the AGPL §13 source-offer URL surfaced as the "Source code" footer
+ * link. The operator must point it at the exact source revision deployed
+ * (never an unmodified upstream branch), and it must carry no secrets.
+ *
+ * Non-http(s) values are ignored fail-closed (the footer could otherwise
+ * render a `javascript:` or `data:` link), as are values containing ASCII
+ * control characters: the browser's URL parser strips tab/newline anywhere in
+ * the input, so `https://good.example\n@evil.example` would otherwise render
+ * a link whose host is `evil.example`. Both rejections warn once and name the
+ * env var only. A trailing slash is stripped only when the slash cannot be
+ * inside a query or fragment.
+ *
+ * Resolution order:
+ * 1. DISPATCH_SOURCE_OFFER_URL
+ *
+ * Returns undefined when unset — the footer link is then omitted.
+ */
+export function getSourceOfferUrl(): string | undefined {
+  if (_cachedSourceOfferUrl !== undefined) return _cachedSourceOfferUrl;
+
+  const url = process.env.DISPATCH_SOURCE_OFFER_URL?.trim();
+  if (!url) return undefined;
+  // C0 controls + DEL: the URL parser strips tab/newline anywhere in the input,
+  // so a prefix-only check lets `https://good.example\n@evil.example` retarget the host.
+  if (!/^https?:\/\//i.test(url) || /[\u0000-\u001F\u007F]/.test(url)) {
+    if (!_warnedInvalidSourceOfferUrl) {
+      _warnedInvalidSourceOfferUrl = true;
+      console.warn(
+        "DISPATCH_SOURCE_OFFER_URL: ignoring a value that is not an http(s) URL; the source-offer footer link stays hidden",
+      );
+    }
+    return undefined;
+  }
+  _cachedSourceOfferUrl = url.includes("?") || url.includes("#") ? url : url.replace(/\/+$/, "");
+  return _cachedSourceOfferUrl;
 }
 
 // ---------------------------------------------------------------------------
@@ -451,6 +497,8 @@ export function safeEqual(a: string, b: string): boolean {
  */
 export function resetCaches(): void {
   _cachedUrl = undefined;
+  _cachedSourceOfferUrl = undefined;
+  _warnedInvalidSourceOfferUrl = false;
   _cachedToken = undefined;
   _cachedAgentName = undefined;
   _tokenTiers = undefined;

@@ -364,3 +364,25 @@ export function isMechanicalRebaseInstruction(entry: unknown): boolean {
     trimmed.includes("resolve conflicts MECHANICALLY ONLY")
   );
 }
+
+/**
+ * #1689: the short rebase instruction composed at HAND-OUT time for a
+ * REVIEW_FEEDBACK hand-out whose row carries the merge-conflict marker (a
+ * CONFLICTING observation collapsed into the live review row instead of
+ * flipping it onto the mechanical lane). The row stores only the structured
+ * flag; this text ships with the review feedback so the worker rebases onto
+ * the live base BEFORE applying review fixes, instead of discovering the
+ * dirty base by failing.
+ */
+export function reviewFeedbackRebaseInstruction(observedHeadSha: string | null): string {
+  const head =
+    typeof observedHeadSha === "string" && observedHeadSha.trim() !== ""
+      ? observedHeadSha.trim().slice(0, 40)
+      : "unknown";
+  return [
+    `Merge conflict flag: this PR is CONFLICTING against its base branch (observed at head ${head}).`,
+    "Before applying the review fixes: rebase the PR branch onto the live base branch,",
+    "resolve the conflicts, and push with --force-with-lease. Then address the review",
+    "feedback on the rebased branch; never apply the fixes onto the stale base.",
+  ].join("\n");
+}

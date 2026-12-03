@@ -70,6 +70,22 @@ export interface PrFixItemIdentity {
   claimantSource?: string;
 }
 
+/**
+ * #1689: the merge-conflict marker carried on a REVIEW_FEEDBACK hand-out.
+ * A CONFLICTING observation of a PR with live review feedback merges into
+ * the review row (review feedback supersedes the mechanical rebase lane);
+ * the flag says the base is dirty at the recorded head, and the hand-out's
+ * `reasons` carry the short rebase-before-review-fixes instruction. Absent
+ * whenever the row holds no marker, so every other hand-out stays
+ * byte-identical.
+ */
+export interface PrFixMergeConflictFlag {
+  /** PR head SHA at the CONFLICTING observation; null when it carried none. */
+  observedHeadSha: string | null;
+  /** ISO-8601 stamp of the observation that recorded the marker. */
+  flaggedAt: string;
+}
+
 export interface IdleTask {
   type: "idle";
   shouldRun: false;
@@ -136,6 +152,13 @@ export interface FollowupPrTask {
    * context. Every other hand-out stays byte-identical without it.
    */
   rebaseModel?: RebaseModelAssist;
+  /**
+   * #1689: present only when the row's merge-conflict marker is live — the
+   * PR is CONFLICTING against its base while this review feedback is
+   * dispatched. The task's `reasons` carry the rebase-before-review-fixes
+   * instruction; this field lets consumers branch without parsing prose.
+   */
+  mergeConflict?: PrFixMergeConflictFlag;
   reasons: string[];
   instructions: string;
   stopAfter: string;
@@ -214,6 +237,8 @@ export interface FollowupPrTaskInput {
   prFixItem?: PrFixItemIdentity;
   /** #1674: versioned model-assist transport block (see `FollowupPrTask.rebaseModel`). */
   rebaseModel?: RebaseModelAssist;
+  /** #1689: merge-conflict marker (see `FollowupPrTask.mergeConflict`). */
+  mergeConflict?: PrFixMergeConflictFlag;
   reasons: string[];
   instructions?: string;
   stopAfter?: string;
@@ -237,6 +262,7 @@ export function createFollowupPrTask(input: FollowupPrTaskInput): FollowupPrTask
     forbiddenActions: input.forbiddenActions ? [...input.forbiddenActions] : [...FOLLOWUP_PR_FORBIDDEN],
     ...(input.ownership ? { ownership: input.ownership } : {}),
     ...(input.rebaseModel ? { rebaseModel: input.rebaseModel } : {}),
+    ...(input.mergeConflict ? { mergeConflict: input.mergeConflict } : {}),
     ...(input.intake ? { intake: input.intake } : {}),
   };
 }
