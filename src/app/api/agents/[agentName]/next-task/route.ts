@@ -177,9 +177,9 @@ async function rebaseModelParentClassLocked(
     let dispatchMergeConflict: PrFixMergeConflictFlag | null = candidate.mergeConflict ?? null;
     // #1676 re-review: the row's persisted model phase (#1676 marker), scoped
     // to the HEAD the confirming snapshot actually holds. The queue-read
-    // candidate may predate a mechanical settlement that opened the model
-    // phase (generation G+1); the model gate must never trust that stale
-    // projection. The catch fallback keeps the listing mirror.
+    // candidate may predate a mechanical settlement that opened the model phase
+    // (generation G+1), so the model gate requires the authority pin below:
+    // without a confirming snapshot this mirror carries no authorization.
     let dispatchSemanticConflict: RebaseSemanticConflictContext | null =
       candidate.semanticConflict ?? null;
     // #1676 re-review (parent-relink authority): the linked issue and the
@@ -927,6 +927,20 @@ export async function GET(
             attemptHeadSha?: string | null;
           } | null = null;
           if (dispatchedLane === "REBASE" && confirmed.semanticConflict != null) {
+            // #1676 review (route.ts:184): with no confirming snapshot the marker
+            // above is the queue-read mirror the best-effort catch fallback keeps, so
+            // neither its scoping to the live head/episode nor its linked issue is
+            // evidenced — and the drift compare below can only match that projection
+            // against itself. The mirror authorizes the non-model paths only: refuse,
+            // roll back this pass's own stamp, and let a fresh poll re-read the row.
+            if (!confirmed.authority) {
+              rebaseModelDeferredCount += 1;
+              console.info(
+                `[next-task-pr-fix] refusing REBASE model-phase hand-out for ${candidate.repo}#${candidate.pr}: the confirming read did not run, so the model phase rests on the queue-read projection alone (#1676 review); the candidate defers to a fresh poll`,
+              );
+              await clearRefusedDispatchStamp(client, candidate.id, confirmed.generation, confirmed.newlyDispatched);
+              return null;
+            }
             if (confirmed.issue !== (candidate.issue ?? null)) {
               rebaseModelDeferredCount += 1;
               console.info(
@@ -957,13 +971,9 @@ export async function GET(
             // The gate passed on the confirmed identity: pin what it read.
             modelPhasePin = {
               issue: confirmed.issue,
-              ...(confirmed.authority
-                ? {
-                    rebaseEpisodeId: confirmed.authority.rebaseEpisodeId,
-                    headSha: confirmed.authority.headSha,
-                    attemptHeadSha: confirmed.authority.attemptHeadSha,
-                  }
-                : {}),
+              rebaseEpisodeId: confirmed.authority.rebaseEpisodeId,
+              headSha: confirmed.authority.headSha,
+              attemptHeadSha: confirmed.authority.attemptHeadSha,
             };
           }
          // Mint the per-hand-out receipt token (#1256 review): every issuance

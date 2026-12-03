@@ -1588,4 +1588,91 @@ describe("stale-candidate model-phase races (#1676 re-review)", () => {
     info.mockRestore();
     warn.mockRestore();
   });
+
+  it("a failed confirming read never authorizes the model phase from the queue-read mirror (#1676 review)", async () => {
+    // The stamp succeeded and the confirming re-read then threw, so
+    // `confirmPrFixHandOut` returns its best-effort fallback: the queue-read
+    // mirror with NO authority read-set. That mirror still carries the marker
+    // the poll began with, and it is the only evidence the model gate would
+    // have — including for the linked-issue drift compare, which could only
+    // match the projection against itself. The model phase requires the live
+    // read, so the candidate defers instead of shipping the wall.
+    process.env.DISPATCH_REBASE_MODEL_AGENTS = AGENT;
+    const row = modelRequiredRebaseRow(112);
+    mocks.prFixRows.push(row);
+    let threw = false;
+    mocks.prFixFindUnique.mockImplementationOnce(({ where }: any) => {
+      if (where?.id === row.id && !threw) {
+        threw = true;
+        throw new Error("connection terminated unexpectedly");
+      }
+      return undefined;
+    });
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const body = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
+
+    expect(threw).toBe(true);
+    expect(body.type).toBe("idle");
+    expect("rebaseModel" in body).toBe(false);
+    expect(row.agentHandouts).toEqual([]);
+    expect(row.handoutReceipts).toEqual([]);
+    // The pass owned the generation's stamp, so the refusal undid it and the
+    // next hand-out of this generation still stamps its own boundary (#1249).
+    expect(row.dispatchedGeneration).toBeNull();
+    expect(row.dispatchedAt).toBeNull();
+    const logs = info.mock.calls.flat().join(" ");
+    expect(logs).toContain("the confirming read did not run");
+    expect(logs).toContain("org/repo#112");
+
+    // The failure is transient: a fresh poll reads the live row and ships the
+    // episode's ONE authorized model attempt.
+    const second = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
+    expect(second.type).toBe("followup-pr");
+    expect(second.rebaseModel?.semanticConflict).toMatchObject({ files: ["src/enrich_flux.go"] });
+    expect(row.agentHandouts).toEqual([`${AGENT}@1`]);
+    info.mockRestore();
+    warn.mockRestore();
+    error.mockRestore();
+  });
+
+  it("an already-stamped model generation whose confirming read failed issues nothing and keeps the stamp (#1676 review)", async () => {
+    // The reviewer's already-stamped path: this pass does not flip the stamp,
+    // so its refusal leaves the previous reader's watermark alone and simply
+    // withholds the wall.
+    process.env.DISPATCH_REBASE_MODEL_AGENTS = AGENT;
+    const row = {
+      ...modelRequiredRebaseRow(113),
+      generation: 2,
+      dispatchedGeneration: 2,
+      dispatchedAt: new Date("2026-01-02T00:00:00Z"),
+      attemptEvidenceWatermark: 3,
+    };
+    mocks.prFixRows.push(row);
+    let threw = false;
+    mocks.prFixFindUnique.mockImplementationOnce(({ where }: any) => {
+      if (where?.id === row.id && !threw) {
+        threw = true;
+        throw new Error("connection terminated unexpectedly");
+      }
+      return undefined;
+    });
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const body = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
+
+    expect(threw).toBe(true);
+    expect(body.type).toBe("idle");
+    expect("rebaseModel" in body).toBe(false);
+    expect(row.agentHandouts).toEqual([]);
+    expect(row.dispatchedGeneration).toBe(2);
+    expect(row.attemptEvidenceWatermark).toBe(3);
+    info.mockRestore();
+    warn.mockRestore();
+    error.mockRestore();
+  });
 });
