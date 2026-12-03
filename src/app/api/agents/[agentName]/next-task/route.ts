@@ -941,6 +941,13 @@ export async function GET(
             });
             if (!confirmedModelAuthorized || lockedParentClass !== "NOT_ESCALATED") {
               rebaseModelDeferredCount += 1;
+              // #1676 review: a frontier-locked parent or an unreachable model
+              // pool is not a wait for a different poller — no poll can grant
+              // this phase — so it counts as the OPERATOR hold, matching the
+              // pre-admission stall accounting above; UNKNOWN stays ordinary.
+              if (!rebaseModelWorkerReachable() || lockedParentClass === "ESCALATED") {
+                modelPhaseStalledCount += 1;
+              }
               console.info(
                 `[next-task-pr-fix] refusing REBASE hand-out for ${candidate.repo}#${candidate.pr}: the confirming snapshot shows the model phase (#1676) this poll's queue read predates (${confirmedModelAuthorized ? "the locked parent classification is " + lockedParentClass : "this poll is not authorized for model-assisted rebase"}); the candidate defers to a fresh poll (stale-candidate bypass refused, #1676 re-review)`,
               );

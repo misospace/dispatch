@@ -1359,6 +1359,53 @@ describe("stale-candidate model-phase races (#1676 re-review)", () => {
     expect(row.handoutReceipts).toHaveLength(1);
   });
 
+  it("a stale-candidate refusal with no reachable model pool names the OPERATOR hold (#1676 review)", async () => {
+    // The confirming row is model-required but no agent is reachable for the
+    // model phase (pool undeclared), so this is not a wait for a different
+    // poller: no report can route it to the ordinary fix-pr fallback. The
+    // confirmed-row refusal must count it as the stall, not an ordinary deferral.
+    const row = rebaseRow(105);
+    mocks.prFixRows.push(row);
+    const raced = raceRowOnConfirmRead(row.id, settleModelPhase);
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const body = await (await poll(CAPABLE)).json();
+
+    expect(raced()).toBe(true);
+    expect(body.type).toBe("idle");
+    expect(row.agentHandouts).toEqual([]);
+    expect(row.handoutReceipts).toEqual([]);
+    expect(body.reason).toContain("OPERATOR hold");
+    expect(body.reason).toContain("POST /api/pr-fix-queue/mark");
+    info.mockRestore();
+    warn.mockRestore();
+  });
+
+  it("a stale-candidate refusal with a reachable model pool stays an ordinary deferral (#1676 review)", async () => {
+    // The same race, but a model worker IS reachable (this agent is in both
+    // pools); a fresh model-declaring poll can take the episode, so the reason
+    // must not falsely claim an operator hold.
+    process.env.DISPATCH_REBASE_MODEL_AGENTS = AGENT;
+    const row = rebaseRow(106);
+    mocks.prFixRows.push(row);
+    const raced = raceRowOnConfirmRead(row.id, settleModelPhase);
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    // CAPABLE declares no model capability, so THIS poll defers; the pool is
+    // reachable, so a later NEW_COURIER poll ships the model attempt.
+    const body = await (await poll(CAPABLE)).json();
+
+    expect(raced()).toBe(true);
+    expect(body.type).toBe("idle");
+    expect(row.agentHandouts).toEqual([]);
+    expect(body.reason).toContain("model-required rebase candidate");
+    expect(body.reason).not.toContain("OPERATOR hold");
+    info.mockRestore();
+    warn.mockRestore();
+  });
+
   it("a same-generation push before the confirming read ships no stale context", async () => {
     process.env.DISPATCH_REBASE_MODEL_AGENTS = AGENT;
     const row = modelRequiredRebaseRow(103);
