@@ -67,6 +67,12 @@ const { mocks, matchRow, applyData } = vi.hoisted(() => {
       return false;
     }
     if (where.attemptEvidenceWatermark === null && row.attemptEvidenceWatermark != null) return false;
+    if (
+      Array.isArray(where.postDispatchEvidenceKeys?.equals) &&
+      JSON.stringify(row.postDispatchEvidenceKeys ?? []) !== JSON.stringify(where.postDispatchEvidenceKeys.equals)
+    ) {
+      return false;
+    }
     if (where.OR && !where.OR.some((cond: any) => matchesOrArm(row, cond))) return false;
     for (const group of where.AND ?? []) {
       if (group.OR && !group.OR.some((cond: any) => matchesOrArm(row, cond))) return false;
@@ -1399,6 +1405,7 @@ describe("stale-candidate model-phase races (#1676 re-review)", () => {
         status: "QUEUED",
         dispatchedGeneration: 2,
         agentHandouts: { isEmpty: true },
+        postDispatchEvidenceKeys: { equals: [] },
       },
       data: {
         dispatchedGeneration: null,
@@ -1421,5 +1428,39 @@ describe("stale-candidate model-phase races (#1676 re-review)", () => {
     expect(row.dispatchedGeneration).toBe(2);
     expect(row.dispatchedAt).not.toBeNull();
     expect(row.attemptEvidenceWatermark).toBe(3);
+  });
+
+  it("an evidence append concurrent with the refusal keeps its generation (#1676 review)", async () => {
+    const row = rebaseRow(105, { evidenceSequence: 4 });
+    mocks.prFixRows.push(row);
+    // First confirming read: the mechanical settlement opens model-required
+    // G2, so the pass retries its stamp there. Second confirming read: an
+    // enqueue appends its evidence key onto the generation this pass has just
+    // stamped — the window the rollback's list pin must survive.
+    mocks.prFixFindUnique
+      .mockImplementationOnce(({ where }: any) => {
+        if (where?.id === row.id) settleModelPhase(row);
+        return undefined;
+      })
+      .mockImplementationOnce(({ where }: any) => {
+        if (where?.id === row.id) (row as { postDispatchEvidenceKeys: unknown[] }).postDispatchEvidenceKeys = ["transition:42"];
+        return undefined;
+      });
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const body = await (await poll(CAPABLE)).json();
+
+    expect(body.type).toBe("idle");
+    expect(row.agentHandouts).toEqual([]);
+    // The rollback's empty-list pin fails: the appended key stays on the
+    // generation, and the tolerated pre-#1676 state (stamp left in place)
+    // records the dispatch honestly instead of dropping evidence.
+    expect(row.postDispatchEvidenceKeys).toEqual(["transition:42"]);
+    expect(row.dispatchedGeneration).toBe(2);
+    expect(row.dispatchedAt).not.toBeNull();
+    expect(warn.mock.calls.flat().join(" ")).toContain("stamp rollback did not apply");
+    info.mockRestore();
+    warn.mockRestore();
   });
 });

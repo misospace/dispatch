@@ -447,7 +447,9 @@ async function rebaseModelParentClassLocked(
  * (`newlyDispatched`), the row is still the QUEUED generation it stamped, and
  * `agentHandouts` is empty — a hand-out append is that list's only writer
  * within a generation (the bump paths clear it with the generation), so empty
- * means nothing was issued at this generation. If a real hand-out for this
+ * means nothing was issued at this generation, and the evidence list is
+ * pinned to the empty list this stamp wrote so evidence appended concurrently
+ * with the refusal keeps its generation. If a real hand-out for this
  * generation exists or lands first, the pin fails and this write is a no-op:
  * the stamp belongs to the issuance and stays. Runs on the issuance client,
  * so for the REBASE admission transaction the clear commits atomically with
@@ -469,6 +471,8 @@ async function clearRefusedDispatchStamp(
         status: "QUEUED",
         dispatchedGeneration: generation,
         agentHandouts: { isEmpty: true },
+        // The list pin keeps evidence appended concurrently with the refusal (#1676 review).
+        postDispatchEvidenceKeys: { equals: [] },
       },
       data: {
         dispatchedGeneration: null,
@@ -479,7 +483,7 @@ async function clearRefusedDispatchStamp(
     });
     if (count !== 1) {
       console.warn(
-        `next-task pr-fix refused-hand-out stamp rollback did not apply for item ${itemId} (generation ${generation}); a live issuance owns the stamp or the row already moved`,
+        `next-task pr-fix refused-hand-out stamp rollback did not apply for item ${itemId} (generation ${generation}); a live issuance owns the stamp, evidence landed, or the row already moved`,
       );
     }
   } catch (error) {
