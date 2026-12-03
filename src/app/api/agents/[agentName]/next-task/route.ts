@@ -160,7 +160,7 @@ async function rebaseModelParentClassLocked(
    agentName: string,
    excluded: (repo: string, pr: number, generation: number) => boolean,
    client: PrFixQueueClient = asPrFixQueueClient(prisma),
-  ): Promise<{ generation: number; reason: string; feedback: string[]; lane: string | null; attemptType: PrFixType | undefined; type: PrFixType | null; mergeConflict: PrFixMergeConflictFlag | null; semanticConflict: RebaseSemanticConflictContext | null; claimant: string | null; claimantSource: string | null; author: string | null } | null> {
+   ): Promise<{ generation: number; reason: string; feedback: string[]; lane: string | null; attemptType: PrFixType | undefined; type: PrFixType | null; mergeConflict: PrFixMergeConflictFlag | null; semanticConflict: RebaseSemanticConflictContext | null; claimant: string | null; claimantSource: string | null; author: string | null; newlyDispatched: boolean } | null> {
    let dispatchReason = candidate.reason;
    let dispatchFeedback = candidate.feedback;
    let dispatchLane = candidate.lane ?? null;
@@ -359,11 +359,16 @@ async function rebaseModelParentClassLocked(
   // reopens rather than absorbs evidence the first worker never received.
   // (The per-agent feedback re-read above still gives every worker the full
   // current picture; the watermark guards settlement, not delivery.)
-   if (confirmedGeneration !== null && newlyDispatchedGeneration === confirmedGeneration) {
+   // Whether THIS pass flipped the dispatch stamp of the confirmed generation
+   // (and stamped its evidence watermark). A refusal that follows must undo
+   // exactly its own flip — never one belonging to another reader — so the
+   // fact travels with the confirmed snapshot (#1676 review).
+   const newlyDispatched = newlyDispatchedGeneration === confirmedGeneration;
+   if (newlyDispatched) {
      await stampAttemptEvidenceWatermark(candidate.id, confirmedGeneration, dispatchEvidenceSequence, client);
    }
-    return { generation: confirmedGeneration, reason: dispatchReason, feedback: dispatchFeedback, lane: dispatchLane, attemptType: dispatchAttemptType, type: dispatchType, mergeConflict: dispatchMergeConflict, semanticConflict: dispatchSemanticConflict, claimant: dispatchClaimant, claimantSource: dispatchClaimantSource, author: dispatchAuthor };
- }
+    return { generation: confirmedGeneration, reason: dispatchReason, feedback: dispatchFeedback, lane: dispatchLane, attemptType: dispatchAttemptType, type: dispatchType, mergeConflict: dispatchMergeConflict, semanticConflict: dispatchSemanticConflict, claimant: dispatchClaimant, claimantSource: dispatchClaimantSource, author: dispatchAuthor, newlyDispatched };
+}
 
 /**
  * Stamp the durable evidence-snapshot boundary of this hand-out (#1249): the
@@ -422,6 +427,64 @@ async function rebaseModelParentClassLocked(
   } catch (error) {
     console.warn(
       `next-task pr-fix evidence watermark stamp failed for item ${itemId}:`,
+      error instanceof Error ? error.message : error,
+    );
+  }
+}
+
+/**
+ * Roll back the dispatch stamp of a hand-out the gates refused after it
+ * (#1676 review): the model-phase revalidation runs on the CONFIRMED row, so
+ * the refusal lands after `confirmPrFixHandOut` already flipped
+ * `dispatchedGeneration`/`dispatchedAt` and stamped the evidence watermark.
+ * Left in place, that watermark bounds a payload no worker ever received, and
+ * the next REAL hand-out of this generation cannot re-stamp past the
+ * first-hand-out pin (#1249) — settlement would reopen on evidence the worker
+ * actually got, generation after generation. Clearing returns the generation
+ * to its undispatched state so the next poll stamps its own delivery boundary.
+ *
+ * CAS on the facts the clear may only undo: this pass flipped the stamp
+ * (`newlyDispatched`), the row is still the QUEUED generation it stamped, and
+ * `agentHandouts` is empty — a hand-out append is that list's only writer
+ * within a generation (the bump paths clear it with the generation), so empty
+ * means nothing was issued at this generation. If a real hand-out for this
+ * generation exists or lands first, the pin fails and this write is a no-op:
+ * the stamp belongs to the issuance and stays. Runs on the issuance client,
+ * so for the REBASE admission transaction the clear commits atomically with
+ * the refusal. Best-effort like the stamp itself: a failure leaves the
+ * tolerated pre-#1676 state, never turning a refusal into an error.
+ */
+async function clearRefusedDispatchStamp(
+  client: PrFixQueueClient,
+  itemId: string,
+  generation: number,
+  newlyDispatched: boolean,
+): Promise<void> {
+  if (!newlyDispatched) return;
+  try {
+    const { count } = await client.prFixQueueItem.updateMany({
+      where: {
+        id: itemId,
+        generation,
+        status: "QUEUED",
+        dispatchedGeneration: generation,
+        agentHandouts: { isEmpty: true },
+      },
+      data: {
+        dispatchedGeneration: null,
+        dispatchedAt: null,
+        postDispatchEvidenceKeys: [],
+        attemptEvidenceWatermark: null,
+      },
+    });
+    if (count !== 1) {
+      console.warn(
+        `next-task pr-fix refused-hand-out stamp rollback did not apply for item ${itemId} (generation ${generation}); a live issuance owns the stamp or the row already moved`,
+      );
+    }
+  } catch (error) {
+    console.warn(
+      `next-task pr-fix refused-hand-out stamp rollback failed for item ${itemId}:`,
       error instanceof Error ? error.message : error,
     );
   }
@@ -810,16 +873,17 @@ export async function GET(
           });
          if (liveOwnership.decision === "refuse") return null;
          // #1676 re-review (stale-candidate bypass): the model phase is
-         // revalidated on the CONFIRMED row before any write this function
-         // makes. A poll whose queue read predated the mechanical settlement
+         // revalidated on the CONFIRMED row before this function's hand-out
+         // write. A poll whose queue read predated the mechanical settlement
          // that OPENED the model phase (generation moved under it) must not
          // issue a mechanical-only wall onto a model-required generation —
           // that attempt's refusal would consume the episode's model stage
           // without ever shipping the model wall. Fail closed: refuse before
-          // the hand-out/receipt append (a stamp without an issued hand-out
-          // is the same refused-by-gate state the ownership arm leaves),
-          // count it as deferred, and let a fresh poll re-derive the lane
-          // under the #1674 gates.
+          // the hand-out/receipt append, roll back this pass's own dispatch
+          // stamp so a watermark bounding an undelivered payload cannot bind
+          // the next REAL hand-out of this generation (#1249 first-hand-out
+          // pin), count it as deferred, and let a fresh poll re-derive the
+          // lane under the #1674 gates.
          if (dispatchedLane === "REBASE" && confirmed.semanticConflict != null) {
            const confirmedModelAuthorized = rebaseModelOfferEligible(confirmed, {
              capabilityGranted: negotiation.rebaseModelExecutorGranted,
@@ -830,6 +894,7 @@ export async function GET(
              console.info(
                `[next-task-pr-fix] refusing REBASE hand-out for ${candidate.repo}#${candidate.pr}: the confirming snapshot shows the model phase (#1676) this poll's queue read predates (${confirmedModelAuthorized ? "the locked parent classification is " + lockedParentClass : "this poll is not authorized for model-assisted rebase"}); the candidate defers to a fresh poll (stale-candidate bypass refused, #1676 re-review)`,
              );
+             await clearRefusedDispatchStamp(client, candidate.id, confirmed.generation, confirmed.newlyDispatched);
              return null;
            }
          }

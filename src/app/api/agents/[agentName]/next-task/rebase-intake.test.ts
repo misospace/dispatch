@@ -45,6 +45,7 @@ const { mocks, matchRow, applyData } = vi.hoisted(() => {
     if (!where) return true;
     if (where.id !== undefined && row.id !== where.id) return false;
     if (where.generation !== undefined && row.generation !== where.generation) return false;
+    if (typeof where.dispatchedGeneration === "number" && row.dispatchedGeneration !== where.dispatchedGeneration) return false;
     if (where.lane !== undefined && row.lane !== where.lane) return false;
     if (where.status !== undefined) {
       if (typeof where.status === "string") {
@@ -54,6 +55,9 @@ const { mocks, matchRow, applyData } = vi.hoisted(() => {
       }
     }
     if (Array.isArray(where.agentHandouts?.equals) && (row.agentHandouts ?? []).length !== where.agentHandouts.equals.length) {
+      return false;
+    }
+    if (where.agentHandouts?.isEmpty === true && (row.agentHandouts ?? []).length > 0) {
       return false;
     }
     if (where.NOT?.agentHandouts?.has !== undefined && (row.agentHandouts ?? []).includes(where.NOT.agentHandouts.has)) {
@@ -242,6 +246,7 @@ function rebaseRow(pr = 41, over: Record<string, unknown> = {}) {
     updatedAt: new Date("2026-01-01T00:00:00Z"),
     dispatchedAt: null,
     dispatchedGeneration: null,
+    attemptEvidenceWatermark: null,
     postDispatchEvidenceKeys: [],
     agentHandouts: [],
     handoutAcks: [],
@@ -1364,5 +1369,57 @@ describe("stale-candidate model-phase races (#1676 re-review)", () => {
     expect(body.reasons.join("\n")).toContain("MECHANICALLY ONLY");
     expect(row.agentHandouts).toEqual([`${AGENT}@1`]);
     warn.mockRestore();
+  });
+
+  it("a refused stale-candidate hand-out rolls back its own dispatch stamp (#1676 review)", async () => {
+    const row = rebaseRow(104, { evidenceSequence: 3 });
+    mocks.prFixRows.push(row);
+    const raced = raceRowOnConfirmRead(row.id, settleModelPhase);
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const first = await (await poll(CAPABLE)).json();
+
+    expect(first.type).toBe("idle");
+    expect(raced()).toBe(true);
+    // The refused pass had flipped the dispatch stamp of the model-required
+    // generation and stamped its evidence watermark before the confirmed-row
+    // refusal landed. Both ride back: a watermark bounding a payload no
+    // worker received would otherwise bind every later hand-out of this
+    // generation (the #1249 first-hand-out pin blocks a re-stamp).
+    expect(row.agentHandouts).toEqual([]);
+    expect(row.handoutReceipts).toEqual([]);
+    expect(row.dispatchedGeneration).toBeNull();
+    expect(row.dispatchedAt).toBeNull();
+    expect(row.attemptEvidenceWatermark).toBeNull();
+    expect(mocks.prFixUpdateMany).toHaveBeenCalledWith({
+      where: {
+        id: row.id,
+        generation: 2,
+        status: "QUEUED",
+        dispatchedGeneration: 2,
+        agentHandouts: { isEmpty: true },
+      },
+      data: {
+        dispatchedGeneration: null,
+        dispatchedAt: null,
+        postDispatchEvidenceKeys: [],
+        attemptEvidenceWatermark: null,
+      },
+    });
+    info.mockRestore();
+    warn.mockRestore();
+
+    // With the generation back in its undispatched state, the authorized poll
+    // issues the one model attempt AND stamps the watermark at ITS delivery
+    // boundary.
+    process.env.DISPATCH_REBASE_MODEL_AGENTS = AGENT;
+    const second = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
+    expect(second.type).toBe("followup-pr");
+    expect(second.rebaseModel).toBeTruthy();
+    expect(second.prFixItem.generation).toBe(2);
+    expect(row.dispatchedGeneration).toBe(2);
+    expect(row.dispatchedAt).not.toBeNull();
+    expect(row.attemptEvidenceWatermark).toBe(3);
   });
 });
