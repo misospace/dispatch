@@ -211,7 +211,10 @@ export function rebaseEpisodeIdentity(
   headSha: string | null | undefined,
 ): string {
   const ref = (branch ?? "").trim() || "unknown";
-  const head = (headSha ?? "").trim() || "unknown";
+  // Commit SHAs are case-insensitive hex; the dispatch-side read (`headSha`)
+  // and the settlement-side identity (`attemptHeadSha`) can differ in case
+  // alone, and an unnormalized id would silently drop the model-phase marker.
+  const head = (headSha ?? "").trim().toLowerCase() || "unknown";
   return `rebase-episode:${repo}#${pr}:${ref}:${head}`;
 }
 

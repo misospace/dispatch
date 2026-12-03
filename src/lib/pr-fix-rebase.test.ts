@@ -3,9 +3,11 @@ import { rebaseWorkItem } from "./pr-fix-rebase";
 import {
   isRebaseModelRequired,
   readRebaseSemanticConflict,
+  rebaseEpisodeIdentity,
   rebaseModelAssistFeedback,
   rebaseModelHandoutBlock,
   rebaseModelOfferEligible,
+  scopedRebaseSemanticConflict,
   semanticConflictFromRefusal,
 } from "./pr-fix-rebase";
 
@@ -219,5 +221,33 @@ describe("semanticConflictFromRefusal (#1676)", () => {
     });
     expect(context?.files).toHaveLength(32);
     expect(context?.files?.[31]).toBe("src/p31.ts");
+  });
+});
+
+describe("rebaseEpisodeIdentity head casing (#1676 review)", () => {
+  it("a case-only SHA difference cannot silently drop the model-phase marker", () => {
+    const lower = "ab".repeat(20);
+    const upper = lower.toUpperCase();
+    expect(rebaseEpisodeIdentity("org/repo", 7, "work/7", upper)).toBe(
+      rebaseEpisodeIdentity("org/repo", 7, "work/7", lower),
+    );
+    // The dispatch-side read leads with headSha while the settlement derives
+    // from attemptHeadSha: the two must scope the SAME persisted episode.
+    const row = {
+      repo: "org/repo",
+      pr: 7,
+      branch: "work/7",
+      headSha: upper,
+      attemptHeadSha: lower,
+      rebaseEpisodeId: rebaseEpisodeIdentity("org/repo", 7, "work/7", lower),
+      semanticConflict: { base: "main", files: ["a.ts"], reason: "r" },
+    };
+    expect(scopedRebaseSemanticConflict(row)).toEqual(row.semanticConflict);
+  });
+
+  it("a genuinely different head still derives a different episode", () => {
+    expect(rebaseEpisodeIdentity("org/repo", 7, "work/7", "a".repeat(40))).not.toBe(
+      rebaseEpisodeIdentity("org/repo", 7, "work/7", "b".repeat(40)),
+    );
   });
 });

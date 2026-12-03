@@ -16,7 +16,7 @@ import { prFixOwnershipEvidence } from "@/lib/pr-fix-ownership";
 import { fetchPullRequestLabels, fetchPullRequestHeadSha, fetchPullRequestHeadRepo } from "@/lib/github";
 import { NEEDS_HUMAN_LABEL } from "@/lib/pr-fix-surfacing";
 import { CONFLICTING_STATUSES } from "@/lib/linked-pr-health";
-import { rebaseModelAssistFeedback, rebaseModelHandoutBlock, rebaseModelOfferEligible, rebaseWorkItem, reviewFeedbackRebaseInstruction, type RebaseSemanticConflictContext } from "@/lib/pr-fix-rebase";
+import { rebaseModelAssistFeedback, rebaseModelHandoutBlock, rebaseModelOfferEligible, rebaseWorkItem, reviewFeedbackRebaseInstruction, scopedRebaseSemanticConflict, type RebaseSemanticConflictContext } from "@/lib/pr-fix-rebase";
 import {
   buildIntakeAck,
   parseIntakeRequest,
@@ -160,7 +160,7 @@ async function rebaseModelParentClassLocked(
    agentName: string,
    excluded: (repo: string, pr: number, generation: number) => boolean,
    client: PrFixQueueClient = asPrFixQueueClient(prisma),
-  ): Promise<{ generation: number; reason: string; feedback: string[]; lane: string | null; attemptType: PrFixType | undefined; type: PrFixType | null; mergeConflict: PrFixMergeConflictFlag | null; claimant: string | null; claimantSource: string | null; author: string | null } | null> {
+  ): Promise<{ generation: number; reason: string; feedback: string[]; lane: string | null; attemptType: PrFixType | undefined; type: PrFixType | null; mergeConflict: PrFixMergeConflictFlag | null; semanticConflict: RebaseSemanticConflictContext | null; claimant: string | null; claimantSource: string | null; author: string | null } | null> {
    let dispatchReason = candidate.reason;
    let dispatchFeedback = candidate.feedback;
    let dispatchLane = candidate.lane ?? null;
@@ -173,8 +173,15 @@ async function rebaseModelParentClassLocked(
    // #1689: the row's type and live merge-conflict marker, tracked from the
    // SAME confirming snapshot so a hand-out flags only the row it ships.
    // The catch fallback keeps the listing mirror taken when the poll began.
-   let dispatchType: PrFixType | null = candidate.fixType ?? null;
-   let dispatchMergeConflict: PrFixMergeConflictFlag | null = candidate.mergeConflict ?? null;
+    let dispatchType: PrFixType | null = candidate.fixType ?? null;
+    let dispatchMergeConflict: PrFixMergeConflictFlag | null = candidate.mergeConflict ?? null;
+    // #1676 re-review: the row's persisted model phase (#1676 marker), scoped
+    // to the HEAD the confirming snapshot actually holds. The queue-read
+    // candidate may predate a mechanical settlement that opened the model
+    // phase (generation G+1); the model gate must never trust that stale
+    // projection. The catch fallback keeps the listing mirror.
+    let dispatchSemanticConflict: RebaseSemanticConflictContext | null =
+      candidate.semanticConflict ?? null;
    // #1327 review: the DISPATCHED lane as persisted — `attemptType` (stamped
    // on the first hand-out of the generation and immutable after), falling
    // back to the row's `type` only for rows stamped before the column
@@ -265,6 +272,18 @@ async function rebaseModelParentClassLocked(
             conflictState: true,
             conflictHeadSha: true,
             conflictFlaggedAt: true,
+            // #1676 re-review: the model-phase marker and the head identity it
+            // was scoped to, read in the SAME confirming snapshot the hand-out
+            // is issued against — the model gate must decide on the confirmed
+            // generation's context, never the queue-read projection it may
+            // already supersede.
+            semanticConflict: true,
+            rebaseEpisodeId: true,
+            repo: true,
+            pr: true,
+            branch: true,
+            headSha: true,
+            attemptHeadSha: true,
           // #1249: read the durable ledger counter in the SAME snapshot as the
           // payload it bounds. Reading it separately would let a transition
           // recorded in between raise the watermark past evidence this hand-out
@@ -291,6 +310,10 @@ async function rebaseModelParentClassLocked(
         // if the listing snapshot still held a stale one.
         dispatchType = fresh.type != null ? normalizePrFixType(String(fresh.type)) : null;
         dispatchMergeConflict = readMergeConflictFlag(fresh);
+        // #1676 re-review: re-scope the model phase against the CONFIRMED
+        // row — a context left from a superseded head/episode reads as none,
+        // and a marker the queue read never saw becomes visible here.
+        dispatchSemanticConflict = scopedRebaseSemanticConflict(fresh);
        dispatchAttemptType =
          fresh.attemptType != null || fresh.type != null
            ? normalizePrFixType(String(fresh.attemptType ?? fresh.type))
@@ -339,7 +362,7 @@ async function rebaseModelParentClassLocked(
    if (confirmedGeneration !== null && newlyDispatchedGeneration === confirmedGeneration) {
      await stampAttemptEvidenceWatermark(candidate.id, confirmedGeneration, dispatchEvidenceSequence, client);
    }
-    return { generation: confirmedGeneration, reason: dispatchReason, feedback: dispatchFeedback, lane: dispatchLane, attemptType: dispatchAttemptType, type: dispatchType, mergeConflict: dispatchMergeConflict, claimant: dispatchClaimant, claimantSource: dispatchClaimantSource, author: dispatchAuthor };
+    return { generation: confirmedGeneration, reason: dispatchReason, feedback: dispatchFeedback, lane: dispatchLane, attemptType: dispatchAttemptType, type: dispatchType, mergeConflict: dispatchMergeConflict, semanticConflict: dispatchSemanticConflict, claimant: dispatchClaimant, claimantSource: dispatchClaimantSource, author: dispatchAuthor };
  }
 
 /**
@@ -786,6 +809,30 @@ export async function GET(
             fixType: confirmed.attemptType ?? dispatchedLane ?? null,
           });
          if (liveOwnership.decision === "refuse") return null;
+         // #1676 re-review (stale-candidate bypass): the model phase is
+         // revalidated on the CONFIRMED row before any write this function
+         // makes. A poll whose queue read predated the mechanical settlement
+         // that OPENED the model phase (generation moved under it) must not
+         // issue a mechanical-only wall onto a model-required generation —
+          // that attempt's refusal would consume the episode's model stage
+          // without ever shipping the model wall. Fail closed: refuse before
+          // the hand-out/receipt append (a stamp without an issued hand-out
+          // is the same refused-by-gate state the ownership arm leaves),
+          // count it as deferred, and let a fresh poll re-derive the lane
+          // under the #1674 gates.
+         if (dispatchedLane === "REBASE" && confirmed.semanticConflict != null) {
+           const confirmedModelAuthorized = rebaseModelOfferEligible(confirmed, {
+             capabilityGranted: negotiation.rebaseModelExecutorGranted,
+             inModelPool: isRebaseModelLaneAgent(agentName),
+           });
+           if (!confirmedModelAuthorized || lockedParentClass !== "NOT_ESCALATED") {
+             rebaseModelDeferredCount += 1;
+             console.info(
+               `[next-task-pr-fix] refusing REBASE hand-out for ${candidate.repo}#${candidate.pr}: the confirming snapshot shows the model phase (#1676) this poll's queue read predates (${confirmedModelAuthorized ? "the locked parent classification is " + lockedParentClass : "this poll is not authorized for model-assisted rebase"}); the candidate defers to a fresh poll (stale-candidate bypass refused, #1676 re-review)`,
+             );
+             return null;
+           }
+         }
          // Mint the per-hand-out receipt token (#1256 review): every issuance
          // rotates in a fresh opaque token, pushed atomically with the hand-out
          // record (one conditional write — the hand-out/receipt bijection never
@@ -880,13 +927,16 @@ export async function GET(
           // model authorization. `null` means this hand-out never qualified for
           // the model path (non-REBASE lane, a mechanical-only offer, or a
           // model-incapable poll), so no read is issued at all. The decision
-          // reads the queue projection: a push landing after that read can ship
-          // one offer whose context is already superseded, and the settlement's
-          // remote-head check declines that attempt's refusal to the safe hold
-          // rather than opening a phase on it.
+          // decision reads the CONFIRMED row (#1676 re-review): the transport
+          // context is the confirmed generation's scoped context, so a push
+          // landing after the queue read cannot ship a superseded file list,
+          // and the refusal a model attempt reports describes exactly the
+          // head this hand-out was issued against. A mechanical-only offer
+          // ships no block, so its refusal keeps the episode's model phase
+          // ahead of it.
           const modelAssist =
             dispatchedLane === "REBASE"
-              ? rebaseModelHandoutBlock(candidate, {
+              ? rebaseModelHandoutBlock(confirmed, {
                   capabilityGranted: negotiation.rebaseModelExecutorGranted,
                   inModelPool: isRebaseModelLaneAgent(agentName),
                   parentClass: lockedParentClass,

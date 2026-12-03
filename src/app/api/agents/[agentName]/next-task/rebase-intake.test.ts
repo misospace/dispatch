@@ -1241,3 +1241,128 @@ describe("superseded-head context is not model-required (#1676 scoping)", () => 
     expect(JSON.stringify(body)).not.toContain("src/stale_episode.go");
   });
 });
+
+describe("stale-candidate model-phase races (#1676 re-review)", () => {
+  afterEach(() => {
+    delete process.env.DISPATCH_REBASE_MODEL_AGENTS;
+  });
+
+  /**
+   * Mutate the live row the FIRST time confirmPrFixHandOut re-reads it —
+   * after the queue read (candidate) was projected and after the dispatch
+   * stamp attempt, exactly where the reviewer's sequence lands.
+   */
+  function raceRowOnConfirmRead(targetId: string, mutate: (row: any) => void) {
+    let fired = false;
+    mocks.prFixFindUnique.mockImplementationOnce(({ where }: any) => {
+      if (where?.id === targetId && !fired) {
+        fired = true;
+        const row = mocks.prFixRows.find((candidate: any) => candidate.id === targetId);
+        if (row) mutate(row);
+      }
+      return undefined;
+    });
+    return () => fired;
+  }
+
+  /** The mechanical worker's settlement: model-required G+1 for a NEW head. */
+  const settleModelPhase = (row: any) => {
+    const nextHead = "c".repeat(40);
+    Object.assign(row, {
+      generation: 2,
+      dispatchedGeneration: null,
+      headSha: nextHead,
+      attemptHeadSha: nextHead,
+      rebaseEpisodeId: rebaseEpisodeIdentity(row.repo, row.pr, row.branch, nextHead),
+      semanticConflict: {
+        base: "main",
+        files: ["pkg/handler.go"],
+        reason: "two-sided edit outside the mechanical rules",
+      },
+    });
+  };
+
+  it("a deterministic poll whose snapshot predates the model phase issues NOTHING", async () => {
+    const row = rebaseRow(101);
+    mocks.prFixRows.push(row);
+    const raced = raceRowOnConfirmRead(row.id, settleModelPhase);
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const body = await (await poll(CAPABLE)).json();
+
+    expect(raced()).toBe(true);
+    expect(body.type).toBe("idle");
+    // The mechanical wall never lands on a model-required generation: no
+    // hand-out record, no receipt — the episode's model stage stays unspent.
+    expect(row.agentHandouts).toEqual([]);
+    expect(row.handoutReceipts).toEqual([]);
+    const logs = info.mock.calls.flat().join(" ");
+    expect(logs).toContain("stale-candidate bypass refused");
+    expect(logs).toContain("org/repo#101");
+    info.mockRestore();
+    warn.mockRestore();
+  });
+
+  it("a model-authorized poll in the same race is refused too, and the NEXT poll ships the model wall", async () => {
+    process.env.DISPATCH_REBASE_MODEL_AGENTS = AGENT;
+    const row = rebaseRow(102);
+    mocks.prFixRows.push(row);
+    const raced = raceRowOnConfirmRead(row.id, settleModelPhase);
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const first = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
+
+    // The stale snapshot never triggered the locked parent read, so even the
+    // authorized poll refuses rather than minting a model grant on evidence
+    // it never validated under the share lock.
+    expect(raced()).toBe(true);
+    expect(first.type).toBe("idle");
+    expect(row.agentHandouts).toEqual([]);
+    expect(row.handoutReceipts).toEqual([]);
+    info.mockRestore();
+    warn.mockRestore();
+
+    // A fresh poll re-derives the lane under the full #1674 gates and ships
+    // the ONE authorized model attempt for the new episode.
+    const second = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
+    expect(second.type).toBe("followup-pr");
+    expect(second.rebaseModel).toEqual({
+      capability: "rebase-model-executor",
+      version: 1,
+      semanticConflict: {
+        base: "main",
+        files: ["pkg/handler.go"],
+        reason: "two-sided edit outside the mechanical rules",
+      },
+    });
+    expect(second.prFixItem.generation).toBe(2);
+    expect(row.agentHandouts).toEqual([`${AGENT}@2`]);
+    expect(row.handoutReceipts).toHaveLength(1);
+  });
+
+  it("a same-generation push before the confirming read ships no stale context", async () => {
+    process.env.DISPATCH_REBASE_MODEL_AGENTS = AGENT;
+    const row = modelRequiredRebaseRow(103);
+    mocks.prFixRows.push(row);
+    // The push refreshes headSha (generation unchanged); the persisted
+    // episode id now keys a superseded head.
+    const raced = raceRowOnConfirmRead(row.id, (live: any) => {
+      live.headSha = "e".repeat(40);
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const body = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
+
+    expect(raced()).toBe(true);
+    // The row's episode was superseded, so it is mechanical-only again: the
+    // hand-out lands, with NO model block and none of the stale file list.
+    expect(body.type).toBe("followup-pr");
+    expect("rebaseModel" in body).toBe(false);
+    expect(JSON.stringify(body)).not.toContain("src/enrich_flux.go");
+    expect(body.reasons.join("\n")).toContain("MECHANICALLY ONLY");
+    expect(row.agentHandouts).toEqual([`${AGENT}@1`]);
+    warn.mockRestore();
+  });
+});

@@ -306,6 +306,32 @@ jobs:
           # anything ELSE on the table, so the live table is also compared
           # against the structure snapshot taken before the migration ran.
           npx prisma db execute --file scripts/verify-pr-fix-queue-item-structure-review-conflict.sql
+      # The #1676 semantic-conflict context migration against a COPY OF THE
+      # PRODUCTION SCHEMA, same exercise as the #1689 block above. The
+      # verification proves the one additive column landed, the pre-existing
+      # rows survived with their values intact, and the marker back-fills
+      # nothing: a pre-existing row keeps a NULL semanticConflict, because a
+      # back-filled context would claim a semantic-conflict episode that was
+      # never accepted.
+      #
+      # Ordering: the marked migration is NOT the last one touching
+      # PrFixQueueItem (#1689's flag migration is), but that later migration
+      # adds only its own columns and never reads semanticConflict, so the
+      # first deploy runs it safely on the rewound copy.
+      - name: Create the production copy for the semantic-conflict migration
+        run: echo 'CREATE DATABASE dispatch_production_copy_prfix_semantic;' | npx prisma db execute --stdin
+      - name: Verify the semantic-conflict migration on a copy of the production schema
+        env:
+          DATABASE_URL: "postgresql://test:test@localhost:5432/dispatch_production_copy_prfix_semantic"
+        run: |
+          npx prisma migrate resolve --applied 20261128000000_add_pr_fix_semantic_conflict
+          npm run db:deploy
+          npx prisma db execute --file scripts/seed-production-copy-pr-fix-queue.sql
+          npx prisma db execute --file scripts/snapshot-pr-fix-queue-item-structure-semantic-conflict.sql
+          npx prisma db execute --file scripts/revert-add-pr-fix-semantic-conflict-migration.sql
+          npm run db:deploy
+          npx prisma db execute --file scripts/verify-add-pr-fix-semantic-conflict-migration.sql
+          npx prisma db execute --file scripts/verify-pr-fix-queue-item-structure-semantic-conflict.sql
 
   database-integration:
     name: Database integration
