@@ -4,9 +4,8 @@ import { getHostedGroomerConfig } from "./config";
 // The env keys this suite mutates. Cleared BEFORE each test and AFTER the
 // last one: this file runs in the shared `jsdom-shared` (vmThreads, non-
 // isolated) worker, so a value left set at file end leaks into whatever suite
-// the scheduler places next in the same worker — `lesson-feed`'s legacy-
-// fallback warning test asserts an exact `console.warn` count and fails when a
-// leaked `DISPATCH_LLM_BASE_URL` makes the fallback disappear.
+// the scheduler places next in the same worker — e.g. a leaked
+// `DISPATCH_LLM_BASE_URL` silently changes another suite's config resolution.
 const MANAGED_ENV_KEYS = [
   "DISPATCH_HOSTED_GROOMER_ENABLED",
   "DISPATCH_LLM_BASE_URL",

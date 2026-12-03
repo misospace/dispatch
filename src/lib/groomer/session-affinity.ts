@@ -48,7 +48,7 @@ export function groomerSessionId(groomingRunId: string): string {
 
 /**
  * The session headers a model request carries. Empty when the caller has no
- * session: a stateless one-shot call (the lesson feed, a lane classification)
+ * session: a stateless one-shot call (a lane classification)
  * stays stateless and keeps LiteLLM's normal per-request routing.
  *
  * The helper re-checks the value itself through `groomerSessionId`, so a
