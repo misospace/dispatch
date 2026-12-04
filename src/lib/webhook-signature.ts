@@ -57,9 +57,14 @@ export function verifyWebhookSignature(secret: string, payload: Buffer, signatur
   hmac.update(payload);
   const computed = hmac.digest("hex");
 
-  // Constant-time comparison; timingSafeEqual requires equal-length buffers
-  if (computed.length !== expected.length) return false;
-  return timingSafeEqual(Buffer.from(computed), Buffer.from(expected));
+  // Constant-time comparison; timingSafeEqual requires equal byte lengths.
+  // Compare the encoded buffers: a non-ASCII header can match the hex string
+  // length yet encode to more UTF-8 bytes, which made timingSafeEqual throw
+  // and turned a malformed signature into a 500 (#1716).
+  const computedBuf = Buffer.from(computed);
+  const expectedBuf = Buffer.from(expected);
+  if (computedBuf.length !== expectedBuf.length) return false;
+  return timingSafeEqual(computedBuf, expectedBuf);
 }
 
 /** Rate-limit policy shared by every inbound webhook route. */
