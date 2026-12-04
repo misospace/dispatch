@@ -143,6 +143,36 @@ async function rebaseModelPhaseVoidedByParent(
 }
 
 /**
+ * The parent identity a model-phase disposition is WORDED from at the
+ * pre-admission fail-fast (#1676 review): the row's LIVE linked issue + lane,
+ * not the queue-read snapshot. `enqueuePrFixItem`'s metadata patch can relink a
+ * still-QUEUED REBASE row to another issue at the SAME generation, so a probe
+ * run on the listing snapshot could name the OPERATOR hold (or an ordinary
+ * deferral) on the WRONG parent's classification. The grant path is already
+ * safe — it re-derives the lane on the confirming row and refuses on a linked-
+ * issue drift; this only corrects the pre-admission wording. The probe is
+ * read-only and never authorizes a grant, so a failed/absent re-read falls back
+ * to the snapshot as the safe default (an unverifiable probe must not fabricate
+ * a hold — the same fail-closed rule `rebaseModelPhaseVoidedByParent` applies).
+ */
+async function rebaseModelPhaseProbeIdentity(
+  client: PrFixQueueClient,
+  candidate: Pick<PrFixCandidate, "id" | "repo" | "pr" | "issue" | "lane">,
+): Promise<{ repo: string; pr: number; issue: number | null | undefined; lane: string | null | undefined }> {
+  const snapshot = { repo: candidate.repo, pr: candidate.pr, issue: candidate.issue, lane: candidate.lane };
+  try {
+    const live = await client.prFixQueueItem.findUnique({
+      where: { id: candidate.id },
+      select: { issue: true, lane: true },
+    });
+    if (!live) return snapshot;
+    return { repo: candidate.repo, pr: candidate.pr, issue: live.issue ?? null, lane: live.lane ?? null };
+  } catch {
+    return snapshot;
+  }
+}
+
+/**
  * Stamp the hand-out on the FIRST hand-out of this generation only:
  * the OR clause matches rows not yet stamped at the stamped
  * generation. Re-hand-outs of a still-QUEUED generation (polling
@@ -1297,7 +1327,10 @@ export async function GET(
               const voidForEveryPoll =
                 modelParentClass === "ESCALATED" ||
                 (!modelAuthorized &&
-                  (await rebaseModelPhaseVoidedByParent(asPrFixQueueClient(prisma), candidate)));
+                  (await rebaseModelPhaseVoidedByParent(
+                    asPrFixQueueClient(prisma),
+                    await rebaseModelPhaseProbeIdentity(asPrFixQueueClient(prisma), candidate),
+                  )));
               if (voidForEveryPoll || !rebaseModelWorkerReachable()) {
                 modelPhaseStalledCount += 1;
               }

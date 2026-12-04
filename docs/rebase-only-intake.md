@@ -305,7 +305,12 @@ poll, so it stays an ordinary deferral. An absent parent row IS named: `SELECT
 ... FOR SHARE` locks nothing on a missing row, so every poll re-derives the same
 `UNKNOWN` until a sync recreates the row or an operator decides — the hold
 exists now, and without the name the operator gets no signal at all (#1676
-review).
+review). The ANY-poll hold probe reads the row's LIVE linked parent, not the
+queue-read listing snapshot: an enqueue-side relink at the same generation must
+not name a hold (or a plain deferral) off the old parent's classification. This
+is wording only — the grant path is already bound to the confirming row and
+refuses on a linked-issue drift, so a relink never inherits the old parent's
+model authorization (#1676 review).
 
 ## The acknowledgment
 
