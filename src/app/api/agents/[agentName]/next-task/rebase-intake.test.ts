@@ -1177,6 +1177,64 @@ describe("model-assisted rebase — the parent-classification boundary (#1674 re
     warn.mockRestore();
   });
 
+  it("the hold wording follows the LIVE parent, not the queue-read snapshot: stale frontier relinked local stays plain (#1676 review)", async () => {
+    // The queue read saw a frontier parent (issue 7); an enqueue-side relink at
+    // the SAME generation re-points the row to a local parent (issue 8) before
+    // the pre-admission probe runs. Naming an OPERATOR hold off the stale
+    // snapshot would send an operator to mark a row the next model poll can
+    // still hand out, so the probe must re-read the live linked issue.
+    const row = { ...modelRequiredRebaseRow(110), issue: 7 };
+    mocks.prFixRows.push(row);
+    mocks.issueFindFirst.mockImplementation(async ({ where }: any) =>
+      where?.number === 8 ? { currentLane: "local" } : { currentLane: "frontier" },
+    );
+    // The first id-keyed read the unauthorized poll makes IS the probe — flip
+    // the live row to the local parent right as it reads.
+    let fired = false;
+    mocks.prFixFindUnique.mockImplementation(({ where }: any) => {
+      if (where?.id === row.id && !fired) {
+        fired = true;
+        row.issue = 8;
+      }
+      return undefined;
+    });
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+
+    const body = await (await poll(OLD_COURIER_REBASE_ONLY)).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.reason).toContain("not authorized for model-assisted rebase");
+    expect(body.reason).not.toContain("OPERATOR hold");
+    info.mockRestore();
+  });
+
+  it("the hold wording follows the LIVE parent, not the queue-read snapshot: stale local relinked frontier names the hold (#1676 review)", async () => {
+    // The mirror of the case above: the queue read saw a local parent, the live
+    // row was relinked to the frontier parent. With no model-capable poller
+    // running this row is a genuine OPERATOR hold, and the probe must name it
+    // from the live parent rather than the stale local snapshot.
+    const row = { ...modelRequiredRebaseRow(111), issue: 7 };
+    mocks.prFixRows.push(row);
+    mocks.issueFindFirst.mockImplementation(async ({ where }: any) =>
+      where?.number === 8 ? { currentLane: "frontier" } : { currentLane: "local" },
+    );
+    let fired = false;
+    mocks.prFixFindUnique.mockImplementation(({ where }: any) => {
+      if (where?.id === row.id && !fired) {
+        fired = true;
+        row.issue = 8;
+      }
+      return undefined;
+    });
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+
+    const body = await (await poll(OLD_COURIER_REBASE_ONLY)).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.reason).toContain("OPERATOR hold");
+    info.mockRestore();
+  });
+
   it("a parent flip before the locked issuance read cannot cross into model authorization for an initially-mechanical row", async () => {
     const row = rebaseRow(90, { issue: 7 });
     mocks.prFixRows.push(row);
