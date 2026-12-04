@@ -9,7 +9,7 @@ vi.mock("@/lib/prisma", () => ({
   prisma: { auditLog: { create: vi.fn() } },
 }));
 
-import { authenticateWebhookDelivery } from "./webhook-signature";
+import { authenticateWebhookDelivery, verifyWebhookSignature } from "./webhook-signature";
 import { resetAuthCaches } from "@/lib/auth";
 import { resetRateLimitKey, resetRateLimits } from "@/lib/rate-limit";
 
@@ -40,6 +40,32 @@ function signedDelivery(
   });
   return { request, payload: Buffer.from(raw) };
 }
+
+describe("verifyWebhookSignature", () => {
+  const body = Buffer.from(JSON.stringify({ ok: true }));
+  const good = crypto.createHmac("sha256", WEBHOOK_SECRET).update(body).digest("hex");
+
+  it("verifies a valid signature", () => {
+    expect(verifyWebhookSignature(WEBHOOK_SECRET, body, `sha256=${good}`)).toBe(true);
+  });
+
+  it("rejects a non-ASCII signature of the expected string length without throwing (#1716)", () => {
+    // 64 "é" chars are 64 JS string units (matching the hex digest length)
+    // but 128 UTF-8 bytes, so a string-length guard let them reach
+    // timingSafeEqual and throw RangeError.
+    const malformed = "é".repeat(64);
+    expect(malformed.length).toBe(good.length);
+    expect(() => verifyWebhookSignature(WEBHOOK_SECRET, body, `sha256=${malformed}`)).not.toThrow();
+    expect(verifyWebhookSignature(WEBHOOK_SECRET, body, `sha256=${malformed}`)).toBe(false);
+  });
+
+  it("rejects mixed multi-byte signatures without throwing (#1716)", () => {
+    for (const malformed of ["0".repeat(63) + "é", "é".repeat(32), "deadbeéff".padEnd(64, "0")]) {
+      expect(() => verifyWebhookSignature(WEBHOOK_SECRET, body, `sha256=${malformed}`)).not.toThrow();
+      expect(verifyWebhookSignature(WEBHOOK_SECRET, body, `sha256=${malformed}`)).toBe(false);
+    }
+  });
+});
 
 describe("authenticateWebhookDelivery", () => {
   beforeEach(() => {
@@ -87,6 +113,17 @@ describe("authenticateWebhookDelivery", () => {
 
     it("rejects 401 when the signature does not match the payload", async () => {
       const { request, payload } = signedDelivery(undefined, { signature: "sha256=deadbeef" });
+
+      const result = await authenticateWebhookDelivery(request, payload, "issues-webhook");
+
+      expect(result.authenticated).toBe(false);
+      if (result.authenticated) throw new Error("expected rejection");
+      expect(result.response.status).toBe(401);
+      expect((await result.response.json()).error).toBe("Invalid webhook signature");
+    });
+
+    it("rejects 401, not 500, for a non-ASCII signature of the expected string length (#1716)", async () => {
+      const { request, payload } = signedDelivery(undefined, { signature: `sha256=${"é".repeat(64)}` });
 
       const result = await authenticateWebhookDelivery(request, payload, "issues-webhook");
 

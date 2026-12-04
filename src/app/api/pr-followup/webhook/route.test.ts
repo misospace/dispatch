@@ -495,6 +495,14 @@ describe("POST /api/pr-followup/webhook — signature edge cases", () => {
     expect(res.status).toBe(401);
   });
 
+  it("rejects with 401, not 500, a non-ASCII signature of the expected string length (#1716)", async () => {
+    const res = await signedRequest("pull_request_review", payload, `sha256=${"é".repeat(64)}`);
+
+    expect(res.status).toBe(401);
+    expect((await res.json()).error).toBe("Invalid webhook signature");
+    expect(mocks.processPrFollowupEvents).not.toHaveBeenCalled();
+  });
+
   it("verifyWebhookSignature returns false without throwing for bad prefixes and lengths", () => {
     const body = Buffer.from("{}");
     const good = crypto.createHmac("sha256", "test-secret").update(body).digest("hex");
@@ -505,6 +513,9 @@ describe("POST /api/pr-followup/webhook — signature edge cases", () => {
     expect(verifyWebhookSignature("test-secret", body, good)).toBe(false);
     expect(verifyWebhookSignature("test-secret", body, `sha256=${good}00`)).toBe(false);
     expect(verifyWebhookSignature("test-secret", body, "sha256=")).toBe(false);
+    // 64 "é" chars match the digest string length but not its UTF-8 byte length (#1716).
+    expect(() => verifyWebhookSignature("test-secret", body, `sha256=${"é".repeat(64)}`)).not.toThrow();
+    expect(verifyWebhookSignature("test-secret", body, `sha256=${"é".repeat(64)}`)).toBe(false);
   });
 });
 
