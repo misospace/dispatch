@@ -1113,6 +1113,70 @@ describe("model-assisted rebase — the parent-classification boundary (#1674 re
     expect(body.reason).not.toContain("OPERATOR hold");
   });
 
+  it("a frontier parent is the OPERATOR hold even for a poll that was never model authorized (#1676 review)", async () => {
+    // The stalled disposition must not depend on WHICH poller arrives: a
+    // frontier parent voids this episode's model phase for every poll, so a
+    // deployment whose model-capable poller never shows up would otherwise
+    // surface the row only as "deferred", with no pointer to the decision.
+    const row = { ...modelRequiredRebaseRow(97), issue: 7 };
+    mocks.prFixRows.push(row);
+    mocks.issueFindFirst.mockResolvedValue({ currentLane: "frontier" });
+
+    const body = await (await poll(OLD_COURIER_REBASE_ONLY)).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.reason).toContain("not authorized for model-assisted rebase");
+    expect(body.reason).toContain("OPERATOR hold");
+    expect(body.reason).toContain("POST /api/pr-fix-queue/mark");
+    // Honest evidence: the refusal mutates nothing and claims no model ran.
+    expect(row.agentHandouts).toEqual([]);
+    expect(row.dispatchedGeneration).toBeNull();
+    expect(row.handoutReceipts).toEqual([]);
+  });
+
+  it("a pruned parent is the OPERATOR hold for an unauthorized poll too (#1676 review)", async () => {
+    // The locked issuance read can never verify a missing row, so no poll can
+    // be granted this phase — the same hold, named the same way.
+    const row = { ...modelRequiredRebaseRow(98), issue: 7 };
+    mocks.prFixRows.push(row);
+    mocks.issueFindFirst.mockResolvedValue(null);
+
+    const body = await (await poll(OLD_COURIER_REBASE_ONLY)).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.reason).toContain("OPERATOR hold");
+    expect(body.reason).toContain("linked Issue row is absent");
+  });
+
+  it("a verifiably local parent keeps an unauthorized deferral plain (#1676 review)", async () => {
+    // The probe must not over-block: a local parent leaves the episode for the
+    // next model-declaring poll, so the reason must stay a deferral.
+    const row = { ...modelRequiredRebaseRow(99), issue: 7 };
+    mocks.prFixRows.push(row);
+    mocks.issueFindFirst.mockResolvedValue({ currentLane: "local" });
+
+    const body = await (await poll(OLD_COURIER_REBASE_ONLY)).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.reason).toContain("not authorized for model-assisted rebase");
+    expect(body.reason).not.toContain("OPERATOR hold");
+  });
+
+  it("a failed parent read on an unauthorized poll stays a plain deferral (#1676 review)", async () => {
+    // An unverifiable probe may heal; naming an operator decision would send
+    // someone to mark a row the next poll would hand out.
+    const row = { ...modelRequiredRebaseRow(100), issue: 7 };
+    mocks.prFixRows.push(row);
+    mocks.issueFindFirst.mockRejectedValue(new Error("classification read failed"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const body = await (await poll(OLD_COURIER_REBASE_ONLY)).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.reason).not.toContain("OPERATOR hold");
+    warn.mockRestore();
+  });
+
   it("a parent flip before the locked issuance read cannot cross into model authorization for an initially-mechanical row", async () => {
     const row = rebaseRow(90, { issue: 7 });
     mocks.prFixRows.push(row);
@@ -1445,6 +1509,61 @@ describe("stale-candidate model-phase races (#1676 re-review)", () => {
     expect(body.reason).not.toContain("OPERATOR hold");
     info.mockRestore();
     warn.mockRestore();
+  });
+
+  describe("confirming-row hold with an escalation lane configured (#1676 review)", () => {
+    beforeEach(() => {
+      setLaneConfig({
+        lanes: [
+          { id: "local", title: "Local", claimable: true, role: "default" },
+          { id: "frontier", title: "Frontier", claimable: true, role: "escalation" },
+        ],
+      });
+    });
+    afterEach(() => resetLaneConfig());
+
+    it("a frontier parent is the OPERATOR hold for a refusal this poll was never authorized for", async () => {
+      // The stale-candidate refusal carries no locked parent read (this poll
+      // declared no model capability), and the pool is reachable, so without
+      // the confirming-row probe the row would read as an ordinary deferral
+      // even though no poll can be granted the phase.
+      process.env.DISPATCH_REBASE_MODEL_AGENTS = AGENT;
+      const row = rebaseRow(107, { issue: 7 });
+      mocks.prFixRows.push(row);
+      const raced = raceRowOnConfirmRead(row.id, settleModelPhase);
+      mocks.issueFindFirst.mockResolvedValue({ currentLane: "frontier" });
+      const info = vi.spyOn(console, "info").mockImplementation(() => {});
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      const body = await (await poll(CAPABLE)).json();
+
+      expect(raced()).toBe(true);
+      expect(body.type).toBe("idle");
+      expect(row.agentHandouts).toEqual([]);
+      expect(row.handoutReceipts).toEqual([]);
+      expect(body.reason).toContain("OPERATOR hold");
+      expect(body.reason).toContain("POST /api/pr-fix-queue/mark");
+      info.mockRestore();
+      warn.mockRestore();
+    });
+
+    it("a locally verified parent keeps that same refusal an ordinary deferral", async () => {
+      process.env.DISPATCH_REBASE_MODEL_AGENTS = AGENT;
+      const row = rebaseRow(108, { issue: 7 });
+      mocks.prFixRows.push(row);
+      const raced = raceRowOnConfirmRead(row.id, settleModelPhase);
+      mocks.issueFindFirst.mockResolvedValue({ currentLane: "local" });
+      const info = vi.spyOn(console, "info").mockImplementation(() => {});
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      const body = await (await poll(CAPABLE)).json();
+
+      expect(raced()).toBe(true);
+      expect(body.type).toBe("idle");
+      expect(body.reason).not.toContain("OPERATOR hold");
+      info.mockRestore();
+      warn.mockRestore();
+    });
   });
 
   it("a same-generation push before the confirming read ships no stale context", async () => {

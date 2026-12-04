@@ -296,7 +296,10 @@ attempt burn, no claimant or ownership move, no synthetic model-failure record)
 and says so in the idle reason, which names those rows as an OPERATOR hold and
 points at the endings: name a worker in both pools so an authorized poll can
 take the episode, restore/relink the parent so it verifies again, or take the
-decision with `POST /api/pr-fix-queue/mark`. An `UNKNOWN` from a FAILED
+decision with `POST /api/pr-fix-queue/mark`. ANY poll names it — the verdict
+comes from the parent, not from the polling client, so a deployment with a
+reachable pool but no model-capable poller running still sees the hold instead
+of an endless plain deferral (#1676 review). An `UNKNOWN` from a FAILED
 classification read is deliberately NOT named this way — it may heal on the next
 poll, so it stays an ordinary deferral. An absent parent row IS named: `SELECT
 ... FOR SHARE` locks nothing on a missing row, so every poll re-derives the same

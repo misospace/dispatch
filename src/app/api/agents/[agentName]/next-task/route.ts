@@ -11,7 +11,7 @@ import {
 } from "@/lib/agent-task";
 import { isBacklogLane, prFixLaneForRequest } from "@/lib/lane-config";
 import { fetchAgentQueueData } from "@/lib/agent-queue-fetch";
-import { agentAlreadyHanded, agentHandoutToken, backfillPrFixClaimant, createLinkedPrFixItem, enforcePrFixHandoutLaneExclusivity, evaluatePrFixHandoutOwnership, handoutReceipt, hasInFlightRebaseHandout, isHeadRepoOfBaseRepo, isRebaseLaneAgent, isRebaseModelLaneAgent, linkedIssueEscalationClassified, linkedIssueEscalationClassifiedLocked, linkedIssueRowAbsent, newHandoutToken, normalizeQueueRepo, prFixOwnershipMode, readMergeConflictFlag, rebaseModelWorkerReachable, storedEscalatedParentClass, withHandoutLaneExclusivityFence, withRebaseLaneAdmission, type LinkedIssueEscalationClassification, type PrFixQueueClient } from "@/lib/pr-fix-queue";
+import { agentAlreadyHanded, agentHandoutToken, backfillPrFixClaimant, createLinkedPrFixItem, enforcePrFixHandoutLaneExclusivity, evaluatePrFixHandoutOwnership, handoutReceipt, hasInFlightRebaseHandout, isHeadRepoOfBaseRepo, isRebaseLaneAgent, isRebaseModelLaneAgent, linkedIssueEscalationClassified, linkedIssueEscalationClassifiedForModelPhase, linkedIssueEscalationClassifiedLocked, linkedIssueRowAbsent, newHandoutToken, normalizeQueueRepo, prFixOwnershipMode, readMergeConflictFlag, rebaseModelWorkerReachable, storedEscalatedParentClass, withHandoutLaneExclusivityFence, withRebaseLaneAdmission, type LinkedIssueEscalationClassification, type PrFixQueueClient } from "@/lib/pr-fix-queue";
 import { prFixOwnershipEvidence } from "@/lib/pr-fix-ownership";
 import { fetchPullRequestLabels, fetchPullRequestHeadSha, fetchPullRequestHeadRepo } from "@/lib/github";
 import { NEEDS_HUMAN_LABEL } from "@/lib/pr-fix-surfacing";
@@ -120,6 +120,26 @@ async function rebaseModelParentClassLocked(
   candidate: Pick<PrFixCandidate, "repo" | "pr" | "issue" | "lane">,
 ): Promise<LinkedIssueEscalationClassification> {
   return storedEscalatedParentClass(candidate.lane) ?? linkedIssueEscalationClassifiedLocked(client, candidate.repo, candidate.issue);
+}
+
+/**
+ * Whether the parent authority voids a model-required episode for EVERY poll
+ * (#1676 review): a frontier-classified parent (or a row already storing the
+ * escalation lane) fails the gate no matter which worker asks, and a pruned
+ * parent row can never be verified by the locked issuance read either (`SELECT
+ * ... FOR SHARE` locks nothing on a missing row). A FAILED read is not void —
+ * it may heal next poll, so an unverifiable probe must never fabricate an
+ * operator hold. An unauthorized poll runs this before deferring so the stalled
+ * signal does not depend on a model-capable poller ever arriving.
+ */
+async function rebaseModelPhaseVoidedByParent(
+  client: Pick<PrFixQueueClient, "issue">,
+  candidate: Pick<PrFixCandidate, "repo" | "issue" | "lane">,
+): Promise<boolean> {
+  if (storedEscalatedParentClass(candidate.lane) === "ESCALATED") return true;
+  const parentClass = await linkedIssueEscalationClassifiedForModelPhase(client, candidate.repo, candidate.issue);
+  if (parentClass === "ESCALATED") return true;
+  return parentClass === "UNKNOWN" && (await linkedIssueRowAbsent(client, candidate.repo, candidate.issue));
 }
 
 /**
@@ -959,11 +979,22 @@ export async function GET(
               // pool is not a wait for a different poller — no poll can grant
               // this phase — so it counts as the OPERATOR hold, matching the
               // pre-admission stall accounting above; UNKNOWN stays ordinary.
-              if (!rebaseModelWorkerReachable() || lockedParentClass === "ESCALATED") {
+              // A poll that was never model authorized carries no locked read at
+              // all, so it asks the same question of the confirming row: which
+              // poller happens to refuse cannot decide whether this is a hold.
+              const voidForEveryPoll =
+                lockedParentClass === "ESCALATED" ||
+                (!confirmedModelAuthorized &&
+                  (await rebaseModelPhaseVoidedByParent(client, {
+                    repo: candidate.repo,
+                    issue: confirmed.issue,
+                    lane: confirmed.lane,
+                  })));
+              if (voidForEveryPoll || !rebaseModelWorkerReachable()) {
                 modelPhaseStalledCount += 1;
               }
               console.info(
-                `[next-task-pr-fix] refusing REBASE hand-out for ${candidate.repo}#${candidate.pr}: the confirming snapshot shows the model phase (#1676) this poll's queue read predates (${confirmedModelAuthorized ? "the locked parent classification is " + lockedParentClass : "this poll is not authorized for model-assisted rebase"}); the candidate defers to a fresh poll (stale-candidate bypass refused, #1676 re-review)`,
+                `[next-task-pr-fix] refusing REBASE hand-out for ${candidate.repo}#${candidate.pr}: the confirming snapshot shows the model phase (#1676) this poll's queue read predates (${confirmedModelAuthorized ? "the locked parent classification is " + lockedParentClass : "this poll is not authorized for model-assisted rebase"}); the candidate defers to a fresh poll (stale-candidate bypass refused, #1676 re-review)${!confirmedModelAuthorized && voidForEveryPoll ? "; the linked parent voids this episode's model phase for every poll, so this is an OPERATOR hold and not a wait for another poller (#1676 review)" : ""}`,
               );
               await clearRefusedDispatchStamp(client, candidate.id, confirmed.generation, confirmed.newlyDispatched);
               return null;
@@ -1238,9 +1269,10 @@ export async function GET(
             // executed under. This read is a FAIL-FAST only; the authoritative
             // decision is re-made with a locking read inside the admission
             // transaction below, so a flip after this lookup cannot authorize
-            // the model path. The classification read runs only for a
-            // model-authorized poll: an unauthorized poll's disposition is
-            // exactly what it was before this gate, at the same cost.
+            // the model path. The authoritative read stays a model-authorized
+            // poll's: an unauthorized poll defers exactly as before, and only
+            // reads the parent to decide whether that deferral is the stalled
+            // disposition named below (#1676 review).
             const modelAuthorized = rebaseModelOfferEligible(candidate, {
               capabilityGranted: negotiation.rebaseModelExecutorGranted,
               inModelPool: isRebaseModelLaneAgent(agentName),
@@ -1253,19 +1285,25 @@ export async function GET(
               // A poll that merely lacks the grant or the pool slot leaves the
               // row reachable for another poller, and an UNKNOWN classification
               // may be a read failure that self-heals on the next poll. Only a
-              // verified frontier parent, or two pools with no worker in common,
-              // leaves the row reachable for NO poller — and no future report
-              // will route it onward. That is the stalled disposition the idle
-              // reason names (#1676 review).
-              if (
-                (modelAuthorized && modelParentClass === "ESCALATED") ||
-                !rebaseModelWorkerReachable()
-              ) {
+              // parent that voids the phase for EVERY poll — a verified frontier
+              // classification, or a pruned row no locked read can verify — or
+              // two pools with no worker in common leaves the row reachable for
+              // NO poller, and no future report will route it onward. That is
+              // the stalled disposition the idle reason names, and it must not
+              // wait for a model-authorized poller to be the one observing it:
+              // with a frontier parent a reachable pool and no model-capable
+              // poller running would otherwise read as a plain deferral forever
+              // (#1676 review).
+              const voidForEveryPoll =
+                modelParentClass === "ESCALATED" ||
+                (!modelAuthorized &&
+                  (await rebaseModelPhaseVoidedByParent(asPrFixQueueClient(prisma), candidate)));
+              if (voidForEveryPoll || !rebaseModelWorkerReachable()) {
                 modelPhaseStalledCount += 1;
               }
               console.info(
                 !modelAuthorized
-                  ? `[next-task-pr-fix] deferring model-required REBASE ${candidate.repo}#${candidate.pr}: this poll is not authorized for model-assisted rebase (${REBASE_MODEL_EXECUTOR_CAPABILITY}:${REBASE_MODEL_EXECUTOR_CAPABILITY_VERSION} not granted, or agent ${agentName} is not in the model worker pool DISPATCH_REBASE_MODEL_AGENTS, #1674)`
+                  ? `[next-task-pr-fix] deferring model-required REBASE ${candidate.repo}#${candidate.pr}: this poll is not authorized for model-assisted rebase (${REBASE_MODEL_EXECUTOR_CAPABILITY}:${REBASE_MODEL_EXECUTOR_CAPABILITY_VERSION} not granted, or agent ${agentName} is not in the model worker pool DISPATCH_REBASE_MODEL_AGENTS, #1674)${voidForEveryPoll ? "; the linked parent voids this episode's model phase for every poll, so this is an OPERATOR hold and not a wait for another poller (#1676 review)" : ""}`
                   : `[next-task-pr-fix] deferring model-required REBASE ${candidate.repo}#${candidate.pr}: the model-capable path is gated on the authoritative parent classification — the linked parent is ${modelParentClass === "ESCALATED" ? "frontier-owned (ESCALATED)" : "of unverifiable classification (UNKNOWN, fail closed)"}; model-assisted rebase must not use the mechanical REBASE exception as a frontier bypass (#1674)`,
               );
               return null;
