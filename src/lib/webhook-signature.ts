@@ -47,17 +47,6 @@ function resolveSignatureVerification():
 }
 
 /**
- * Determine signature verification mode.
- *
- * - "verify": WEBHOOK_SECRET is set — verify HMAC-SHA256 signature
- * - "skip": WEBHOOK_GATEWAY_MODE is "true" — skip verification (behind API gateway)
- * - "reject": neither configured — fail-closed, reject all requests
- */
-export function getSignatureVerificationMode(): "verify" | "skip" | "reject" {
-  return resolveSignatureVerification().mode;
-}
-
-/**
  * Verify an X-Hub-Signature-256 header value against the raw request payload.
  * Returns false for any malformed signature prefix.
  */

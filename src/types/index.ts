@@ -165,7 +165,6 @@ export const PRIORITY_LABELS: PriorityLabel[] = ["priority/p0", "priority/p1", "
 export function isStatusLabel(label: string): label is StatusLabel {
   return (STATUS_LABELS as readonly string[]).includes(label);
 }
-export const PROJECT_PREFIX = "project/";
 export const AGENT_PREFIX = "agent/";
 export const OWNER_PREFIX = "owner/";
 
@@ -361,12 +360,7 @@ export function normalizePrFixStatus(status: string): PrFixStatus | null {
 export type AgentWorkState = "CLAIMED" | "IN_PROGRESS" | "BLOCKED" | "DONE" | "RELEASED" | "STALE";
 export type AgentWorkCheckpoint = "CLAIMED" | "REPO_PREPARED" | "BRANCH_CREATED" | "CHANGES_MADE" | "TESTS_RUNNING" | "PR_OPENED" | "DONE" | "BLOCKED";
 
-export const VALID_AGENT_WORK_STATES: AgentWorkState[] = ["CLAIMED", "IN_PROGRESS", "BLOCKED", "DONE", "RELEASED", "STALE"];
 export const VALID_AGENT_WORK_CHECKPOINTS: AgentWorkCheckpoint[] = ["CLAIMED", "REPO_PREPARED", "BRANCH_CREATED", "CHANGES_MADE", "TESTS_RUNNING", "PR_OPENED", "DONE", "BLOCKED"];
-
-export function isValidAgentWorkState(state: string): state is AgentWorkState {
-  return VALID_AGENT_WORK_STATES.includes(state as AgentWorkState);
-}
 
 export function isValidAgentWorkCheckpoint(checkpoint: string): checkpoint is AgentWorkCheckpoint {
   return VALID_AGENT_WORK_CHECKPOINTS.includes(checkpoint as AgentWorkCheckpoint);
@@ -399,16 +393,6 @@ export const VALID_GROOM_ACTIONS: GroomAction[] = ["promote_to_ready", "escalate
 
 export function isValidGroomAction(action: string): action is GroomAction {
   return VALID_GROOM_ACTIONS.includes(action as GroomAction);
-}
-
-export function normalizeGroomAction(action: string): GroomAction | null {
-  const normalized = action.trim().toLowerCase();
-  if (normalized === "promote" || normalized === "ready" || normalized === "promote_to_ready") return "promote_to_ready";
-  if (normalized === "escalate" || normalized === "escalated") return "escalate";
-  if (normalized === "not_ready" || normalized === "notready" || normalized === "keep_backlog") return "mark_not_ready";
-  if (normalized === "needs_info" || normalized === "needsinfo") return "mark_needs_info";
-  if (normalized === "blocked" || normalized === "stuck") return "mark_blocked";
-  return isValidGroomAction(normalized) ? normalized : null;
 }
 
 export const GROOM_ACTION_LABELS: Record<GroomAction, string> = {
