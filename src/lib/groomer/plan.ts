@@ -805,14 +805,6 @@ export function evaluateReadiness(draft: GroomingPlanDraft, catalog: EvidenceCat
 
 // ─── Status derivation ────────────────────────────────────────────────────────
 
-/** Statuses the groomer manages. status/done only via the already_done close. */
-export const GROOMING_OWNED_STATUSES: readonly StatusLabel[] = [
-  "status/ready",
-  "status/backlog",
-  "status/blocked",
-  "status/done",
-];
-
 /** Claimed or under-review work: never the groomer's to move. */
 export const IN_FLIGHT_STATUSES: readonly StatusLabel[] = ["status/in-progress", "status/in-review"];
 

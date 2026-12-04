@@ -62,14 +62,6 @@ export type AttemptRequeueRefusal =
   | "item-closed"
   | "human-hold";
 
-/** The pinned closed vocabulary; drift breaks Courier's classifier. */
-export const ATTEMPT_REQUEUE_REFUSALS: readonly AttemptRequeueRefusal[] = [
-  "stale-generation",
-  "superseded",
-  "item-closed",
-  "human-hold",
-];
-
 /**
  * Bound for the run-scoped idempotency key. Courier's client caps keys at
  * 512 bytes (`maxRetryIdempotencyKeyLength`), so the server MUST accept up

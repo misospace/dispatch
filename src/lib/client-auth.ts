@@ -11,8 +11,6 @@
  * This module provides hooks and utilities for both auth modes.
  */
 
-import { useState, useEffect, useCallback } from "react";
-
 const AUTH_SESSION_KEY = "dispatch-auth-credentials";
 
 /**
@@ -49,32 +47,6 @@ export function getStoredBasicAuthCredentials(): string | null {
  */
 export function hasBasicAuthCredentials(): boolean {
   return sessionStorage.getItem(AUTH_SESSION_KEY) !== null;
-}
-
-/**
- * Hook that returns the current Basic Auth header value (if any).
- * Watches for storage events so tabs stay in sync.
- */
-export function useBasicAuthHeader(): string | null {
-  const [header, setHeader] = useState<string | null>(null);
-
-  const refresh = useCallback(() => {
-    const stored = sessionStorage.getItem(AUTH_SESSION_KEY);
-    setHeader(stored ? `Basic ${stored}` : null);
-  }, []);
-
-  useEffect(() => {
-    refresh();
-
-    // Listen for credential changes from other tabs
-    const handler = (e: StorageEvent) => {
-      if (e.key === AUTH_SESSION_KEY) refresh();
-    };
-    window.addEventListener("storage", handler);
-    return () => window.removeEventListener("storage", handler);
-  }, [refresh]);
-
-  return header;
 }
 
 /**

@@ -445,10 +445,6 @@ interface IngestDescriptor {
   recordOnly?: (event: PrFollowupEvent) => boolean;
 }
 
-function laneFor(feedback: string): "NORMAL" | "NEEDS_HUMAN" {
-  return classifyFeedback(feedback) === "needs_human" ? "NEEDS_HUMAN" : "NORMAL";
-}
-
 /**
  * Lane for a CHANGES_REQUESTED review. An ai-pr-reviewer verdict carrying
  * concrete findings is actionable by definition, so route it to NORMAL and let
