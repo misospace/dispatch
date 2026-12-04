@@ -437,11 +437,13 @@ allowlisted `reconcile` bucket of the `action` dimension. A consumer that wants
 the counts without metric labels queries `AuditLog` directly.
 
 **Long-history park (operator action).** The reopen confirmation reads the
-issue timeline through `fetchReopenAfter` (`src/lib/github-issues.ts:151`), and
-that read stops at 5 pages of 100 events. GitHub serves the route oldest first,
-so the bound counts from the oldest event. An issue with more than about 500
-timeline events reaches the bound before it reaches the recent events. The close
-then parks with the note `reopen timeline exceeded the bounded confirmation
+issue timeline through `fetchReopenAfter` (`src/lib/github-issues.ts:160`), and
+that read stops at 5 pages of 100 events, passing the documented `exclude`
+filter so comments, cross-references, subscription noise and label churn do
+not crowd out the window (#1734). GitHub serves the route oldest first, so the
+bound counts from the oldest surviving event. An issue still carrying more than
+about 500 events after the filter reaches the bound before it reaches the
+recent events. The close then parks with the note `reopen timeline exceeded the bounded confirmation
 window; close parked for operator action`, and it stays parked: more pages are
 unbounded cost, and the next pass reads the same bound. Close the issue on
 GitHub to discharge it. The next pass sees it closed upstream and stops asking.
