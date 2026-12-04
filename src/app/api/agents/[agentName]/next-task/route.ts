@@ -11,12 +11,12 @@ import {
 } from "@/lib/agent-task";
 import { isBacklogLane, prFixLaneForRequest } from "@/lib/lane-config";
 import { fetchAgentQueueData } from "@/lib/agent-queue-fetch";
-import { agentAlreadyHanded, agentHandoutToken, backfillPrFixClaimant, createLinkedPrFixItem, enforcePrFixHandoutLaneExclusivity, evaluatePrFixHandoutOwnership, handoutReceipt, hasInFlightRebaseHandout, isHeadRepoOfBaseRepo, isRebaseLaneAgent, isRebaseModelLaneAgent, linkedIssueEscalationClassified, linkedIssueEscalationClassifiedLocked, newHandoutToken, normalizeQueueRepo, prFixOwnershipMode, readMergeConflictFlag, withHandoutLaneExclusivityFence, withRebaseLaneAdmission, type LinkedIssueEscalationClassification, type PrFixQueueClient } from "@/lib/pr-fix-queue";
+import { agentAlreadyHanded, agentHandoutToken, backfillPrFixClaimant, createLinkedPrFixItem, enforcePrFixHandoutLaneExclusivity, evaluatePrFixHandoutOwnership, handoutReceipt, hasInFlightRebaseHandout, isHeadRepoOfBaseRepo, isRebaseLaneAgent, isRebaseModelLaneAgent, linkedIssueEscalationClassified, linkedIssueEscalationClassifiedForModelPhase, linkedIssueEscalationClassifiedLocked, linkedIssueRowAbsent, newHandoutToken, normalizeQueueRepo, prFixOwnershipMode, readMergeConflictFlag, rebaseModelWorkerReachable, storedEscalatedParentClass, withHandoutLaneExclusivityFence, withRebaseLaneAdmission, type LinkedIssueEscalationClassification, type PrFixQueueClient } from "@/lib/pr-fix-queue";
 import { prFixOwnershipEvidence } from "@/lib/pr-fix-ownership";
 import { fetchPullRequestLabels, fetchPullRequestHeadSha, fetchPullRequestHeadRepo } from "@/lib/github";
 import { NEEDS_HUMAN_LABEL } from "@/lib/pr-fix-surfacing";
 import { CONFLICTING_STATUSES } from "@/lib/linked-pr-health";
-import { rebaseModelAssistFeedback, rebaseModelTransport, rebaseWorkItem, reviewFeedbackRebaseInstruction, type RebaseSemanticConflictContext } from "@/lib/pr-fix-rebase";
+import { rebaseModelAssistFeedback, rebaseModelHandoutBlock, rebaseModelOfferEligible, rebaseWorkItem, reviewFeedbackRebaseInstruction, scopedRebaseSemanticConflict, type RebaseSemanticConflictContext } from "@/lib/pr-fix-rebase";
 import {
   buildIntakeAck,
   parseIntakeRequest,
@@ -105,8 +105,7 @@ async function rebaseModelParentClass(
   client: Pick<PrFixQueueClient, "issue">,
   candidate: Pick<PrFixCandidate, "repo" | "pr" | "issue" | "lane">,
 ): Promise<LinkedIssueEscalationClassification> {
-  if (candidate.lane === "ESCALATED") return "ESCALATED";
-  return linkedIssueEscalationClassified(client, candidate.repo, candidate.issue);
+  return storedEscalatedParentClass(candidate.lane) ?? linkedIssueEscalationClassified(client, candidate.repo, candidate.issue);
 }
 
 /**
@@ -120,8 +119,27 @@ async function rebaseModelParentClassLocked(
   client: Pick<PrFixQueueClient, "issue">,
   candidate: Pick<PrFixCandidate, "repo" | "pr" | "issue" | "lane">,
 ): Promise<LinkedIssueEscalationClassification> {
-  if (candidate.lane === "ESCALATED") return "ESCALATED";
-  return linkedIssueEscalationClassifiedLocked(client, candidate.repo, candidate.issue);
+  return storedEscalatedParentClass(candidate.lane) ?? linkedIssueEscalationClassifiedLocked(client, candidate.repo, candidate.issue);
+}
+
+/**
+ * Whether the parent authority voids a model-required episode for EVERY poll
+ * (#1676 review): a frontier-classified parent (or a row already storing the
+ * escalation lane) fails the gate no matter which worker asks, and a pruned
+ * parent row can never be verified by the locked issuance read either (`SELECT
+ * ... FOR SHARE` locks nothing on a missing row). A FAILED read is not void —
+ * it may heal next poll, so an unverifiable probe must never fabricate an
+ * operator hold. An unauthorized poll runs this before deferring so the stalled
+ * signal does not depend on a model-capable poller ever arriving.
+ */
+async function rebaseModelPhaseVoidedByParent(
+  client: Pick<PrFixQueueClient, "issue">,
+  candidate: Pick<PrFixCandidate, "repo" | "issue" | "lane">,
+): Promise<boolean> {
+  if (storedEscalatedParentClass(candidate.lane) === "ESCALATED") return true;
+  const parentClass = await linkedIssueEscalationClassifiedForModelPhase(client, candidate.repo, candidate.issue);
+  if (parentClass === "ESCALATED") return true;
+  return parentClass === "UNKNOWN" && (await linkedIssueRowAbsent(client, candidate.repo, candidate.issue));
 }
 
 /**
@@ -162,7 +180,7 @@ async function rebaseModelParentClassLocked(
    agentName: string,
    excluded: (repo: string, pr: number, generation: number) => boolean,
    client: PrFixQueueClient = asPrFixQueueClient(prisma),
-  ): Promise<{ generation: number; reason: string; feedback: string[]; lane: string | null; attemptType: PrFixType | undefined; type: PrFixType | null; mergeConflict: PrFixMergeConflictFlag | null; claimant: string | null; claimantSource: string | null; author: string | null } | null> {
+    ): Promise<{ generation: number; reason: string; feedback: string[]; lane: string | null; attemptType: PrFixType | undefined; type: PrFixType | null; mergeConflict: PrFixMergeConflictFlag | null; semanticConflict: RebaseSemanticConflictContext | null; claimant: string | null; claimantSource: string | null; author: string | null; newlyDispatched: boolean; issue: number | null; authority: { rebaseEpisodeId: string | null; headSha: string | null; attemptHeadSha: string | null } | null } | null> {
    let dispatchReason = candidate.reason;
    let dispatchFeedback = candidate.feedback;
    let dispatchLane = candidate.lane ?? null;
@@ -175,8 +193,26 @@ async function rebaseModelParentClassLocked(
    // #1689: the row's type and live merge-conflict marker, tracked from the
    // SAME confirming snapshot so a hand-out flags only the row it ships.
    // The catch fallback keeps the listing mirror taken when the poll began.
-   let dispatchType: PrFixType | null = candidate.fixType ?? null;
-   let dispatchMergeConflict: PrFixMergeConflictFlag | null = candidate.mergeConflict ?? null;
+    let dispatchType: PrFixType | null = candidate.fixType ?? null;
+    let dispatchMergeConflict: PrFixMergeConflictFlag | null = candidate.mergeConflict ?? null;
+    // #1676 re-review: the row's persisted model phase (#1676 marker), scoped
+    // to the HEAD the confirming snapshot actually holds. The queue-read
+    // candidate may predate a mechanical settlement that opened the model phase
+    // (generation G+1), so the model gate requires the authority pin below:
+    // without a confirming snapshot this mirror carries no authorization.
+    let dispatchSemanticConflict: RebaseSemanticConflictContext | null =
+      candidate.semanticConflict ?? null;
+    // #1676 re-review (parent-relink authority): the linked issue and the
+    // head/episode identity the model-phase marker is scoped to, read from the
+    // SAME confirming snapshot. The queue-read candidate's `issue` is what the
+    // admission transaction's parent lock covers; `enqueuePrFixItem`'s metadata
+    // patch can move a still-QUEUED row to another issue at the same generation,
+    // so the model wall must be compared against — and pinned to — the row's
+    // live authority read-set, never the listing projection. No confirming
+    // snapshot means no authority pin (the candidate mirror only authorizes the
+    // non-model paths, exactly as before).
+    let dispatchIssue: number | null = candidate.issue ?? null;
+    let dispatchAuthority: { rebaseEpisodeId: string | null; headSha: string | null; attemptHeadSha: string | null } | null = null;
    // #1327 review: the DISPATCHED lane as persisted — `attemptType` (stamped
    // on the first hand-out of the generation and immutable after), falling
    // back to the row's `type` only for rows stamped before the column
@@ -250,6 +286,11 @@ async function rebaseModelParentClassLocked(
            generation: true,
            status: true,
             lane: true,
+            // #1676 re-review: the linked issue, so the model-phase gate can
+            // compare the confirming row's parent against the issue this
+            // transaction locked — an enqueue-side relink at the same
+            // generation must not inherit the old parent's authorization.
+            issue: true,
             // #1569: the ORIGINAL CLAIMANT pair rides the SAME confirming
             // snapshot as the payload, so the hand-out ships evidence that
             // matches the exact row state it was issued against.
@@ -267,6 +308,18 @@ async function rebaseModelParentClassLocked(
             conflictState: true,
             conflictHeadSha: true,
             conflictFlaggedAt: true,
+            // #1676 re-review: the model-phase marker and the head identity it
+            // was scoped to, read in the SAME confirming snapshot the hand-out
+            // is issued against — the model gate must decide on the confirmed
+            // generation's context, never the queue-read projection it may
+            // already supersede.
+            semanticConflict: true,
+            rebaseEpisodeId: true,
+            repo: true,
+            pr: true,
+            branch: true,
+            headSha: true,
+            attemptHeadSha: true,
           // #1249: read the durable ledger counter in the SAME snapshot as the
           // payload it bounds. Reading it separately would let a transition
           // recorded in between raise the watermark past evidence this hand-out
@@ -284,6 +337,12 @@ async function rebaseModelParentClassLocked(
        dispatchReason = fresh.reason;
        dispatchFeedback = fresh.feedback ?? [];
        dispatchLane = fresh.lane ?? null;
+       dispatchIssue = typeof fresh.issue === "number" ? fresh.issue : null;
+       dispatchAuthority = {
+         rebaseEpisodeId: typeof fresh.rebaseEpisodeId === "string" ? fresh.rebaseEpisodeId : null,
+         headSha: typeof fresh.headSha === "string" ? fresh.headSha : null,
+         attemptHeadSha: typeof fresh.attemptHeadSha === "string" ? fresh.attemptHeadSha : null,
+       };
        // #1569: ownership pair + PR author from the SAME confirming snapshot.
         dispatchClaimant = fresh.claimant ?? null;
         dispatchClaimantSource = fresh.claimantSource ?? null;
@@ -293,6 +352,10 @@ async function rebaseModelParentClassLocked(
         // if the listing snapshot still held a stale one.
         dispatchType = fresh.type != null ? normalizePrFixType(String(fresh.type)) : null;
         dispatchMergeConflict = readMergeConflictFlag(fresh);
+        // #1676 re-review: re-scope the model phase against the CONFIRMED
+        // row — a context left from a superseded head/episode reads as none,
+        // and a marker the queue read never saw becomes visible here.
+        dispatchSemanticConflict = scopedRebaseSemanticConflict(fresh);
        dispatchAttemptType =
          fresh.attemptType != null || fresh.type != null
            ? normalizePrFixType(String(fresh.attemptType ?? fresh.type))
@@ -338,11 +401,16 @@ async function rebaseModelParentClassLocked(
   // reopens rather than absorbs evidence the first worker never received.
   // (The per-agent feedback re-read above still gives every worker the full
   // current picture; the watermark guards settlement, not delivery.)
-   if (confirmedGeneration !== null && newlyDispatchedGeneration === confirmedGeneration) {
+   // Whether THIS pass flipped the dispatch stamp of the confirmed generation
+   // (and stamped its evidence watermark). A refusal that follows must undo
+   // exactly its own flip — never one belonging to another reader — so the
+   // fact travels with the confirmed snapshot (#1676 review).
+   const newlyDispatched = newlyDispatchedGeneration === confirmedGeneration;
+   if (newlyDispatched) {
      await stampAttemptEvidenceWatermark(candidate.id, confirmedGeneration, dispatchEvidenceSequence, client);
    }
-    return { generation: confirmedGeneration, reason: dispatchReason, feedback: dispatchFeedback, lane: dispatchLane, attemptType: dispatchAttemptType, type: dispatchType, mergeConflict: dispatchMergeConflict, claimant: dispatchClaimant, claimantSource: dispatchClaimantSource, author: dispatchAuthor };
- }
+    return { generation: confirmedGeneration, reason: dispatchReason, feedback: dispatchFeedback, lane: dispatchLane, attemptType: dispatchAttemptType, type: dispatchType, mergeConflict: dispatchMergeConflict, semanticConflict: dispatchSemanticConflict, claimant: dispatchClaimant, claimantSource: dispatchClaimantSource, author: dispatchAuthor, newlyDispatched, issue: dispatchIssue, authority: dispatchAuthority };
+}
 
 /**
  * Stamp the durable evidence-snapshot boundary of this hand-out (#1249): the
@@ -401,6 +469,68 @@ async function rebaseModelParentClassLocked(
   } catch (error) {
     console.warn(
       `next-task pr-fix evidence watermark stamp failed for item ${itemId}:`,
+      error instanceof Error ? error.message : error,
+    );
+  }
+}
+
+/**
+ * Roll back the dispatch stamp of a hand-out the gates refused after it
+ * (#1676 review): the model-phase revalidation runs on the CONFIRMED row, so
+ * the refusal lands after `confirmPrFixHandOut` already flipped
+ * `dispatchedGeneration`/`dispatchedAt` and stamped the evidence watermark.
+ * Left in place, that watermark bounds a payload no worker ever received, and
+ * the next REAL hand-out of this generation cannot re-stamp past the
+ * first-hand-out pin (#1249) — settlement would reopen on evidence the worker
+ * actually got, generation after generation. Clearing returns the generation
+ * to its undispatched state so the next poll stamps its own delivery boundary.
+ *
+ * CAS on the facts the clear may only undo: this pass flipped the stamp
+ * (`newlyDispatched`), the row is still the QUEUED generation it stamped, and
+ * `agentHandouts` is empty — a hand-out append is that list's only writer
+ * within a generation (the bump paths clear it with the generation), so empty
+ * means nothing was issued at this generation, and the evidence list is
+ * pinned to the empty list this stamp wrote so evidence appended concurrently
+ * with the refusal keeps its generation. If a real hand-out for this
+ * generation exists or lands first, the pin fails and this write is a no-op:
+ * the stamp belongs to the issuance and stays. Runs on the issuance client,
+ * so for the REBASE admission transaction the clear commits atomically with
+ * the refusal. Best-effort like the stamp itself: a failure leaves the
+ * tolerated pre-#1676 state, never turning a refusal into an error.
+ */
+async function clearRefusedDispatchStamp(
+  client: PrFixQueueClient,
+  itemId: string,
+  generation: number,
+  newlyDispatched: boolean,
+): Promise<void> {
+  if (!newlyDispatched) return;
+  try {
+    const { count } = await client.prFixQueueItem.updateMany({
+      where: {
+        id: itemId,
+        generation,
+        status: "QUEUED",
+        dispatchedGeneration: generation,
+        agentHandouts: { isEmpty: true },
+        // The list pin keeps evidence appended concurrently with the refusal (#1676 review).
+        postDispatchEvidenceKeys: { equals: [] },
+      },
+      data: {
+        dispatchedGeneration: null,
+        dispatchedAt: null,
+        postDispatchEvidenceKeys: [],
+        attemptEvidenceWatermark: null,
+      },
+    });
+    if (count !== 1) {
+      console.warn(
+        `next-task pr-fix refused-hand-out stamp rollback did not apply for item ${itemId} (generation ${generation}); a live issuance owns the stamp, evidence landed, or the row already moved`,
+      );
+    }
+  } catch (error) {
+    console.warn(
+      `next-task pr-fix refused-hand-out stamp rollback failed for item ${itemId}:`,
       error instanceof Error ? error.message : error,
     );
   }
@@ -556,6 +686,24 @@ export async function GET(
     // through the idle reason: a deterministic-only consumer must see the
     // lane hold model-required work rather than silently receive it.
     let rebaseModelDeferredCount = 0;
+    // #1676 review: of those deferrals, how many have NO reachable model phase
+    // on this deployment at all — the model pool is undeclared, or the parent
+    // classification blocks the model path for every poll (including a parent
+    // that flipped to frontier AFTER the episode was accepted for model repair).
+    // Those rows are not merely waiting for a different poller: no report will
+    // ever route them to the ordinary fix-pr fallback, so the idle reason names
+    // the operator decision instead of implying an automatic one.
+    let modelPhaseStalledCount = 0;
+    // One builder for the operator-visible hold text: the rebase-only intake
+    // path and the ordinary queue tail report the same disposition, and the
+    // stalled clause is what separates a wait for a different poller from a
+    // model phase that no poll can be granted.
+    const modelHoldReason = (): string | null => {
+      if (rebaseModelDeferredCount === 0) return null;
+      const deferred = `${rebaseModelDeferredCount} model-required rebase candidate${rebaseModelDeferredCount === 1 ? "" : "s"} deferred: not authorized for model-assisted rebase on this poll (${REBASE_MODEL_EXECUTOR_CAPABILITY}:${REBASE_MODEL_EXECUTOR_CAPABILITY_VERSION} + DISPATCH_REBASE_MODEL_AGENTS, or the parent classification gates the model-capable path, #1674)`;
+      if (modelPhaseStalledCount === 0) return deferred;
+      return `${deferred}; ${modelPhaseStalledCount} of them hold a model phase NO poll can be granted (the parent verifies frontier-classified or its linked Issue row is absent, or DISPATCH_REBASE_MODEL_AGENTS names no agent that is also in DISPATCH_REBASE_AGENTS): an OPERATOR hold, because the ordinary fix-pr fallback is reached only by a model-authorized refusal and never runs by itself here. Name a worker in both pools or take the decision with POST /api/pr-fix-queue/mark — Dispatch records no model failure and moves no ownership for it (#1676)`;
+    };
 
     // The caller's lane decides whether it may consume PR-fix work at all
     // (#1046): `null` means a configured lane with no PR-fix equivalent (e.g.
@@ -770,6 +918,95 @@ export async function GET(
             fixType: confirmed.attemptType ?? dispatchedLane ?? null,
           });
          if (liveOwnership.decision === "refuse") return null;
+         // #1676 re-review (stale-candidate bypass): the model phase is
+         // revalidated on the CONFIRMED row before this function's hand-out
+         // write. A poll whose queue read predated the mechanical settlement
+         // that OPENED the model phase (generation moved under it) must not
+         // issue a mechanical-only wall onto a model-required generation —
+          // that attempt's refusal would consume the episode's model stage
+          // without ever shipping the model wall. Fail closed: refuse before
+          // the hand-out/receipt append, roll back this pass's own dispatch
+          // stamp so a watermark bounding an undelivered payload cannot bind
+          // the next REAL hand-out of this generation (#1249 first-hand-out
+          // pin), count it as deferred, and let a fresh poll re-derive the
+          // lane under the #1674 gates.
+          // #1676 re-review (parent-relink authority): the model wall's parent
+          // authorization comes from the issue THIS transaction locked
+          // (`lockedParentClass`, read from the queue-read candidate). A
+          // still-QUEUED row can be relinked to another issue at the same
+          // generation by `enqueuePrFixItem`'s metadata patch — locking the old
+          // parent cannot authorize the new one. Compare the confirming row's
+          // live `issue` first and refuse on drift; then pin the authority
+          // read-set (issue + head/episode) on the append, so a relink or head
+          // move landing after this snapshot misses the conditional write and
+          // the hand-out defers instead of shipping on stale authority.
+          let modelPhasePin: {
+            issue: number | null;
+            rebaseEpisodeId?: string | null;
+            headSha?: string | null;
+            attemptHeadSha?: string | null;
+          } | null = null;
+          if (dispatchedLane === "REBASE" && confirmed.semanticConflict != null) {
+            // #1676 review (route.ts:184): with no confirming snapshot the marker
+            // above is the queue-read mirror the best-effort catch fallback keeps, so
+            // neither its scoping to the live head/episode nor its linked issue is
+            // evidenced — and the drift compare below can only match that projection
+            // against itself. The mirror authorizes the non-model paths only: refuse,
+            // roll back this pass's own stamp, and let a fresh poll re-read the row.
+            if (!confirmed.authority) {
+              rebaseModelDeferredCount += 1;
+              console.info(
+                `[next-task-pr-fix] refusing REBASE model-phase hand-out for ${candidate.repo}#${candidate.pr}: the confirming read did not run, so the model phase rests on the queue-read projection alone (#1676 review); the candidate defers to a fresh poll`,
+              );
+              await clearRefusedDispatchStamp(client, candidate.id, confirmed.generation, confirmed.newlyDispatched);
+              return null;
+            }
+            if (confirmed.issue !== (candidate.issue ?? null)) {
+              rebaseModelDeferredCount += 1;
+              console.info(
+                `[next-task-pr-fix] refusing REBASE model-phase hand-out for ${candidate.repo}#${candidate.pr}: the confirming row is linked to issue ${confirmed.issue ?? "none"} but this poll authorized against issue ${candidate.issue ?? "none"} (enqueue-side relink, #1676 re-review); the candidate defers to a fresh poll`,
+              );
+              await clearRefusedDispatchStamp(client, candidate.id, confirmed.generation, confirmed.newlyDispatched);
+              return null;
+            }
+            const confirmedModelAuthorized = rebaseModelOfferEligible(confirmed, {
+              capabilityGranted: negotiation.rebaseModelExecutorGranted,
+              inModelPool: isRebaseModelLaneAgent(agentName),
+            });
+            if (!confirmedModelAuthorized || lockedParentClass !== "NOT_ESCALATED") {
+              rebaseModelDeferredCount += 1;
+              // #1676 review: a frontier-locked parent or an unreachable model
+              // pool is not a wait for a different poller — no poll can grant
+              // this phase — so it counts as the OPERATOR hold, matching the
+              // pre-admission stall accounting above; UNKNOWN stays ordinary.
+              // A poll that was never model authorized carries no locked read at
+              // all, so it asks the same question of the confirming row: which
+              // poller happens to refuse cannot decide whether this is a hold.
+              const voidForEveryPoll =
+                lockedParentClass === "ESCALATED" ||
+                (!confirmedModelAuthorized &&
+                  (await rebaseModelPhaseVoidedByParent(client, {
+                    repo: candidate.repo,
+                    issue: confirmed.issue,
+                    lane: confirmed.lane,
+                  })));
+              if (voidForEveryPoll || !rebaseModelWorkerReachable()) {
+                modelPhaseStalledCount += 1;
+              }
+              console.info(
+                `[next-task-pr-fix] refusing REBASE hand-out for ${candidate.repo}#${candidate.pr}: the confirming snapshot shows the model phase (#1676) this poll's queue read predates (${confirmedModelAuthorized ? "the locked parent classification is " + lockedParentClass : "this poll is not authorized for model-assisted rebase"}); the candidate defers to a fresh poll (stale-candidate bypass refused, #1676 re-review)${!confirmedModelAuthorized && voidForEveryPoll ? "; the linked parent voids this episode's model phase for every poll, so this is an OPERATOR hold and not a wait for another poller (#1676 review)" : ""}`,
+              );
+              await clearRefusedDispatchStamp(client, candidate.id, confirmed.generation, confirmed.newlyDispatched);
+              return null;
+            }
+            // The gate passed on the confirmed identity: pin what it read.
+            modelPhasePin = {
+              issue: confirmed.issue,
+              rebaseEpisodeId: confirmed.authority.rebaseEpisodeId,
+              headSha: confirmed.authority.headSha,
+              attemptHeadSha: confirmed.authority.attemptHeadSha,
+            };
+          }
          // Mint the per-hand-out receipt token (#1256 review): every issuance
          // rotates in a fresh opaque token, pushed atomically with the hand-out
          // record (one conditional write — the hand-out/receipt bijection never
@@ -806,6 +1043,12 @@ export async function GET(
                   // hand-out).
                   { OR: [{ ciParkState: null }, { ciParkState: { not: "active" } }] },
                 ],
+                // #1676 re-review: a model-phase append additionally pins the
+                // authority read-set the gate decided on (linked issue + the
+                // head/episode identity the marker is scoped to) — on the
+                // already-stamped path this transaction holds no row lock, so
+                // the CAS pin, not the lock, closes the snapshot→append window.
+                ...(modelPhasePin ?? {}),
               },
              data: {
                agentHandouts: { push: [agentHandoutToken(agentName, confirmed.generation)] },
@@ -819,7 +1062,16 @@ export async function GET(
                ...(dispatchedLane ? { attemptType: dispatchedLane } : {}),
              },
            });
-          if (claimed.count !== 1) return null;
+            if (claimed.count !== 1) {
+              // #1676 re-review: an authority-pin miss is this pass's own
+              // refused issuance — undo its stamp like the gate-refusal path,
+              // so a watermark bounding a payload no worker received cannot
+              // bind the next hand-out of this generation.
+              if (modelPhasePin) {
+                await clearRefusedDispatchStamp(client, candidate.id, confirmed.generation, confirmed.newlyDispatched);
+              }
+              return null;
+            }
           // #1491: defer the durable issuance row to after the commit —
           // `flushIssuance` at the call sites. A terminal report releases
           // the live receipt; the fenced attempt-requeue proves THIS token
@@ -832,36 +1084,53 @@ export async function GET(
            return null;
          }
 
-         const reasons = [...new Set([confirmed.reason, ...confirmed.feedback].filter(Boolean))];
-         // #1674: a REBASE hand-out to a poll granted the
-         // `rebase-model-executor:1` capability (whose agent is in the
-         // operator model-worker pool — the gate below defers every other
-         // model-required item) ships the MODEL-ASSIST instruction wall in
-         // place of the mechanical refusal wall: the mechanical rules stay
-         // the fast path, and a conflict outside them runs one bounded
-         // model-assisted resolution attempt on the lane's configured
-         // coordinator. The persisted row (and every deterministic-only
-         // consumer's task) keeps the mechanical wall unchanged. The versioned
-         // transport block carries the granted capability identity and the
-         // item's bounded semantic-conflict context, so a real model call is
-         // possible for a semantic case.
-         // #1674 review (TOCTOU, second pass): the model-capable decision is
-         // the parent classification read with `SELECT ... FOR SHARE` INSIDE
-         // the REBASE admission transaction (`lockedParentClass`), not the
-         // pre-admission lookup. The mechanical REBASE exemption from #1503
-         // lane exclusivity authorizes DETERMINISTIC work only — it is not a
-         // frontier bypass for the local model. Capability + pool + a
-         // NOT_ESCALATED locked read are all required; ESCALATED, UNKNOWN and
-         // a missing locked decision all ship the persisted mechanical wall
-         // with no `rebaseModel` block, so a parent flip cannot cross into
-         // model authorization. `null` means this hand-out never qualified for
-         // the model path (non-REBASE lane, or a model-incapable poll), so no
-         // read is issued at all.
-          const modelAssistRebase =
-            dispatchedLane === "REBASE" &&
-            negotiation.rebaseModelExecutorGranted &&
-            isRebaseModelLaneAgent(agentName) &&
-            lockedParentClass === "NOT_ESCALATED";
+          const reasons = [...new Set([confirmed.reason, ...confirmed.feedback].filter(Boolean))];
+          // #1674: a MODEL-REQUIRED REBASE hand-out to a poll granted the
+          // `rebase-model-executor:1` capability (whose agent is in the
+          // operator model-worker pool) ships the MODEL-ASSIST instruction wall
+          // in place of the mechanical refusal wall: the mechanical rules stay
+          // the fast path, and a conflict outside them runs one bounded
+          // model-assisted resolution attempt on the lane's configured
+          // coordinator. The persisted row (and every deterministic-only
+          // consumer's task) keeps the mechanical wall unchanged. The versioned
+          // transport block carries the granted capability identity and the
+          // item's bounded semantic-conflict context, so a real model call is
+          // possible for a semantic case.
+          // #1676 review (the one-model-attempt budget): the marker is what
+          // makes this offer model-authorized, and it is written only by the
+          // model-phase settlement. A fresh, marker-free REBASE episode is
+          // therefore mechanical-only EVEN for a pool member, so its refusal
+          // still has its model phase ahead of it; granting the wall on that
+          // first offer would let it consume the episode's single model
+          // authorization while the settlement router, reading no persisted
+          // context, minted a second authorized model attempt.
+          // #1674 review (TOCTOU, second pass): the model-capable decision is
+          // the parent classification read with `SELECT ... FOR SHARE` INSIDE
+          // the REBASE admission transaction (`lockedParentClass`), not the
+          // pre-admission lookup. The mechanical REBASE exemption from #1503
+          // lane exclusivity authorizes DETERMINISTIC work only — it is not a
+          // frontier bypass for the local model. Marker + capability + pool + a
+          // NOT_ESCALATED locked read are all required; ESCALATED, UNKNOWN and
+          // a missing locked decision all ship the persisted mechanical wall
+          // with no `rebaseModel` block, so a parent flip cannot cross into
+          // model authorization. `null` means this hand-out never qualified for
+          // the model path (non-REBASE lane, a mechanical-only offer, or a
+          // model-incapable poll), so no read is issued at all. The decision
+          // decision reads the CONFIRMED row (#1676 re-review): the transport
+          // context is the confirmed generation's scoped context, so a push
+          // landing after the queue read cannot ship a superseded file list,
+          // and the refusal a model attempt reports describes exactly the
+          // head this hand-out was issued against. A mechanical-only offer
+          // ships no block, so its refusal keeps the episode's model phase
+          // ahead of it.
+          const modelAssist =
+            dispatchedLane === "REBASE"
+              ? rebaseModelHandoutBlock(confirmed, {
+                  capabilityGranted: negotiation.rebaseModelExecutorGranted,
+                  inModelPool: isRebaseModelLaneAgent(agentName),
+                  parentClass: lockedParentClass,
+                })
+              : null;
           // #1689: a REVIEW_FEEDBACK hand-out whose row carries the live
           // merge-conflict marker ships both signals: the structured flag
           // and the rebase-before-review-fixes instruction appended to the
@@ -873,11 +1142,11 @@ export async function GET(
           // flipped to REVIEW_FEEDBACK mid-attempt must still ship the plain
           // rebase hand-out, and the mirror flip keeps its review instruction.
           const reviewConflict =
-            !modelAssistRebase &&
+            !modelAssist &&
             (confirmed.attemptType ?? dispatchedLane) === "REVIEW_FEEDBACK"
               ? confirmed.mergeConflict
               : null;
-          const taskReasons = modelAssistRebase
+          const taskReasons = modelAssist
             ? [confirmed.reason, ...rebaseModelAssistFeedback()]
             : reviewConflict
               ? [...reasons, reviewFeedbackRebaseInstruction(reviewConflict.observedHeadSha)]
@@ -894,11 +1163,9 @@ export async function GET(
             // inline on `prFixItem` below for every hand-out (#1582).
             ownership: negotiation.prOwnershipEvidenceGranted ? liveOwnership.evidence : undefined,
             // #1674: the versioned model-assist transport block — granted
-            // REBASE hand-outs only. Every other hand-out stays
+            // MODEL-REQUIRED hand-outs only. Every other hand-out stays
             // byte-identical to the pre-#1674 shape.
-            ...(modelAssistRebase
-              ? { rebaseModel: rebaseModelTransport(candidate.semanticConflict ?? null) }
-              : {}),
+            ...(modelAssist ? { rebaseModel: modelAssist } : {}),
             // #1689: structured conflict flag on the review hand-out.
             ...(reviewConflict ? { mergeConflict: reviewConflict } : {}),
             pullRequest: {
@@ -1002,19 +1269,41 @@ export async function GET(
             // executed under. This read is a FAIL-FAST only; the authoritative
             // decision is re-made with a locking read inside the admission
             // transaction below, so a flip after this lookup cannot authorize
-            // the model path. The classification read runs only for a
-            // model-authorized poll: an unauthorized poll's disposition is
-            // exactly what it was before this gate, at the same cost.
-            const modelAuthorized =
-              negotiation.rebaseModelExecutorGranted && isRebaseModelLaneAgent(agentName);
+            // the model path. The authoritative read stays a model-authorized
+            // poll's: an unauthorized poll defers exactly as before, and only
+            // reads the parent to decide whether that deferral is the stalled
+            // disposition named below (#1676 review).
+            const modelAuthorized = rebaseModelOfferEligible(candidate, {
+              capabilityGranted: negotiation.rebaseModelExecutorGranted,
+              inModelPool: isRebaseModelLaneAgent(agentName),
+            });
             const modelParentClass = modelAuthorized
               ? await rebaseModelParentClass(asPrFixQueueClient(prisma), candidate)
               : null;
             if (!modelAuthorized || modelParentClass !== "NOT_ESCALATED") {
               rebaseModelDeferredCount += 1;
+              // A poll that merely lacks the grant or the pool slot leaves the
+              // row reachable for another poller, and an UNKNOWN classification
+              // may be a read failure that self-heals on the next poll. Only a
+              // parent that voids the phase for EVERY poll — a verified frontier
+              // classification, or a pruned row no locked read can verify — or
+              // two pools with no worker in common leaves the row reachable for
+              // NO poller, and no future report will route it onward. That is
+              // the stalled disposition the idle reason names, and it must not
+              // wait for a model-authorized poller to be the one observing it:
+              // with a frontier parent a reachable pool and no model-capable
+              // poller running would otherwise read as a plain deferral forever
+              // (#1676 review).
+              const voidForEveryPoll =
+                modelParentClass === "ESCALATED" ||
+                (!modelAuthorized &&
+                  (await rebaseModelPhaseVoidedByParent(asPrFixQueueClient(prisma), candidate)));
+              if (voidForEveryPoll || !rebaseModelWorkerReachable()) {
+                modelPhaseStalledCount += 1;
+              }
               console.info(
                 !modelAuthorized
-                  ? `[next-task-pr-fix] deferring model-required REBASE ${candidate.repo}#${candidate.pr}: this poll is not authorized for model-assisted rebase (${REBASE_MODEL_EXECUTOR_CAPABILITY}:${REBASE_MODEL_EXECUTOR_CAPABILITY_VERSION} not granted, or agent ${agentName} is not in the model worker pool DISPATCH_REBASE_MODEL_AGENTS, #1674)`
+                  ? `[next-task-pr-fix] deferring model-required REBASE ${candidate.repo}#${candidate.pr}: this poll is not authorized for model-assisted rebase (${REBASE_MODEL_EXECUTOR_CAPABILITY}:${REBASE_MODEL_EXECUTOR_CAPABILITY_VERSION} not granted, or agent ${agentName} is not in the model worker pool DISPATCH_REBASE_MODEL_AGENTS, #1674)${voidForEveryPoll ? "; the linked parent voids this episode's model phase for every poll, so this is an OPERATOR hold and not a wait for another poller (#1676 review)" : ""}`
                   : `[next-task-pr-fix] deferring model-required REBASE ${candidate.repo}#${candidate.pr}: the model-capable path is gated on the authoritative parent classification — the linked parent is ${modelParentClass === "ESCALATED" ? "frontier-owned (ESCALATED)" : "of unverifiable classification (UNKNOWN, fail closed)"}; model-assisted rebase must not use the mechanical REBASE exception as a frontier bypass (#1674)`,
               );
               return null;
@@ -1036,17 +1325,45 @@ export async function GET(
              // guarantee the #1503 fence relies on. A model-required row that
              // no longer reads NOT_ESCALATED here is DEFERRED, never
              // downgraded to the mechanical wall it cannot be executed under.
-             const lockedParentClass =
-               negotiation.rebaseModelExecutorGranted && isRebaseModelLaneAgent(agentName)
-                 ? await rebaseModelParentClassLocked(tx, candidate)
-                 : null;
-             if (candidate.semanticConflict != null && lockedParentClass !== "NOT_ESCALATED") {
-               rebaseModelDeferredCount += 1;
+             // The read is issued only for an offer that could actually ship the
+             // model wall (#1676 review): a mechanical-only offer needs no
+             // frontier decision, and a mechanical attempt never spends the
+             // episode's single model authorization.
+             const lockedParentClass = rebaseModelOfferEligible(candidate, {
+               capabilityGranted: negotiation.rebaseModelExecutorGranted,
+               inModelPool: isRebaseModelLaneAgent(agentName),
+             })
+               ? await rebaseModelParentClassLocked(tx, candidate)
+               : null;
+              if (candidate.semanticConflict != null && lockedParentClass !== "NOT_ESCALATED") {
+                rebaseModelDeferredCount += 1;
+                // The row already carries the model-required marker, so a verified
+                // frontier parent here is the post-phase flip: the episode was
+                // accepted for model repair while its parent verified
+                // NOT_ESCALATED, and nothing else dispatches it or reports onward to
+                // the ordinary fallback. A transient UNKNOWN (a failed locked read)
+                // stays an ordinary deferral; a DEFINITIVELY ABSENT parent row
+                // re-derives the same UNKNOWN every poll — FOR SHARE locks nothing
+                // on a missing row — and only a sync recreating it or an operator
+                // decision ends it, which is the same no-poll-can-clear-it state
+                // the ESCALATED flip names, so it is the OPERATOR hold too (#1676).
+                const parentRowAbsent =
+                  lockedParentClass !== "ESCALATED" &&
+                  (await linkedIssueRowAbsent(tx, candidate.repo, candidate.issue));
+                if (lockedParentClass === "ESCALATED" || parentRowAbsent) {
+                  modelPhaseStalledCount += 1;
+                }
                console.info(
-                 `[next-task-pr-fix] deferring model-required REBASE ${candidate.repo}#${candidate.pr}: the locked parent classification at issuance is ${lockedParentClass === "ESCALATED" ? "frontier-owned (ESCALATED)" : "of unverifiable classification (UNKNOWN, fail closed)"}; model-assisted rebase must not use the mechanical REBASE exception as a frontier bypass (#1674)`,
+                 `[next-task-pr-fix] deferring model-required REBASE ${candidate.repo}#${candidate.pr}: the locked parent classification at issuance is ${
+                   lockedParentClass === "ESCALATED"
+                     ? "frontier-owned (ESCALATED)"
+                     : parentRowAbsent
+                       ? "unverifiable because the linked Issue row is absent (UNKNOWN, fail closed) — no poll can re-verify a pruned parent; a sync recreating the row or an operator decision ends the hold"
+                       : "of unverifiable classification (UNKNOWN, fail closed)"
+                 }; model-assisted rebase must not use the mechanical REBASE exception as a frontier bypass (#1674)`,
                );
                return null;
-             }
+              }
              return await issueHandout(tx, lockedParentClass);
            });
            // #1491: the admission transaction has COMMITTED — record the
@@ -1132,9 +1449,7 @@ export async function GET(
       const deferredNote = rebaseDeferredCount > 0
         ? `${rebaseDeferredCount} rebase candidate${rebaseDeferredCount === 1 ? "" : "s"} deferred`
         : null;
-      const modelNote = rebaseModelDeferredCount > 0
-        ? `${rebaseModelDeferredCount} model-required rebase candidate${rebaseModelDeferredCount === 1 ? "" : "s"} deferred: not authorized for model-assisted rebase on this poll (${REBASE_MODEL_EXECUTOR_CAPABILITY}:${REBASE_MODEL_EXECUTOR_CAPABILITY_VERSION} + DISPATCH_REBASE_MODEL_AGENTS, or the parent classification gates the model-capable path, #1674)`
-        : null;
+      const modelNote = modelHoldReason();
       const notes = [deferredNote, modelNote].filter(Boolean).join("; ");
       return respond(createIdleTask(
         `No rebase work available (rebase-only intake${notes ? `; ${notes}` : ""})`,
@@ -1382,9 +1697,7 @@ export async function GET(
     // for model-assisted rebase. The item stays QUEUED for an authorized
     // poll; the note keeps the hold visible instead of pretending the
     // candidate did not exist.
-    const rebaseModelNote = rebaseModelDeferredCount > 0
-      ? `${rebaseModelDeferredCount} model-required rebase candidate${rebaseModelDeferredCount === 1 ? "" : "s"} deferred: not authorized for model-assisted rebase on this poll (${REBASE_MODEL_EXECUTOR_CAPABILITY}:${REBASE_MODEL_EXECUTOR_CAPABILITY_VERSION} + DISPATCH_REBASE_MODEL_AGENTS, or the parent classification gates the model-capable path, #1674)`
-      : null;
+    const rebaseModelNote = modelHoldReason();
 
     if (withheldQueue.length > 0) {
       // #1506/#1562: tell a grooming-admission hold apart from a park — an

@@ -3,8 +3,12 @@ import { rebaseWorkItem } from "./pr-fix-rebase";
 import {
   isRebaseModelRequired,
   readRebaseSemanticConflict,
+  rebaseEpisodeIdentity,
   rebaseModelAssistFeedback,
-  rebaseModelTransport,
+  rebaseModelHandoutBlock,
+  rebaseModelOfferEligible,
+  scopedRebaseSemanticConflict,
+  semanticConflictFromRefusal,
 } from "./pr-fix-rebase";
 
 describe("rebaseWorkItem (#1327)", () => {
@@ -107,19 +111,143 @@ describe("rebaseModelAssistFeedback (#1674)", () => {
   });
 });
 
-describe("rebaseModelTransport (#1674)", () => {
+describe("rebaseModelHandoutBlock (#1674, #1676 review)", () => {
+  const context = { base: "main", files: ["src/a.go"], reason: "two-sided code edit" };
+  const modelRow = { semanticConflict: context };
+  const mechanicalRow = { semanticConflict: null };
+  const granted = { capabilityGranted: true, inModelPool: true, parentClass: "NOT_ESCALATED" as const };
+
   it("pins the exact granted capability identity in the transport block", () => {
-    const block = rebaseModelTransport({ base: "main", files: ["src/a.go"], reason: "two-sided code edit" });
-    expect(block.capability).toBe("rebase-model-executor");
-    expect(block.version).toBe(1);
-    expect(block.semanticConflict).toEqual({ base: "main", files: ["src/a.go"], reason: "two-sided code edit" });
+    const block = rebaseModelHandoutBlock(modelRow, granted);
+    expect(block?.capability).toBe("rebase-model-executor");
+    expect(block?.version).toBe(1);
+    expect(block?.semanticConflict).toEqual(context);
   });
 
-  it("ships a null context until a producer persists one", () => {
-    expect(rebaseModelTransport(null)).toEqual({
-      capability: "rebase-model-executor",
-      version: 1,
-      semanticConflict: null,
+  it("never ships the block on a mechanical (marker-free) offer, even to a fully authorized poll", () => {
+    // The #1676 one-model-attempt budget: the marker is what makes an offer
+    // model-authorized. Shipping the wall on a fresh episode would let its first
+    // attempt spend the budget while the settlement router still read the
+    // episode as mechanical, minting a second authorized model attempt.
+    expect(rebaseModelHandoutBlock(mechanicalRow, granted)).toBeNull();
+    expect(rebaseModelHandoutBlock({}, granted)).toBeNull();
+  });
+
+  it("withholds the block from a poll missing either gate, and from a non-NOT_ESCALATED parent", () => {
+    expect(rebaseModelHandoutBlock(modelRow, { ...granted, capabilityGranted: false })).toBeNull();
+    expect(rebaseModelHandoutBlock(modelRow, { ...granted, inModelPool: false })).toBeNull();
+    expect(rebaseModelHandoutBlock(modelRow, { ...granted, parentClass: "ESCALATED" })).toBeNull();
+    expect(rebaseModelHandoutBlock(modelRow, { ...granted, parentClass: "UNKNOWN" })).toBeNull();
+    // No locked decision at all is fail-closed, never an implicit grant.
+    expect(rebaseModelHandoutBlock(modelRow, { ...granted, parentClass: null })).toBeNull();
+  });
+
+  it("ships the block with no null context possible", () => {
+    const block = rebaseModelHandoutBlock(modelRow, granted);
+    expect(block).not.toBeNull();
+    expect(block!.semanticConflict).not.toBeNull();
+  });
+});
+
+describe("rebaseModelOfferEligible (#1676 review)", () => {
+  const context = { base: "main" };
+
+  it("is the marker plus the two poll gates, before any classification read", () => {
+    expect(rebaseModelOfferEligible({ semanticConflict: context }, { capabilityGranted: true, inModelPool: true })).toBe(true);
+    expect(rebaseModelOfferEligible({ semanticConflict: null }, { capabilityGranted: true, inModelPool: true })).toBe(false);
+    expect(rebaseModelOfferEligible({ semanticConflict: context }, { capabilityGranted: false, inModelPool: true })).toBe(false);
+    expect(rebaseModelOfferEligible({ semanticConflict: context }, { capabilityGranted: true, inModelPool: false })).toBe(false);
+  });
+});
+
+describe("semanticConflictFromRefusal (#1676)", () => {
+  it("maps full refusal evidence onto the bounded transport context", () => {
+    const context = semanticConflictFromRefusal({
+      baseRef: "main",
+      conflictingFiles: ["package-lock.json", "src/lib/a.ts"],
+      explanation: "Both sides edited the same retry loop.",
     });
+    expect(context).toEqual({
+      base: "main",
+      files: ["package-lock.json", "src/lib/a.ts"],
+      reason: "Both sides edited the same retry loop.",
+    });
+  });
+
+  it("truncates an over-long reason to the read-side bound", () => {
+    const context = semanticConflictFromRefusal({
+      baseRef: "main",
+      conflictingFiles: ["src/a.ts"],
+      explanation: "r".repeat(600),
+    });
+    expect(context?.reason).toHaveLength(512);
+  });
+
+  it("returns null when the refusal reports nothing usable", () => {
+    expect(
+      semanticConflictFromRefusal({ baseRef: null, conflictingFiles: [], explanation: null }),
+    ).toBeNull();
+  });
+
+  it("maps files-only evidence to { files }", () => {
+    expect(
+      semanticConflictFromRefusal({ baseRef: null, conflictingFiles: ["src/a.ts"], explanation: null }),
+    ).toEqual({ files: ["src/a.ts"] });
+  });
+
+  it("tolerates a missing or non-array files list", () => {
+    expect(
+      semanticConflictFromRefusal({
+        baseRef: "main",
+        conflictingFiles: undefined as unknown as string[],
+        explanation: null,
+      }),
+    ).toEqual({ base: "main" });
+    expect(
+      semanticConflictFromRefusal({
+        baseRef: null,
+        conflictingFiles: "src/a.ts" as unknown as string[],
+        explanation: null,
+      }),
+    ).toBeNull();
+  });
+
+  it("caps more than the bound's worth of files", () => {
+    const many = Array.from({ length: 50 }, (_, i) => `src/p${i}.ts`);
+    const context = semanticConflictFromRefusal({
+      baseRef: null,
+      conflictingFiles: many,
+      explanation: null,
+    });
+    expect(context?.files).toHaveLength(32);
+    expect(context?.files?.[31]).toBe("src/p31.ts");
+  });
+});
+
+describe("rebaseEpisodeIdentity head casing (#1676 review)", () => {
+  it("a case-only SHA difference cannot silently drop the model-phase marker", () => {
+    const lower = "ab".repeat(20);
+    const upper = lower.toUpperCase();
+    expect(rebaseEpisodeIdentity("org/repo", 7, "work/7", upper)).toBe(
+      rebaseEpisodeIdentity("org/repo", 7, "work/7", lower),
+    );
+    // The dispatch-side read leads with headSha while the settlement derives
+    // from attemptHeadSha: the two must scope the SAME persisted episode.
+    const row = {
+      repo: "org/repo",
+      pr: 7,
+      branch: "work/7",
+      headSha: upper,
+      attemptHeadSha: lower,
+      rebaseEpisodeId: rebaseEpisodeIdentity("org/repo", 7, "work/7", lower),
+      semanticConflict: { base: "main", files: ["a.ts"], reason: "r" },
+    };
+    expect(scopedRebaseSemanticConflict(row)).toEqual(row.semanticConflict);
+  });
+
+  it("a genuinely different head still derives a different episode", () => {
+    expect(rebaseEpisodeIdentity("org/repo", 7, "work/7", "a".repeat(40))).not.toBe(
+      rebaseEpisodeIdentity("org/repo", 7, "work/7", "b".repeat(40)),
+    );
   });
 });

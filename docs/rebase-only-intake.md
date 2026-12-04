@@ -97,7 +97,12 @@ ONE bounded model-assisted attempt per episode, no delegation, and no silent
 substitution of another provider; publication authority is unchanged (the
 existing approved branch, `--force-with-lease`, the repo's own checks).
 
-Three gates authorize model execution, and ALL must pass:
+Three gates authorize model execution on a MODEL-REQUIRED item, and ALL must
+pass. An item without a persisted semantic-conflict context is a mechanical
+offer and passes none of them: it ships the mechanical wall and no
+`rebaseModel` block, whatever the poll looks like (#1676 review — see
+[the model-repair phase](#the-model-repair-phase-and-the-ordinary-fallback-1676)
+for why that is the episode's model budget).
 
 1. The negotiation: the poll declared `rebase-model-executor` at exactly version 1 and Dispatch granted it.
 2. The operator pool: the agent name is in `DISPATCH_REBASE_MODEL_AGENTS` — the operator-declared list of workers whose lane is configured for the one coordinator model, concurrency one (the shared rebase-lane admission), no delegation. Fail closed like `DISPATCH_REBASE_AGENTS`: unset or empty admits nobody; a bare `*` is the explicit opt-in.
@@ -112,14 +117,16 @@ Three gates authorize model execution, and ALL must pass:
    escalation-classified row before the hand-out commits. A model-REQUIRED item
    defers in that case; an initially-mechanical
    item still takes the deterministic REBASE exception, but with the
-   mechanical wall only. This is the same ordering guarantee the #1503 lane
-   fence uses: a parent flip either commits before the locked read (it sees the
-   frontier lane) or blocks on the share lock until the hand-out commits.
+   mechanical wall only — and Dispatch issues no locked read for it, because a
+   mechanical offer grants nothing for the classification to withhold. This is
+   the same ordering guarantee the #1503 lane fence uses: a parent flip either
+   commits before the locked read (it sees the frontier lane) or blocks on the
+   share lock until the hand-out commits.
 
 ### What changes for an authorized poll
 
-A REBASE hand-out to an authorized poll carries two things a
-deterministic-only consumer never sees:
+A MODEL-REQUIRED REBASE hand-out to an authorized poll carries two things every
+other hand-out never has:
 
 - The MODEL-ASSIST instruction wall replaces the mechanical refusal wall in
   `reasons`. The mechanical wall says "do NOT resolve it yourself"; the model
@@ -143,15 +150,22 @@ deterministic-only consumer never sees:
 
 `semanticConflict` is the item's bounded semantic-conflict context (base ref,
 conflicted paths, bounded reason — the shape of the mechanical attempt's
-structured refusal). It is `null` until one is persisted on the row (the
-durable episode accounting). The context is transport evidence, never an
-authorization.
+structured refusal). The accepted mechanical refusal persists it (#1676, see
+[the model-repair phase](#the-model-repair-phase-and-the-ordinary-fallback-1676)).
+An item without one is a mechanical offer and ships no block at all: the block
+exists only for a MODEL-REQUIRED item, so a consumer never has to decide whether
+a granted hand-out actually carries a case for its model. The context is
+transport evidence, never an authorization.
 
 ### What never changes
 
 - A deterministic-only consumer (no model grant, or outside the model pool)
   keeps receiving ordinary mechanical REBASE items with the mechanical wall,
   byte-identical to the pre-#1674 shape, and no `rebaseModel` field.
+- A mechanical item keeps that same shape when the poll IS model-capable. Model
+  authorization attaches to the episode's model phase, never to a worker: an
+  operator who names a model worker does not thereby route every rebase through
+  it.
 - A MODEL-REQUIRED item — a REBASE row that carries a semantic-conflict
   context — is never offered to a consumer that fails either gate. The
   candidate defers (stays QUEUED for an authorized poll) with a distinct
@@ -165,6 +179,133 @@ authorization.
   `UNKNOWN`. Model work rides the SAME serialized concurrency-1 rebase lane
   admission as mechanical work; it is not a second lane and not a bypass of
   frontier exclusivity.
+
+## The model-repair phase and the ordinary fallback (#1676)
+
+> **Issue:** [misospace/dispatch#1676](https://github.com/misospace/dispatch/issues/1676)
+>
+> **Date:** 2026-11-28
+
+A mechanical rebase worker stops when a conflict sits outside its rules. It
+reports a structured refusal, and Dispatch accepts the conflict as one episode.
+Issue #1675 settled that refusal and opened one ordinary fix attempt. This
+section puts the authorized model attempt in front of that ordinary attempt.
+
+### Two phases, in order
+
+1. **Model repair.** The deployment names a model worker
+   (`DISPATCH_REBASE_MODEL_AGENTS` holds at least one agent name, or a bare
+   `*`), and the linked parent issue classifies as `NOT_ESCALATED`. The first
+   accepted refusal then keeps the row on the REBASE lane. Dispatch settles the
+   mechanical receipt and stores the bounded conflict context in the new
+   `PrFixQueueItem.semanticConflict` column. That stored context is what marks
+   the row model-required, so the three authorization gates above defer it for
+   every other poll, and an authorized poll receives the model wall plus this
+   context. The named model worker must ALSO be in `DISPATCH_REBASE_AGENTS`:
+   the mechanical pool gates every REBASE hand-out, and the model pool only
+   widens what an eligible hand-out may do.
+   **This phase is entered once per episode.** The stored context is the
+   episode's whole model budget, because it is also the only thing that grants
+   the model wall: a fresh, marker-free REBASE offer is mechanical-only even to a
+   poll in the model pool. Without that rule the first (mechanical) attempt could
+   consume the episode's model authorization while the settlement, reading no
+   stored context, still saw a mechanical refusal and opened a second authorized
+   model attempt.
+   Reclaiming a dead model worker re-dispatches that SAME authorized offer — the
+   budget is one model phase per episode, not one dispatch of it.
+   The one exception is an operator act: a bounded-exhaustion park (#1543) keeps
+   the stored context as evidence of what the episode already cost, and an
+   operator requeue of that parked row deliberately re-arms the model phase.
+   Nothing automatic takes a parked episode back to a model grant.
+2. **Ordinary fix-pr fallback.** A refusal that arrives while the CURRENT
+   episode already carries the stored context proves that episode's one
+   model-authorized attempt was issued and could not resolve the conflict.
+   Dispatch then transfers the episode to one ordinary fix attempt, exactly as
+   #1675 does, under the existing attempt budgets, and CLEARS the context: the
+   fallback is the terminal repair stage for that episode, so the marker does not
+   outlive the phase it describes.
+
+Dispatch takes the fallback on the FIRST refusal in three cases:
+
+- The deployment names no model worker. This is the pre-#1676 shape, and it
+  costs no extra parent read.
+- The parent classifies as `ESCALATED`, or the read cannot establish it
+  (`UNKNOWN`, fail closed). That includes a linked issue row that is no longer
+  present: an absent row proves nothing to a decision that commits a durable
+  model-required marker. The model path never touches frontier-classified work.
+- The refusal reports nothing usable: no file, no explanation, no base ref.
+
+### What each phase never does
+
+- A first refusal is never proof that a model attempted the work. The proof is
+  the stored context, and it counts only while it still matches the row's current
+  head. A new push is a new episode: it re-decides, the stale context stops
+  marking the row model-required, and it is never transported as current
+  evidence. Nothing bounces among deterministic rebase, model rebase, and
+  fix-pr for unchanged episode evidence.
+- The stored context proves AUTHORIZATION, never invocation. It is written by
+  Dispatch's own settlement and read by the grant, so it says the episode's one
+  model-authorized attempt exists (and, once the fallback ran, that it was
+  spent). It is never read as evidence that a model call happened, that one
+  failed, or that a transport problem stopped it — Dispatch records no such claim
+  anywhere, and it never infers a conflict from a report's free text.
+- The routing never crosses a frontier boundary. The model phase keeps the row's
+  lane, and the fallback re-derives it with `releaseLaneFromParentClass`, which
+  never demotes an exclusive lane. The transferred row is ordinary work, so its
+  own hand-out runs the #1503/#1569 lane gate. A deterministic failure grants no
+  frontier bypass.
+- Both phases share the #1675 fences: the exact live receipt, the unchanged
+  remote head, no other live writer, and one pinned compare-and-swap write. The
+  receipt dies with the write, so a duplicate report skips and mints nothing.
+- Both phases share one stagnation budget (#1543). Each consumed no-progress
+  attempt costs one unit, and exhaustion parks the row instead of opening
+  another attempt.
+- The episode writer stays the single writer of `semanticConflict`. Dispatch
+  never infers a conflict from a report's free text, and the context never
+  authorizes anything on its own.
+
+### What the worker and the operator see
+
+The report answer stays inside the vocabulary old clients already handle: a
+`blocked` report with `blockReason: "human_decision"` and a valid refusal
+answers `requeued` in both phases. The audit history separates them, so an
+operator can tell a model attempt apart from a model-free one.
+
+| History action | Meaning |
+|---|---|
+| `rebase_model_repair` | The mechanical attempt settled; the row is model-required and waits for an authorized poll. |
+| `rebase_transfer` | The episode moved to one ordinary fix attempt, either after the model phase or with no model worker authorized. |
+
+An operator who names a model pool but runs no authorized poller holds those
+rows in the REBASE lane on purpose: the conflict is outside the mechanical
+rules, so a mechanical offer would only refuse again. The idle reason of an
+ordinary poll names the deferred count (#1674). The operator ends the wait by
+running the authorized poller, or by taking the human decision themselves with
+`POST /api/pr-fix-queue/mark` (a `BLOCKED` or `PARKED` hold, which the standard
+needs-human and requeue paths already handle).
+
+A model-required row can also reach a state where NO poll can be granted its
+model phase: the linked parent later verifies `ESCALATED`, the linked Issue row
+is gone, or `DISPATCH_REBASE_MODEL_AGENTS` names no agent that
+`DISPATCH_REBASE_AGENTS` also admits (the mechanical pool gates every REBASE
+hand-out, so a model worker outside it can never be dispatched). That is not the
+ordinary fallback arriving, and it is not a model failure — the ordinary
+fallback is reached only by a model-authorized refusal, and here nothing will
+ever report. Dispatch therefore leaves the row exactly as it is (no hand-out, no
+attempt burn, no claimant or ownership move, no synthetic model-failure record)
+and says so in the idle reason, which names those rows as an OPERATOR hold and
+points at the endings: name a worker in both pools so an authorized poll can
+take the episode, restore/relink the parent so it verifies again, or take the
+decision with `POST /api/pr-fix-queue/mark`. ANY poll names it — the verdict
+comes from the parent, not from the polling client, so a deployment with a
+reachable pool but no model-capable poller running still sees the hold instead
+of an endless plain deferral (#1676 review). An `UNKNOWN` from a FAILED
+classification read is deliberately NOT named this way — it may heal on the next
+poll, so it stays an ordinary deferral. An absent parent row IS named: `SELECT
+... FOR SHARE` locks nothing on a missing row, so every poll re-derives the same
+`UNKNOWN` until a sync recreates the row or an operator decides — the hold
+exists now, and without the name the operator gets no signal at all (#1676
+review).
 
 ## The acknowledgment
 
@@ -235,6 +376,8 @@ The rebase worker pool is fail-closed. An unset or empty `DISPATCH_REBASE_AGENTS
 | New Courier declaring `rebase-model-executor:1` with an old Dispatch (pre-#1674) | The old server answers the model verdict `granted: false, reason: "unknown-capability"` and fails no request. The client must treat the not-granted verdict as "model-assisted rebase is unavailable here" and behave as deterministic-only. |
 | New Dispatch with a Courier declaring `rebase-model-executor:2` | The verdict is `granted: false, reason: "unsupported-version"`. The poll succeeds; model-required work defers for it. |
 | New Dispatch with a model-configured Courier that does not gate on the grant | Dispatch withholds the model wall and the `rebaseModel` block on mechanical offers (including frontier parents), but a resolver created from local deployment config can still run its configured model. Such a client is not a compatible peer for this contract: pair it with the model pool only after it validates the grant. |
+| New Dispatch (#1676) that names `DISPATCH_REBASE_MODEL_AGENTS`, with a Courier that never declares `rebase-model-executor:1` | The accepted refusal routes the episode to the model phase, and no poll can take it, so the row waits in the REBASE lane with `semanticConflict` persisted. Nothing hands model-required work to that client. Ordinary polls report the deferred count, and the operator either runs the authorized poller or takes the decision with `POST /api/pr-fix-queue/mark`. Name the pool only for a peer from step 5. |
+| Model grants issued by a pre-#1676/#1676-review Dispatch, reporting after the upgrade | A pre-review server granted the model wall on marker-free offers, so an in-flight attempt may report against a row whose marker the settlement then writes. The settlement keys on the exact live receipt and the persisted episode, and the marker is the episode's spent budget: such a report consumes the episode's one model attempt at most once, and a repeat refusal for the same episode routes to the bounded ordinary fallback. No extra model attempt is minted by the transition. Drain: upgrades need no fence — let in-flight REBASE hand-outs settle; a stuck one is released through the ordinary operator path. |
 
 The rebase lane stays disabled until both peers support the contract.
 

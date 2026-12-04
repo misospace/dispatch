@@ -8,6 +8,7 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { TEST_AGENT_TOKEN as mockToken, makeDispatchEnvMock, authedRequest } from "@/test/route-helpers";
 import { resetLaneConfig, setLaneConfig } from "@/lib/lane-config";
+import { rebaseEpisodeIdentity } from "@/lib/pr-fix-queue";
 
 process.env.DISPATCH_AGENT_TOKEN = mockToken;
 // #1569: the ownership gate refuses a row with no recorded claimant in every
@@ -44,6 +45,7 @@ const { mocks, matchRow, applyData } = vi.hoisted(() => {
     if (!where) return true;
     if (where.id !== undefined && row.id !== where.id) return false;
     if (where.generation !== undefined && row.generation !== where.generation) return false;
+    if (typeof where.dispatchedGeneration === "number" && row.dispatchedGeneration !== where.dispatchedGeneration) return false;
     if (where.lane !== undefined && row.lane !== where.lane) return false;
     if (where.status !== undefined) {
       if (typeof where.status === "string") {
@@ -55,6 +57,9 @@ const { mocks, matchRow, applyData } = vi.hoisted(() => {
     if (Array.isArray(where.agentHandouts?.equals) && (row.agentHandouts ?? []).length !== where.agentHandouts.equals.length) {
       return false;
     }
+    if (where.agentHandouts?.isEmpty === true && (row.agentHandouts ?? []).length > 0) {
+      return false;
+    }
     if (where.NOT?.agentHandouts?.has !== undefined && (row.agentHandouts ?? []).includes(where.NOT.agentHandouts.has)) {
       return false;
     }
@@ -62,6 +67,18 @@ const { mocks, matchRow, applyData } = vi.hoisted(() => {
       return false;
     }
     if (where.attemptEvidenceWatermark === null && row.attemptEvidenceWatermark != null) return false;
+    // #1676 re-review: the model-phase append pins the authority read-set the
+    // gate decided on (linked issue + head/episode identity); enforce that
+    // equality like any other scalar so the pin's miss is observable.
+    for (const key of ["issue", "headSha", "attemptHeadSha", "rebaseEpisodeId"] as const) {
+      if (key in where && (row[key] ?? null) !== (where[key] ?? null)) return false;
+    }
+    if (
+      Array.isArray(where.postDispatchEvidenceKeys?.equals) &&
+      JSON.stringify(row.postDispatchEvidenceKeys ?? []) !== JSON.stringify(where.postDispatchEvidenceKeys.equals)
+    ) {
+      return false;
+    }
     if (where.OR && !where.OR.some((cond: any) => matchesOrArm(row, cond))) return false;
     for (const group of where.AND ?? []) {
       if (group.OR && !group.OR.some((cond: any) => matchesOrArm(row, cond))) return false;
@@ -241,6 +258,7 @@ function rebaseRow(pr = 41, over: Record<string, unknown> = {}) {
     updatedAt: new Date("2026-01-01T00:00:00Z"),
     dispatchedAt: null,
     dispatchedGeneration: null,
+    attemptEvidenceWatermark: null,
     postDispatchEvidenceKeys: [],
     agentHandouts: [],
     handoutAcks: [],
@@ -599,8 +617,13 @@ const MODEL_DECLARATION = "?capabilities=rebase-model-executor:1";
 
 /** A REBASE row carrying a bounded semantic-conflict context (model-required). */
 function modelRequiredRebaseRow(pr = 77) {
+  // A real REBASE row knows the head it conflicted at, and #1676 scopes the
+  // persisted context to that head, so the fixture carries both together —
+  // derived with the producer's own helper so it cannot drift.
+  const row = { ...rebaseRow(pr), headSha: "b".repeat(40) };
   return {
-    ...rebaseRow(pr),
+    ...row,
+    rebaseEpisodeId: rebaseEpisodeIdentity(row.repo, row.pr, row.branch, row.headSha),
     semanticConflict: {
       base: "main",
       files: ["src/enrich_flux.go"],
@@ -706,6 +729,34 @@ describe("model-assisted rebase negotiation (#1674)", () => {
     expect(body.type).toBe("idle");
     expect(row.agentHandouts).toEqual([]);
     expect(body.reason).toContain("model-required rebase candidate");
+    // With no pool declared, NO poll can ever be granted this episode's model
+    // phase, so the reason names the operator decision rather than implying the
+    // ordinary fix-pr fallback arrives on its own (#1676 review).
+    expect(body.reason).toContain("OPERATOR hold");
+    expect(body.reason).toContain("never runs by itself");
+  });
+
+  it("the model hand-out carries the model wall ALONE: the row's persisted mechanical wall stays off it (#1676)", async () => {
+    process.env.DISPATCH_REBASE_MODEL_AGENTS = AGENT;
+    const row = modelRequiredRebaseRow(79);
+    // The row's persisted feedback is the mechanical-only wall (#1327), the
+    // contract its deterministic attempt received. Shipped alongside the model
+    // wall it would forbid the very resolution this hand-out authorizes.
+    expect(row.feedback).toEqual(["MECHANICALLY ONLY"]);
+    mocks.prFixRows.push(row);
+
+    const body = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
+
+    expect(body.type).toBe("followup-pr");
+    const reasons = body.reasons.join("\n");
+    expect(reasons).toContain("CONFIGURED MODEL COORDINATOR");
+    expect(reasons).not.toContain("MECHANICALLY ONLY");
+    // The model-required offer transports the context it was created with.
+    expect(body.rebaseModel.semanticConflict).toEqual({
+      base: "main",
+      files: ["src/enrich_flux.go"],
+      reason: "two-sided code edit outside the mechanical rules",
+    });
   });
 
   it("asserts a REAL model call is possible for a semantic case: the authorized poll receives the model wall and the transport block", async () => {
@@ -740,7 +791,7 @@ describe("model-assisted rebase negotiation (#1674)", () => {
     expect(reasons).not.toContain("do NOT resolve it yourself");
   });
 
-  it("the granted poll's transport block carries a null context on a mechanical row, and the mechanical lane stays usable", async () => {
+  it("a model-capable poll on a fresh, marker-free row stays MECHANICAL: no transport block, no model wall (#1676)", async () => {
     process.env.DISPATCH_REBASE_MODEL_AGENTS = AGENT;
     const mechanical = rebaseRow(88);
     mocks.prFixRows.push(mechanical);
@@ -748,11 +799,15 @@ describe("model-assisted rebase negotiation (#1674)", () => {
     const body = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
 
     expect(body.type).toBe("followup-pr");
-    expect(body.rebaseModel).toEqual({
-      capability: "rebase-model-executor",
-      version: 1,
-      semanticConflict: null,
-    });
+    // The episode has no persisted model-required marker, so its FIRST attempt
+    // is mechanical-only even for a pool member: shipping the wall here would
+    // let this attempt spend the episode's single model authorization while the
+    // settlement router still reads the episode as mechanical and offers a
+    // second authorized model attempt (#1676).
+    expect("rebaseModel" in body).toBe(false);
+    const reasons = body.reasons.join("\n");
+    expect(reasons).toContain("MECHANICALLY ONLY");
+    expect(reasons).not.toContain("CONFIGURED MODEL COORDINATOR");
     expect(mechanical.agentHandouts).toEqual([`${AGENT}@1`]);
   });
 
@@ -889,6 +944,37 @@ describe("model-assisted rebase — the parent-classification boundary (#1674 re
     expect(JSON.stringify(body.reasons)).not.toContain("CONFIGURED MODEL COORDINATOR");
   });
 
+  it("the post-phase flip names an operator hold: no fallback claim, no model failure, no ownership move (#1676 review)", async () => {
+    // The row already carries the model-required marker (the episode was
+    // accepted for model repair while its parent verified NOT_ESCALATED), and
+    // the parent has since become frontier-classified. No poll can be granted
+    // that model phase now, and no new report will arrive to route the episode
+    // onward — so the reason must say who ends the hold instead of implying the
+    // ordinary fix-pr fallback runs by itself.
+    const row = { ...modelRequiredRebaseRow(91), issue: 7 };
+    mocks.prFixRows.push(row);
+    mocks.issueFindFirst.mockResolvedValue({ currentLane: "frontier" });
+    mocks.issueFindFirstLocked.mockResolvedValue({ currentLane: "frontier" });
+
+    const body = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.reason).toContain("OPERATOR hold");
+    expect(body.reason).toContain("never runs by itself");
+    expect(body.reason).toContain("POST /api/pr-fix-queue/mark");
+    // Honest evidence: nothing claims a model ran or failed on this episode.
+    expect(JSON.stringify(body)).not.toContain("model attempt failed");
+    expect(JSON.stringify(body)).not.toContain("model refused");
+    // Zero mutation: the row keeps its claimant, its lane, and no hand-out.
+    expect(row.agentHandouts).toEqual([]);
+    expect(row.handoutReceipts).toEqual([]);
+    expect(row.dispatchedGeneration).toBeNull();
+    expect(row.claimant).toBe("bot");
+    expect(row.claimantSource).toBe("pr-author");
+    expect(row.lane).toBe("NORMAL");
+    expect(row.semanticConflict).toMatchObject({ base: "main" });
+  });
+
   it("a NOT_ESCALATED parent keeps the model path available to the authorized poll", async () => {
     const row = { ...modelRequiredRebaseRow(), issue: 7 };
     mocks.prFixRows.push(row);
@@ -931,8 +1017,164 @@ describe("model-assisted rebase — the parent-classification boundary (#1674 re
     expect(row.dispatchedGeneration).toBeNull();
     expect(body.reason).toContain("model-required rebase candidate");
     expect(info.mock.calls.flat().join(" ")).toContain("locked parent classification at issuance");
+    // The post-phase flip is named for what it is: no poll can be granted this
+    // episode's model phase now, so the reason points at the operator instead of
+    // implying the ordinary fix-pr fallback arrives on its own.
+    expect(body.reason).toContain("OPERATOR hold");
     expect(mocks.issueFindFirstLocked).toHaveBeenCalled();
     info.mockRestore();
+  });
+
+  it("an UNKNOWN locked classification stays an ordinary deferral, not an operator hold", async () => {
+    const row = { ...modelRequiredRebaseRow(92), issue: 7 };
+    mocks.prFixRows.push(row);
+    mocks.issueFindFirst.mockResolvedValue({ currentLane: "local" });
+    // A failed locked read may heal; naming it an operator decision would send
+    // someone to mark a row the next poll would hand out.
+    mocks.issueFindFirstLocked.mockRejectedValue(new Error("lock lookup failed"));
+
+    const body = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
+
+    expect(body.type).toBe("idle");
+    expect(row.agentHandouts).toEqual([]);
+    expect(body.reason).toContain("model-required rebase candidate");
+    expect(body.reason).not.toContain("OPERATOR hold");
+  });
+
+  it("a pruned parent row is an operator hold, not a healable UNKNOWN (#1676 review)", async () => {
+    const row = { ...modelRequiredRebaseRow(95), issue: 7 };
+    mocks.prFixRows.push(row);
+    // The plain read succeeds and proves there is nothing to read; the locked
+    // read answers UNKNOWN for the structural reason (FOR SHARE locks nothing
+    // on a missing row). Every poll re-derives that same answer until a sync
+    // recreates the row or an operator decides, so the episode needs the
+    // operator's name, not another poll.
+    mocks.issueFindFirst.mockResolvedValue(null);
+    mocks.issueFindFirstLocked.mockResolvedValue(null);
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+
+    const body = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
+
+    expect(body.type).toBe("idle");
+    expect(row.agentHandouts).toEqual([]);
+    expect(row.dispatchedGeneration).toBeNull();
+    expect(row.semanticConflict).toMatchObject({ base: "main" });
+    expect(body.reason).toContain("OPERATOR hold");
+    expect(body.reason).toContain("linked Issue row is absent");
+    expect(info.mock.calls.flat().join(" ")).toContain("linked Issue row is absent");
+    info.mockRestore();
+  });
+
+  it("a parent row that is back keeps the locked UNKNOWN an ordinary deferral (#1676 review)", async () => {
+    const row = { ...modelRequiredRebaseRow(96), issue: 7 };
+    mocks.prFixRows.push(row);
+    // A sync recreated the row between the locked read and the absence probe:
+    // the next poll can verify a live parent, so naming an operator decision
+    // now would send someone to mark a row the next poll would hand out.
+    mocks.issueFindFirst.mockResolvedValue({ currentLane: "local" });
+    mocks.issueFindFirstLocked.mockResolvedValue(null);
+
+    const body = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
+
+    expect(body.type).toBe("idle");
+    expect(row.agentHandouts).toEqual([]);
+    expect(body.reason).toContain("model-required rebase candidate");
+    expect(body.reason).not.toContain("OPERATOR hold");
+  });
+
+  it("a model pool that shares no worker with the mechanical pool is an operator hold (#1676)", async () => {
+    // The mechanical pool gates every REBASE hand-out, so a model worker outside
+    // it can never be dispatched: the hold is the operator's pool pair, not a
+    // missing poller.
+    process.env.DISPATCH_REBASE_MODEL_AGENTS = "not-a-rebase-worker";
+    const row = modelRequiredRebaseRow(93);
+    mocks.prFixRows.push(row);
+
+    const body = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
+
+    expect(body.type).toBe("idle");
+    expect(row.agentHandouts).toEqual([]);
+    expect(body.reason).toContain("OPERATOR hold");
+    expect(body.reason).toContain("DISPATCH_REBASE_AGENTS");
+  });
+
+  it("a reachable model pool plus an unauthorized poll stays a plain deferral", async () => {
+    // The pool names THIS agent, so another (model-declaring) poll can take the
+    // episode: nothing here is stuck and the reason must not say otherwise.
+    process.env.DISPATCH_REBASE_MODEL_AGENTS = AGENT;
+    const row = modelRequiredRebaseRow(94);
+    mocks.prFixRows.push(row);
+
+    const body = await (await poll(OLD_COURIER_REBASE_ONLY)).json();
+
+    expect(body.type).toBe("idle");
+    expect(row.agentHandouts).toEqual([]);
+    expect(body.reason).toContain("model-required rebase candidate");
+    expect(body.reason).not.toContain("OPERATOR hold");
+  });
+
+  it("a frontier parent is the OPERATOR hold even for a poll that was never model authorized (#1676 review)", async () => {
+    // The stalled disposition must not depend on WHICH poller arrives: a
+    // frontier parent voids this episode's model phase for every poll, so a
+    // deployment whose model-capable poller never shows up would otherwise
+    // surface the row only as "deferred", with no pointer to the decision.
+    const row = { ...modelRequiredRebaseRow(97), issue: 7 };
+    mocks.prFixRows.push(row);
+    mocks.issueFindFirst.mockResolvedValue({ currentLane: "frontier" });
+
+    const body = await (await poll(OLD_COURIER_REBASE_ONLY)).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.reason).toContain("not authorized for model-assisted rebase");
+    expect(body.reason).toContain("OPERATOR hold");
+    expect(body.reason).toContain("POST /api/pr-fix-queue/mark");
+    // Honest evidence: the refusal mutates nothing and claims no model ran.
+    expect(row.agentHandouts).toEqual([]);
+    expect(row.dispatchedGeneration).toBeNull();
+    expect(row.handoutReceipts).toEqual([]);
+  });
+
+  it("a pruned parent is the OPERATOR hold for an unauthorized poll too (#1676 review)", async () => {
+    // The locked issuance read can never verify a missing row, so no poll can
+    // be granted this phase — the same hold, named the same way.
+    const row = { ...modelRequiredRebaseRow(98), issue: 7 };
+    mocks.prFixRows.push(row);
+    mocks.issueFindFirst.mockResolvedValue(null);
+
+    const body = await (await poll(OLD_COURIER_REBASE_ONLY)).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.reason).toContain("OPERATOR hold");
+    expect(body.reason).toContain("linked Issue row is absent");
+  });
+
+  it("a verifiably local parent keeps an unauthorized deferral plain (#1676 review)", async () => {
+    // The probe must not over-block: a local parent leaves the episode for the
+    // next model-declaring poll, so the reason must stay a deferral.
+    const row = { ...modelRequiredRebaseRow(99), issue: 7 };
+    mocks.prFixRows.push(row);
+    mocks.issueFindFirst.mockResolvedValue({ currentLane: "local" });
+
+    const body = await (await poll(OLD_COURIER_REBASE_ONLY)).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.reason).toContain("not authorized for model-assisted rebase");
+    expect(body.reason).not.toContain("OPERATOR hold");
+  });
+
+  it("a failed parent read on an unauthorized poll stays a plain deferral (#1676 review)", async () => {
+    // An unverifiable probe may heal; naming an operator decision would send
+    // someone to mark a row the next poll would hand out.
+    const row = { ...modelRequiredRebaseRow(100), issue: 7 };
+    mocks.prFixRows.push(row);
+    mocks.issueFindFirst.mockRejectedValue(new Error("classification read failed"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const body = await (await poll(OLD_COURIER_REBASE_ONLY)).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.reason).not.toContain("OPERATOR hold");
+    warn.mockRestore();
   });
 
   it("a parent flip before the locked issuance read cannot cross into model authorization for an initially-mechanical row", async () => {
@@ -949,7 +1191,10 @@ describe("model-assisted rebase — the parent-classification boundary (#1674 re
     expect(row.agentHandouts).toEqual([`${AGENT}@1`]);
     expect(JSON.stringify(body.reasons)).not.toContain("CONFIGURED MODEL COORDINATOR");
     expect("rebaseModel" in body).toBe(false);
-    expect(mocks.issueFindFirstLocked).toHaveBeenCalled();
+    // A marker-free offer authorizes the model path for NO parent classification
+    // (#1676), so the locked read is not even issued: there is nothing left for a
+    // frontier flip to withhold.
+    expect(mocks.issueFindFirstLocked).not.toHaveBeenCalled();
   });
 
   it("an unavailable locked read fails the model path closed even when the fail-fast read is local", async () => {
@@ -1046,5 +1291,548 @@ describe("model-assisted rebase — the parent-classification boundary (#1674 re
     expect(body.prFixItem).toBeUndefined();
     expect(row.agentHandouts).toEqual([]);
     expect(body.reason).toContain("model-required rebase candidate");
+  });
+});
+
+/**
+ * #1676 scoping regression: the persisted semantic-conflict context marks a
+ * row MODEL-REQUIRED only while its `rebaseEpisodeId` still matches the row's
+ * current head. A context left over from a superseded head (a new push is a
+ * new episode) reads as none, so the row is ordinary mechanical work again —
+ * never deferred behind a model gate it no longer needs, and never shipped
+ * with stale evidence to a model worker.
+ */
+describe("superseded-head context is not model-required (#1676 scoping)", () => {
+  afterEach(() => {
+    delete process.env.DISPATCH_REBASE_MODEL_AGENTS;
+  });
+
+  /** A REBASE row whose persisted context keys an OLDER head than the row's. */
+  function staleContextRebaseRow(pr = 97) {
+    const row = { ...rebaseRow(pr), headSha: "c".repeat(40) };
+    return {
+      ...row,
+      // Derived with the producer's own helper, pointing at the SUPERSEDED
+      // head — the shape a new push leaves behind before the next settlement.
+      rebaseEpisodeId: rebaseEpisodeIdentity(row.repo, row.pr, row.branch, "d".repeat(40)),
+      semanticConflict: {
+        base: "main",
+        files: ["src/stale_episode.go"],
+        reason: "context from a superseded conflict episode",
+      },
+    };
+  }
+
+  it("the deterministic-only poll receives it as ordinary mechanical work, with no model transport", async () => {
+    delete process.env.DISPATCH_REBASE_MODEL_AGENTS;
+    const row = staleContextRebaseRow();
+    mocks.prFixRows.push(row);
+
+    const body = await (await poll(OLD_COURIER_REBASE_ONLY)).json();
+
+    // Before the scoping fix this row was deferred as model-required
+    // (type idle) and starved the concurrency-1 rebase lane.
+    expect(body.type).toBe("followup-pr");
+    expect(body.prFixItem.fixType).toBe("REBASE");
+    expect("rebaseModel" in body).toBe(false);
+    expect(body.reasons).toEqual([
+      "Mechanical rebase: PR dirty against base (#1327)",
+      "MECHANICALLY ONLY",
+    ]);
+    expect(JSON.stringify(body.reasons)).not.toContain("CONFIGURED MODEL COORDINATOR");
+    expect(row.agentHandouts).toEqual([`${AGENT}@1`]);
+  });
+
+  it("an authorized model poll sees a superseded context as a mechanical offer: no block, no stale evidence (#1676)", async () => {
+    process.env.DISPATCH_REBASE_MODEL_AGENTS = AGENT;
+    const row = staleContextRebaseRow(98);
+    mocks.prFixRows.push(row);
+
+    const body = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
+
+    expect(body.type).toBe("followup-pr");
+    expect(row.agentHandouts).toEqual([`${AGENT}@1`]);
+    // The scoped read drops the superseded evidence, so the row is no longer
+    // MODEL-REQUIRED at all: an offer with no current context is mechanical, and
+    // the model wall ships on no such offer — neither the stale file list nor a
+    // null-context grant reaches the worker (#1676 review).
+    expect("rebaseModel" in body).toBe(false);
+    const reasons = body.reasons.join("\n");
+    expect(reasons).not.toContain("src/stale_episode.go");
+    expect(reasons).not.toContain("CONFIGURED MODEL COORDINATOR");
+    expect(JSON.stringify(body)).not.toContain("src/stale_episode.go");
+  });
+});
+
+describe("stale-candidate model-phase races (#1676 re-review)", () => {
+  afterEach(() => {
+    delete process.env.DISPATCH_REBASE_MODEL_AGENTS;
+  });
+
+  /**
+   * Mutate the live row the FIRST time confirmPrFixHandOut re-reads it —
+   * after the queue read (candidate) was projected and after the dispatch
+   * stamp attempt, exactly where the reviewer's sequence lands.
+   */
+  function raceRowOnConfirmRead(targetId: string, mutate: (row: any) => void) {
+    let fired = false;
+    mocks.prFixFindUnique.mockImplementationOnce(({ where }: any) => {
+      if (where?.id === targetId && !fired) {
+        fired = true;
+        const row = mocks.prFixRows.find((candidate: any) => candidate.id === targetId);
+        if (row) mutate(row);
+      }
+      return undefined;
+    });
+    return () => fired;
+  }
+
+  /** The mechanical worker's settlement: model-required G+1 for a NEW head. */
+  const settleModelPhase = (row: any) => {
+    const nextHead = "c".repeat(40);
+    Object.assign(row, {
+      generation: 2,
+      dispatchedGeneration: null,
+      headSha: nextHead,
+      attemptHeadSha: nextHead,
+      rebaseEpisodeId: rebaseEpisodeIdentity(row.repo, row.pr, row.branch, nextHead),
+      semanticConflict: {
+        base: "main",
+        files: ["pkg/handler.go"],
+        reason: "two-sided edit outside the mechanical rules",
+      },
+    });
+  };
+
+  it("a deterministic poll whose snapshot predates the model phase issues NOTHING", async () => {
+    const row = rebaseRow(101);
+    mocks.prFixRows.push(row);
+    const raced = raceRowOnConfirmRead(row.id, settleModelPhase);
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const body = await (await poll(CAPABLE)).json();
+
+    expect(raced()).toBe(true);
+    expect(body.type).toBe("idle");
+    // The mechanical wall never lands on a model-required generation: no
+    // hand-out record, no receipt — the episode's model stage stays unspent.
+    expect(row.agentHandouts).toEqual([]);
+    expect(row.handoutReceipts).toEqual([]);
+    const logs = info.mock.calls.flat().join(" ");
+    expect(logs).toContain("stale-candidate bypass refused");
+    expect(logs).toContain("org/repo#101");
+    info.mockRestore();
+    warn.mockRestore();
+  });
+
+  it("a model-authorized poll in the same race is refused too, and the NEXT poll ships the model wall", async () => {
+    process.env.DISPATCH_REBASE_MODEL_AGENTS = AGENT;
+    const row = rebaseRow(102);
+    mocks.prFixRows.push(row);
+    const raced = raceRowOnConfirmRead(row.id, settleModelPhase);
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const first = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
+
+    // The stale snapshot never triggered the locked parent read, so even the
+    // authorized poll refuses rather than minting a model grant on evidence
+    // it never validated under the share lock.
+    expect(raced()).toBe(true);
+    expect(first.type).toBe("idle");
+    expect(row.agentHandouts).toEqual([]);
+    expect(row.handoutReceipts).toEqual([]);
+    info.mockRestore();
+    warn.mockRestore();
+
+    // A fresh poll re-derives the lane under the full #1674 gates and ships
+    // the ONE authorized model attempt for the new episode.
+    const second = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
+    expect(second.type).toBe("followup-pr");
+    expect(second.rebaseModel).toEqual({
+      capability: "rebase-model-executor",
+      version: 1,
+      semanticConflict: {
+        base: "main",
+        files: ["pkg/handler.go"],
+        reason: "two-sided edit outside the mechanical rules",
+      },
+    });
+    expect(second.prFixItem.generation).toBe(2);
+    expect(row.agentHandouts).toEqual([`${AGENT}@2`]);
+    expect(row.handoutReceipts).toHaveLength(1);
+  });
+
+  it("a stale-candidate refusal with no reachable model pool names the OPERATOR hold (#1676 review)", async () => {
+    // The confirming row is model-required but no agent is reachable for the
+    // model phase (pool undeclared), so this is not a wait for a different
+    // poller: no report can route it to the ordinary fix-pr fallback. The
+    // confirmed-row refusal must count it as the stall, not an ordinary deferral.
+    const row = rebaseRow(105);
+    mocks.prFixRows.push(row);
+    const raced = raceRowOnConfirmRead(row.id, settleModelPhase);
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const body = await (await poll(CAPABLE)).json();
+
+    expect(raced()).toBe(true);
+    expect(body.type).toBe("idle");
+    expect(row.agentHandouts).toEqual([]);
+    expect(row.handoutReceipts).toEqual([]);
+    expect(body.reason).toContain("OPERATOR hold");
+    expect(body.reason).toContain("POST /api/pr-fix-queue/mark");
+    info.mockRestore();
+    warn.mockRestore();
+  });
+
+  it("a stale-candidate refusal with a reachable model pool stays an ordinary deferral (#1676 review)", async () => {
+    // The same race, but a model worker IS reachable (this agent is in both
+    // pools); a fresh model-declaring poll can take the episode, so the reason
+    // must not falsely claim an operator hold.
+    process.env.DISPATCH_REBASE_MODEL_AGENTS = AGENT;
+    const row = rebaseRow(106);
+    mocks.prFixRows.push(row);
+    const raced = raceRowOnConfirmRead(row.id, settleModelPhase);
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    // CAPABLE declares no model capability, so THIS poll defers; the pool is
+    // reachable, so a later NEW_COURIER poll ships the model attempt.
+    const body = await (await poll(CAPABLE)).json();
+
+    expect(raced()).toBe(true);
+    expect(body.type).toBe("idle");
+    expect(row.agentHandouts).toEqual([]);
+    expect(body.reason).toContain("model-required rebase candidate");
+    expect(body.reason).not.toContain("OPERATOR hold");
+    info.mockRestore();
+    warn.mockRestore();
+  });
+
+  describe("confirming-row hold with an escalation lane configured (#1676 review)", () => {
+    beforeEach(() => {
+      setLaneConfig({
+        lanes: [
+          { id: "local", title: "Local", claimable: true, role: "default" },
+          { id: "frontier", title: "Frontier", claimable: true, role: "escalation" },
+        ],
+      });
+    });
+    afterEach(() => resetLaneConfig());
+
+    it("a frontier parent is the OPERATOR hold for a refusal this poll was never authorized for", async () => {
+      // The stale-candidate refusal carries no locked parent read (this poll
+      // declared no model capability), and the pool is reachable, so without
+      // the confirming-row probe the row would read as an ordinary deferral
+      // even though no poll can be granted the phase.
+      process.env.DISPATCH_REBASE_MODEL_AGENTS = AGENT;
+      const row = rebaseRow(107, { issue: 7 });
+      mocks.prFixRows.push(row);
+      const raced = raceRowOnConfirmRead(row.id, settleModelPhase);
+      mocks.issueFindFirst.mockResolvedValue({ currentLane: "frontier" });
+      const info = vi.spyOn(console, "info").mockImplementation(() => {});
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      const body = await (await poll(CAPABLE)).json();
+
+      expect(raced()).toBe(true);
+      expect(body.type).toBe("idle");
+      expect(row.agentHandouts).toEqual([]);
+      expect(row.handoutReceipts).toEqual([]);
+      expect(body.reason).toContain("OPERATOR hold");
+      expect(body.reason).toContain("POST /api/pr-fix-queue/mark");
+      info.mockRestore();
+      warn.mockRestore();
+    });
+
+    it("a locally verified parent keeps that same refusal an ordinary deferral", async () => {
+      process.env.DISPATCH_REBASE_MODEL_AGENTS = AGENT;
+      const row = rebaseRow(108, { issue: 7 });
+      mocks.prFixRows.push(row);
+      const raced = raceRowOnConfirmRead(row.id, settleModelPhase);
+      mocks.issueFindFirst.mockResolvedValue({ currentLane: "local" });
+      const info = vi.spyOn(console, "info").mockImplementation(() => {});
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      const body = await (await poll(CAPABLE)).json();
+
+      expect(raced()).toBe(true);
+      expect(body.type).toBe("idle");
+      expect(body.reason).not.toContain("OPERATOR hold");
+      info.mockRestore();
+      warn.mockRestore();
+    });
+  });
+
+  it("a same-generation push before the confirming read ships no stale context", async () => {
+    process.env.DISPATCH_REBASE_MODEL_AGENTS = AGENT;
+    const row = modelRequiredRebaseRow(103);
+    mocks.prFixRows.push(row);
+    // The push refreshes headSha (generation unchanged); the persisted
+    // episode id now keys a superseded head.
+    const raced = raceRowOnConfirmRead(row.id, (live: any) => {
+      live.headSha = "e".repeat(40);
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const body = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
+
+    expect(raced()).toBe(true);
+    // The row's episode was superseded, so it is mechanical-only again: the
+    // hand-out lands, with NO model block and none of the stale file list.
+    expect(body.type).toBe("followup-pr");
+    expect("rebaseModel" in body).toBe(false);
+    expect(JSON.stringify(body)).not.toContain("src/enrich_flux.go");
+    expect(body.reasons.join("\n")).toContain("MECHANICALLY ONLY");
+    expect(row.agentHandouts).toEqual([`${AGENT}@1`]);
+    warn.mockRestore();
+  });
+
+  it("a refused stale-candidate hand-out rolls back its own dispatch stamp (#1676 review)", async () => {
+    const row = rebaseRow(104, { evidenceSequence: 3 });
+    mocks.prFixRows.push(row);
+    const raced = raceRowOnConfirmRead(row.id, settleModelPhase);
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const first = await (await poll(CAPABLE)).json();
+
+    expect(first.type).toBe("idle");
+    expect(raced()).toBe(true);
+    // The refused pass had flipped the dispatch stamp of the model-required
+    // generation and stamped its evidence watermark before the confirmed-row
+    // refusal landed. Both ride back: a watermark bounding a payload no
+    // worker received would otherwise bind every later hand-out of this
+    // generation (the #1249 first-hand-out pin blocks a re-stamp).
+    expect(row.agentHandouts).toEqual([]);
+    expect(row.handoutReceipts).toEqual([]);
+    expect(row.dispatchedGeneration).toBeNull();
+    expect(row.dispatchedAt).toBeNull();
+    expect(row.attemptEvidenceWatermark).toBeNull();
+    expect(mocks.prFixUpdateMany).toHaveBeenCalledWith({
+      where: {
+        id: row.id,
+        generation: 2,
+        status: "QUEUED",
+        dispatchedGeneration: 2,
+        agentHandouts: { isEmpty: true },
+        postDispatchEvidenceKeys: { equals: [] },
+      },
+      data: {
+        dispatchedGeneration: null,
+        dispatchedAt: null,
+        postDispatchEvidenceKeys: [],
+        attemptEvidenceWatermark: null,
+      },
+    });
+    info.mockRestore();
+    warn.mockRestore();
+
+    // With the generation back in its undispatched state, the authorized poll
+    // issues the one model attempt AND stamps the watermark at ITS delivery
+    // boundary.
+    process.env.DISPATCH_REBASE_MODEL_AGENTS = AGENT;
+    const second = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
+    expect(second.type).toBe("followup-pr");
+    expect(second.rebaseModel).toBeTruthy();
+    expect(second.prFixItem.generation).toBe(2);
+    expect(row.dispatchedGeneration).toBe(2);
+    expect(row.dispatchedAt).not.toBeNull();
+    expect(row.attemptEvidenceWatermark).toBe(3);
+  });
+
+  it("an evidence append concurrent with the refusal keeps its generation (#1676 review)", async () => {
+    const row = rebaseRow(105, { evidenceSequence: 4 });
+    mocks.prFixRows.push(row);
+    // First confirming read: the mechanical settlement opens model-required
+    // G2, so the pass retries its stamp there. Second confirming read: an
+    // enqueue appends its evidence key onto the generation this pass has just
+    // stamped — the window the rollback's list pin must survive.
+    mocks.prFixFindUnique
+      .mockImplementationOnce(({ where }: any) => {
+        if (where?.id === row.id) settleModelPhase(row);
+        return undefined;
+      })
+      .mockImplementationOnce(({ where }: any) => {
+        if (where?.id === row.id) (row as { postDispatchEvidenceKeys: unknown[] }).postDispatchEvidenceKeys = ["transition:42"];
+        return undefined;
+      });
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const body = await (await poll(CAPABLE)).json();
+
+    expect(body.type).toBe("idle");
+    expect(row.agentHandouts).toEqual([]);
+    // The rollback's empty-list pin fails: the appended key stays on the
+    // generation, and the tolerated pre-#1676 state (stamp left in place)
+    // records the dispatch honestly instead of dropping evidence.
+    expect(row.postDispatchEvidenceKeys).toEqual(["transition:42"]);
+    expect(row.dispatchedGeneration).toBe(2);
+    expect(row.dispatchedAt).not.toBeNull();
+    expect(warn.mock.calls.flat().join(" ")).toContain("stamp rollback did not apply");
+    info.mockRestore();
+    warn.mockRestore();
+  });
+
+  // #1676 re-review (parent-relink authority): locking the queue-read issue
+  // cannot authorize a row that enqueue has since moved to another parent at
+  // the same generation. The model wall must be compared against the
+  // confirming row's live `issue`, and pinned (with the head/episode identity)
+  // on the append, so neither the snapshot window nor the append window can
+  // ship it.
+  it("a parent relink before the confirming read refuses the model-phase hand-out (#1676 re-review)", async () => {
+    process.env.DISPATCH_REBASE_MODEL_AGENTS = AGENT;
+    // Model-required row linked to NORMAL issue 7; the poll's queue read (and
+    // both parent classification reads) see that identity.
+    const row = { ...modelRequiredRebaseRow(108), issue: 7 };
+    mocks.prFixRows.push(row);
+    mocks.issueFindFirst.mockResolvedValue({ currentLane: "local" });
+    mocks.issueFindFirstLocked.mockResolvedValue({ currentLane: "local" });
+    const raced = raceRowOnConfirmRead(row.id, (live: any) => {
+      live.issue = 8; // enqueue-side relink to the frontier parent, same generation
+    });
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const body = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
+
+    expect(raced()).toBe(true);
+    expect(body.type).toBe("idle");
+    // Issue 7's NOT_ESCALATED lock never authorizes issue 8's row: no model
+    // wall, no hand-out, no receipt — the episode's model stage stays unspent.
+    expect("rebaseModel" in body).toBe(false);
+    expect(row.agentHandouts).toEqual([]);
+    expect(row.handoutReceipts).toEqual([]);
+    // The refused pass rolls back its own dispatch stamp (#1676 review).
+    expect(row.dispatchedGeneration).toBeNull();
+    expect(row.dispatchedAt).toBeNull();
+    const logs = info.mock.calls.flat().join(" ");
+    expect(logs).toContain("enqueue-side relink");
+    expect(logs).toContain("org/repo#108");
+    info.mockRestore();
+    warn.mockRestore();
+  });
+
+  it("a parent relink landing after the confirming snapshot misses the model-phase append pin (#1676 re-review)", async () => {
+    process.env.DISPATCH_REBASE_MODEL_AGENTS = AGENT;
+    const row = { ...modelRequiredRebaseRow(109), issue: 7 };
+    mocks.prFixRows.push(row);
+    mocks.issueFindFirst.mockResolvedValue({ currentLane: "local" });
+    mocks.issueFindFirstLocked.mockResolvedValue({ currentLane: "local" });
+    // The relink commits between the confirming snapshot and the append: the
+    // hand-out append (the only write pushing agentHandouts) sees the row
+    // already under the new parent, so its authority pin must miss.
+    mocks.prFixUpdateMany.mockImplementation(async (args: any) => {
+      if (Array.isArray(args?.data?.agentHandouts?.push)) row.issue = 8;
+      const target = mocks.prFixRows.find((candidate: any) => matchRow(candidate, args.where));
+      if (!target) return { count: 0 };
+      applyData(target, args.data);
+      return { count: 1 };
+    });
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const body = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
+
+    expect(body.type).toBe("idle");
+    // The confirmed snapshot saw issue 7, so no drift refusal fired; the
+    // append's conditional pin is what keeps the wall off the relinked row.
+    expect(row.agentHandouts).toEqual([]);
+    expect(row.handoutReceipts).toEqual([]);
+    // The pin miss is this pass's own refused issuance: its stamp rides back.
+    expect(row.dispatchedGeneration).toBeNull();
+    expect(row.dispatchedAt).toBeNull();
+    info.mockRestore();
+    warn.mockRestore();
+  });
+
+  it("a failed confirming read never authorizes the model phase from the queue-read mirror (#1676 review)", async () => {
+    // The stamp succeeded and the confirming re-read then threw, so
+    // `confirmPrFixHandOut` returns its best-effort fallback: the queue-read
+    // mirror with NO authority read-set. That mirror still carries the marker
+    // the poll began with, and it is the only evidence the model gate would
+    // have — including for the linked-issue drift compare, which could only
+    // match the projection against itself. The model phase requires the live
+    // read, so the candidate defers instead of shipping the wall.
+    process.env.DISPATCH_REBASE_MODEL_AGENTS = AGENT;
+    const row = modelRequiredRebaseRow(112);
+    mocks.prFixRows.push(row);
+    let threw = false;
+    mocks.prFixFindUnique.mockImplementationOnce(({ where }: any) => {
+      if (where?.id === row.id && !threw) {
+        threw = true;
+        throw new Error("connection terminated unexpectedly");
+      }
+      return undefined;
+    });
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const body = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
+
+    expect(threw).toBe(true);
+    expect(body.type).toBe("idle");
+    expect("rebaseModel" in body).toBe(false);
+    expect(row.agentHandouts).toEqual([]);
+    expect(row.handoutReceipts).toEqual([]);
+    // The pass owned the generation's stamp, so the refusal undid it and the
+    // next hand-out of this generation still stamps its own boundary (#1249).
+    expect(row.dispatchedGeneration).toBeNull();
+    expect(row.dispatchedAt).toBeNull();
+    const logs = info.mock.calls.flat().join(" ");
+    expect(logs).toContain("the confirming read did not run");
+    expect(logs).toContain("org/repo#112");
+
+    // The failure is transient: a fresh poll reads the live row and ships the
+    // episode's ONE authorized model attempt.
+    const second = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
+    expect(second.type).toBe("followup-pr");
+    expect(second.rebaseModel?.semanticConflict).toMatchObject({ files: ["src/enrich_flux.go"] });
+    expect(row.agentHandouts).toEqual([`${AGENT}@1`]);
+    info.mockRestore();
+    warn.mockRestore();
+    error.mockRestore();
+  });
+
+  it("an already-stamped model generation whose confirming read failed issues nothing and keeps the stamp (#1676 review)", async () => {
+    // The reviewer's already-stamped path: this pass does not flip the stamp,
+    // so its refusal leaves the previous reader's watermark alone and simply
+    // withholds the wall.
+    process.env.DISPATCH_REBASE_MODEL_AGENTS = AGENT;
+    const row = {
+      ...modelRequiredRebaseRow(113),
+      generation: 2,
+      dispatchedGeneration: 2,
+      dispatchedAt: new Date("2026-01-02T00:00:00Z"),
+      attemptEvidenceWatermark: 3,
+    };
+    mocks.prFixRows.push(row);
+    let threw = false;
+    mocks.prFixFindUnique.mockImplementationOnce(({ where }: any) => {
+      if (where?.id === row.id && !threw) {
+        threw = true;
+        throw new Error("connection terminated unexpectedly");
+      }
+      return undefined;
+    });
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const body = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
+
+    expect(threw).toBe(true);
+    expect(body.type).toBe("idle");
+    expect("rebaseModel" in body).toBe(false);
+    expect(row.agentHandouts).toEqual([]);
+    expect(row.dispatchedGeneration).toBe(2);
+    expect(row.attemptEvidenceWatermark).toBe(3);
+    info.mockRestore();
+    warn.mockRestore();
+    error.mockRestore();
   });
 });
