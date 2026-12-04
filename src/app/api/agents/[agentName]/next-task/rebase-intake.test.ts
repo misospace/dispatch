@@ -1041,6 +1041,47 @@ describe("model-assisted rebase — the parent-classification boundary (#1674 re
     expect(body.reason).not.toContain("OPERATOR hold");
   });
 
+  it("a pruned parent row is an operator hold, not a healable UNKNOWN (#1676 review)", async () => {
+    const row = { ...modelRequiredRebaseRow(95), issue: 7 };
+    mocks.prFixRows.push(row);
+    // The plain read succeeds and proves there is nothing to read; the locked
+    // read answers UNKNOWN for the structural reason (FOR SHARE locks nothing
+    // on a missing row). Every poll re-derives that same answer until a sync
+    // recreates the row or an operator decides, so the episode needs the
+    // operator's name, not another poll.
+    mocks.issueFindFirst.mockResolvedValue(null);
+    mocks.issueFindFirstLocked.mockResolvedValue(null);
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+
+    const body = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
+
+    expect(body.type).toBe("idle");
+    expect(row.agentHandouts).toEqual([]);
+    expect(row.dispatchedGeneration).toBeNull();
+    expect(row.semanticConflict).toMatchObject({ base: "main" });
+    expect(body.reason).toContain("OPERATOR hold");
+    expect(body.reason).toContain("linked Issue row is absent");
+    expect(info.mock.calls.flat().join(" ")).toContain("linked Issue row is absent");
+    info.mockRestore();
+  });
+
+  it("a parent row that is back keeps the locked UNKNOWN an ordinary deferral (#1676 review)", async () => {
+    const row = { ...modelRequiredRebaseRow(96), issue: 7 };
+    mocks.prFixRows.push(row);
+    // A sync recreated the row between the locked read and the absence probe:
+    // the next poll can verify a live parent, so naming an operator decision
+    // now would send someone to mark a row the next poll would hand out.
+    mocks.issueFindFirst.mockResolvedValue({ currentLane: "local" });
+    mocks.issueFindFirstLocked.mockResolvedValue(null);
+
+    const body = await (await poll(NEW_COURIER_REBASE_ONLY)).json();
+
+    expect(body.type).toBe("idle");
+    expect(row.agentHandouts).toEqual([]);
+    expect(body.reason).toContain("model-required rebase candidate");
+    expect(body.reason).not.toContain("OPERATOR hold");
+  });
+
   it("a model pool that shares no worker with the mechanical pool is an operator hold (#1676)", async () => {
     // The mechanical pool gates every REBASE hand-out, so a model worker outside
     // it can never be dispatched: the hold is the operator's pool pair, not a

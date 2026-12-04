@@ -182,6 +182,29 @@ async function findLinkedIssueLane(
 }
 
 /**
+ * Whether a SUCCESSFUL plain read proves the linked Issue row ABSENT (#1676
+ * review). The tri-state cannot make this distinction itself — the locked read
+ * returns UNKNOWN both for a failed lookup and for an absent row — but the
+ * model-phase stall accounting must: a failed read may heal next poll, while an
+ * absent row is a STABLE state (`SELECT ... FOR SHARE` locks nothing on it, so
+ * every poll re-derives the same UNKNOWN) that only a sync recreating the row
+ * or an operator decision ends. Returns false when the read itself failed, so
+ * an unverifiable probe never fabricates an operator hold.
+ */
+export async function linkedIssueRowAbsent(
+  client: Pick<PrFixQueueClient, "issue">,
+  repo: string,
+  issue: number | null | undefined,
+): Promise<boolean> {
+  if (issue === null || issue === undefined) return false;
+  try {
+    return (await findLinkedIssueLane(client, repo, issue)) === undefined;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * The STRICT parent read the MODEL-repair phase commits on (#1676). Identical to
  * the plain tri-state except that an ABSENT parent row is `UNKNOWN`, never
  * `NOT_ESCALATED`. Absence is a definitive answer for the DETERMINISTIC paths (a

@@ -11,7 +11,7 @@ import {
 } from "@/lib/agent-task";
 import { isBacklogLane, prFixLaneForRequest } from "@/lib/lane-config";
 import { fetchAgentQueueData } from "@/lib/agent-queue-fetch";
-import { agentAlreadyHanded, agentHandoutToken, backfillPrFixClaimant, createLinkedPrFixItem, enforcePrFixHandoutLaneExclusivity, evaluatePrFixHandoutOwnership, handoutReceipt, hasInFlightRebaseHandout, isHeadRepoOfBaseRepo, isRebaseLaneAgent, isRebaseModelLaneAgent, linkedIssueEscalationClassified, linkedIssueEscalationClassifiedLocked, newHandoutToken, normalizeQueueRepo, prFixOwnershipMode, readMergeConflictFlag, rebaseModelWorkerReachable, storedEscalatedParentClass, withHandoutLaneExclusivityFence, withRebaseLaneAdmission, type LinkedIssueEscalationClassification, type PrFixQueueClient } from "@/lib/pr-fix-queue";
+import { agentAlreadyHanded, agentHandoutToken, backfillPrFixClaimant, createLinkedPrFixItem, enforcePrFixHandoutLaneExclusivity, evaluatePrFixHandoutOwnership, handoutReceipt, hasInFlightRebaseHandout, isHeadRepoOfBaseRepo, isRebaseLaneAgent, isRebaseModelLaneAgent, linkedIssueEscalationClassified, linkedIssueEscalationClassifiedLocked, linkedIssueRowAbsent, newHandoutToken, normalizeQueueRepo, prFixOwnershipMode, readMergeConflictFlag, rebaseModelWorkerReachable, storedEscalatedParentClass, withHandoutLaneExclusivityFence, withRebaseLaneAdmission, type LinkedIssueEscalationClassification, type PrFixQueueClient } from "@/lib/pr-fix-queue";
 import { prFixOwnershipEvidence } from "@/lib/pr-fix-ownership";
 import { fetchPullRequestLabels, fetchPullRequestHeadSha, fetchPullRequestHeadRepo } from "@/lib/github";
 import { NEEDS_HUMAN_LABEL } from "@/lib/pr-fix-surfacing";
@@ -682,7 +682,7 @@ export async function GET(
       if (rebaseModelDeferredCount === 0) return null;
       const deferred = `${rebaseModelDeferredCount} model-required rebase candidate${rebaseModelDeferredCount === 1 ? "" : "s"} deferred: not authorized for model-assisted rebase on this poll (${REBASE_MODEL_EXECUTOR_CAPABILITY}:${REBASE_MODEL_EXECUTOR_CAPABILITY_VERSION} + DISPATCH_REBASE_MODEL_AGENTS, or the parent classification gates the model-capable path, #1674)`;
       if (modelPhaseStalledCount === 0) return deferred;
-      return `${deferred}; ${modelPhaseStalledCount} of them hold a model phase NO poll can be granted (the parent verifies frontier-classified, or DISPATCH_REBASE_MODEL_AGENTS names no agent that is also in DISPATCH_REBASE_AGENTS): an OPERATOR hold, because the ordinary fix-pr fallback is reached only by a model-authorized refusal and never runs by itself here. Name a worker in both pools or take the decision with POST /api/pr-fix-queue/mark — Dispatch records no model failure and moves no ownership for it (#1676)`;
+      return `${deferred}; ${modelPhaseStalledCount} of them hold a model phase NO poll can be granted (the parent verifies frontier-classified or its linked Issue row is absent, or DISPATCH_REBASE_MODEL_AGENTS names no agent that is also in DISPATCH_REBASE_AGENTS): an OPERATOR hold, because the ordinary fix-pr fallback is reached only by a model-authorized refusal and never runs by itself here. Name a worker in both pools or take the decision with POST /api/pr-fix-queue/mark — Dispatch records no model failure and moves no ownership for it (#1676)`;
     };
 
     // The caller's lane decides whether it may consume PR-fix work at all
@@ -1303,16 +1303,29 @@ export async function GET(
                 // frontier parent here is the post-phase flip: the episode was
                 // accepted for model repair while its parent verified
                 // NOT_ESCALATED, and nothing else dispatches it or reports onward to
-                // the ordinary fallback. UNKNOWN is left out of the stall count — a
-                // failed locked read may heal on the next poll.
-                if (lockedParentClass === "ESCALATED") {
+                // the ordinary fallback. A transient UNKNOWN (a failed locked read)
+                // stays an ordinary deferral; a DEFINITIVELY ABSENT parent row
+                // re-derives the same UNKNOWN every poll — FOR SHARE locks nothing
+                // on a missing row — and only a sync recreating it or an operator
+                // decision ends it, which is the same no-poll-can-clear-it state
+                // the ESCALATED flip names, so it is the OPERATOR hold too (#1676).
+                const parentRowAbsent =
+                  lockedParentClass !== "ESCALATED" &&
+                  (await linkedIssueRowAbsent(tx, candidate.repo, candidate.issue));
+                if (lockedParentClass === "ESCALATED" || parentRowAbsent) {
                   modelPhaseStalledCount += 1;
                 }
                console.info(
-                 `[next-task-pr-fix] deferring model-required REBASE ${candidate.repo}#${candidate.pr}: the locked parent classification at issuance is ${lockedParentClass === "ESCALATED" ? "frontier-owned (ESCALATED)" : "of unverifiable classification (UNKNOWN, fail closed)"}; model-assisted rebase must not use the mechanical REBASE exception as a frontier bypass (#1674)`,
+                 `[next-task-pr-fix] deferring model-required REBASE ${candidate.repo}#${candidate.pr}: the locked parent classification at issuance is ${
+                   lockedParentClass === "ESCALATED"
+                     ? "frontier-owned (ESCALATED)"
+                     : parentRowAbsent
+                       ? "unverifiable because the linked Issue row is absent (UNKNOWN, fail closed) — no poll can re-verify a pruned parent; a sync recreating the row or an operator decision ends the hold"
+                       : "of unverifiable classification (UNKNOWN, fail closed)"
+                 }; model-assisted rebase must not use the mechanical REBASE exception as a frontier bypass (#1674)`,
                );
                return null;
-             }
+              }
              return await issueHandout(tx, lockedParentClass);
            });
            // #1491: the admission transaction has COMMITTED — record the

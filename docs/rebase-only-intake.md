@@ -285,19 +285,24 @@ running the authorized poller, or by taking the human decision themselves with
 needs-human and requeue paths already handle).
 
 A model-required row can also reach a state where NO poll can be granted its
-model phase: the linked parent later verifies `ESCALATED`, or
-`DISPATCH_REBASE_MODEL_AGENTS` names no agent that `DISPATCH_REBASE_AGENTS` also
-admits (the mechanical pool gates every REBASE hand-out, so a model worker
-outside it can never be dispatched). That is not the ordinary fallback arriving,
-and it is not a model failure — the ordinary fallback is reached only by a
-model-authorized refusal, and here nothing will ever report. Dispatch therefore
-leaves the row exactly as it is (no hand-out, no attempt burn, no claimant or
-ownership move, no synthetic model-failure record) and says so in the idle
-reason, which names those rows as an OPERATOR hold and points at the two
-endings: name a worker in both pools so an authorized poll can take the episode,
-or take the decision with `POST /api/pr-fix-queue/mark`. An `UNKNOWN`
-classification is deliberately NOT named this way — a failed classification read
-may heal on the next poll, so it stays an ordinary deferral.
+model phase: the linked parent later verifies `ESCALATED`, the linked Issue row
+is gone, or `DISPATCH_REBASE_MODEL_AGENTS` names no agent that
+`DISPATCH_REBASE_AGENTS` also admits (the mechanical pool gates every REBASE
+hand-out, so a model worker outside it can never be dispatched). That is not the
+ordinary fallback arriving, and it is not a model failure — the ordinary
+fallback is reached only by a model-authorized refusal, and here nothing will
+ever report. Dispatch therefore leaves the row exactly as it is (no hand-out, no
+attempt burn, no claimant or ownership move, no synthetic model-failure record)
+and says so in the idle reason, which names those rows as an OPERATOR hold and
+points at the endings: name a worker in both pools so an authorized poll can
+take the episode, restore/relink the parent so it verifies again, or take the
+decision with `POST /api/pr-fix-queue/mark`. An `UNKNOWN` from a FAILED
+classification read is deliberately NOT named this way — it may heal on the next
+poll, so it stays an ordinary deferral. An absent parent row IS named: `SELECT
+... FOR SHARE` locks nothing on a missing row, so every poll re-derives the same
+`UNKNOWN` until a sync recreates the row or an operator decides — the hold
+exists now, and without the name the operator gets no signal at all (#1676
+review).
 
 ## The acknowledgment
 
