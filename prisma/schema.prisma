@@ -44,6 +44,7 @@ model Issue {
   groomingRuns                GroomingRun[]
   groomingApplications        GroomingApplication[]
   groomingChildClaims         GroomingChildClaim[]
+  groomingUndoSnapshots       GroomingUndoSnapshot[]
   groomerPendingReplies       GroomerPendingReply[]
   lifecycleEvents             IssueLifecycleEvent[]
   handoffSettlements          IssueHandoffSettlement[]
@@ -1167,6 +1168,44 @@ model GroomingApplication {
 
   @@index([issueId])
   @@index([groomingRunId])
+}
+
+// A typed before/after snapshot of one landed groomer mutation (#1736). One row
+// per landed step of an application whose outcome is `applied` or `partial` —
+// never a dry-run/observe plan, a noop, or a failed write. Keyed by the
+// application key plus the step, so the later undo endpoint restores the exact
+// pre-state without re-deriving it, and a re-apply of the same key never
+// duplicates a row. Nullable before/after columns let an application that
+// captured no pre-state render as "unavailable" rather than a wrong value.
+model GroomingUndoSnapshot {
+  id             String   @id @default(cuid())
+  applicationKey String
+  groomingRunId  String?
+  issueId        String
+  repoFullName   String
+  issueNumber    Int
+  // The landed step this snapshot describes: "labels" (a label-set move),
+  // "lane" (an Issue.currentLane move), or "reason" (the verdict's persisted
+  // reason move). Only the matching before/after pair is populated.
+  stepName       String
+  // The step outcome at record time; recorded only once landed ("applied").
+  outcome        String
+  labelsBefore   String[] @default([])
+  labelsAfter    String[] @default([])
+  laneBefore     String?
+  laneAfter      String?
+  reasonBefore   String?  @db.Text
+  reasonAfter    String?  @db.Text
+  // Provenance discriminator: which automation produced this snapshot, so a
+  // later source writing the same shape stays distinguishable.
+  provenance     String   @default("hosted-groomer")
+  createdAt      DateTime @default(now())
+
+  issue Issue @relation(fields: [issueId], references: [id], onDelete: Cascade)
+
+  @@unique([applicationKey, stepName])
+  @@index([issueId, createdAt])
+  @@index([repoFullName, issueNumber])
 }
 
 /// One row per child brief the hosted groomer intends for a decomposed parent

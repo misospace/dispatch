@@ -55,6 +55,7 @@ import {
   type ApplicationStore,
   type ApplierGitHub,
   type ApplyResult,
+  type UndoContext,
 } from "./mutation-applier";
 
 export interface GroomerRunResult {
@@ -1110,6 +1111,65 @@ async function executeGroomerRun(
 
     stage = "validated";
 
+    // Undo snapshots (#1736): the applier records typed before/after rows for a
+    // landed application, but it cannot see the two Issue-row dimensions — the
+    // lane and the verdict's persisted reason — because this run owns those
+    // writes. Supply them. `laneBefore` is the lane this run read at selection;
+    // the prior reason text is read once here so a landed application captures
+    // the exact pre-state instead of re-deriving it. The three reason columns
+    // are mutually exclusive after any applied groom, so the one holding text is
+    // the current reason. A `mark_*` verdict writes its owned column only when it
+    // carries text and clears the other two; any other verdict clears all three —
+    // so the post-write reason mirrors that, never a blind verdict text. A failed
+    // read omits the reason dimension entirely (an unknown pre-state must not be
+    // recorded as an empty one), and the applier records no reason row.
+    let priorReason:
+      | { needsInfoReason: string | null; blockedReason: string | null; notReadyReason: string | null }
+      | null
+      | undefined;
+    try {
+      priorReason = await deps.prisma.issue.findUnique({
+        where: { id: candidate.id },
+        select: { needsInfoReason: true, blockedReason: true, notReadyReason: true },
+      });
+    } catch {
+      priorReason = undefined;
+    }
+    let laneAfterForSnapshot: string | null = null;
+    try {
+      laneAfterForSnapshot = assertValidLaneForWrite(output.lane.id) ?? null;
+    } catch {
+      laneAfterForSnapshot = null;
+    }
+    const undoContext: UndoContext = {
+      laneBefore: candidate.currentLane ?? null,
+      laneAfter: laneAfterForSnapshot,
+    };
+    if (priorReason !== undefined) {
+      const ownedField =
+        output.nextGroomingAction === "mark_needs_info"
+          ? ("needsInfoReason" as const)
+          : output.nextGroomingAction === "mark_blocked"
+            ? ("blockedReason" as const)
+            : output.nextGroomingAction === "mark_not_ready"
+              ? ("notReadyReason" as const)
+              : null;
+      const ownedText =
+        ownedField === "needsInfoReason"
+          ? output.needsInfoReason
+          : ownedField === "blockedReason"
+            ? output.blockedReason
+            : ownedField === "notReadyReason"
+              ? notReadyReason
+              : null;
+      undoContext.reasonBefore =
+        priorReason?.needsInfoReason ?? priorReason?.blockedReason ?? priorReason?.notReadyReason ?? null;
+      // An owned-column write (or, when the verdict carries no text, the column
+      // it leaves untouched); a verdict that owns no column clears every reason.
+      undoContext.reasonAfter =
+        ownedField === null ? null : ownedText?.trim() ? ownedText : (priorReason?.[ownedField] ?? null);
+    }
+
     // Write mode: apply the diff idempotently, lowest impact first.
     const github: ApplierGitHub = {
       updateLabels: deps.updateLabels,
@@ -1137,6 +1197,8 @@ async function executeGroomerRun(
         force: options.force === true,
         commentCooldownHours: config.commentCooldownHours,
         commentPolicy,
+        undoContext,
+        provenance: "hosted-groomer",
       },
       github,
       store,

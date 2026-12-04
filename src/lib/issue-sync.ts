@@ -691,7 +691,8 @@ export function makePrismaIssueStore(): IssueStore {
       //    nulls out these, so an unguarded delete would silently destroy
       //    real work — or strip the link that says which issue the work
       //    belongs to: agent runs and agent work, leases, grooming runs and
-      //    applications, the in-flight mutation guard, a pending groomer
+      //    applications and their undo snapshots, the in-flight mutation
+      //    guard, a pending groomer
       //    reply, handoff settlements, the ownership reconciler's release
       //    intents and candidates, a decomposed parent's child claims, and
       //    the no-PR / blocked-external parks.
@@ -744,6 +745,7 @@ export function makePrismaIssueStore(): IssueStore {
             tx.lease.count({ where: { issueId: id } }),
             tx.groomingRun.count({ where: { issueId: id } }),
             tx.groomingApplication.count({ where: { issueId: id } }),
+            tx.groomingUndoSnapshot.count({ where: { issueId: id } }),
             // Coordination state: the in-flight fenced write, a pending
             // groomer reply, a durable handoff settlement, the ownership
             // reconciler's pending release intent and candidate, and the

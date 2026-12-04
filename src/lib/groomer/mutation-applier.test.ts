@@ -15,6 +15,7 @@ import {
   MANAGED_BODY_END,
   MANAGED_BODY_START,
   applyGroomingMutations,
+  buildUndoSnapshots,
   parseDecompositionBody,
   renderDecompositionBody,
   renderDecompositionSection,
@@ -34,6 +35,7 @@ import {
   type ApplySteps,
   type ChildClaimRecord,
   type GroomingMutationDiff,
+  type UndoSnapshotRecord,
 } from "./mutation-applier";
 
 const HEAD = "aaaa1111bbbb2222";
@@ -616,15 +618,18 @@ function memoryStore(initial?: ApplicationRecord): ApplicationStore & {
   rows: Map<string, ApplicationRecord>;
   children: Map<string, ChildClaimRecord>;
   decompositionStates: Array<{ labels: readonly string[]; followUpUrls: string[] }>;
+  snapshots: UndoSnapshotRecord[];
 } {
   const rows = new Map<string, ApplicationRecord>();
   const children = new Map<string, ChildClaimRecord>();
   const decompositionStates: Array<{ labels: readonly string[]; followUpUrls: string[] }> = [];
+  const snapshots: UndoSnapshotRecord[] = [];
   if (initial) rows.set(initial.applicationKey, initial);
   return {
     rows,
     children,
     decompositionStates,
+    snapshots,
     find: async (key) => rows.get(key) ?? null,
     claim: async (input) => {
       const existing = rows.get(input.applicationKey) ?? null;
@@ -679,6 +684,13 @@ function memoryStore(initial?: ApplicationRecord): ApplicationStore & {
     // integration tests; the in-memory fake records the call only.
     setDecompositionState: async (input) => {
       decompositionStates.push({ labels: input.issue.labels, followUpUrls: input.followUpUrls });
+    },
+    // #1736: collect the typed snapshots the applier records, keyed as the real
+    // store would (application key + step) so a re-apply cannot duplicate one.
+    recordUndoSnapshots: async (input) => {
+      for (const snapshot of input.snapshots) {
+        if (!snapshots.some((existing) => existing.stepName === snapshot.stepName)) snapshots.push(snapshot);
+      }
     },
   };
 }
@@ -1782,6 +1794,132 @@ function addCommentBody(github: ApplierGitHub): string {
   return (github.addComment as ReturnType<typeof vi.fn>).mock.calls[0][2] as string;
 }
 
+describe("undo snapshots (dispatch#1736)", () => {
+  // A diff with nothing to write: live labels already match, and there is no
+  // comment, title/body, close, or decomposition. Every step is a noop.
+  function noopDiff(): GroomingMutationDiff {
+    const base = fullDiff();
+    return {
+      ...base,
+      labelsStep: base.labelsBefore,
+      labelsAfter: base.labelsBefore,
+      comment: null,
+      title: null,
+      body: null,
+      close: false,
+      children: null,
+    };
+  }
+
+  it("records a typed label snapshot for a landed application", async () => {
+    const { github } = fakeGitHub();
+    const store = memoryStore();
+    const result = await applyGroomingMutations(applyInput(fullDiff()), github, store);
+    expect(result.outcome).toBe("applied");
+    const labels = store.snapshots.find((s) => s.stepName === "labels");
+    expect(labels).toBeDefined();
+    expect(labels?.outcome).toBe("applied");
+    expect(labels?.labelsBefore).toEqual(expect.arrayContaining(["status/backlog"]));
+    expect(labels?.labelsAfter).toEqual(expect.arrayContaining(["status/done", "type/bug"]));
+    // Without a run-supplied undo context there is no lane/reason row.
+    expect(store.snapshots.map((s) => s.stepName)).toEqual(["labels"]);
+  });
+
+  it("records the lane and reason snapshots the run threads into the applier", async () => {
+    const { github } = fakeGitHub();
+    const store = memoryStore();
+    await applyGroomingMutations(
+      applyInput(fullDiff(), {
+        undoContext: { laneBefore: "backlog", laneAfter: "normal", reasonBefore: "was blocked", reasonAfter: "ready" },
+      }),
+      github,
+      store,
+    );
+    expect(store.snapshots.find((s) => s.stepName === "lane")).toMatchObject({ laneBefore: "backlog", laneAfter: "normal" });
+    expect(store.snapshots.find((s) => s.stepName === "reason")).toMatchObject({
+      reasonBefore: "was blocked",
+      reasonAfter: "ready",
+    });
+  });
+
+  it("records nothing on a noop, even when a lane change was offered", async () => {
+    const { github } = fakeGitHub();
+    const store = memoryStore();
+    const result = await applyGroomingMutations(
+      applyInput(noopDiff(), { undoContext: { laneBefore: "backlog", laneAfter: "normal" } }),
+      github,
+      store,
+    );
+    expect(result.outcome).toBe("noop");
+    expect(store.snapshots).toEqual([]);
+  });
+
+  it("records nothing when the first needed write fails", async () => {
+    const { github } = fakeGitHub({
+      updateLabels: vi.fn(async () => {
+        throw new Error("422");
+      }),
+    });
+    const store = memoryStore();
+    const result = await applyGroomingMutations(
+      applyInput(fullDiff(), { undoContext: { laneBefore: "backlog", laneAfter: "normal" } }),
+      github,
+      store,
+    );
+    expect(result.outcome).toBe("failed");
+    expect(store.snapshots).toEqual([]);
+  });
+
+  it("records only landed steps on a partial application (labels landed, comment failed)", async () => {
+    const { github } = fakeGitHub({
+      addComment: vi.fn(async () => {
+        throw new Error("504");
+      }),
+    });
+    const store = memoryStore();
+    const result = await applyGroomingMutations(
+      applyInput(fullDiff(), { undoContext: { laneBefore: "backlog", laneAfter: "normal" } }),
+      github,
+      store,
+    );
+    expect(result.outcome).toBe("partial");
+    expect(store.snapshots.map((s) => s.stepName)).toEqual(expect.arrayContaining(["labels", "lane"]));
+    expect(store.snapshots.find((s) => s.stepName === "labels")?.labelsAfter).toEqual(expect.arrayContaining(["type/bug"]));
+  });
+
+  it("records nothing on a replay of an already-applied application", async () => {
+    const { github } = fakeGitHub();
+    const store = memoryStore();
+    await applyGroomingMutations(applyInput(fullDiff()), github, store);
+    expect(store.snapshots.length).toBeGreaterThan(0);
+    // Instrument the store so a replayed application proves it never re-records,
+    // independent of the fake's own de-duplication.
+    let recordCalls = 0;
+    const inner = store.recordUndoSnapshots.bind(store);
+    store.recordUndoSnapshots = async (input) => {
+      recordCalls += 1;
+      await inner(input);
+    };
+    const replay = await applyGroomingMutations(applyInput(fullDiff(), { groomingRunId: "run-2" }), github, store);
+    expect(replay.outcome).toBe("replayed");
+    expect(recordCalls).toBe(0);
+  });
+
+  it("buildUndoSnapshots emits only the dimensions that actually moved", () => {
+    const base = fullDiff();
+    expect(buildUndoSnapshots(base, base.labelsBefore, undefined)).toEqual([]);
+    const labelsOnly = buildUndoSnapshots(base, [...base.labelsBefore, "type/bug"], {
+      laneBefore: "backlog",
+      laneAfter: "backlog",
+      reasonBefore: null,
+      reasonAfter: null,
+    });
+    expect(labelsOnly.map((s) => s.stepName)).toEqual(["labels"]);
+    const laneOnly = buildUndoSnapshots(base, base.labelsBefore, { laneBefore: "backlog", laneAfter: "escalated" });
+    expect(laneOnly).toEqual([{ stepName: "lane", outcome: "applied", laneBefore: "backlog", laneAfter: "escalated" }]);
+  });
+});
+
 describe("makePrismaApplicationStore", () => {
   function client() {
     const rows = new Map<string, ApplicationRecord>();
@@ -1809,6 +1947,13 @@ describe("makePrismaApplicationStore", () => {
         findUnique: vi.fn(async (): Promise<ChildClaimRecord | null> => null),
         create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => data),
         update: vi.fn(async () => ({})),
+      },
+      groomingUndoSnapshot: {
+        createMany: vi.fn(
+          async (args?: { data?: Record<string, unknown> | Record<string, unknown>[] }) => ({
+            count: Array.isArray(args?.data) ? args.data.length : args?.data ? 1 : 0,
+          }),
+        ),
       },
       issue: { update: vi.fn(async () => ({})) },
       auditLog: { create: vi.fn(async () => ({})) },
@@ -1885,6 +2030,41 @@ describe("makePrismaApplicationStore", () => {
       applicationKey: KEY,
     });
     expect(claimed.existing).toEqual(winner);
+  });
+
+  it("maps each undo snapshot to a createMany row keyed by application and step", async () => {
+    const c = client();
+    const store = makePrismaApplicationStore(c);
+    await store.recordUndoSnapshots({
+      applicationKey: KEY,
+      groomingRunId: "run-1",
+      repoFullName: "org/repo",
+      issueNumber: 42,
+      issueId: "issue-42",
+      provenance: "hosted-groomer",
+      snapshots: [
+        { stepName: "labels", outcome: "applied", labelsBefore: ["status/backlog"], labelsAfter: ["status/done"] },
+        { stepName: "lane", outcome: "applied", laneBefore: "backlog", laneAfter: "normal" },
+      ],
+    });
+    expect(c.groomingUndoSnapshot.createMany).toHaveBeenCalledWith({
+      skipDuplicates: true,
+      data: [
+        expect.objectContaining({
+          applicationKey: KEY,
+          groomingRunId: "run-1",
+          issueId: "issue-42",
+          provenance: "hosted-groomer",
+          stepName: "labels",
+          outcome: "applied",
+          labelsBefore: ["status/backlog"],
+          labelsAfter: ["status/done"],
+          laneBefore: null,
+          laneAfter: null,
+        }),
+        expect.objectContaining({ stepName: "lane", laneBefore: "backlog", laneAfter: "normal", labelsBefore: [] }),
+      ],
+    });
   });
 
   it("propagates other database errors, so nothing is applied unclaimed", async () => {

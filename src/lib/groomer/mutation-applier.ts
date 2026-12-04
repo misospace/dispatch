@@ -702,6 +702,39 @@ export interface ChildClaimRecord {
   updatedAt?: Date | string | null;
 }
 
+/**
+ * A landed mutation whose pre/post state the applier snapshots (#1736). One
+ * `GroomingUndoSnapshot` row per name per application: a label-set move, an
+ * `Issue.currentLane` move, or the verdict's persisted-reason move. Only the
+ * matching before/after pair is populated on the row.
+ */
+export type UndoStepName = "labels" | "lane" | "reason";
+
+/** One typed before/after snapshot, as the applier hands it to the store. */
+export interface UndoSnapshotRecord {
+  stepName: UndoStepName;
+  outcome: string;
+  labelsBefore?: string[];
+  labelsAfter?: string[];
+  laneBefore?: string | null;
+  laneAfter?: string | null;
+  reasonBefore?: string | null;
+  reasonAfter?: string | null;
+}
+
+/**
+ * The Issue-row lane/reason transition this application produces, which the
+ * applier cannot see itself (run.ts owns those writes). Threaded so a landed
+ * application records the exact pre-state for the lane and reason undo
+ * dimensions; absent, those two snapshot rows are simply not recorded.
+ */
+export interface UndoContext {
+  laneBefore?: string | null;
+  laneAfter?: string | null;
+  reasonBefore?: string | null;
+  reasonAfter?: string | null;
+}
+
 export interface ApplicationStore {
   /** The record for a key, if one exists. Read-only (dry runs use it). */
   find(applicationKey: string): Promise<ApplicationRecord | null>;
@@ -752,6 +785,22 @@ export interface ApplicationStore {
     note: string | null;
     followUpUrls: string[];
   }): Promise<void>;
+  /**
+   * Persist typed before/after snapshots for the landed steps of an
+   * `applied`/`partial` application (#1736). Idempotent: keyed by
+   * application key plus step, so a re-apply of the same key records nothing
+   * new. Best-effort at the call site — a failure never undoes a write that
+   * already landed.
+   */
+  recordUndoSnapshots(input: {
+    applicationKey: string;
+    groomingRunId: string;
+    repoFullName: string;
+    issueNumber: number;
+    issueId: string;
+    provenance: string;
+    snapshots: UndoSnapshotRecord[];
+  }): Promise<void>;
 }
 
 export interface ApplierGitHub {
@@ -782,6 +831,14 @@ export interface ApplyInput {
   commentCooldownHours: number;
   /** Undefined means publish. A hold is persisted under the stable application key. */
   commentPolicy?: CommentPolicy;
+  /**
+   * The Issue-row lane/reason transition this application produces (#1736).
+   * run.ts supplies it because the applier never reads or writes those columns;
+   * absent, the lane and reason snapshot rows are not recorded.
+   */
+  undoContext?: UndoContext;
+  /** Provenance discriminator written on every snapshot row (#1736). */
+  provenance?: string;
   now?: () => Date;
 }
 
@@ -912,6 +969,42 @@ export async function postCommentIdempotently(
       throw first;
     }
   }
+}
+
+/**
+ * The typed before/after snapshots for a landed application (#1736): a
+ * `labels` row when the final landed set differs from the set the run read, and
+ * `lane`/`reason` rows when the threaded context shows those Issue-row columns
+ * moved. Each carries the application's step outcome so a later undo can tell a
+ * landed write from an absent pre-state.
+ */
+export function buildUndoSnapshots(
+  diff: GroomingMutationDiff,
+  landedLabels: string[],
+  context: UndoContext | undefined,
+): UndoSnapshotRecord[] {
+  const snapshots: UndoSnapshotRecord[] = [];
+  if (!sameLabelSet(diff.labelsBefore, landedLabels)) {
+    snapshots.push({
+      stepName: "labels",
+      outcome: "applied",
+      labelsBefore: [...diff.labelsBefore],
+      labelsAfter: [...landedLabels],
+    });
+  }
+  if (context) {
+    const laneBefore = context.laneBefore ?? null;
+    const laneAfter = context.laneAfter ?? null;
+    if (laneBefore !== laneAfter) {
+      snapshots.push({ stepName: "lane", outcome: "applied", laneBefore, laneAfter });
+    }
+    const reasonBefore = context.reasonBefore ?? null;
+    const reasonAfter = context.reasonAfter ?? null;
+    if (reasonBefore !== reasonAfter) {
+      snapshots.push({ stepName: "reason", outcome: "applied", reasonBefore, reasonAfter });
+    }
+  }
+  return snapshots;
 }
 
 /**
@@ -1278,6 +1371,31 @@ export async function applyGroomingMutations(
   const outcome: ApplyOutcome = failure ? (wrote ? "partial" : "failed") : wrote ? "applied" : "noop";
   await persist(failure ? (wrote ? "partial" : "failed") : "applied");
 
+  // Typed before/after snapshots (#1736), recorded only for an application that
+  // actually landed something (`applied` or `partial`) — never a noop, a failed
+  // write, a replay, or a dry-run/observe plan (run.ts returns before reaching
+  // this function in those modes). One row per landed dimension: the label set
+  // the steps moved, plus the lane and reason the run writes alongside them.
+  // Best-effort: a store failure is logged, never allowed to undo a landed write.
+  if (outcome === "applied" || outcome === "partial") {
+    const snapshots = buildUndoSnapshots(diff, labels, input.undoContext);
+    if (snapshots.length > 0) {
+      try {
+        await store.recordUndoSnapshots({
+          applicationKey,
+          groomingRunId: input.groomingRunId,
+          repoFullName,
+          issueNumber,
+          issueId: input.issueId,
+          provenance: input.provenance ?? "hosted-groomer",
+          snapshots,
+        });
+      } catch (err) {
+        console.warn(`[groomer] ${repoFullName}#${issueNumber}: failed to record undo snapshots:`, err);
+      }
+    }
+  }
+
   // The real post-apply body, for the freshness baseline (run.ts): the
   // children step's section write is the last word on the body, so what it
   // left behind wins whenever it was reached (even if the step then failed at
@@ -1328,6 +1446,13 @@ export interface ApplicationStoreClient extends DecompositionStateClient {
     findUnique(args: { where: { childKey: string } }): Promise<ChildClaimRecord | null>;
     create(args: { data: Record<string, unknown> }): Promise<unknown>;
     update(args: { where: { childKey: string }; data: Record<string, unknown> }): Promise<unknown>;
+  };
+  /** GroomingUndoSnapshot rows: typed before/after of a landed step (#1736). */
+  groomingUndoSnapshot: {
+    createMany(args?: {
+      data?: Record<string, unknown> | Record<string, unknown>[];
+      skipDuplicates?: boolean;
+    }): Promise<{ count: number }>;
   };
 }
 
@@ -1417,6 +1542,27 @@ export function makePrismaApplicationStore(client: ApplicationStoreClient): Appl
     },
     async setDecompositionState(input) {
       await setDecompositionState(client, input);
+    },
+    async recordUndoSnapshots(input) {
+      // skipDuplicates keeps a re-apply of the same key idempotent: the unique
+      // (applicationKey, stepName) already has its row, so nothing is rewritten.
+      const data = input.snapshots.map((snapshot) => ({
+        applicationKey: input.applicationKey,
+        groomingRunId: input.groomingRunId,
+        repoFullName: input.repoFullName,
+        issueNumber: input.issueNumber,
+        issueId: input.issueId,
+        provenance: input.provenance,
+        stepName: snapshot.stepName,
+        outcome: snapshot.outcome,
+        labelsBefore: snapshot.labelsBefore ?? [],
+        labelsAfter: snapshot.labelsAfter ?? [],
+        laneBefore: snapshot.laneBefore ?? null,
+        laneAfter: snapshot.laneAfter ?? null,
+        reasonBefore: snapshot.reasonBefore ?? null,
+        reasonAfter: snapshot.reasonAfter ?? null,
+      }));
+      await client.groomingUndoSnapshot.createMany({ data, skipDuplicates: true });
     },
   };
 }
