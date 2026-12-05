@@ -12,4 +12,16 @@ No stable Prisma release omits that dependency: 7.10.1 is the newest 7.x, every 
 
 A dependency-tree relationship alone does not establish a combined work or complete redistribution compliance.
 
-Automating version-specific source offers and verifying actual published artifacts are separate follow-up work, not completed by this license declaration.
+## What CI verifies about the shipped artifacts
+
+CI reads the artifacts back instead of trusting the build recipe (dispatch#1722). `scripts/license-verify.mjs` checks that:
+
+- Both published images carry the full AGPL-3.0 text and the notice under `/usr/share/doc/dispatch`, and both declare the `org.opencontainers.image.licenses` label.
+- The Dockerfile stages copy the license files and set that label, so a build that drops them fails even before the image runs.
+- The Helm chart declares `license: AGPL-3.0-only`, its `artifacthub.io/license` annotation says the same, and the bundled `common` dependency is pinned to an exact version that `charts/dispatch/Chart.lock` agrees with.
+
+The image checks run in `.github/workflows/image.yaml`; the chart check runs there too, on every build. Run `node scripts/license-verify.mjs` to check everything a plain checkout can prove.
+
+The bundled `common` library chart declares no license of its own. Its upstream project, bjw-s-labs/helm-charts, is Apache-2.0, so its terms travel with it and this chart does not relicense them. The gate cannot read the upstream license at build time, so it pins the exact reviewed version and requires the lock to match; the packaged chart then carries the upstream chart and its attribution rather than a drifted or vendored copy.
+
+Automating version-specific source offers stays follow-up work. The gates check the license text and the license metadata; they do not show that a modified deployment has offered its source to remote users.
