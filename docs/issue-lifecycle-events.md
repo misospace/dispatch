@@ -164,11 +164,18 @@ event is an upper bound: sync stamps `occurredAt` with the issue's
 observation, which a comment or label edit after the actual reopen
 inflates. Everything else gets the authoritative read: the issue timeline,
 where the `reopened` activity carries its real time (`fetchReopenAfter`,
-bounded to 5 pages of events after the merge; the reads are independent, so
-they run through a pool of at most four). GitHub documents no `since` filter on
-that route, so the code applies the strictly-after compare itself and keeps
-`since` only as a server-side hint. The page bound therefore counts pages from
-the oldest event, which is why a very long timeline reaches it. That includes a candidate whose
+bounded to 5 pages; the reads are independent, so
+they run through a pool of at most four). The read passes the route's documented
+`exclude` parameter so the bounded window covers lifecycle events instead of
+discussion: `commented`, `cross-referenced`, `subscribed`, `mentioned`,
+`unsubscribed`, `labeled` and `unlabeled` are dropped. The names are payload
+event names, live-verified: the route answers 400 for a name outside that
+vocabulary (`comment` is not one), and a rejected request fails every close, so
+extending the list means re-checking it against the live API. GitHub documents
+no `since` filter on that route, so the code applies the strictly-after compare
+itself and keeps `since` only as a server-side hint, and `exclude` changes
+neither authority. The page bound counts pages from the oldest surviving event,
+which is why a lifecycle history long enough on its own still reaches it. That includes a candidate whose
 cache shows nothing at all, which is what covers a close and a reopen that
 both complete inside one sync interval: sync never saw the closed state, so
 there is no event and no newer `closedAt`, but the timeline carries the
