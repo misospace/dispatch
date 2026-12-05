@@ -29,6 +29,7 @@ import {
   parseManagedBody,
   renderManagedBody,
   undoSnapshotAfterData,
+  undoSnapshotCoalesces,
   type ApplicationRecord,
   type ApplicationStore,
   type ApplierGitHub,
@@ -1917,10 +1918,12 @@ describe("undo snapshots (dispatch#1736)", () => {
     const resumed = await applyGroomingMutations(applyInput(diff, { groomingRunId: "run-2" }), retry.github, store);
     expect(resumed.outcome).toBe("applied");
     expect(retry.calls).toEqual(["close", "labels:status/done"]);
-    // The undo target stays the original pre-state; only the after side follows
-    // the close step's final label set.
+    // The undo target stays the original pre-state; the after side follows the
+    // close step's final label set, and the outcome follows the landing that
+    // completed the application instead of freezing at `partial` (#1770).
     expect(labelsRow()?.labelsBefore).toEqual(diff.labelsBefore);
     expect(labelsRow()?.labelsAfter).toEqual(diff.labelsAfter);
+    expect(labelsRow()?.outcome).toBe("applied");
   });
 });
 
@@ -2075,10 +2078,70 @@ describe("makePrismaApplicationStore", () => {
       laneAfter: "normal",
       labelsBefore: [],
     });
-    // A re-record never rewrites `before`: the update carries the run and only
-    // that step's after column.
-    expect(upserts[0].update).toEqual({ groomingRunId: "run-1", labelsAfter: ["status/done"] });
-    expect(upserts[1].update).toEqual({ groomingRunId: "run-1", laneAfter: "normal" });
+    // A re-record never rewrites `before`: the update carries the run, that
+    // step's after column, and the current outcome — so a step recorded
+    // `partial` by an earlier attempt is promoted once a later one of the same
+    // key lands it fully (#1770 review).
+    expect(upserts[0].update).toEqual({ groomingRunId: "run-1", outcome: "applied", labelsAfter: ["status/done"] });
+    expect(upserts[1].update).toEqual({ groomingRunId: "run-1", outcome: "applied", laneAfter: "normal" });
+  });
+
+  it("promotes a step recorded `partial` to the outcome of the landing that completed it", async () => {
+    const c = client();
+    const store = makePrismaApplicationStore(c);
+    const base = {
+      applicationKey: KEY,
+      groomingRunId: "run-1",
+      repoFullName: "org/repo",
+      issueNumber: 42,
+      issueId: "issue-42",
+      provenance: "hosted-groomer",
+    };
+    await store.recordUndoSnapshots({
+      ...base,
+      snapshots: [{ stepName: "labels", outcome: "partial", labelsBefore: ["status/backlog"], labelsAfter: ["status/ready"] }],
+    });
+    await store.recordUndoSnapshots({
+      ...base,
+      groomingRunId: "run-2",
+      snapshots: [{ stepName: "labels", outcome: "applied", labelsBefore: ["status/backlog"], labelsAfter: ["status/done"] }],
+    });
+    const [first, second] = c.groomingUndoSnapshot.upsert.mock.calls.map(([args]) => args);
+    expect(first.create).toMatchObject({ outcome: "partial" });
+    expect(second.update).toMatchObject({ outcome: "applied", labelsAfter: ["status/done"] });
+    expect(second.update).not.toHaveProperty("labelsBefore");
+  });
+
+  describe("undoSnapshotCoalesces", () => {
+    const stored = (overrides: Record<string, unknown> = {}) => ({
+      provenance: "hosted-groomer",
+      laneAfter: null,
+      reasonAfter: null,
+      ...overrides,
+    });
+
+    it("coalesces only when the stored after side equals the value the new write replaces", () => {
+      expect(
+        undoSnapshotCoalesces(stored({ laneAfter: "normal" }), { stepName: "lane", outcome: "applied", laneBefore: "normal", laneAfter: "local" }, "hosted-groomer"),
+      ).toBe(true);
+      // An intervening local write moved the column: stored after no longer
+      // equals this write's actual before, so the stored row cannot absorb it.
+      expect(
+        undoSnapshotCoalesces(stored({ laneAfter: "normal" }), { stepName: "lane", outcome: "applied", laneBefore: "escalated", laneAfter: "local" }, "hosted-groomer"),
+      ).toBe(false);
+    });
+
+    it("applies the same continuity rule to reason fields and refuses a provenance mismatch", () => {
+      expect(
+        undoSnapshotCoalesces(stored({ reasonAfter: "old text" }), { stepName: "reason:needsInfoReason", outcome: "applied", reasonBefore: "old text", reasonAfter: "new text" }, "hosted-groomer"),
+      ).toBe(true);
+      expect(
+        undoSnapshotCoalesces(stored({ reasonAfter: "old text" }), { stepName: "reason:needsInfoReason", outcome: "applied", reasonBefore: "operator text", reasonAfter: "new text" }, "hosted-groomer"),
+      ).toBe(false);
+      expect(
+        undoSnapshotCoalesces(stored({ laneAfter: "normal", provenance: "operator" }), { stepName: "lane", outcome: "applied", laneBefore: "normal", laneAfter: "local" }, "hosted-groomer"),
+      ).toBe(false);
+    });
   });
 
   it("propagates other database errors, so nothing is applied unclaimed", async () => {

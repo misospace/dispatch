@@ -48,6 +48,8 @@ const { mocks } = vi.hoisted(() => ({
     issueProjection: null as unknown,
     /** Simulated Issue row state, written by issue.update. */
     issueRow: {} as Record<string, unknown>,
+    /** Simulated GroomingUndoSnapshot table, shared by both snapshot writers. */
+    undoRows: [] as Array<Record<string, any>>,
     prisma: {
       $transaction: vi.fn(),
       $queryRaw: vi.fn(),
@@ -56,8 +58,14 @@ const { mocks } = vi.hoisted(() => ({
       groomingApplication: { findUnique: vi.fn(), create: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
       groomingChildClaim: { findUnique: vi.fn(), create: vi.fn(), update: vi.fn() },
       groomingUndoSnapshot: {
-        upsert: vi.fn(async (args: { create: Record<string, unknown> }) => args.create),
+        upsert: vi.fn(),
+        findUnique: vi.fn(),
+        create: vi.fn(),
+        update: vi.fn(),
+        delete: vi.fn(),
       },
+      /** Simulated GroomingUndoSnapshot table, shared by both snapshot writers. */
+      undoRows: [] as Array<Record<string, any>>,
       groomerPendingReply: { updateMany: vi.fn(), upsert: vi.fn() },
       issue: { update: vi.fn(), findUnique: vi.fn(), findMany: vi.fn() },
       issueLifecycleEvent: { create: vi.fn(), upsert: vi.fn() },
@@ -142,6 +150,7 @@ import {
   failedRunBackoffMinutes,
   runHostedGroomer,
   UNVERIFIABLE_RETRY_BACKOFF_MINUTES,
+  updateIssueWithUndoSnapshots,
 } from "./run";
 import { IssueMutationBusyError } from "@/lib/lease";
 import { setLaneConfig } from "@/lib/lane-config";
@@ -362,6 +371,50 @@ describe("runHostedGroomer", () => {
     mocks.releaseGroomerLock.mockResolvedValue(undefined);
     mocks.prisma.$transaction.mockImplementation(async (callback) => callback(mocks.prisma));
     mocks.prisma.$queryRaw.mockResolvedValue([]);
+    // The GroomingUndoSnapshot table is simulated: keyed by (applicationKey,
+    // stepName) like the unique constraint, so tests observe the same
+    // create/coalesce/invalidate transitions the real store performs.
+    mocks.undoRows = [];
+    const undoKey = (where: { applicationKey_stepName: { applicationKey: string; stepName: string } }) =>
+      `${where.applicationKey_stepName.applicationKey}|${where.applicationKey_stepName.stepName}`;
+    const findUndoRow = (key: string) => mocks.undoRows.find((row) => row._key === key);
+    mocks.prisma.groomingUndoSnapshot.upsert.mockImplementation(
+      async ({ where, create, update }: { where: Parameters<typeof undoKey>[0]; create: Record<string, unknown>; update: Record<string, unknown> }) => {
+        const key = undoKey(where);
+        const existing = findUndoRow(key);
+        if (existing) {
+          Object.assign(existing, update);
+          return existing;
+        }
+        const row = { _key: key, ...create };
+        mocks.undoRows.push(row);
+        return row;
+      },
+    );
+    mocks.prisma.groomingUndoSnapshot.findUnique.mockImplementation(async ({ where }: { where: Parameters<typeof undoKey>[0] }) => {
+      const found = findUndoRow(undoKey(where));
+      if (!found) return null;
+      const { _key, ...rest } = found;
+      void _key;
+      return { provenance: rest.provenance, laneAfter: rest.laneAfter, reasonAfter: rest.reasonAfter };
+    });
+    mocks.prisma.groomingUndoSnapshot.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => {
+      mocks.undoRows.push({ _key: `${data.applicationKey}|${data.stepName}`, ...data });
+      return data;
+    });
+    mocks.prisma.groomingUndoSnapshot.update.mockImplementation(
+      async ({ where, data }: { where: Parameters<typeof undoKey>[0]; data: Record<string, unknown> }) => {
+        const existing = findUndoRow(undoKey(where));
+        if (!existing) throw new Error("P2025: undo snapshot row not found");
+        Object.assign(existing, data);
+        return existing;
+      },
+    );
+    mocks.prisma.groomingUndoSnapshot.delete.mockImplementation(async ({ where }: { where: Parameters<typeof undoKey>[0] }) => {
+      const index = mocks.undoRows.findIndex((row) => row._key === undoKey(where));
+      if (index < 0) throw new Error("P2025: undo snapshot row not found");
+      return mocks.undoRows.splice(index, 1)[0];
+    });
     mocks.prisma.groomerPendingReply.updateMany.mockResolvedValue({ count: 0 });
     mocks.prisma.groomerPendingReply.upsert.mockImplementation(async ({ where, create }) => {
       const existing = mocks.pendingReplies.find((reply) => reply.applicationKey === where.applicationKey);
@@ -1879,14 +1932,11 @@ describe("runHostedGroomer", () => {
   });
 
   // Undo snapshots (#1736): the lane/reason rows describe the run's local
-  // Issue write, captured at that write inside one transaction — never the
-  // selection-time lane guess the applier used to be handed.
+  // Issue write, captured at that write — never the selection-time lane guess
+  // the applier used to be handed.
   describe("undo snapshots at the local Issue write (dispatch#1736)", () => {
-    function upserted(): Array<Record<string, any>> {
-      return mocks.prisma.groomingUndoSnapshot.upsert.mock.calls.map((call: any[]) => call[0]);
-    }
     function rows(): Array<Record<string, any>> {
-      return upserted().map((args) => args.create);
+      return mocks.undoRows;
     }
 
     it("records the lane move from the row the write replaced, not from selection", async () => {
@@ -1963,7 +2013,9 @@ describe("runHostedGroomer", () => {
 
       expect(result!.appliedMutations).toMatchObject({ outcome: "noop" });
       const lane = rows().find((row) => row.stepName === "lane");
-      expect(lane).toMatchObject({ laneBefore: "backlog", laneAfter: "local" });
+      // The persisted outcome is the application outcome, not a hardcoded
+      // "applied": a landed local-only move on a noop apply says so (#1770).
+      expect(lane).toMatchObject({ outcome: "noop", laneBefore: "backlog", laneAfter: "local" });
     });
 
     it("records a cleared reason with its field identity", async () => {
@@ -2049,7 +2101,7 @@ describe("runHostedGroomer", () => {
       mocks.getHostedGroomerConfig.mockReturnValue({ ...mockConfig, mode: "observe" });
       await runHostedGroomer();
 
-      expect(mocks.prisma.groomingUndoSnapshot.upsert).not.toHaveBeenCalled();
+      expect(mocks.undoRows).toEqual([]);
     });
 
     it("records no undo row when the application itself fails outright", async () => {
@@ -2059,7 +2111,134 @@ describe("runHostedGroomer", () => {
       await expect(runHostedGroomer()).rejects.toThrow(/422/);
       errSpy.mockRestore();
 
-      expect(mocks.prisma.groomingUndoSnapshot.upsert).not.toHaveBeenCalled();
+      expect(mocks.undoRows).toEqual([]);
+    });
+  });
+
+  // #1770 review: same-key retries coalesce only while the landing continues
+  // the stored row, and snapshot recording is optional — it must never strand
+  // the Issue update whose move it describes.
+  describe("undo snapshot coalescing and failure isolation (dispatch#1770 review)", () => {
+    const baseInput = {
+      issueId: "issue-42",
+      applicationKey: "key-aa",
+      groomingRunId: "run-1",
+      repoFullName: "org/repo",
+      issueNumber: 42,
+      provenance: "hosted-groomer",
+    };
+    const laneRows = () => mocks.undoRows.filter((row) => row.stepName === "lane");
+
+    it("invalidates the stored same-key row when an intervening local write broke continuity", async () => {
+      mocks.issueRow.currentLane = "backlog";
+      await updateIssueWithUndoSnapshots(mocks.prisma as never, {
+        ...baseInput,
+        outcome: "applied",
+        data: { currentLane: "local" },
+      });
+      expect(laneRows()[0]).toMatchObject({ laneBefore: "backlog", laneAfter: "local" });
+
+      // A maintainer moves the lane between the two same-key landings; the
+      // retry replaces "escalated", not the stored after side.
+      mocks.issueRow.currentLane = "escalated";
+      await updateIssueWithUndoSnapshots(mocks.prisma as never, {
+        ...baseInput,
+        groomingRunId: "run-2",
+        outcome: "applied",
+        data: { currentLane: "local" },
+      });
+
+      // The write lands, and the obsolete undo target is gone — not silently
+      // retained as a row claiming the latest mutation replaced "backlog".
+      expect(mocks.issueRow.currentLane).toBe("local");
+      expect(laneRows()).toEqual([]);
+    });
+
+    it("coalesces a continuous same-key resume, keeping the original before and refreshing after and outcome", async () => {
+      mocks.issueRow.currentLane = "backlog";
+      await updateIssueWithUndoSnapshots(mocks.prisma as never, {
+        ...baseInput,
+        outcome: "partial",
+        data: { currentLane: "local" },
+      });
+      await updateIssueWithUndoSnapshots(mocks.prisma as never, {
+        ...baseInput,
+        groomingRunId: "run-2",
+        outcome: "applied",
+        data: { currentLane: "hotpath" },
+      });
+
+      expect(laneRows()).toHaveLength(1);
+      expect(laneRows()[0]).toMatchObject({
+        groomingRunId: "run-2",
+        outcome: "applied",
+        laneBefore: "backlog",
+        laneAfter: "hotpath",
+      });
+    });
+
+    it("refuses to coalesce into a row carrying a different provenance", async () => {
+      // An operator-provenance row already holds this key+step (e.g. a
+      // transferred record): continuity requires the same provenance.
+      mocks.undoRows.push({
+        _key: "key-aa|lane",
+        applicationKey: "key-aa",
+        stepName: "lane",
+        provenance: "operator",
+        laneBefore: "backlog",
+        laneAfter: "local",
+      });
+      mocks.issueRow.currentLane = "local";
+      await updateIssueWithUndoSnapshots(mocks.prisma as never, {
+        ...baseInput,
+        outcome: "applied",
+        data: { currentLane: "hotpath" },
+      });
+
+      expect(mocks.issueRow.currentLane).toBe("hotpath");
+      expect(laneRows()).toEqual([]);
+    });
+
+    it("lands the Issue update when snapshot recording fails and leaves nothing behind", async () => {
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      mocks.issueRow.currentLane = "backlog";
+      mocks.prisma.groomingUndoSnapshot.findUnique.mockRejectedValueOnce(new Error("snapshot store down"));
+
+      await expect(
+        updateIssueWithUndoSnapshots(mocks.prisma as never, {
+          ...baseInput,
+          outcome: "applied",
+          data: { currentLane: "local" },
+        }),
+      ).resolves.toBeUndefined();
+      warnSpy.mockRestore();
+
+      // The lane move landed; the undo dimension is simply unavailable — the
+      // failure never rolled the Issue write back.
+      expect(mocks.issueRow.currentLane).toBe("local");
+      expect(laneRows()).toEqual([]);
+    });
+
+    it("keeps the lane transition through a snapshot-store failure and the exact-key retry", async () => {
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      mocks.issueRow.currentLane = "backlog";
+      mocks.prisma.groomingUndoSnapshot.findUnique.mockRejectedValueOnce(new Error("snapshot store down"));
+
+      const first = await runHostedGroomer();
+      expect(first).not.toBeNull();
+      expect(mocks.issueRow.currentLane).toBe("local");
+      // No lane row was fabricated over the failed recording (the applier's
+      // own labels row is separate and unaffected).
+      expect(laneRows()).toEqual([]);
+
+      // Exact-key retry: the application recorded applied, so the replay path
+      // never repeats the lane write — safe only because the first attempt's
+      // local write actually landed.
+      const second = await runHostedGroomer();
+      expect(second).not.toBeNull();
+      expect(mocks.issueRow.currentLane).toBe("local");
+      expect(laneRows()).toEqual([]);
+      warnSpy.mockRestore();
     });
   });
 

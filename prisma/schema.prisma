@@ -1195,7 +1195,8 @@ model GroomingUndoSnapshot {
   // matching before/after pair is populated.
   stepName       String
   // The application outcome at record time; recorded only once landed
-  // ("applied", or "partial" when a later step failed after this one).
+  // ("applied", "partial" when a later step failed after this one, or "noop"
+  // for a landed local-only lane/reason move).
   outcome        String
   labelsBefore   String[] @default([])
   labelsAfter    String[] @default([])

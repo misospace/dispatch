@@ -53,6 +53,7 @@ import {
   readSteps,
   resolveCommentGate,
   undoSnapshotAfterData,
+  undoSnapshotCoalesces,
   undoSnapshotCreateData,
   type ApplicationStore,
   type ApplierGitHub,
@@ -1512,6 +1513,10 @@ async function executeGroomerRun(
       repoFullName: candidate.repoFullName,
       issueNumber: candidate.number,
       provenance: "hosted-groomer",
+      // The application outcome the snapshot rows describe: this local write
+      // lands under an `applied`, `partial`, or `noop` application alike, and
+      // the persisted outcome column says which (#1770 review).
+      outcome: applied.outcome,
       data: issueData,
     });
 
@@ -1732,15 +1737,21 @@ type IssueUndoPreState = { currentLane: string | null } & { [F in UndoReasonFiel
  * reason that changes columns is two field-identified rows, never one
  * flattened text value; the after side mirrors the update payload's own
  * set-or-keep semantics, so a verdict that carries no text for its owned
- * column records nothing for it.
+ * column records nothing for it. `outcome` is the application outcome this
+ * landing belongs to (`applied`, `partial`, or `noop`), so a landed move on a
+ * noop application never reads as a fully applied one (#1770 review).
  */
-export function buildIssueUndoSnapshots(before: IssueUndoPreState, data: Record<string, unknown>): UndoSnapshotRecord[] {
+export function buildIssueUndoSnapshots(
+  before: IssueUndoPreState,
+  data: Record<string, unknown>,
+  outcome: string,
+): UndoSnapshotRecord[] {
   const snapshots: UndoSnapshotRecord[] = [];
   if ("currentLane" in data) {
     const laneBefore = before.currentLane ?? null;
     const laneAfter = (data.currentLane as string | null | undefined) ?? null;
     if (laneBefore !== laneAfter) {
-      snapshots.push({ stepName: "lane", outcome: "applied", laneBefore, laneAfter });
+      snapshots.push({ stepName: "lane", outcome, laneBefore, laneAfter });
     }
   }
   for (const field of UNDO_REASON_FIELDS) {
@@ -1748,45 +1759,82 @@ export function buildIssueUndoSnapshots(before: IssueUndoPreState, data: Record<
     const reasonBefore = before[field] ?? null;
     const reasonAfter = (data[field] as string | null | undefined) ?? null;
     if (reasonBefore !== reasonAfter) {
-      snapshots.push({ stepName: `reason:${field}`, outcome: "applied", reasonBefore, reasonAfter });
+      snapshots.push({ stepName: `reason:${field}`, outcome, reasonBefore, reasonAfter });
     }
   }
   return snapshots;
 }
 
 /**
- * Lands the run's Issue update together with its lane/reason undo snapshots in
- * one narrow transaction (#1736): a snapshot row can never claim a landed
- * lane/reason move the Issue row does not carry, because the facts commit or
- * roll back together. The pre-state is read inside that transaction behind a
- * FOR UPDATE lock on the Issue row, so a concurrent writer serializes behind
- * this one and the read is exactly what the update replaced (an unlocked read
- * under READ COMMITTED could describe a value the update never saw); an
- * unknown pre-state aborts the whole write (retryable) instead of recording an
- * unknown as an empty one. The applier records the `labels` dimension at its
- * own confirmed GitHub write.
+ * Lands the run's Issue update behind a FOR UPDATE lock on the Issue row
+ * (#1736): the pre-state is read under that same lock, so a concurrent writer
+ * serializes behind this transaction and the read is exactly what the update
+ * replaced (an unlocked read under READ COMMITTED could describe a value the
+ * update never saw); an unknown pre-state aborts the whole write (retryable)
+ * instead of recording an unknown as an empty one.
+ *
+ * The snapshot rows are recorded AFTER that transaction commits, in their own
+ * best-effort transaction (#1770 review): the optional undo record must never
+ * strand the ordinary groomer write. A snapshot failure that rolled the Issue
+ * update back would lose the lane/reason move outright — the application is
+ * already finalized, so the same-key retry takes the replay branch and does
+ * not repeat lane/reason writes. Recording after the commit keeps the facts
+ * truthful in both directions: a row only ever describes a landed move, and a
+ * failure simply leaves that dimension without an undo record (omitted, never
+ * fabricated). Coalescing into an existing same-key row requires continuity —
+ * a stored row whose after side no longer equals this write's actual before
+ * (an intervening local write) is deleted rather than silently absorbed,
+ * because its undo target would then skip that decision.
+ *
+ * The applier records the `labels` dimension at its own confirmed GitHub
+ * write. Exported for the direct storage-layer tests.
  */
-async function updateIssueWithUndoSnapshots(client: typeof prisma, input: UndoSnapshotBase & { data: Record<string, unknown> }): Promise<void> {
-  await client.$transaction(async (tx) => {
+export async function updateIssueWithUndoSnapshots(
+  client: typeof prisma,
+  input: UndoSnapshotBase & { data: Record<string, unknown>; outcome: string },
+): Promise<void> {
+  const before = await client.$transaction(async (tx) => {
     // Row lock first: the pre-state read and the update below must see the
     // same row version. Same pattern as the guarded sync prune (#1587).
     await tx.$queryRaw`SELECT id FROM "Issue" WHERE id = ${input.issueId} FOR UPDATE`;
-    const before = await tx.issue.findUnique({
+    const preState = await tx.issue.findUnique({
       where: { id: input.issueId },
       select: { currentLane: true, needsInfoReason: true, blockedReason: true, notReadyReason: true },
     });
     await tx.issue.update({ where: { id: input.issueId }, data: input.data });
-    if (!before) return;
-    for (const snapshot of buildIssueUndoSnapshots(before, input.data)) {
-      await tx.groomingUndoSnapshot.upsert({
-        where: {
-          applicationKey_stepName: { applicationKey: input.applicationKey, stepName: snapshot.stepName },
-        },
-        create: undoSnapshotCreateData(input, snapshot),
-        update: { groomingRunId: input.groomingRunId, ...undoSnapshotAfterData(snapshot) },
-      });
-    }
+    return preState;
   });
+  if (!before) return;
+  const snapshots = buildIssueUndoSnapshots(before, input.data, input.outcome);
+  if (snapshots.length === 0) return;
+  try {
+    await client.$transaction(async (tx) => {
+      for (const snapshot of snapshots) {
+        const where = {
+          applicationKey_stepName: { applicationKey: input.applicationKey, stepName: snapshot.stepName },
+        };
+        const stored = await tx.groomingUndoSnapshot.findUnique({
+          where,
+          select: { provenance: true, laneAfter: true, reasonAfter: true },
+        });
+        if (!stored) {
+          await tx.groomingUndoSnapshot.create({ data: undoSnapshotCreateData(input, snapshot) });
+        } else if (undoSnapshotCoalesces(stored, snapshot, input.provenance)) {
+          await tx.groomingUndoSnapshot.update({
+            where,
+            data: { groomingRunId: input.groomingRunId, ...undoSnapshotAfterData(snapshot) },
+          });
+        } else {
+          await tx.groomingUndoSnapshot.delete({ where });
+        }
+      }
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(
+      `[groomer] undo snapshots unavailable for ${input.repoFullName}#${input.issueNumber} (application ${input.applicationKey.slice(0, 12)}): ${message}`,
+    );
+  }
 }
 
 /**

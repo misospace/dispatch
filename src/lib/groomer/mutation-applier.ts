@@ -767,16 +767,52 @@ export function undoSnapshotCreateData(
 }
 
 /**
- * The update side of a snapshot upsert: only the after column of that step
- * follows the latest confirmed landing. The undo target is the *original*
- * pre-state, so a retry of the same application key (which can land more after
- * an earlier partial — e.g. the close step's final label set) never rewrites
- * `before` and never leaves a stale `after` behind.
+ * The update side of a snapshot coalesce: the after column of that step and
+ * the outcome follow the latest confirmed landing; the undo target stays the
+ * *original* pre-state, so a retry of the same application key (which can land
+ * more after an earlier partial — e.g. the close step's final label set) never
+ * rewrites `before`, never leaves a stale `after` behind, and never reports a
+ * step `partial` after a later attempt of the same key landed it fully.
+ * Coalescing on the after side is only sound while the retry actually
+ * continues the stored landing (see `undoSnapshotCoalesces`); the `labels`
+ * dimension is bound by construction — the application key hashes the
+ * evidence digest, so maintainer label movement between attempts of one key
+ * produces a different key and a different row.
  */
 export function undoSnapshotAfterData(snapshot: UndoSnapshotRecord): Prisma.GroomingUndoSnapshotUncheckedUpdateInput {
-  if (snapshot.stepName === "labels") return { labelsAfter: snapshot.labelsAfter ?? [] };
-  if (snapshot.stepName === "lane") return { laneAfter: snapshot.laneAfter ?? null };
-  return { reasonAfter: snapshot.reasonAfter ?? null };
+  if (snapshot.stepName === "labels") return { outcome: snapshot.outcome, labelsAfter: snapshot.labelsAfter ?? [] };
+  if (snapshot.stepName === "lane") return { outcome: snapshot.outcome, laneAfter: snapshot.laneAfter ?? null };
+  return { outcome: snapshot.outcome, reasonAfter: snapshot.reasonAfter ?? null };
+}
+
+/** The stored-row columns the continuity check reads. */
+export interface StoredUndoSnapshotContinuation {
+  provenance: string;
+  laneAfter: string | null;
+  reasonAfter: string | null;
+}
+
+/**
+ * Whether a stored same-key snapshot row may absorb this lane/reason landing
+ * (#1770 review). Coalescing keeps the stored `before` only while the new
+ * landing continues the stored one: its after side equals the value this write
+ * actually replaces (read under the Issue row lock) and the row carries the
+ * same provenance. Lane and reason columns are local-only — unlike `labels`
+ * they are invisible to the application key's evidence digest — so an
+ * intervening maintainer write CAN land under the same key; when it does, the
+ * stored undo target is obsolete and the honest answer is that undo for that
+ * dimension is unavailable, never a coalesced row that silently drops the
+ * intervening decision.
+ */
+export function undoSnapshotCoalesces(
+  stored: StoredUndoSnapshotContinuation,
+  snapshot: UndoSnapshotRecord,
+  provenance: string,
+): boolean {
+  if (stored.provenance !== provenance) return false;
+  const actualBefore = snapshot.stepName === "lane" ? snapshot.laneBefore ?? null : snapshot.reasonBefore ?? null;
+  const storedAfter = snapshot.stepName === "lane" ? stored.laneAfter ?? null : stored.reasonAfter ?? null;
+  return storedAfter === actualBefore;
 }
 
 export interface ApplicationStore {
@@ -832,11 +868,14 @@ export interface ApplicationStore {
   /**
    * Persist typed before/after snapshots for the landed steps of an
    * `applied`/`partial` application (#1736). Upsert keyed by application key
-   * plus step: a re-apply refreshes the after side only, so `before` stays the
-   * original pre-state even when a retry lands more after an earlier partial.
-   * Best-effort at the call site — a failure never undoes a write that already
-   * landed. The applier records only its own `labels` write; run.ts records
-   * `lane`/`reason` atomically with the local Issue update that lands them.
+   * plus step: a re-apply refreshes the after side and outcome only, so
+   * `before` stays the original pre-state even when a retry lands more after
+   * an earlier partial. Best-effort at the call site — a failure never undoes
+   * a write that already landed. The applier records only its own `labels`
+   * write, whose key binds the evidence digest, so same-key coalescing cannot
+   * absorb a maintainer label move; the local-only `lane`/`reason` dimensions
+   * are recorded by run.ts at the Issue update that lands them, behind the
+   * continuity check in `undoSnapshotCoalesces`.
    */
   recordUndoSnapshots(input: UndoSnapshotBase & { snapshots: UndoSnapshotRecord[] }): Promise<void>;
 }
@@ -1569,8 +1608,8 @@ export function makePrismaApplicationStore(client: ApplicationStoreClient): Appl
     },
     async recordUndoSnapshots(input) {
       // Upsert on the unique (applicationKey, stepName): a re-apply of the same
-      // key refreshes the after side only, so `before` stays the original
-      // pre-state even when a retry lands more after an earlier partial.
+      // key refreshes the after side and outcome, so `before` stays the
+      // original pre-state even when a retry lands more after an earlier partial.
       for (const snapshot of input.snapshots) {
         await client.groomingUndoSnapshot.upsert({
           where: {

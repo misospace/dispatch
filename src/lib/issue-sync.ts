@@ -691,8 +691,9 @@ export function makePrismaIssueStore(): IssueStore {
       //    nulls out these, so an unguarded delete would silently destroy
       //    real work — or strip the link that says which issue the work
       //    belongs to: agent runs and agent work, leases, grooming runs and
-      //    applications and their undo snapshots, the in-flight mutation
-      //    guard, a pending groomer
+      //    applications and their undo snapshots (held only until the retention
+      //    prune expires snapshot rows older than its cutoff, #1770), the
+      //    in-flight mutation guard, a pending groomer
       //    reply, handoff settlements, the ownership reconciler's release
       //    intents and candidates, a decomposed parent's child claims, and
       //    the no-PR / blocked-external parks.
