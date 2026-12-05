@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.5.78](https://github.com/misospace/dispatch/compare/v0.5.77...v0.5.78) (2026-12-05)
+
+
+### Bug Fixes
+
+* **deps:** update dependency @radix-ui/react-slot (1.5.0 → 1.5.1) ([#1774](https://github.com/misospace/dispatch/issues/1774)) ([83e42c2](https://github.com/misospace/dispatch/commit/83e42c2ee49bbc18b90e402564cc0bbe66be7da9))
+* **reconcile:** shrink the bounded reopen timeline read with the documented exclude param ([#1734](https://github.com/misospace/dispatch/issues/1734)) ([#1768](https://github.com/misospace/dispatch/issues/1768)) ([13d25a3](https://github.com/misospace/dispatch/commit/13d25a3f7289f87426b28906f916010bd46db878))
+* **webhooks:** reject malformed non-ASCII signatures without throwing ([#1716](https://github.com/misospace/dispatch/issues/1716)) ([#1765](https://github.com/misospace/dispatch/issues/1765)) ([7f1bbc4](https://github.com/misospace/dispatch/commit/7f1bbc4e9e7a3f5b5bb98ad01b0a081b38c25336))
+
+
+### Refactors
+
+* remove dead code (unused exports and helpers) ([#1764](https://github.com/misospace/dispatch/issues/1764)) ([dc5eb36](https://github.com/misospace/dispatch/commit/dc5eb36ce5c162a38e9d358fb04ccfd58edf6db4))
+
 ## [0.5.77](https://github.com/misospace/dispatch/compare/v0.5.76...v0.5.77) (2026-12-04)
 
 
