@@ -28,6 +28,7 @@ import {
   MAX_GITHUB_BODY_CHARS,
   parseManagedBody,
   renderManagedBody,
+  undoSnapshotAfterData,
   type ApplicationRecord,
   type ApplicationStore,
   type ApplierGitHub,
@@ -685,11 +686,13 @@ function memoryStore(initial?: ApplicationRecord): ApplicationStore & {
     setDecompositionState: async (input) => {
       decompositionStates.push({ labels: input.issue.labels, followUpUrls: input.followUpUrls });
     },
-    // #1736: collect the typed snapshots the applier records, keyed as the real
-    // store would (application key + step) so a re-apply cannot duplicate one.
+    // #1736: upsert keyed by step as the real store does — a re-record keeps the
+    // original before side and refreshes only the after side.
     recordUndoSnapshots: async (input) => {
       for (const snapshot of input.snapshots) {
-        if (!snapshots.some((existing) => existing.stepName === snapshot.stepName)) snapshots.push(snapshot);
+        const existing = snapshots.find((s) => s.stepName === snapshot.stepName);
+        if (existing) Object.assign(existing, undoSnapshotAfterData(snapshot));
+        else snapshots.push(structuredClone(snapshot));
       }
     },
   };
@@ -1821,35 +1824,15 @@ describe("undo snapshots (dispatch#1736)", () => {
     expect(labels?.outcome).toBe("applied");
     expect(labels?.labelsBefore).toEqual(expect.arrayContaining(["status/backlog"]));
     expect(labels?.labelsAfter).toEqual(expect.arrayContaining(["status/done", "type/bug"]));
-    // Without a run-supplied undo context there is no lane/reason row.
+    // The applier records only its own label write; lane and reason rows are
+    // run.ts's, recorded atomically with the local Issue update.
     expect(store.snapshots.map((s) => s.stepName)).toEqual(["labels"]);
   });
 
-  it("records the lane and reason snapshots the run threads into the applier", async () => {
+  it("records nothing on a noop", async () => {
     const { github } = fakeGitHub();
     const store = memoryStore();
-    await applyGroomingMutations(
-      applyInput(fullDiff(), {
-        undoContext: { laneBefore: "backlog", laneAfter: "normal", reasonBefore: "was blocked", reasonAfter: "ready" },
-      }),
-      github,
-      store,
-    );
-    expect(store.snapshots.find((s) => s.stepName === "lane")).toMatchObject({ laneBefore: "backlog", laneAfter: "normal" });
-    expect(store.snapshots.find((s) => s.stepName === "reason")).toMatchObject({
-      reasonBefore: "was blocked",
-      reasonAfter: "ready",
-    });
-  });
-
-  it("records nothing on a noop, even when a lane change was offered", async () => {
-    const { github } = fakeGitHub();
-    const store = memoryStore();
-    const result = await applyGroomingMutations(
-      applyInput(noopDiff(), { undoContext: { laneBefore: "backlog", laneAfter: "normal" } }),
-      github,
-      store,
-    );
+    const result = await applyGroomingMutations(applyInput(noopDiff()), github, store);
     expect(result.outcome).toBe("noop");
     expect(store.snapshots).toEqual([]);
   });
@@ -1861,29 +1844,21 @@ describe("undo snapshots (dispatch#1736)", () => {
       }),
     });
     const store = memoryStore();
-    const result = await applyGroomingMutations(
-      applyInput(fullDiff(), { undoContext: { laneBefore: "backlog", laneAfter: "normal" } }),
-      github,
-      store,
-    );
+    const result = await applyGroomingMutations(applyInput(fullDiff()), github, store);
     expect(result.outcome).toBe("failed");
     expect(store.snapshots).toEqual([]);
   });
 
-  it("records only landed steps on a partial application (labels landed, comment failed)", async () => {
+  it("records only the label snapshot on a partial application", async () => {
     const { github } = fakeGitHub({
       addComment: vi.fn(async () => {
         throw new Error("504");
       }),
     });
     const store = memoryStore();
-    const result = await applyGroomingMutations(
-      applyInput(fullDiff(), { undoContext: { laneBefore: "backlog", laneAfter: "normal" } }),
-      github,
-      store,
-    );
+    const result = await applyGroomingMutations(applyInput(fullDiff()), github, store);
     expect(result.outcome).toBe("partial");
-    expect(store.snapshots.map((s) => s.stepName)).toEqual(expect.arrayContaining(["labels", "lane"]));
+    expect(store.snapshots.map((s) => s.stepName)).toEqual(["labels"]);
     expect(store.snapshots.find((s) => s.stepName === "labels")?.labelsAfter).toEqual(expect.arrayContaining(["type/bug"]));
   });
 
@@ -1905,18 +1880,39 @@ describe("undo snapshots (dispatch#1736)", () => {
     expect(recordCalls).toBe(0);
   });
 
-  it("buildUndoSnapshots emits only the dimensions that actually moved", () => {
+  it("buildUndoSnapshots emits a labels row only when the landed set differs from the read set", () => {
     const base = fullDiff();
-    expect(buildUndoSnapshots(base, base.labelsBefore, undefined)).toEqual([]);
-    const labelsOnly = buildUndoSnapshots(base, [...base.labelsBefore, "type/bug"], {
-      laneBefore: "backlog",
-      laneAfter: "backlog",
-      reasonBefore: null,
-      reasonAfter: null,
+    expect(buildUndoSnapshots(base, base.labelsBefore)).toEqual([]);
+    const landed = [...base.labelsBefore, "type/bug"];
+    expect(buildUndoSnapshots(base, landed)).toEqual([
+      { stepName: "labels", outcome: "applied", labelsBefore: base.labelsBefore, labelsAfter: landed },
+    ]);
+  });
+
+  it("a retry of a partial refreshes only the after side of the recorded label snapshot", async () => {
+    // A close-branch diff with nothing else to write, so the only landings are
+    // the labels step (attempt 1) and the close + done_label (attempt 2).
+    const diff: GroomingMutationDiff = { ...fullDiff(), comment: null, title: null, body: null };
+    const store = memoryStore();
+    const first = fakeGitHub({
+      closeIssue: vi.fn(async () => {
+        throw new Error("502");
+      }),
     });
-    expect(labelsOnly.map((s) => s.stepName)).toEqual(["labels"]);
-    const laneOnly = buildUndoSnapshots(base, base.labelsBefore, { laneBefore: "backlog", laneAfter: "escalated" });
-    expect(laneOnly).toEqual([{ stepName: "lane", outcome: "applied", laneBefore: "backlog", laneAfter: "escalated" }]);
+    const partial = await applyGroomingMutations(applyInput(diff), first.github, store);
+    expect(partial.outcome).toBe("partial");
+    const labelsRow = () => store.snapshots.find((s) => s.stepName === "labels");
+    expect(labelsRow()?.labelsBefore).toEqual(diff.labelsBefore);
+    expect(labelsRow()?.labelsAfter).toEqual(diff.labelsStep);
+
+    const retry = fakeGitHub();
+    const resumed = await applyGroomingMutations(applyInput(diff, { groomingRunId: "run-2" }), retry.github, store);
+    expect(resumed.outcome).toBe("applied");
+    expect(retry.calls).toEqual(["close", "labels:status/done"]);
+    // The undo target stays the original pre-state; only the after side follows
+    // the close step's final label set.
+    expect(labelsRow()?.labelsBefore).toEqual(diff.labelsBefore);
+    expect(labelsRow()?.labelsAfter).toEqual(diff.labelsAfter);
   });
 });
 
@@ -1949,10 +1945,12 @@ describe("makePrismaApplicationStore", () => {
         update: vi.fn(async () => ({})),
       },
       groomingUndoSnapshot: {
-        createMany: vi.fn(
-          async (args?: { data?: Record<string, unknown> | Record<string, unknown>[] }) => ({
-            count: Array.isArray(args?.data) ? args.data.length : args?.data ? 1 : 0,
-          }),
+        upsert: vi.fn(
+          async (args: {
+            where: { applicationKey_stepName: { applicationKey: string; stepName: string } };
+            create: Record<string, unknown>;
+            update: Record<string, unknown>;
+          }) => args.create,
         ),
       },
       issue: { update: vi.fn(async () => ({})) },
@@ -2032,7 +2030,7 @@ describe("makePrismaApplicationStore", () => {
     expect(claimed.existing).toEqual(winner);
   });
 
-  it("maps each undo snapshot to a createMany row keyed by application and step", async () => {
+  it("upserts each undo snapshot keyed by application and step, refreshing only the after side", async () => {
     const c = client();
     const store = makePrismaApplicationStore(c);
     await store.recordUndoSnapshots({
@@ -2047,24 +2045,32 @@ describe("makePrismaApplicationStore", () => {
         { stepName: "lane", outcome: "applied", laneBefore: "backlog", laneAfter: "normal" },
       ],
     });
-    expect(c.groomingUndoSnapshot.createMany).toHaveBeenCalledWith({
-      skipDuplicates: true,
-      data: [
-        expect.objectContaining({
-          applicationKey: KEY,
-          groomingRunId: "run-1",
-          issueId: "issue-42",
-          provenance: "hosted-groomer",
-          stepName: "labels",
-          outcome: "applied",
-          labelsBefore: ["status/backlog"],
-          labelsAfter: ["status/done"],
-          laneBefore: null,
-          laneAfter: null,
-        }),
-        expect.objectContaining({ stepName: "lane", laneBefore: "backlog", laneAfter: "normal", labelsBefore: [] }),
-      ],
+    expect(c.groomingUndoSnapshot.upsert).toHaveBeenCalledTimes(2);
+    const upserts = c.groomingUndoSnapshot.upsert.mock.calls.map(([args]) => args);
+    expect(upserts[0].where).toEqual({ applicationKey_stepName: { applicationKey: KEY, stepName: "labels" } });
+    expect(upserts[0].create).toMatchObject({
+      applicationKey: KEY,
+      groomingRunId: "run-1",
+      issueId: "issue-42",
+      provenance: "hosted-groomer",
+      stepName: "labels",
+      outcome: "applied",
+      labelsBefore: ["status/backlog"],
+      labelsAfter: ["status/done"],
+      laneBefore: null,
+      laneAfter: null,
     });
+    expect(upserts[1].where).toEqual({ applicationKey_stepName: { applicationKey: KEY, stepName: "lane" } });
+    expect(upserts[1].create).toMatchObject({
+      stepName: "lane",
+      laneBefore: "backlog",
+      laneAfter: "normal",
+      labelsBefore: [],
+    });
+    // A re-record never rewrites `before`: the update carries the run and only
+    // that step's after column.
+    expect(upserts[0].update).toEqual({ groomingRunId: "run-1", labelsAfter: ["status/done"] });
+    expect(upserts[1].update).toEqual({ groomingRunId: "run-1", laneAfter: "normal" });
   });
 
   it("propagates other database errors, so nothing is applied unclaimed", async () => {

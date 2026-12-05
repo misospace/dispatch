@@ -4,13 +4,16 @@
 -- pre-state an operator would need to roll a change back. This table records
 -- that pre-state.
 --
--- One row per landed step of an application whose outcome is "applied" or
--- "partial": the label set, the lane (Issue.currentLane), and the persisted
--- reason the groomer changed. It is keyed by the application key plus the step
--- name, so the same application never records a step twice and a later undo
--- can read the exact before values instead of re-deriving them. The before and
--- after columns are nullable so an application that captured no pre-state
--- renders as "unavailable" rather than as a wrong value.
+-- One row per landed dimension: the label set, the lane (Issue.currentLane),
+-- and each persisted reason column ("reason:<column>") the groomer actually
+-- moved. The labels row is recorded at the applier's confirmed GitHub write;
+-- the lane and reason rows are recorded atomically with the local Issue update
+-- that lands them, so a row never describes an intended write that did not
+-- land. Keyed by the application key plus the step name: a re-apply refreshes
+-- the after side only, so a later undo reads the original before values and a
+-- retry that lands more never leaves a stale after behind. The before and
+-- after columns are nullable so a dimension with an unreadable pre-state is
+-- simply absent rather than recorded as a wrong value.
 --
 -- Additive only: a new table, no existing column dropped or re-typed, so a
 -- database already at 20261129000000_add_pr_fix_review_conflict_flag applies

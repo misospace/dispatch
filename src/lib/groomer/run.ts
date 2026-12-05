@@ -52,10 +52,14 @@ import {
   makePrismaApplicationStore,
   readSteps,
   resolveCommentGate,
+  undoSnapshotAfterData,
+  undoSnapshotCreateData,
   type ApplicationStore,
   type ApplierGitHub,
   type ApplyResult,
-  type UndoContext,
+  type UndoReasonField,
+  type UndoSnapshotBase,
+  type UndoSnapshotRecord,
 } from "./mutation-applier";
 
 export interface GroomerRunResult {
@@ -1111,65 +1115,6 @@ async function executeGroomerRun(
 
     stage = "validated";
 
-    // Undo snapshots (#1736): the applier records typed before/after rows for a
-    // landed application, but it cannot see the two Issue-row dimensions — the
-    // lane and the verdict's persisted reason — because this run owns those
-    // writes. Supply them. `laneBefore` is the lane this run read at selection;
-    // the prior reason text is read once here so a landed application captures
-    // the exact pre-state instead of re-deriving it. The three reason columns
-    // are mutually exclusive after any applied groom, so the one holding text is
-    // the current reason. A `mark_*` verdict writes its owned column only when it
-    // carries text and clears the other two; any other verdict clears all three —
-    // so the post-write reason mirrors that, never a blind verdict text. A failed
-    // read omits the reason dimension entirely (an unknown pre-state must not be
-    // recorded as an empty one), and the applier records no reason row.
-    let priorReason:
-      | { needsInfoReason: string | null; blockedReason: string | null; notReadyReason: string | null }
-      | null
-      | undefined;
-    try {
-      priorReason = await deps.prisma.issue.findUnique({
-        where: { id: candidate.id },
-        select: { needsInfoReason: true, blockedReason: true, notReadyReason: true },
-      });
-    } catch {
-      priorReason = undefined;
-    }
-    let laneAfterForSnapshot: string | null = null;
-    try {
-      laneAfterForSnapshot = assertValidLaneForWrite(output.lane.id) ?? null;
-    } catch {
-      laneAfterForSnapshot = null;
-    }
-    const undoContext: UndoContext = {
-      laneBefore: candidate.currentLane ?? null,
-      laneAfter: laneAfterForSnapshot,
-    };
-    if (priorReason !== undefined) {
-      const ownedField =
-        output.nextGroomingAction === "mark_needs_info"
-          ? ("needsInfoReason" as const)
-          : output.nextGroomingAction === "mark_blocked"
-            ? ("blockedReason" as const)
-            : output.nextGroomingAction === "mark_not_ready"
-              ? ("notReadyReason" as const)
-              : null;
-      const ownedText =
-        ownedField === "needsInfoReason"
-          ? output.needsInfoReason
-          : ownedField === "blockedReason"
-            ? output.blockedReason
-            : ownedField === "notReadyReason"
-              ? notReadyReason
-              : null;
-      undoContext.reasonBefore =
-        priorReason?.needsInfoReason ?? priorReason?.blockedReason ?? priorReason?.notReadyReason ?? null;
-      // An owned-column write (or, when the verdict carries no text, the column
-      // it leaves untouched); a verdict that owns no column clears every reason.
-      undoContext.reasonAfter =
-        ownedField === null ? null : ownedText?.trim() ? ownedText : (priorReason?.[ownedField] ?? null);
-    }
-
     // Write mode: apply the diff idempotently, lowest impact first.
     const github: ApplierGitHub = {
       updateLabels: deps.updateLabels,
@@ -1197,7 +1142,6 @@ async function executeGroomerRun(
         force: options.force === true,
         commentCooldownHours: config.commentCooldownHours,
         commentPolicy,
-        undoContext,
         provenance: "hosted-groomer",
       },
       github,
@@ -1561,8 +1505,13 @@ async function executeGroomerRun(
       issueData.groomingVerifiedSha = preconditions.liveHeadSha;
     }
 
-    await deps.prisma.issue.update({
-      where: { id: candidate.id },
+    await updateIssueWithUndoSnapshots(deps.prisma, {
+      issueId: candidate.id,
+      applicationKey,
+      groomingRunId: groomingRun.id,
+      repoFullName: candidate.repoFullName,
+      issueNumber: candidate.number,
+      provenance: "hosted-groomer",
       data: issueData,
     });
 
@@ -1768,6 +1717,70 @@ function candidateSourceOf(candidate: { selectionReason?: string }): string {
     default:
       return "selector";
   }
+}
+
+/** The three persisted-reason columns an undo snapshot can move. */
+const UNDO_REASON_FIELDS = ["needsInfoReason", "blockedReason", "notReadyReason"] as const satisfies readonly UndoReasonField[];
+
+/** The Issue-row columns an undo snapshot describes, as read at write time. */
+type IssueUndoPreState = { currentLane: string | null } & { [F in UndoReasonField]: string | null };
+
+/**
+ * The lane/reason undo snapshots this Issue update actually lands (#1736).
+ * `before` is the row as it stands at the write — never the lane the selector
+ * observed — and a dimension is recorded only when the update moves it. A
+ * reason that changes columns is two field-identified rows, never one
+ * flattened text value; the after side mirrors the update payload's own
+ * set-or-keep semantics, so a verdict that carries no text for its owned
+ * column records nothing for it.
+ */
+export function buildIssueUndoSnapshots(before: IssueUndoPreState, data: Record<string, unknown>): UndoSnapshotRecord[] {
+  const snapshots: UndoSnapshotRecord[] = [];
+  if ("currentLane" in data) {
+    const laneBefore = before.currentLane ?? null;
+    const laneAfter = (data.currentLane as string | null | undefined) ?? null;
+    if (laneBefore !== laneAfter) {
+      snapshots.push({ stepName: "lane", outcome: "applied", laneBefore, laneAfter });
+    }
+  }
+  for (const field of UNDO_REASON_FIELDS) {
+    if (!(field in data)) continue;
+    const reasonBefore = before[field] ?? null;
+    const reasonAfter = (data[field] as string | null | undefined) ?? null;
+    if (reasonBefore !== reasonAfter) {
+      snapshots.push({ stepName: `reason:${field}`, outcome: "applied", reasonBefore, reasonAfter });
+    }
+  }
+  return snapshots;
+}
+
+/**
+ * Lands the run's Issue update together with its lane/reason undo snapshots in
+ * one narrow transaction (#1736): a snapshot row can never claim a landed
+ * lane/reason move the Issue row does not carry, because the facts commit or
+ * roll back together. The pre-state is read inside that transaction, so it is
+ * exactly what the update replaced; an unknown pre-state aborts the whole
+ * write (retryable) instead of recording an unknown as an empty one. The
+ * applier records the `labels` dimension at its own confirmed GitHub write.
+ */
+async function updateIssueWithUndoSnapshots(client: typeof prisma, input: UndoSnapshotBase & { data: Record<string, unknown> }): Promise<void> {
+  await client.$transaction(async (tx) => {
+    const before = await tx.issue.findUnique({
+      where: { id: input.issueId },
+      select: { currentLane: true, needsInfoReason: true, blockedReason: true, notReadyReason: true },
+    });
+    await tx.issue.update({ where: { id: input.issueId }, data: input.data });
+    if (!before) return;
+    for (const snapshot of buildIssueUndoSnapshots(before, input.data)) {
+      await tx.groomingUndoSnapshot.upsert({
+        where: {
+          applicationKey_stepName: { applicationKey: input.applicationKey, stepName: snapshot.stepName },
+        },
+        create: undoSnapshotCreateData(input, snapshot),
+        update: { groomingRunId: input.groomingRunId, ...undoSnapshotAfterData(snapshot) },
+      });
+    }
+  });
 }
 
 /**

@@ -55,7 +55,9 @@ const { mocks } = vi.hoisted(() => ({
       groomingRun: { create: vi.fn(), update: vi.fn(), findFirst: vi.fn(), findMany: vi.fn() },
       groomingApplication: { findUnique: vi.fn(), create: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
       groomingChildClaim: { findUnique: vi.fn(), create: vi.fn(), update: vi.fn() },
-      groomingUndoSnapshot: { createMany: vi.fn(async () => ({ count: 0 })) },
+      groomingUndoSnapshot: {
+        upsert: vi.fn(async (args: { create: Record<string, unknown> }) => args.create),
+      },
       groomerPendingReply: { updateMany: vi.fn(), upsert: vi.fn() },
       issue: { update: vi.fn(), findUnique: vi.fn(), findMany: vi.fn() },
       issueLifecycleEvent: { create: vi.fn(), upsert: vi.fn() },
@@ -388,6 +390,13 @@ describe("runHostedGroomer", () => {
     mocks.prisma.issue.findUnique.mockImplementation(async () => ({
       releaseSignal: mocks.issueProjection,
       groomingSummary: (mocks.issueRow.groomingSummary as string | null | undefined) ?? null,
+      // The undo-snapshot pre-read (#1736) reads these columns inside the
+      // write transaction: echo the simulated row so a test can seed the
+      // lane/reason state the run is expected to describe.
+      currentLane: (mocks.issueRow.currentLane as string | null | undefined) ?? null,
+      needsInfoReason: (mocks.issueRow.needsInfoReason as string | null | undefined) ?? null,
+      blockedReason: (mocks.issueRow.blockedReason as string | null | undefined) ?? null,
+      notReadyReason: (mocks.issueRow.notReadyReason as string | null | undefined) ?? null,
     }));
     mocks.prisma.issueLane.create.mockResolvedValue({ id: "lane-1" });
     mocks.prisma.agentRun.create.mockResolvedValue({ id: "run-1" });
@@ -1867,6 +1876,160 @@ describe("runHostedGroomer", () => {
         }),
       }),
     );
+  });
+
+  // Undo snapshots (#1736): the lane/reason rows describe the run's local
+  // Issue write, captured at that write inside one transaction — never the
+  // selection-time lane guess the applier used to be handed.
+  describe("undo snapshots at the local Issue write (dispatch#1736)", () => {
+    function upserted(): Array<Record<string, any>> {
+      return mocks.prisma.groomingUndoSnapshot.upsert.mock.calls.map((call: any[]) => call[0]);
+    }
+    function rows(): Array<Record<string, any>> {
+      return upserted().map((args) => args.create);
+    }
+
+    it("records the lane move from the row the write replaced, not from selection", async () => {
+      // The selected candidate reports lane "backlog"; the row actually holds
+      // "escalated" (a different writer moved it). The snapshot must carry
+      // what the committed update replaced.
+      mocks.issueRow.currentLane = "escalated";
+
+      await runHostedGroomer();
+
+      const lane = rows().find((row) => row.stepName === "lane");
+      expect(lane).toMatchObject({
+        stepName: "lane",
+        outcome: "applied",
+        laneBefore: "escalated",
+        laneAfter: "local",
+        provenance: "hosted-groomer",
+        issueId: "issue-42",
+        repoFullName: "org/repo",
+        issueNumber: 42,
+      });
+      // The label-set row is the applier's own write; this writer adds only
+      // the Issue-row dimensions.
+      expect(rows().filter((row) => row.stepName === "labels")).toHaveLength(1);
+    });
+
+    it("records no lane snapshot when the write does not move the lane", async () => {
+      mocks.issueRow.currentLane = "local";
+
+      await runHostedGroomer();
+
+      expect(rows().some((row) => row.stepName === "lane")).toBe(false);
+    });
+
+    it("records the lane move even when the application itself lands nothing", async () => {
+      // Labels already match the plan: the applier outcome is `noop`. The
+      // run's own lane write still lands, so the undo fact still exists —
+      // the case the applier-only recording used to miss.
+      mocks.selectGroomingCandidate.mockResolvedValue({ ...mockCandidate, labels: ["status/ready", "priority/p0"] });
+      mocks.issueRow.currentLane = "backlog";
+
+      const result = await runHostedGroomer();
+
+      expect(result!.appliedMutations).toMatchObject({ outcome: "noop" });
+      const lane = rows().find((row) => row.stepName === "lane");
+      expect(lane).toMatchObject({ laneBefore: "backlog", laneAfter: "local" });
+    });
+
+    it("records a cleared reason with its field identity", async () => {
+      // A ready verdict supersedes every reason column; the cleared column's
+      // text is recorded under the column that held it.
+      mocks.issueRow.blockedReason = "waiting on the infra rollout";
+
+      await runHostedGroomer();
+
+      const reason = rows().find((row) => row.stepName === "reason:blockedReason");
+      expect(reason).toMatchObject({ outcome: "applied", reasonBefore: "waiting on the infra rollout", reasonAfter: null });
+    });
+
+    it("records an identical text that moves between reason columns as two field-identified rows", async () => {
+      // The persisted blockedReason is exactly the text this needs-info verdict
+      // persists to needsInfoReason: a flattened scalar before/after would see
+      // no change; per-field rows capture both moves.
+      mocks.callGroomerLLM.mockResolvedValue(notReadyDraft("needs_info", { verdict: { lane: { id: "local", confidence: "high", reason: "r" } } }));
+      const moved = "human_question(product_decision): login.ts drops the return URL after a reset; the fix is local.";
+      mocks.issueRow.blockedReason = moved;
+
+      await runHostedGroomer();
+
+      const cleared = rows().find((row) => row.stepName === "reason:blockedReason");
+      const set = rows().find((row) => row.stepName === "reason:needsInfoReason");
+      expect(cleared).toMatchObject({ reasonBefore: moved, reasonAfter: null });
+      expect(set).toMatchObject({ reasonBefore: null, reasonAfter: moved });
+    });
+
+    it("aborts the Issue write instead of recording an unknown pre-state as an empty one", async () => {
+      const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const shared = mocks.prisma.issue.findUnique.getMockImplementation() as (args: unknown) => Promise<unknown>;
+      mocks.prisma.issue.findUnique.mockImplementation(async (args: any) => {
+        if (args?.select && "currentLane" in args.select) throw new Error("pre-state read failed");
+        return shared(args);
+      });
+
+      await expect(runHostedGroomer()).rejects.toThrow(/pre-state read failed/);
+      errSpy.mockRestore();
+
+      // The applier's own landed label write is still described; the lane and
+      // reason dimensions are not: an unknown pre-state is never persisted as
+      // the column being empty, and that write rolled back with the abort.
+      expect(rows().some((row) => row.stepName === "lane" || row.stepName.startsWith("reason:"))).toBe(false);
+    });
+
+    it("retains only the landed remote effects when the local write fails after labels landed", async () => {
+      // The review's regression: GitHub labels land, the Issue transaction then
+      // fails. The labels row (a confirmed remote effect) stays; no lane/reason
+      // row claims a local move that rolled back.
+      const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      mocks.issueRow.currentLane = "escalated";
+      mocks.prisma.issue.update.mockRejectedValueOnce(new Error("local write down"));
+
+      await expect(runHostedGroomer()).rejects.toThrow(/local write down/);
+      errSpy.mockRestore();
+
+      const local = rows().filter((row) => row.stepName === "lane" || row.stepName.startsWith("reason:"));
+      expect(local).toEqual([]);
+    });
+
+    it("records every populated reason column a superseding verdict clears", async () => {
+      // A legacy row carrying text in two reason columns at once: the ready
+      // verdict clears both, and each cleared column keeps its own identity.
+      mocks.issueRow.blockedReason = "waiting on the infra rollout";
+      mocks.issueRow.notReadyReason = "missing acceptance criteria";
+
+      await runHostedGroomer();
+
+      const cleared = rows().filter((row) => row.stepName.startsWith("reason:"));
+      expect(cleared).toHaveLength(2);
+      expect(cleared).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ stepName: "reason:blockedReason", reasonBefore: "waiting on the infra rollout", reasonAfter: null }),
+          expect.objectContaining({ stepName: "reason:notReadyReason", reasonBefore: "missing acceptance criteria", reasonAfter: null }),
+        ]),
+      );
+    });
+
+    it("records no undo row for a dry run or an observe run", async () => {
+      mocks.getHostedGroomerConfig.mockReturnValue({ ...mockConfig, dryRun: true });
+      await runHostedGroomer();
+      mocks.getHostedGroomerConfig.mockReturnValue({ ...mockConfig, mode: "observe" });
+      await runHostedGroomer();
+
+      expect(mocks.prisma.groomingUndoSnapshot.upsert).not.toHaveBeenCalled();
+    });
+
+    it("records no undo row when the application itself fails outright", async () => {
+      const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      mocks.updateIssueLabels.mockRejectedValueOnce(new Error("422"));
+
+      await expect(runHostedGroomer()).rejects.toThrow(/422/);
+      errSpy.mockRestore();
+
+      expect(mocks.prisma.groomingUndoSnapshot.upsert).not.toHaveBeenCalled();
+    });
   });
 
   // ─── Title rewriting tests ───

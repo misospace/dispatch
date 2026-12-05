@@ -1171,12 +1171,16 @@ model GroomingApplication {
 }
 
 // A typed before/after snapshot of one landed groomer mutation (#1736). One row
-// per landed step of an application whose outcome is `applied` or `partial` —
-// never a dry-run/observe plan, a noop, or a failed write. Keyed by the
-// application key plus the step, so the later undo endpoint restores the exact
-// pre-state without re-deriving it, and a re-apply of the same key never
-// duplicates a row. Nullable before/after columns let an application that
-// captured no pre-state render as "unavailable" rather than a wrong value.
+// per landed dimension: the `labels` row is recorded by the applier at its
+// confirmed GitHub write, and the `lane`/`reason:<column>` rows are recorded by
+// the groomer run atomically with the local Issue update that actually moved
+// them — so a row can never describe an intended write that did not land. Dry
+// runs, observe plans, failed writes and replays record nothing. Keyed by the
+// application key plus the step: a re-apply of the same key refreshes the after
+// side only, so `before` stays the original pre-state even when a retry lands
+// more after an earlier partial. Nullable before/after columns let a dimension
+// whose pre-state could not be read stay out of the table entirely rather than
+// appear as a wrong value.
 model GroomingUndoSnapshot {
   id             String   @id @default(cuid())
   applicationKey String
@@ -1185,8 +1189,10 @@ model GroomingUndoSnapshot {
   repoFullName   String
   issueNumber    Int
   // The landed step this snapshot describes: "labels" (a label-set move),
-  // "lane" (an Issue.currentLane move), or "reason" (the verdict's persisted
-  // reason move). Only the matching before/after pair is populated.
+  // "lane" (an Issue.currentLane move), or "reason:<column>" — one row per
+  // moved column (needsInfoReason, blockedReason, notReadyReason), so field
+  // identity survives even when identical text moves between columns. Only the
+  // matching before/after pair is populated.
   stepName       String
   // The step outcome at record time; recorded only once landed ("applied").
   outcome        String

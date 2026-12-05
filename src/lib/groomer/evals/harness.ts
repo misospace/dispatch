@@ -54,6 +54,8 @@ export interface GroomingOutcome {
   writes: GitHubWrites;
   /** Local Issue columns the run wrote (grooming fields + freshness baseline). */
   issueData: Record<string, unknown> | null;
+  /** GroomingUndoSnapshot rows the run recorded (#1736), in upsert order. */
+  undoSnapshots: Array<Record<string, unknown>>;
   mutationPlan?: Record<string, unknown>;
 }
 
@@ -210,8 +212,12 @@ export async function runCandidate(
 
   const applications: ApplicationRows = options.applications ?? new Map();
   const childClaims: ChildClaimRows = options.childClaims ?? new Map();
+  const undoSnapshots = new Map<string, Record<string, unknown>>();
   const runId = options.runId ?? `run-${c.id}`;
   const prisma = {
+    // Interactive transactions run against this same fake client, so the
+    // narrow Issue-write transaction (#1736) sees the same rows everywhere.
+    $transaction: async (callback: (tx: unknown) => Promise<unknown>) => callback(prisma),
     automationRepo: { findUnique: async () => ({ id: "repo-1", fullName: c.repoFullName, enabled: true }) },
     groomingRun: {
       create: async () => ({ id: runId, stage: "selected" }),
@@ -252,6 +258,29 @@ export async function runCandidate(
         if (where.attempts !== undefined && Number(row.attempts) !== where.attempts) return { count: 0 };
         row.attempts = Number(row.attempts) + 1;
         return { count: 1 };
+      },
+    },
+    // Undo snapshots (#1736), keyed the way Postgres enforces it: an upsert
+    // refreshes the after side only, never the original before state.
+    groomingUndoSnapshot: {
+      upsert: async ({
+        where,
+        create,
+        update,
+      }: {
+        where: { applicationKey_stepName: { applicationKey: string; stepName: string } };
+        create: Record<string, unknown>;
+        update: Record<string, unknown>;
+      }) => {
+        const key = `${where.applicationKey_stepName.applicationKey}\u0000${where.applicationKey_stepName.stepName}`;
+        const existing = undoSnapshots.get(key);
+        if (existing) {
+          Object.assign(existing, structuredClone(update));
+          return existing;
+        }
+        const row = structuredClone(create);
+        undoSnapshots.set(key, row);
+        return row;
       },
     },
     // Child-issue creation claims (#1066), in memory for this run.
@@ -353,6 +382,7 @@ export async function runCandidate(
     labelsAfter: writes.labels.at(-1) ?? [...c.issue.labels],
     writes,
     issueData,
+    undoSnapshots: [...undoSnapshots.values()],
     mutationPlan: result?.mutationPlan,
   };
 }
