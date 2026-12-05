@@ -251,6 +251,9 @@ describe("selectGroomingCandidate", () => {
     expect(result!.number).toBe(30);
   });
 
+  // Eligible because it carries no freshness baseline at all. The same issue
+  // with a current, applied, ready baseline is left alone (#1771) — the claim is
+  // not what makes this one a candidate.
   it("returns missing agent label issue as eligible", async () => {
     mocks.issueFindMany.mockResolvedValue([
       {
@@ -557,8 +560,11 @@ describe("selectGroomingCandidate", () => {
       mocks.issueFindMany.mockResolvedValue([{ ...fresh, id: "i1", number: 1 }]);
       mocks.groomingRunFindMany.mockResolvedValue([readyRun({ status: "partial" })]);
       expect(await selectGroomingCandidate(hosted)).toBeNull();
+      // The freshness/admission columns are read in every mode (#1771), because
+      // a disabled gate proves nothing about an issue's own readiness. What stays
+      // off is the extra GroomingRun lookup: a claimed issue needs no probe.
+      expect(mocks.issueFindMany.mock.calls[0][0].select).toHaveProperty("admissionOverrideId", true);
       expect(mocks.groomingRunFindMany).not.toHaveBeenCalled();
-      expect(mocks.issueFindMany.mock.calls[0][0].select).not.toHaveProperty("admissionOverrideId");
     });
 
     it("re-selects a fresh result the gate withholds", async () => {
@@ -590,6 +596,167 @@ describe("selectGroomingCandidate", () => {
       ]);
       mocks.groomingRunFindMany.mockResolvedValue([]);
       expect(await selectGroomingCandidate(hosted)).toMatchObject({ number: 3, selectionReason: "freshness_unknown" });
+    });
+  });
+
+  describe("a missing agent claim is not a grooming trigger (#1771)", () => {
+    const labels = ["status/ready", "priority/p1"];
+    const fingerprint = computeGroomingIssueFingerprint({ title: "Ready issue", body: "Body", state: "open", labels });
+    /** Fully triaged, ready, unclaimed, with a freshness baseline. */
+    const unclaimed = {
+      title: "Ready issue",
+      body: "Body",
+      state: "open",
+      url: "https://github.com/org/repo/issues/1",
+      labels,
+      currentLane: "local",
+      blockedReason: null,
+      groomedRunId: "run-1",
+      groomedIssueFingerprint: fingerprint,
+      groomedEvidenceDigest: "d",
+      groomedEvidenceScope: "paths",
+      groomingStaleAt: null,
+      groomingStaleReasons: [],
+      groomingVerifiedSha: "a".repeat(40),
+      admissionOverrideId: null,
+      commentsCount: 0,
+      repository: { fullName: "org/repo" },
+    };
+    const readyRun = (over: Record<string, unknown> = {}) => ({
+      id: "run-1",
+      status: "completed",
+      stage: "applied",
+      dryRun: false,
+      validatedOutput: { readiness: { ready: true, admission: "implementation", lane: "local", evidenceDigest: "d", reasons: [] } },
+      ...over,
+    });
+    const hosted = { freshnessBackfill: true, admissionRegroom: true };
+
+    beforeEach(() => {
+      mocks.groomingRunFindMany.mockResolvedValue([]);
+    });
+
+    afterEach(() => {
+      delete process.env.DISPATCH_QUEUE_ADMISSION_MODE;
+    });
+
+    it("leaves a prepared ready issue alone in every admission mode, for being unclaimed is not a gap", async () => {
+      // The admission mode must not decide this: `off` and `audit` withhold
+      // nothing, so they cannot be the reason a result counts as current.
+      for (const mode of ["off", "audit", "enforce"]) {
+        process.env.DISPATCH_QUEUE_ADMISSION_MODE = mode;
+        mocks.issueFindMany.mockResolvedValue([{ ...unclaimed, id: "i1", number: 1 }]);
+        mocks.groomingRunFindMany.mockResolvedValue([readyRun()]);
+        expect(await selectGroomingCandidate(hosted)).toBeNull();
+      }
+    });
+
+    it("also applies to a caller that opts out of admission re-grooming", async () => {
+      mocks.issueFindMany.mockResolvedValue([{ ...unclaimed, id: "i1", number: 1 }]);
+      mocks.groomingRunFindMany.mockResolvedValue([readyRun()]);
+      expect(await selectGroomingCandidate()).toBeNull();
+    });
+
+    it("does not spend more than one run lookup on the exemption", async () => {
+      mocks.issueFindMany.mockResolvedValue([
+        { ...unclaimed, id: "i1", number: 1 },
+        { ...unclaimed, id: "i2", number: 2, groomedRunId: "run-2" },
+      ]);
+      mocks.groomingRunFindMany.mockResolvedValue([readyRun(), readyRun({ id: "run-2" })]);
+      expect(await selectGroomingCandidate(hosted)).toBeNull();
+      expect(mocks.groomingRunFindMany).toHaveBeenCalledTimes(1);
+      expect(mocks.groomingRunFindMany.mock.calls[0][0]).toMatchObject({ where: { id: { in: ["run-1", "run-2"] } } });
+    });
+
+    it("gives the tick to real work instead of an unclaimed fully prepared issue", async () => {
+      mocks.issueFindMany.mockResolvedValue([
+        { ...unclaimed, id: "i1", number: 1 },
+        { ...unclaimed, id: "i2", number: 2, labels: ["status/ready"] },
+      ]);
+      mocks.groomingRunFindMany.mockResolvedValue([readyRun()]);
+      expect(await selectGroomingCandidate(hosted)).toMatchObject({ number: 2, selectionReason: "classification" });
+    });
+
+    it("still grooms a baseline-less unclaimed issue, without a run lookup", async () => {
+      mocks.issueFindMany.mockResolvedValue([
+        { ...unclaimed, id: "i1", number: 1, groomedRunId: null, groomedIssueFingerprint: null },
+      ]);
+      expect(await selectGroomingCandidate(hosted)).toMatchObject({ number: 1, selectionReason: "classification" });
+      expect(mocks.groomingRunFindMany).not.toHaveBeenCalled();
+    });
+
+    it("still grooms an unclaimed issue the freshness pass marked stale", async () => {
+      mocks.issueFindMany.mockResolvedValue([
+        { ...unclaimed, id: "i1", number: 1, groomingStaleAt: new Date(), groomingStaleReasons: ["human_comment"] },
+      ]);
+      expect(await selectGroomingCandidate(hosted)).toMatchObject({ number: 1, selectionReason: "stale" });
+    });
+
+    it("still grooms an unclaimed issue the admission gate withholds, and says why", async () => {
+      process.env.DISPATCH_QUEUE_ADMISSION_MODE = "enforce";
+      mocks.issueFindMany.mockResolvedValue([{ ...unclaimed, id: "i1", number: 1 }]);
+      mocks.groomingRunFindMany.mockResolvedValue([readyRun({ status: "partial" })]);
+      expect(await selectGroomingCandidate(hosted)).toMatchObject({ number: 1, selectionReason: "admission_withheld" });
+    });
+
+    it("still grooms an unclaimed issue whose cached state no longer matches its baseline", async () => {
+      // An edit the freshness pass has not recorded yet: the fingerprint check is
+      // what keeps an issue a claim cannot prove current inside the cooldown.
+      mocks.issueFindMany.mockResolvedValue([{ ...unclaimed, id: "i1", number: 1, body: "Edited by a human." }]);
+      mocks.groomingRunFindMany.mockResolvedValue([readyRun()]);
+      expect(await selectGroomingCandidate(hosted)).toMatchObject({ number: 1, selectionReason: "classification" });
+    });
+
+    it("still grooms an unpinned result, a dry-run/partial/failed receipt, and an unreadiness", async () => {
+      // The gate is off here on purpose: the receipts, not the mode, are the evidence.
+      process.env.DISPATCH_QUEUE_ADMISSION_MODE = "off";
+      const notCurrent: Array<[string, Record<string, unknown>, Record<string, unknown>]> = [
+        ["unpinned result", { groomingVerifiedSha: null }, {}],
+        ["dry run", {}, { dryRun: true }],
+        ["partial apply", {}, { status: "partial" }],
+        ["failed run", {}, { status: "failed" }],
+        ["unapplied stage", {}, { stage: "evidence" }],
+        ["missing readiness", {}, { validatedOutput: null }],
+        ["not-ready plan", {}, { validatedOutput: { readiness: { ready: false, admission: null, lane: null, evidenceDigest: "d", reasons: ["needs info"] } } }],
+        ["evidence mismatch", {}, { validatedOutput: { readiness: { ready: true, admission: "implementation", lane: "local", evidenceDigest: "other", reasons: [] } } }],
+      ];
+      for (const [label, rowOver, runOver] of notCurrent) {
+        mocks.issueFindMany.mockResolvedValue([{ ...unclaimed, ...rowOver, id: "i1", number: 1 }]);
+        mocks.groomingRunFindMany.mockResolvedValue([readyRun(runOver)]);
+        expect(await selectGroomingCandidate(hosted), label).toMatchObject({ number: 1, selectionReason: "classification" });
+      }
+    });
+
+    it("still grooms an unclaimed issue whose baseline run row is gone", async () => {
+      mocks.issueFindMany.mockResolvedValue([{ ...unclaimed, id: "i1", number: 1 }]);
+      mocks.groomingRunFindMany.mockResolvedValue([]);
+      expect(await selectGroomingCandidate(hosted)).toMatchObject({ number: 1, selectionReason: "classification" });
+    });
+
+    it("still grooms an escalation-only result that is not on the escalation lane", async () => {
+      mocks.issueFindMany.mockResolvedValue([{ ...unclaimed, id: "i1", number: 1 }]);
+      mocks.groomingRunFindMany.mockResolvedValue([
+        readyRun({ validatedOutput: { readiness: { ready: true, admission: "escalation", lane: "local", evidenceDigest: "d", reasons: [] } } }),
+      ]);
+      expect(await selectGroomingCandidate(hosted)).toMatchObject({ number: 1, selectionReason: "classification" });
+    });
+
+    it("leaves an unclaimed issue admitted by a current operator override alone", async () => {
+      const overrideId = "override-1";
+      mocks.issueFindMany.mockResolvedValue([
+        { ...unclaimed, id: "i1", number: 1, groomedRunId: overrideId, admissionOverrideId: overrideId, groomedEvidenceScope: "global" },
+      ]);
+      // No GroomingRun: an override IS the baseline, and it vouches for the row.
+      expect(await selectGroomingCandidate(hosted)).toBeNull();
+      expect(mocks.groomingRunFindMany).not.toHaveBeenCalled();
+    });
+
+    it("still grooms an unclaimed issue that is also missing a lane", async () => {
+      mocks.issueFindMany.mockResolvedValue([
+        { ...unclaimed, id: "i1", number: 1, currentLane: null },
+      ]);
+      mocks.groomingRunFindMany.mockResolvedValue([readyRun()]);
+      expect(await selectGroomingCandidate(hosted)).toMatchObject({ number: 1, selectionReason: "classification" });
     });
   });
 
