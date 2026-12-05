@@ -389,7 +389,8 @@ describe("repoLabelExists", () => {
 
 describe("fetchReopenAfter", () => {
   const since = new Date("2026-10-02T08:00:00Z");
-  const timelineUrl = `https://api.github.com/repos/acme/app/issues/42/timeline?since=${since.toISOString()}&per_page=100`;
+  const exclude = "commented,cross-referenced,subscribed,mentioned,unsubscribed,labeled,unlabeled";
+  const timelineUrl = `https://api.github.com/repos/acme/app/issues/42/timeline?since=${since.toISOString()}&per_page=100&exclude=${exclude}`;
   const okTimeline = (data: unknown, nextUrl?: string) => ({
     ok: true,
     status: 200,
@@ -412,6 +413,22 @@ describe("fetchReopenAfter", () => {
 
     expect(fetchWithRetry.mock.calls[0][0]).toBe(timelineUrl);
     expect(result).toEqual(new Date("2026-10-05T00:00:00Z"));
+  });
+
+  it("excludes high-volume discussion events without dropping reopen evidence (#1734)", async () => {
+    // The exclude vocabulary is the payload event names: the live API answers
+    // 400 for a name outside it (e.g. `comment`), which would fail every
+    // close, and dropping `reopened` would discard the evidence this read asks for.
+    fetchWithRetry.mockResolvedValue(okTimeline([
+      { event: "reopened", created_at: "2026-10-03T00:00:00Z" },
+    ]));
+
+    await expect(fetchReopenAfter("acme/app", 42, since)).resolves.toEqual(new Date("2026-10-03T00:00:00Z"));
+
+    const excluded = (new URL(String(fetchWithRetry.mock.calls[0][0])).searchParams.get("exclude") ?? "").split(",");
+    expect(excluded).toContain("commented");
+    expect(excluded).not.toContain("comment");
+    expect(excluded).not.toContain("reopened");
   });
 
   it("returns null when the read holds no reopened activity after `since`", async () => {
