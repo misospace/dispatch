@@ -1859,6 +1859,9 @@ describe("undo snapshots (dispatch#1736)", () => {
     const result = await applyGroomingMutations(applyInput(fullDiff()), github, store);
     expect(result.outcome).toBe("partial");
     expect(store.snapshots.map((s) => s.stepName)).toEqual(["labels"]);
+    // The persisted outcome is the application outcome, not a hardcoded
+    // "applied": a partial application never overstates its landing.
+    expect(store.snapshots.find((s) => s.stepName === "labels")?.outcome).toBe("partial");
     expect(store.snapshots.find((s) => s.stepName === "labels")?.labelsAfter).toEqual(expect.arrayContaining(["type/bug"]));
   });
 
@@ -1882,10 +1885,15 @@ describe("undo snapshots (dispatch#1736)", () => {
 
   it("buildUndoSnapshots emits a labels row only when the landed set differs from the read set", () => {
     const base = fullDiff();
-    expect(buildUndoSnapshots(base, base.labelsBefore)).toEqual([]);
+    expect(buildUndoSnapshots(base, base.labelsBefore, "applied")).toEqual([]);
     const landed = [...base.labelsBefore, "type/bug"];
-    expect(buildUndoSnapshots(base, landed)).toEqual([
+    expect(buildUndoSnapshots(base, landed, "applied")).toEqual([
       { stepName: "labels", outcome: "applied", labelsBefore: base.labelsBefore, labelsAfter: landed },
+    ]);
+    // The row carries the application outcome, so a partial application never
+    // persists an "applied" claim it did not earn.
+    expect(buildUndoSnapshots(base, landed, "partial")).toEqual([
+      { stepName: "labels", outcome: "partial", labelsBefore: base.labelsBefore, labelsAfter: landed },
     ]);
   });
 

@@ -1758,13 +1758,19 @@ export function buildIssueUndoSnapshots(before: IssueUndoPreState, data: Record<
  * Lands the run's Issue update together with its lane/reason undo snapshots in
  * one narrow transaction (#1736): a snapshot row can never claim a landed
  * lane/reason move the Issue row does not carry, because the facts commit or
- * roll back together. The pre-state is read inside that transaction, so it is
- * exactly what the update replaced; an unknown pre-state aborts the whole
- * write (retryable) instead of recording an unknown as an empty one. The
- * applier records the `labels` dimension at its own confirmed GitHub write.
+ * roll back together. The pre-state is read inside that transaction behind a
+ * FOR UPDATE lock on the Issue row, so a concurrent writer serializes behind
+ * this one and the read is exactly what the update replaced (an unlocked read
+ * under READ COMMITTED could describe a value the update never saw); an
+ * unknown pre-state aborts the whole write (retryable) instead of recording an
+ * unknown as an empty one. The applier records the `labels` dimension at its
+ * own confirmed GitHub write.
  */
 async function updateIssueWithUndoSnapshots(client: typeof prisma, input: UndoSnapshotBase & { data: Record<string, unknown> }): Promise<void> {
   await client.$transaction(async (tx) => {
+    // Row lock first: the pre-state read and the update below must see the
+    // same row version. Same pattern as the guarded sync prune (#1587).
+    await tx.$queryRaw`SELECT id FROM "Issue" WHERE id = ${input.issueId} FOR UPDATE`;
     const before = await tx.issue.findUnique({
       where: { id: input.issueId },
       select: { currentLane: true, needsInfoReason: true, blockedReason: true, notReadyReason: true },

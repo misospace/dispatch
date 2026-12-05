@@ -1009,14 +1009,20 @@ export async function postCommentIdempotently(
  * owns this because it is the only writer that sees the label set land (its own
  * GitHub write). The lane and reason dimensions live on the Issue row and are
  * written by run.ts, so run.ts records them at that write (see
- * `buildIssueUndoSnapshots`), never from a selection-time guess.
+ * `buildIssueUndoSnapshots`), never from a selection-time guess. `outcome` is
+ * the application outcome at record time — `partial` when a later step failed,
+ * so the row never claims a fully applied landing the application did not have.
  */
-export function buildUndoSnapshots(diff: GroomingMutationDiff, landedLabels: string[]): UndoSnapshotRecord[] {
+export function buildUndoSnapshots(
+  diff: GroomingMutationDiff,
+  landedLabels: string[],
+  outcome: ApplyOutcome,
+): UndoSnapshotRecord[] {
   if (sameLabelSet(diff.labelsBefore, landedLabels)) return [];
   return [
     {
       stepName: "labels",
-      outcome: "applied",
+      outcome,
       labelsBefore: [...diff.labelsBefore],
       labelsAfter: [...landedLabels],
     },
@@ -1395,7 +1401,7 @@ export async function applyGroomingMutations(
   // that write; the applier never claims them. Best-effort: a store failure is
   // logged, never allowed to undo a landed write.
   if (outcome === "applied" || outcome === "partial") {
-    const snapshots = buildUndoSnapshots(diff, labels);
+    const snapshots = buildUndoSnapshots(diff, labels, outcome);
     if (snapshots.length > 0) {
       try {
         await store.recordUndoSnapshots({

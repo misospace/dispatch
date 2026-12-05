@@ -1921,6 +1921,37 @@ describe("runHostedGroomer", () => {
       expect(rows().some((row) => row.stepName === "lane")).toBe(false);
     });
 
+    it("locks the Issue row before the pre-state read and the update", async () => {
+      // The pre-state read only describes what the update replaces if no
+      // concurrent writer lands between them: pin the FOR UPDATE row lock and
+      // its position ahead of both. Weaker locks (FOR NO KEY UPDATE, FOR
+      // SHARE) serialize nothing against a plain UPDATE.
+      const order: string[] = [];
+      mocks.prisma.$queryRaw.mockImplementation(async () => {
+        order.push("lock");
+        return [];
+      });
+      const sharedFindUnique = mocks.prisma.issue.findUnique.getMockImplementation() as (args: unknown) => Promise<unknown>;
+      mocks.prisma.issue.findUnique.mockImplementation(async (args: any) => {
+        if (args?.select && "currentLane" in args.select) order.push("pre-read");
+        return sharedFindUnique(args);
+      });
+      const sharedUpdate = mocks.prisma.issue.update.getMockImplementation() as (args: unknown) => Promise<unknown>;
+      mocks.prisma.issue.update.mockImplementation(async (args: any) => {
+        order.push("update");
+        return sharedUpdate(args);
+      });
+
+      await runHostedGroomer();
+
+      expect(order).toEqual(["lock", "pre-read", "update"]);
+      const [lockQuery] = mocks.prisma.$queryRaw.mock.calls[0] as [TemplateStringsArray, ...unknown[]];
+      const lockSql = lockQuery.join("$1");
+      expect(lockSql).toContain('FROM "Issue"');
+      expect(lockSql).toContain("FOR UPDATE");
+      expect(lockSql).not.toContain("FOR NO KEY UPDATE");
+    });
+
     it("records the lane move even when the application itself lands nothing", async () => {
       // Labels already match the plan: the applier outcome is `noop`. The
       // run's own lane write still lands, so the undo fact still exists —

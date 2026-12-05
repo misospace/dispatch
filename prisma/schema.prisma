@@ -1194,7 +1194,8 @@ model GroomingUndoSnapshot {
   // identity survives even when identical text moves between columns. Only the
   // matching before/after pair is populated.
   stepName       String
-  // The step outcome at record time; recorded only once landed ("applied").
+  // The application outcome at record time; recorded only once landed
+  // ("applied", or "partial" when a later step failed after this one).
   outcome        String
   labelsBefore   String[] @default([])
   labelsAfter    String[] @default([])

@@ -218,6 +218,9 @@ export async function runCandidate(
     // Interactive transactions run against this same fake client, so the
     // narrow Issue-write transaction (#1736) sees the same rows everywhere.
     $transaction: async (callback: (tx: unknown) => Promise<unknown>) => callback(prisma),
+    // The FOR UPDATE row lock of that transaction (#1736 review): in-memory
+    // rows need no locking, but the statement must resolve.
+    $queryRaw: async () => [],
     automationRepo: { findUnique: async () => ({ id: "repo-1", fullName: c.repoFullName, enabled: true }) },
     groomingRun: {
       create: async () => ({ id: runId, stage: "selected" }),

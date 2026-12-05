@@ -8,12 +8,13 @@ vi.mock("@/lib/dispatch-env", () => makeDispatchEnvMock());
 const { mocks } = vi.hoisted(() => ({
   mocks: {
     deleteMany: vi.fn().mockResolvedValue({ count: 5 }),
+    count: vi.fn().mockResolvedValue(0),
   },
 }));
 
 vi.mock("@/lib/prisma", () => ({
   prisma: {
-    issue: { deleteMany: mocks.deleteMany },
+    issue: { deleteMany: mocks.deleteMany, count: mocks.count },
   },
 }));
 
@@ -38,7 +39,7 @@ describe("POST /api/issues/prune-closed — auth", () => {
 });
 
 describe("POST /api/issues/prune-closed — business logic", () => {
-  beforeEach(() => { vi.clearAllMocks(); mocks.deleteMany.mockResolvedValue({ count: 3 }); });
+  beforeEach(() => { vi.clearAllMocks(); mocks.deleteMany.mockResolvedValue({ count: 3 }); mocks.count.mockResolvedValue(0); });
 
   it("prunes closed issues and returns count", async () => {
     const res = await POST(new Request("http://localhost/api/issues/prune-closed", {
@@ -49,10 +50,35 @@ describe("POST /api/issues/prune-closed — business logic", () => {
     const body = await res.json();
     expect(body.success).toBe(true);
     expect(body.prunedCount).toBe(3);
+    expect(body.skippedWithUndoSnapshots).toBe(0);
+    // Undo snapshots are live undo state: the bulk prune must never cascade
+    // them away, so issues that carry one are excluded from the delete.
     expect(mocks.deleteMany).toHaveBeenCalledWith({
       where: {
         state: "closed",
         closedAt: expect.any(Object),
+        groomingUndoSnapshots: { none: {} },
+      },
+    });
+  });
+
+  it("skips issues with undo snapshot dependents and reports the held count", async () => {
+    mocks.count.mockResolvedValue(2);
+    mocks.deleteMany.mockResolvedValue({ count: 1 });
+
+    const res = await POST(new Request("http://localhost/api/issues/prune-closed", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${mockToken}` },
+    }));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.prunedCount).toBe(1);
+    expect(body.skippedWithUndoSnapshots).toBe(2);
+    expect(mocks.count).toHaveBeenCalledWith({
+      where: {
+        state: "closed",
+        closedAt: expect.any(Object),
+        groomingUndoSnapshots: { some: {} },
       },
     });
   });
