@@ -345,7 +345,8 @@ async function executeGroomerRun(
     // defers exactly as before, so the run fails and backs off instead of
     // recording an invalid lane (#1772 moved the ordinary in-flight refusal
     // before the model call too, but a retired lane id is a configuration
-    // fault, not a skippable groom).
+    // fault, not a skippable groom; the refusal block below asserts the same
+    // id for a claim the cache has not synced yet).
     if (inFlightStatus(candidate.labels)) assertValidLaneForWrite(candidate.currentLane);
     if (!observe) {
       // Observe (#1542) is read-only over Dispatch queue state: `upsertLease`
@@ -521,6 +522,10 @@ async function executeGroomerRun(
     // trail, terminal GroomingRunRecord).
     const inFlight = inFlightStatus(candidate.labels) ?? inFlightStatus(evidence.issue.labels);
     if (inFlight) {
+      // Same fail-closed lane check the cached fail-fast above (#1588) applies
+      // to a claim only the live snapshot shows, so a retired lane id fails
+      // and backs off on either source instead of skipping silently.
+      assertValidLaneForWrite(candidate.currentLane);
       const skipped: Record<string, unknown> = { skipped: "in_flight_status", inFlightStatus: inFlight };
       const refusalResult = (): GroomerRunResult => ({
         candidateNumber: candidate.number,

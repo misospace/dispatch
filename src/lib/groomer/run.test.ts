@@ -5254,6 +5254,33 @@ Investigate session handling in auth module.`;
       );
     });
 
+    it("fails the same way when only the live snapshot shows the in-flight claim", async () => {
+      const claimed = { ...mockCandidate, currentLane: "prehistoric-lane" };
+      mocks.selectGroomingCandidate.mockResolvedValue(claimed);
+      mocks.collectGroomingEvidenceSnapshot.mockResolvedValue({
+        ...mockEvidence,
+        issue: { ...mockEvidence.issue, labels: ["priority/p0", "status/in-progress"] },
+      });
+
+      await expect(runHostedGroomer()).rejects.toThrow(/unknown lane id "prehistoric-lane"/);
+
+      // A retired lane id is a configuration fault on either source: the run
+      // fails and backs off instead of skipping silently (dispatch#1588).
+      expect(mocks.callGroomerLLM).not.toHaveBeenCalled();
+      expect(mocks.updateIssueLabels).not.toHaveBeenCalled();
+      expect(mocks.prisma.issue.update).not.toHaveBeenCalledWith(
+        expect.objectContaining({ data: expect.objectContaining({ currentLane: expect.anything() }) }),
+      );
+      expect(mocks.prisma.groomingRun.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            status: "failed",
+            errorMessage: expect.stringContaining('unknown lane id "prehistoric-lane"'),
+          }),
+        }),
+      );
+    });
+
     it("resolves an aliased stored lane at the laneAfter stamp instead of failing", async () => {
       const claimed = {
         ...mockCandidate,
