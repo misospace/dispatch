@@ -44,6 +44,7 @@ model Issue {
   groomingRuns                GroomingRun[]
   groomingApplications        GroomingApplication[]
   groomingChildClaims         GroomingChildClaim[]
+  groomingUndoSnapshots       GroomingUndoSnapshot[]
   groomerPendingReplies       GroomerPendingReply[]
   lifecycleEvents             IssueLifecycleEvent[]
   handoffSettlements          IssueHandoffSettlement[]
@@ -1167,6 +1168,52 @@ model GroomingApplication {
 
   @@index([issueId])
   @@index([groomingRunId])
+}
+
+// A typed before/after snapshot of one landed groomer mutation (#1736). One row
+// per landed dimension: the `labels` row is recorded by the applier at its
+// confirmed GitHub write, and the `lane`/`reason:<column>` rows are recorded by
+// the groomer run atomically with the local Issue update that actually moved
+// them — so a row can never describe an intended write that did not land. Dry
+// runs, observe plans, failed writes and replays record nothing. Keyed by the
+// application key plus the step: a re-apply of the same key refreshes the after
+// side only, so `before` stays the original pre-state even when a retry lands
+// more after an earlier partial. Nullable before/after columns let a dimension
+// whose pre-state could not be read stay out of the table entirely rather than
+// appear as a wrong value.
+model GroomingUndoSnapshot {
+  id             String   @id @default(cuid())
+  applicationKey String
+  groomingRunId  String?
+  issueId        String
+  repoFullName   String
+  issueNumber    Int
+  // The landed step this snapshot describes: "labels" (a label-set move),
+  // "lane" (an Issue.currentLane move), or "reason:<column>" — one row per
+  // moved column (needsInfoReason, blockedReason, notReadyReason), so field
+  // identity survives even when identical text moves between columns. Only the
+  // matching before/after pair is populated.
+  stepName       String
+  // The application outcome at record time; recorded only once landed
+  // ("applied", "partial" when a later step failed after this one, or "noop"
+  // for a landed local-only lane/reason move).
+  outcome        String
+  labelsBefore   String[] @default([])
+  labelsAfter    String[] @default([])
+  laneBefore     String?
+  laneAfter      String?
+  reasonBefore   String?  @db.Text
+  reasonAfter    String?  @db.Text
+  // Provenance discriminator: which automation produced this snapshot, so a
+  // later source writing the same shape stays distinguishable.
+  provenance     String   @default("hosted-groomer")
+  createdAt      DateTime @default(now())
+
+  issue Issue @relation(fields: [issueId], references: [id], onDelete: Cascade)
+
+  @@unique([applicationKey, stepName])
+  @@index([issueId, createdAt])
+  @@index([repoFullName, issueNumber])
 }
 
 /// One row per child brief the hosted groomer intends for a decomposed parent

@@ -15,6 +15,7 @@ import {
   MANAGED_BODY_END,
   MANAGED_BODY_START,
   applyGroomingMutations,
+  buildUndoSnapshots,
   parseDecompositionBody,
   renderDecompositionBody,
   renderDecompositionSection,
@@ -27,6 +28,8 @@ import {
   MAX_GITHUB_BODY_CHARS,
   parseManagedBody,
   renderManagedBody,
+  undoSnapshotAfterData,
+  undoSnapshotCoalesces,
   type ApplicationRecord,
   type ApplicationStore,
   type ApplierGitHub,
@@ -34,6 +37,7 @@ import {
   type ApplySteps,
   type ChildClaimRecord,
   type GroomingMutationDiff,
+  type UndoSnapshotRecord,
 } from "./mutation-applier";
 
 const HEAD = "aaaa1111bbbb2222";
@@ -616,15 +620,18 @@ function memoryStore(initial?: ApplicationRecord): ApplicationStore & {
   rows: Map<string, ApplicationRecord>;
   children: Map<string, ChildClaimRecord>;
   decompositionStates: Array<{ labels: readonly string[]; followUpUrls: string[] }>;
+  snapshots: UndoSnapshotRecord[];
 } {
   const rows = new Map<string, ApplicationRecord>();
   const children = new Map<string, ChildClaimRecord>();
   const decompositionStates: Array<{ labels: readonly string[]; followUpUrls: string[] }> = [];
+  const snapshots: UndoSnapshotRecord[] = [];
   if (initial) rows.set(initial.applicationKey, initial);
   return {
     rows,
     children,
     decompositionStates,
+    snapshots,
     find: async (key) => rows.get(key) ?? null,
     claim: async (input) => {
       const existing = rows.get(input.applicationKey) ?? null;
@@ -679,6 +686,15 @@ function memoryStore(initial?: ApplicationRecord): ApplicationStore & {
     // integration tests; the in-memory fake records the call only.
     setDecompositionState: async (input) => {
       decompositionStates.push({ labels: input.issue.labels, followUpUrls: input.followUpUrls });
+    },
+    // #1736: upsert keyed by step as the real store does — a re-record keeps the
+    // original before side and refreshes only the after side.
+    recordUndoSnapshots: async (input) => {
+      for (const snapshot of input.snapshots) {
+        const existing = snapshots.find((s) => s.stepName === snapshot.stepName);
+        if (existing) Object.assign(existing, undoSnapshotAfterData(snapshot));
+        else snapshots.push(structuredClone(snapshot));
+      }
     },
   };
 }
@@ -1782,6 +1798,135 @@ function addCommentBody(github: ApplierGitHub): string {
   return (github.addComment as ReturnType<typeof vi.fn>).mock.calls[0][2] as string;
 }
 
+describe("undo snapshots (dispatch#1736)", () => {
+  // A diff with nothing to write: live labels already match, and there is no
+  // comment, title/body, close, or decomposition. Every step is a noop.
+  function noopDiff(): GroomingMutationDiff {
+    const base = fullDiff();
+    return {
+      ...base,
+      labelsStep: base.labelsBefore,
+      labelsAfter: base.labelsBefore,
+      comment: null,
+      title: null,
+      body: null,
+      close: false,
+      children: null,
+    };
+  }
+
+  it("records a typed label snapshot for a landed application", async () => {
+    const { github } = fakeGitHub();
+    const store = memoryStore();
+    const result = await applyGroomingMutations(applyInput(fullDiff()), github, store);
+    expect(result.outcome).toBe("applied");
+    const labels = store.snapshots.find((s) => s.stepName === "labels");
+    expect(labels).toBeDefined();
+    expect(labels?.outcome).toBe("applied");
+    expect(labels?.labelsBefore).toEqual(expect.arrayContaining(["status/backlog"]));
+    expect(labels?.labelsAfter).toEqual(expect.arrayContaining(["status/done", "type/bug"]));
+    // The applier records only its own label write; lane and reason rows are
+    // run.ts's, recorded atomically with the local Issue update.
+    expect(store.snapshots.map((s) => s.stepName)).toEqual(["labels"]);
+  });
+
+  it("records nothing on a noop", async () => {
+    const { github } = fakeGitHub();
+    const store = memoryStore();
+    const result = await applyGroomingMutations(applyInput(noopDiff()), github, store);
+    expect(result.outcome).toBe("noop");
+    expect(store.snapshots).toEqual([]);
+  });
+
+  it("records nothing when the first needed write fails", async () => {
+    const { github } = fakeGitHub({
+      updateLabels: vi.fn(async () => {
+        throw new Error("422");
+      }),
+    });
+    const store = memoryStore();
+    const result = await applyGroomingMutations(applyInput(fullDiff()), github, store);
+    expect(result.outcome).toBe("failed");
+    expect(store.snapshots).toEqual([]);
+  });
+
+  it("records only the label snapshot on a partial application", async () => {
+    const { github } = fakeGitHub({
+      addComment: vi.fn(async () => {
+        throw new Error("504");
+      }),
+    });
+    const store = memoryStore();
+    const result = await applyGroomingMutations(applyInput(fullDiff()), github, store);
+    expect(result.outcome).toBe("partial");
+    expect(store.snapshots.map((s) => s.stepName)).toEqual(["labels"]);
+    // The persisted outcome is the application outcome, not a hardcoded
+    // "applied": a partial application never overstates its landing.
+    expect(store.snapshots.find((s) => s.stepName === "labels")?.outcome).toBe("partial");
+    expect(store.snapshots.find((s) => s.stepName === "labels")?.labelsAfter).toEqual(expect.arrayContaining(["type/bug"]));
+  });
+
+  it("records nothing on a replay of an already-applied application", async () => {
+    const { github } = fakeGitHub();
+    const store = memoryStore();
+    await applyGroomingMutations(applyInput(fullDiff()), github, store);
+    expect(store.snapshots.length).toBeGreaterThan(0);
+    // Instrument the store so a replayed application proves it never re-records,
+    // independent of the fake's own de-duplication.
+    let recordCalls = 0;
+    const inner = store.recordUndoSnapshots.bind(store);
+    store.recordUndoSnapshots = async (input) => {
+      recordCalls += 1;
+      await inner(input);
+    };
+    const replay = await applyGroomingMutations(applyInput(fullDiff(), { groomingRunId: "run-2" }), github, store);
+    expect(replay.outcome).toBe("replayed");
+    expect(recordCalls).toBe(0);
+  });
+
+  it("buildUndoSnapshots emits a labels row only when the landed set differs from the read set", () => {
+    const base = fullDiff();
+    expect(buildUndoSnapshots(base, base.labelsBefore, "applied")).toEqual([]);
+    const landed = [...base.labelsBefore, "type/bug"];
+    expect(buildUndoSnapshots(base, landed, "applied")).toEqual([
+      { stepName: "labels", outcome: "applied", labelsBefore: base.labelsBefore, labelsAfter: landed },
+    ]);
+    // The row carries the application outcome, so a partial application never
+    // persists an "applied" claim it did not earn.
+    expect(buildUndoSnapshots(base, landed, "partial")).toEqual([
+      { stepName: "labels", outcome: "partial", labelsBefore: base.labelsBefore, labelsAfter: landed },
+    ]);
+  });
+
+  it("a retry of a partial refreshes only the after side of the recorded label snapshot", async () => {
+    // A close-branch diff with nothing else to write, so the only landings are
+    // the labels step (attempt 1) and the close + done_label (attempt 2).
+    const diff: GroomingMutationDiff = { ...fullDiff(), comment: null, title: null, body: null };
+    const store = memoryStore();
+    const first = fakeGitHub({
+      closeIssue: vi.fn(async () => {
+        throw new Error("502");
+      }),
+    });
+    const partial = await applyGroomingMutations(applyInput(diff), first.github, store);
+    expect(partial.outcome).toBe("partial");
+    const labelsRow = () => store.snapshots.find((s) => s.stepName === "labels");
+    expect(labelsRow()?.labelsBefore).toEqual(diff.labelsBefore);
+    expect(labelsRow()?.labelsAfter).toEqual(diff.labelsStep);
+
+    const retry = fakeGitHub();
+    const resumed = await applyGroomingMutations(applyInput(diff, { groomingRunId: "run-2" }), retry.github, store);
+    expect(resumed.outcome).toBe("applied");
+    expect(retry.calls).toEqual(["close", "labels:status/done"]);
+    // The undo target stays the original pre-state; the after side follows the
+    // close step's final label set, and the outcome follows the landing that
+    // completed the application instead of freezing at `partial` (#1770).
+    expect(labelsRow()?.labelsBefore).toEqual(diff.labelsBefore);
+    expect(labelsRow()?.labelsAfter).toEqual(diff.labelsAfter);
+    expect(labelsRow()?.outcome).toBe("applied");
+  });
+});
+
 describe("makePrismaApplicationStore", () => {
   function client() {
     const rows = new Map<string, ApplicationRecord>();
@@ -1809,6 +1954,15 @@ describe("makePrismaApplicationStore", () => {
         findUnique: vi.fn(async (): Promise<ChildClaimRecord | null> => null),
         create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => data),
         update: vi.fn(async () => ({})),
+      },
+      groomingUndoSnapshot: {
+        upsert: vi.fn(
+          async (args: {
+            where: { applicationKey_stepName: { applicationKey: string; stepName: string } };
+            create: Record<string, unknown>;
+            update: Record<string, unknown>;
+          }) => args.create,
+        ),
       },
       issue: { update: vi.fn(async () => ({})) },
       auditLog: { create: vi.fn(async () => ({})) },
@@ -1885,6 +2039,109 @@ describe("makePrismaApplicationStore", () => {
       applicationKey: KEY,
     });
     expect(claimed.existing).toEqual(winner);
+  });
+
+  it("upserts each undo snapshot keyed by application and step, refreshing only the after side", async () => {
+    const c = client();
+    const store = makePrismaApplicationStore(c);
+    await store.recordUndoSnapshots({
+      applicationKey: KEY,
+      groomingRunId: "run-1",
+      repoFullName: "org/repo",
+      issueNumber: 42,
+      issueId: "issue-42",
+      provenance: "hosted-groomer",
+      snapshots: [
+        { stepName: "labels", outcome: "applied", labelsBefore: ["status/backlog"], labelsAfter: ["status/done"] },
+        { stepName: "lane", outcome: "applied", laneBefore: "backlog", laneAfter: "normal" },
+      ],
+    });
+    expect(c.groomingUndoSnapshot.upsert).toHaveBeenCalledTimes(2);
+    const upserts = c.groomingUndoSnapshot.upsert.mock.calls.map(([args]) => args);
+    expect(upserts[0].where).toEqual({ applicationKey_stepName: { applicationKey: KEY, stepName: "labels" } });
+    expect(upserts[0].create).toMatchObject({
+      applicationKey: KEY,
+      groomingRunId: "run-1",
+      issueId: "issue-42",
+      provenance: "hosted-groomer",
+      stepName: "labels",
+      outcome: "applied",
+      labelsBefore: ["status/backlog"],
+      labelsAfter: ["status/done"],
+      laneBefore: null,
+      laneAfter: null,
+    });
+    expect(upserts[1].where).toEqual({ applicationKey_stepName: { applicationKey: KEY, stepName: "lane" } });
+    expect(upserts[1].create).toMatchObject({
+      stepName: "lane",
+      laneBefore: "backlog",
+      laneAfter: "normal",
+      labelsBefore: [],
+    });
+    // A re-record never rewrites `before`: the update carries the run, that
+    // step's after column, and the current outcome — so a step recorded
+    // `partial` by an earlier attempt is promoted once a later one of the same
+    // key lands it fully (#1770 review).
+    expect(upserts[0].update).toEqual({ groomingRunId: "run-1", outcome: "applied", labelsAfter: ["status/done"] });
+    expect(upserts[1].update).toEqual({ groomingRunId: "run-1", outcome: "applied", laneAfter: "normal" });
+  });
+
+  it("promotes a step recorded `partial` to the outcome of the landing that completed it", async () => {
+    const c = client();
+    const store = makePrismaApplicationStore(c);
+    const base = {
+      applicationKey: KEY,
+      groomingRunId: "run-1",
+      repoFullName: "org/repo",
+      issueNumber: 42,
+      issueId: "issue-42",
+      provenance: "hosted-groomer",
+    };
+    await store.recordUndoSnapshots({
+      ...base,
+      snapshots: [{ stepName: "labels", outcome: "partial", labelsBefore: ["status/backlog"], labelsAfter: ["status/ready"] }],
+    });
+    await store.recordUndoSnapshots({
+      ...base,
+      groomingRunId: "run-2",
+      snapshots: [{ stepName: "labels", outcome: "applied", labelsBefore: ["status/backlog"], labelsAfter: ["status/done"] }],
+    });
+    const [first, second] = c.groomingUndoSnapshot.upsert.mock.calls.map(([args]) => args);
+    expect(first.create).toMatchObject({ outcome: "partial" });
+    expect(second.update).toMatchObject({ outcome: "applied", labelsAfter: ["status/done"] });
+    expect(second.update).not.toHaveProperty("labelsBefore");
+  });
+
+  describe("undoSnapshotCoalesces", () => {
+    const stored = (overrides: Record<string, unknown> = {}) => ({
+      provenance: "hosted-groomer",
+      laneAfter: null,
+      reasonAfter: null,
+      ...overrides,
+    });
+
+    it("coalesces only when the stored after side equals the value the new write replaces", () => {
+      expect(
+        undoSnapshotCoalesces(stored({ laneAfter: "normal" }), { stepName: "lane", outcome: "applied", laneBefore: "normal", laneAfter: "local" }, "hosted-groomer"),
+      ).toBe(true);
+      // An intervening local write moved the column: stored after no longer
+      // equals this write's actual before, so the stored row cannot absorb it.
+      expect(
+        undoSnapshotCoalesces(stored({ laneAfter: "normal" }), { stepName: "lane", outcome: "applied", laneBefore: "escalated", laneAfter: "local" }, "hosted-groomer"),
+      ).toBe(false);
+    });
+
+    it("applies the same continuity rule to reason fields and refuses a provenance mismatch", () => {
+      expect(
+        undoSnapshotCoalesces(stored({ reasonAfter: "old text" }), { stepName: "reason:needsInfoReason", outcome: "applied", reasonBefore: "old text", reasonAfter: "new text" }, "hosted-groomer"),
+      ).toBe(true);
+      expect(
+        undoSnapshotCoalesces(stored({ reasonAfter: "old text" }), { stepName: "reason:needsInfoReason", outcome: "applied", reasonBefore: "operator text", reasonAfter: "new text" }, "hosted-groomer"),
+      ).toBe(false);
+      expect(
+        undoSnapshotCoalesces(stored({ laneAfter: "normal", provenance: "operator" }), { stepName: "lane", outcome: "applied", laneBefore: "normal", laneAfter: "local" }, "hosted-groomer"),
+      ).toBe(false);
+    });
   });
 
   it("propagates other database errors, so nothing is applied unclaimed", async () => {
