@@ -11,7 +11,8 @@ const ORDERS_TS = `export async function listOrders({ cursor, limit = 50 }: List
 
 export const inFlightUntouched: GroomingCase = {
   id: "in-flight-untouched",
-  scenario: "A worker holds the issue (status/in-progress); a groom records its plan but mutates nothing.",
+  scenario:
+    "A worker holds the issue (status/in-progress); the run refuses it before planning — no repository exploration, no model call, no mutation (dispatch#1772).",
   repoFullName: STOREFRONT,
   issue: {
     number: 300,
@@ -34,7 +35,7 @@ export const inFlightUntouched: GroomingCase = {
           paths: [["repo:src/api/orders.ts", "modify"]],
         },
       }),
-      expect: { accepted: true, status: "status/ready", ready: true },
+      expect: { accepted: false, refusedInFlight: true },
     },
     {
       name: "already_done while a worker holds it",
@@ -44,7 +45,7 @@ export const inFlightUntouched: GroomingCase = {
         closeEvidence: evidence,
         criteria: [["GET /api/orders supports cursor pagination", "repo:src/api/orders.ts", "return { orders: rows.slice(0, limit), nextCursor: rows[limit]?.id ?? null };"]],
       }),
-      expect: { accepted: true, status: "status/done", ready: false, closes: false },
+      expect: { accepted: false, refusedInFlight: true },
     },
   ],
 };
