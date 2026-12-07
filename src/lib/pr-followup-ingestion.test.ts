@@ -3140,3 +3140,107 @@ describe("head-repo verification (#1637)", () => {
     expect(evidenceEnqueueInputs).toHaveLength(1); // only the matching-head enqueue
   });
 });
+
+// ─── #1713: escalation demotion at follow-up ingestion ────────────────────────
+//
+// End-to-end wiring: a follow-up on a design-classed issue whose linked PR is
+// open + non-draft + published must (a) demote the issue lane and (b) land the
+// enqueued item on the default lane, so escalation consumers never see it. A
+// still-draft PR must NOT demote and must keep the item escalation-classified.
+describe("escalation demotion at ingestion (#1713)", () => {
+  beforeEach(() => {
+    setLaneConfig({
+      lanes: [
+        { id: "default", title: "Default", claimable: true, role: "default" },
+        { id: "frontier", title: "Frontier", claimable: true, role: "escalation" },
+        { id: "backlog", title: "Backlog", claimable: false },
+      ],
+    });
+    delete process.env.DISPATCH_PR_FIX_AGENTS;
+  });
+  afterEach(() => resetLaneConfig());
+
+  // A mutable client whose issue object is SHARED between the top-level and the
+  // transaction delegates, so a demotion's lane flip is visible to the enqueue
+  // escalation re-read that runs later in the same ingestEvent call.
+  function makeSettledClient(opts: { lane: string; labels?: string[] }) {
+    const issue = { id: "iss-1", currentLane: opts.lane, labels: opts.labels ?? [] };
+    const items: any[] = [];
+    const issueLanes: any[] = [];
+    let seq = 0;
+    const delegates = () => ({
+      issue: {
+        findFirst: async ({ where }: any) =>
+          where?.number === 5 && where?.repository ? issue : null,
+        updateMany: async ({ where, data }: any) => {
+          if (where.id === issue.id && where.currentLane === issue.currentLane) {
+            issue.currentLane = data.currentLane;
+            return { count: 1 };
+          }
+          return { count: 0 };
+        },
+      },
+      issueLane: { create: async ({ data }: any) => { issueLanes.push(data); return data; } },
+      lease: { findFirst: async () => null },
+      prFixQueueItem: {
+        findUnique: async () => null,
+        create: async ({ data }: any) => {
+          const it = { id: `i${++seq}`, queuedAt: new Date(), updatedAt: new Date(), ...data };
+          items.push(it);
+          return it;
+        },
+        update: async () => items[0] ?? {},
+        updateMany: async () => ({ count: 0 }),
+      },
+      prFixHistory: { create: async () => ({}) },
+      prFixEvidence: { findFirst: async () => null, findMany: async () => [], upsert: async ({ create }: any) => create },
+    });
+    const client = delegates() as any;
+    client.$transaction = async (fn: any) => fn(delegates());
+    return { client, issue, items, issueLanes };
+  }
+
+  const commentOpts = {
+    repoFullName: "Org/Repo",
+    prNumber: 42,
+    branch: "courier/issue-5",
+    url: "https://github.com/Org/Repo/pull/42",
+    title: "Fix the thing #5",
+    author: "github-actions[bot]",
+    commentBody: "Fix the lint error in src/foo.ts",
+    commentId: "c-1",
+    headRepoFullName: "Org/Repo",
+    linkedIssue: 5,
+    headSha: "abc123",
+  };
+
+  it("demotes the issue and lands the follow-up item on the default lane for an open non-draft PR", async () => {
+    const { client, issue, items, issueLanes } = makeSettledClient({ lane: "frontier", labels: ["owner/default-owner"] });
+    await ingestCommentEvent(client, {
+      ...commentOpts,
+      prState: "open",
+      prMergedAt: null,
+      prIsDraft: false,
+    });
+
+    expect(issue.currentLane).toBe("default");
+    expect(issueLanes).toHaveLength(1);
+    expect(items).toHaveLength(1);
+    expect(items[0].lane).toBe("NORMAL");
+  });
+
+  it("keeps escalation routing for an escalation issue whose PR is still a draft", async () => {
+    const { client, issue, items, issueLanes } = makeSettledClient({ lane: "frontier", labels: ["owner/default-owner"] });
+    await ingestCommentEvent(client, {
+      ...commentOpts,
+      prState: "open",
+      prMergedAt: null,
+      prIsDraft: true,
+    });
+
+    expect(issue.currentLane).toBe("frontier");
+    expect(issueLanes).toHaveLength(0);
+    expect(items).toHaveLength(1);
+    expect(items[0].lane).toBe("ESCALATED");
+  });
+});

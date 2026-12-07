@@ -171,7 +171,12 @@ function asPrFixQueueTx(tx: Prisma.TransactionClient): PrFixQueueClient {
         );
         return rows[0] ?? null;
       },
+      // #1713: conditional (CAS) lane re-classification, forwarded through the
+      // tx so the demotion's issue write and its audit row commit together.
+      updateMany: (args: any) => tx.issue.updateMany(args),
     },
+    // #1713: the lane-history audit row for a demotion.
+    issueLane: tx.issueLane,
     prFixQueueItem: tx.prFixQueueItem,
     prFixHistory: tx.prFixHistory,
     // #1569: live-lease read for original-claimant resolution.
@@ -205,6 +210,8 @@ function asPrFixQueueTx(tx: Prisma.TransactionClient): PrFixQueueClient {
 export function asPrFixQueueClient(client: PrismaClient): PrFixQueueClient {
   const queueClient: PrFixQueueClient = {
     issue: client.issue,
+    // #1713: lane-history audit row for a demotion.
+    issueLane: client.issueLane,
     prFixQueueItem: client.prFixQueueItem,
     prFixHistory: client.prFixHistory,
     // #1569: live-lease read for original-claimant resolution.

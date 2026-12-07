@@ -1,0 +1,451 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { resetLaneConfig, setLaneConfig } from "../lane-config";
+import { demoteEscalatedIssueForOpenPr, type EscalationDemotionInput } from "./escalation-demotion";
+
+// A small working-copy fake client with rollback semantics: reads and CAS
+// writes run against a per-transaction working copy; a committed transaction
+// copies it back to the store, a throwing transaction (our lost-CAS path)
+// discards it. This lets each test assert that a rolled-back demotion changes
+// NOTHING — the property #1713 depends on.
+
+interface DemoIssue {
+  id: string;
+  number: number;
+  fullName: string;
+  currentLane: string | null;
+  labels: string[];
+}
+interface DemoItem {
+  id: string;
+  repo: string;
+  pr: number;
+  lane: string;
+  status: string;
+  type: string;
+  generation: number;
+  dispatchedGeneration: number | null;
+  agentHandouts: string[];
+  claimant: string | null;
+  claimantSource: string | null;
+}
+interface DemoStore {
+  issue: DemoIssue | null;
+  items: DemoItem[];
+  leaseAgent: string | null;
+  issueLanes: Record<string, unknown>[];
+  history: Record<string, unknown>[];
+}
+
+interface DemoOptions {
+  issueLane?: string | null;
+  issueLabels?: string[];
+  leaseAgent?: string | null;
+  existingRow?: Partial<DemoItem> | null;
+  /** Force the issue-lane CAS to lose (simulates a concurrent operator write). */
+  forceIssueCasMiss?: boolean;
+  /** Force the row CAS to lose (simulates a concurrent handout/claimant change). */
+  forceRowCasMiss?: boolean;
+}
+
+function scalarEq(whereVal: unknown, actual: unknown): boolean {
+  if (whereVal && typeof whereVal === "object" && "equals" in (whereVal as Record<string, unknown>)) {
+    return (whereVal as { equals: unknown }).equals === actual;
+  }
+  return whereVal === actual;
+}
+
+// Minimal predicate evaluator for exactly the CAS `where` shapes the demotion
+// module emits (scalar equality, `{equals:[]}`, `{not:x}`, and `OR`).
+function matchesItemWhere(item: Record<string, unknown>, where: Record<string, unknown>): boolean {
+  for (const [key, cond] of Object.entries(where)) {
+    if (key === "OR") {
+      const branches = cond as Record<string, unknown>[];
+      const ok = branches.some((b) => matchesItemWhere(item, b));
+      if (!ok) return false;
+      continue;
+    }
+    if (cond && typeof cond === "object" && "not" in (cond as Record<string, unknown>)) {
+      const notVal = (cond as { not: unknown }).not;
+      if (item[key] === notVal) return false;
+      continue;
+    }
+    if (key === "agentHandouts" && cond && typeof cond === "object" && "equals" in (cond as Record<string, unknown>)) {
+      const arr = (item[key] as string[]) ?? [];
+      if (arr.length !== 0) return false;
+      continue;
+    }
+    if (!scalarEq(cond, item[key])) return false;
+  }
+  return true;
+}
+
+function makeDemoClient(opts: DemoOptions = {}) {
+  const repo = "org/repo";
+  const store: DemoStore = {
+    issue: {
+      id: "iss-1",
+      number: 5,
+      fullName: repo,
+      currentLane: opts.issueLane === undefined ? "frontier" : opts.issueLane,
+      labels: opts.issueLabels ?? [],
+    },
+    items: opts.existingRow
+      ? [
+          {
+            id: "row-1",
+            repo,
+            pr: 42,
+            lane: "ESCALATED",
+            status: "QUEUED",
+            type: "REVIEW_FEEDBACK",
+            generation: 1,
+            dispatchedGeneration: null,
+            agentHandouts: [],
+            claimant: "esc-agent",
+            claimantSource: "agent-label",
+            ...opts.existingRow,
+          },
+        ]
+      : [],
+    leaseAgent: opts.leaseAgent ?? null,
+    issueLanes: [],
+    history: [],
+  };
+
+  function findItem(target: DemoStore, where: Record<string, unknown>): DemoItem | null {
+    const key = (where?.repo_pr ?? where) as { repo?: string; pr?: number };
+    const found = target.items.find(
+      (it) =>
+        (key.repo === undefined || it.repo === String(key.repo).toLowerCase()) &&
+        (key.pr === undefined || it.pr === key.pr),
+    );
+    return found ?? null;
+  }
+
+  function issueMatches(target: DemoStore, where: Record<string, unknown>): boolean {
+    if (!target.issue) return false;
+    if (where.id !== undefined && target.issue.id !== where.id) return false;
+    if (where.currentLane !== undefined && target.issue.currentLane !== where.currentLane) return false;
+    return true;
+  }
+
+  function makeDelegates(target: DemoStore, tx: boolean) {
+    return {
+      issue: {
+        findFirst: async ({ where }: any) => {
+          if (!target.issue) return null;
+          if (where?.number != null && target.issue.number !== where.number) return null;
+          // Repo match is case-insensitive in production; the fixture uses one repo.
+          return { id: target.issue.id, currentLane: target.issue.currentLane, labels: target.issue.labels };
+        },
+        updateMany: async (args: any) => {
+          if (!issueMatches(target, args.where)) return { count: 0 };
+          if (opts.forceIssueCasMiss) return { count: 0 };
+          target.issue!.currentLane = args.data.currentLane;
+          return { count: 1 };
+        },
+      },
+      issueLane: {
+        create: async ({ data }: any) => {
+          target.issueLanes.push(data);
+          return data;
+        },
+      },
+      lease: {
+        findFirst: async () => (target.leaseAgent ? { agentName: target.leaseAgent } : null),
+      },
+      prFixQueueItem: {
+        findUnique: async ({ where }: any) => findItem(target, where),
+        updateMany: async (args: any) => {
+          const item = findItem(target, args.where);
+          if (!item) return { count: 0 };
+          if (opts.forceRowCasMiss) return { count: 0 };
+          // Evaluate the full pin set (lane/status/generation/handouts/claimant
+          // pair) against the item so a mismatched pin is a genuine miss.
+          const w: Record<string, unknown> = { ...args.where };
+          delete w.repo_pr;
+          if (!matchesItemWhere(item as unknown as Record<string, unknown>, w)) return { count: 0 };
+          Object.assign(item, args.data);
+          return { count: 1 };
+        },
+        create: async ({ data }: any) => {
+          const created = { id: `item-${target.items.length + 1}`, ...data };
+          target.items.push(created);
+          return created;
+        },
+        update: async ({ where, data }: any) => {
+          const item = target.items.find((it) => it.id === where?.id);
+          if (item) Object.assign(item, data);
+          return item;
+        },
+      },
+      prFixHistory: {
+        create: async ({ data }: any) => {
+          target.history.push(data);
+          return data;
+        },
+      },
+      prFixEvidence: {
+        findFirst: async () => null,
+        findMany: async () => [],
+        upsert: async ({ create }: any) => create,
+      },
+      // (unused by the demotion; present so the client shape stays complete)
+      _tx: tx,
+    };
+  }
+
+  const top = makeDelegates(store, false);
+
+  return {
+    store,
+    ...top,
+    $transaction: async (fn: any) => {
+      const working: DemoStore = structuredClone(store);
+      const tx = makeDelegates(working, true);
+      try {
+        const result = await fn(tx);
+        // Commit: copy the working state back onto the live store.
+        store.issue = working.issue;
+        store.items = working.items;
+        store.leaseAgent = working.leaseAgent;
+        store.issueLanes = working.issueLanes;
+        store.history = working.history;
+        return result;
+      } catch {
+        // Rollback: discard the working copy; the live store is untouched.
+        throw new Error("transaction rolled back");
+      }
+    },
+  } as any;
+}
+
+function settledInput(over: Partial<EscalationDemotionInput> = {}): EscalationDemotionInput {
+  return {
+    repoFullName: "Org/Repo",
+    prNumber: 42,
+    linkedIssue: 5,
+    prState: "open",
+    prMergedAt: null,
+    prIsDraft: false,
+    headSha: "abc123",
+    ...over,
+  };
+}
+
+const LANE_CONFIG = {
+  lanes: [
+    { id: "default", title: "Default", claimable: true, role: "default" as const },
+    { id: "frontier", title: "Frontier", claimable: true, role: "escalation" as const },
+    { id: "backlog", title: "Backlog", claimable: false },
+  ],
+};
+
+const savedWorkerEnv = process.env.DISPATCH_PR_FIX_AGENTS;
+
+beforeEach(() => {
+  setLaneConfig(LANE_CONFIG);
+  delete process.env.DISPATCH_PR_FIX_AGENTS;
+});
+
+afterEach(() => {
+  resetLaneConfig();
+  if (savedWorkerEnv === undefined) delete process.env.DISPATCH_PR_FIX_AGENTS;
+  else process.env.DISPATCH_PR_FIX_AGENTS = savedWorkerEnv;
+});
+
+describe("demoteEscalatedIssueForOpenPr", () => {
+  it("demotes the issue lane and records a lane-history audit row on first settled follow-up", async () => {
+    const client = makeDemoClient({ issueLane: "frontier", issueLabels: ["owner/default-owner"] });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+
+    expect(result).toEqual({ demoted: true, reason: "demoted" });
+    expect(client.store.issue?.currentLane).toBe("default");
+    expect(client.store.issueLanes).toHaveLength(1);
+    expect(client.store.issueLanes[0]).toMatchObject({ issueId: "iss-1", lane: "default", confidence: "high" });
+    expect(String(client.store.issueLanes[0].reason)).toContain("#1713 demotion");
+  });
+
+  it("flips an escalation row to the default lane and re-resolves the claimant (#1695 transfer)", async () => {
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      // The escalation run released the issue: no agent/esc-agent label remains;
+      // the default owner now owns it. No live lease.
+      issueLabels: ["owner/default-owner"],
+      existingRow: { claimant: "esc-agent", claimantSource: "agent-label" },
+    });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+
+    expect(result.demoted).toBe(true);
+    const row = client.store.items[0];
+    expect(row.lane).toBe("NORMAL");
+    expect(row.claimant).toBe("default-owner");
+    expect(row.claimantSource).toBe("owner-label");
+    // Audit note on the queue item.
+    expect(client.store.history).toHaveLength(1);
+    expect(String(client.store.history[0].note)).toContain("#1713 demotion");
+    expect(String(client.store.history[0].note)).toContain("esc-agent");
+    expect(String(client.store.history[0].note)).toContain("default-owner");
+    expect(client.store.history[0]).toMatchObject({ itemId: "row-1", lane: "NORMAL", status: "QUEUED" });
+  });
+
+  it("is inert when no explicit escalation lane is configured (single-lane deployment)", async () => {
+    setLaneConfig({ lanes: [{ id: "default", title: "Default", claimable: true, role: "default" }] });
+    const client = makeDemoClient({ issueLane: "default" });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+
+    expect(result).toEqual({ demoted: false, reason: "no-escalation-lane" });
+    expect(client.store.issueLanes).toHaveLength(0);
+  });
+
+  it("does not demote a non-escalation issue", async () => {
+    const client = makeDemoClient({ issueLane: "default" });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+
+    expect(result).toEqual({ demoted: false, reason: "issue-not-escalation" });
+    expect(client.store.issueLanes).toHaveLength(0);
+  });
+
+  it("does not demote while the PR is still a draft (design not proven settled)", async () => {
+    const client = makeDemoClient({ issueLane: "frontier", issueLabels: ["owner/default-owner"] });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput({ prIsDraft: true }));
+
+    expect(result).toEqual({ demoted: false, reason: "pr-draft-or-unknown" });
+    expect(client.store.issue?.currentLane).toBe("frontier");
+  });
+
+  it("does not demote on an unknown draft flag (fails closed)", async () => {
+    const client = makeDemoClient({ issueLane: "frontier" });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput({ prIsDraft: undefined }));
+    expect(result).toEqual({ demoted: false, reason: "pr-draft-or-unknown" });
+  });
+
+  it("does not demote a merged or closed PR", async () => {
+    const merged = await demoteEscalatedIssueForOpenPr(makeDemoClient(), settledInput({ prMergedAt: "2026-01-01" }));
+    expect(merged).toEqual({ demoted: false, reason: "pr-merged" });
+
+    const closed = await demoteEscalatedIssueForOpenPr(makeDemoClient(), settledInput({ prState: "closed" }));
+    expect(closed).toEqual({ demoted: false, reason: "pr-not-open" });
+  });
+
+  it("does not demote with no published head", async () => {
+    const client = makeDemoClient();
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput({ headSha: null }));
+    expect(result).toEqual({ demoted: false, reason: "no-published-head" });
+  });
+
+  it("refuses to demote under a live lease (run in flight)", async () => {
+    const client = makeDemoClient({ issueLane: "frontier", issueLabels: ["owner/default-owner"], leaseAgent: "esc-agent" });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+
+    expect(result).toEqual({ demoted: false, reason: "run-in-flight" });
+    expect(client.store.issue?.currentLane).toBe("frontier");
+    expect(client.store.issueLanes).toHaveLength(0);
+  });
+
+  it("refuses to demote a row with a live hand-out at the current generation", async () => {
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      existingRow: { agentHandouts: ["esc-agent@1"] },
+    });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+
+    expect(result).toEqual({ demoted: false, reason: "live-handout-in-flight" });
+    expect(client.store.items[0].lane).toBe("ESCALATED");
+  });
+
+  it("refuses to demote when the dispatch stamp is at the current generation", async () => {
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      existingRow: { dispatchedGeneration: 1 },
+    });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+    expect(result).toEqual({ demoted: false, reason: "live-handout-in-flight" });
+  });
+
+  it("never transfers an operator-sourced claimant (#1695 permanence)", async () => {
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      issueLabels: ["owner/default-owner"],
+      existingRow: { claimant: "operator-bot", claimantSource: "operator" },
+    });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+
+    expect(result).toEqual({ demoted: false, reason: "operator-claimant" });
+    expect(client.store.items[0].lane).toBe("ESCALATED");
+    expect(client.store.items[0].claimant).toBe("operator-bot");
+    expect(client.store.issue?.currentLane).toBe("frontier");
+  });
+
+  it("never transfers a human-sourced claimant (outside the worker space)", async () => {
+    process.env.DISPATCH_PR_FIX_AGENTS = "default-bot";
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      // A board label names a non-worker identity: human-owned under #1615.
+      issueLabels: ["agent/human-alice"],
+      existingRow: { claimant: "human-alice", claimantSource: "agent-label" },
+    });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+
+    expect(result).toEqual({ demoted: false, reason: "human-claimant" });
+    expect(client.store.items[0].lane).toBe("ESCALATED");
+    expect(client.store.issue?.currentLane).toBe("frontier");
+  });
+
+  it("transfers a lease-backed escalation claimant once the design run released the issue", async () => {
+    // The row's recorded claimant is the design run's lease holder; the lease has
+    // expired (none live) and the issue is now owned by the default owner.
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      issueLabels: ["owner/default-owner"],
+      leaseAgent: null,
+      existingRow: { claimant: "esc-runner", claimantSource: "lease" },
+    });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+
+    expect(result.demoted).toBe(true);
+    expect(client.store.items[0].lane).toBe("NORMAL");
+    expect(client.store.items[0].claimant).toBe("default-owner");
+    expect(client.store.items[0].claimantSource).toBe("owner-label");
+  });
+
+  it("rolls back and changes nothing when the issue-lane CAS loses the race", async () => {
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      issueLabels: ["owner/default-owner"],
+      existingRow: { claimant: "esc-agent", claimantSource: "agent-label" },
+      forceIssueCasMiss: true,
+    });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+
+    expect(result.demoted).toBe(false);
+    // Nothing committed: issue lane untouched, row not flipped, no audit rows.
+    expect(client.store.issue?.currentLane).toBe("frontier");
+    expect(client.store.items[0].lane).toBe("ESCALATED");
+    expect(client.store.issueLanes).toHaveLength(0);
+    expect(client.store.history).toHaveLength(0);
+  });
+
+  it("rolls back and changes nothing when the row CAS loses the race", async () => {
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      issueLabels: ["owner/default-owner"],
+      existingRow: { claimant: "esc-agent", claimantSource: "agent-label" },
+      forceRowCasMiss: true,
+    });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+
+    expect(result.demoted).toBe(false);
+    expect(client.store.issue?.currentLane).toBe("frontier");
+    expect(client.store.items[0].lane).toBe("ESCALATED");
+    expect(client.store.issueLanes).toHaveLength(0);
+  });
+
+  it("is a no-op when the client has no conditional-write surface", async () => {
+    const client = makeDemoClient({ issueLane: "frontier" });
+    delete client.issue.updateMany;
+    delete client.issueLane;
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+    expect(result).toEqual({ demoted: false, reason: "surface-unavailable" });
+  });
+});
