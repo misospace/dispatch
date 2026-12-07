@@ -12,7 +12,7 @@ export { parseEnqueuePrFixInput, parseMarkPrFixInput, parseAckPrFixHandoutInput,
 export type { EnqueuePrFixInput, CreateLinkedPrFixInput, MarkPrFixInput, RequeuePrFixInput, AckPrFixHandoutInput, AckPrFixHandoutResult } from "./pr-fix-queue/inputs";
 export { getExplicitEscalationLane, linkedIssueEscalationClassified, linkedIssueEscalationClassifiedForModelPhase, linkedIssueEscalationClassifiedLocked, linkedIssueRowAbsent, storedEscalatedParentClass, enforcePrFixHandoutLaneExclusivity } from "./pr-fix-queue/escalation-lane";
 export type { LinkedIssueEscalationClassification } from "./pr-fix-queue/escalation-lane";
-export { demoteEscalatedIssueForOpenPr } from "./pr-fix-queue/escalation-demotion";
+export { demoteEscalatedIssueForOpenPr, recordEscalationDemotionAudit } from "./pr-fix-queue/escalation-demotion";
 export type { EscalationDemotionInput, EscalationDemotionResult } from "./pr-fix-queue/escalation-demotion";
 export { buildPrFixBlockedContext } from "./pr-fix-queue/evidence";
 export type { EvidenceObservation } from "./pr-fix-queue/evidence";

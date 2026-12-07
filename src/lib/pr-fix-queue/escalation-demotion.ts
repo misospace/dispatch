@@ -42,6 +42,10 @@ import type { PrFixQueueClient } from "./client";
  *   so a concurrent lane/handout/claimant change aborts the whole demotion and
  *   the next follow-up retries it — there is no half-applied lane split.
  *
+ * The demotion runs BEFORE the event's enqueue, so on the first settled
+ * follow-up there is no queue row to audit yet; `recordEscalationDemotionAudit`
+ * writes that note onto the item the enqueue then creates.
+ *
  * Fail-closed skips (write nothing): no explicit escalation lane (single-lane
  * deployments stay inert, matching #1503/#1695); the PR is not proven
  * open/non-draft/published (an unknown draft flag is NOT settled); the issue is
@@ -70,10 +74,19 @@ export interface EscalationDemotionResult {
   demoted: boolean;
   /** Machine-readable outcome: "demoted" or a skip/defer reason. */
   reason: string;
+  /**
+   * True when a queue row existed at demotion time, so that row is the record
+   * of the outcome (flipped by this demotion, or already on the default lane,
+   * where the `IssueLane` row alone carries the audit). False on `demoted`
+   * means there was NO row yet — the first settled follow-up — so the caller
+   * owes the queue-item audit trail to the item its own enqueue creates
+   * (`recordEscalationDemotionAudit`).
+   */
+  rowPresent: boolean;
 }
 
 function skip(reason: string): EscalationDemotionResult {
-  return { demoted: false, reason };
+  return { demoted: false, reason, rowPresent: false };
 }
 
 /**
@@ -261,7 +274,7 @@ export async function demoteEscalatedIssueForOpenPr(
       });
     }
 
-    return { demoted: true, reason: "demoted" } as EscalationDemotionResult;
+    return { demoted: true, reason: "demoted", rowPresent: !!row } as EscalationDemotionResult;
   }).catch((error: unknown) => {
     // A caught throw means the transaction rolled back (a lost CAS pin or a
     // write error): nothing changed, and the next follow-up retries. Never let
@@ -274,4 +287,49 @@ export async function demoteEscalatedIssueForOpenPr(
     });
     return skip("rolled-back");
   });
+}
+
+/**
+ * #1713 review: the queue-item audit trail for a demotion that ran BEFORE this
+ * PR had a queue row. The demotion is deliberately ordered before the enqueue
+ * (so this event's own item lands on the default lane and the enqueue's #1503
+ * re-read sees the demoted issue), which means on the FIRST settled follow-up
+ * there is no row to carry the `PrFixHistory` note. The caller hands the note
+ * to the row its own enqueue just created.
+ *
+ * Best-effort and state-free: it writes a history row and nothing else, so it
+ * cannot disturb lane, claimant, generation, or a live attempt. It refuses a
+ * row that is not on the default lane — after a concurrent re-classification
+ * the note would be false — and an absent write surface is a no-op.
+ */
+export async function recordEscalationDemotionAudit(
+  client: PrFixQueueClient,
+  input: EscalationDemotionInput,
+): Promise<boolean> {
+  const escalationLane = getExplicitEscalationLane();
+  const defaultLane = getDefaultClaimableLane();
+  if (!escalationLane || !defaultLane) return false;
+  if (typeof client.prFixQueueItem?.findUnique !== "function" || !client.prFixHistory) return false;
+
+  const repo = normalizeQueueRepo(input.repoFullName);
+  const row = await client.prFixQueueItem.findUnique({
+    where: { repo_pr: { repo, pr: input.prNumber } },
+    select: { id: true, lane: true, status: true },
+  });
+  if (!row || row.lane !== "NORMAL") return false;
+
+  await client.prFixHistory.create({
+    data: {
+      itemId: row.id,
+      action: "mark",
+      status: row.status,
+      lane: "NORMAL",
+      note:
+        `#1713 demotion: ${repo}#${input.prNumber} design settled on an open, non-draft, ` +
+        `published PR. The demotion was applied before this item existed (the first settled ` +
+        `follow-up), so this row is its queue-item audit trail: linked issue #${input.linkedIssue} ` +
+        `re-classified ${escalationLane.id} -> ${defaultLane.id} and the item was enqueued on the default lane.`,
+    },
+  });
+  return true;
 }

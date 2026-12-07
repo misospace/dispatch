@@ -3167,6 +3167,7 @@ describe("escalation demotion at ingestion (#1713)", () => {
     const issue = { id: "iss-1", currentLane: opts.lane, labels: opts.labels ?? [] };
     const items: any[] = [];
     const issueLanes: any[] = [];
+    const history: any[] = [];
     let seq = 0;
     const delegates = () => ({
       issue: {
@@ -3183,7 +3184,7 @@ describe("escalation demotion at ingestion (#1713)", () => {
       issueLane: { create: async ({ data }: any) => { issueLanes.push(data); return data; } },
       lease: { findFirst: async () => null },
       prFixQueueItem: {
-        findUnique: async () => null,
+        findUnique: async () => (items.length ? { ...items[items.length - 1] } : null),
         create: async ({ data }: any) => {
           const it = { id: `i${++seq}`, queuedAt: new Date(), updatedAt: new Date(), ...data };
           items.push(it);
@@ -3192,12 +3193,12 @@ describe("escalation demotion at ingestion (#1713)", () => {
         update: async () => items[0] ?? {},
         updateMany: async () => ({ count: 0 }),
       },
-      prFixHistory: { create: async () => ({}) },
+      prFixHistory: { create: async ({ data }: any) => { history.push(data); return data; } },
       prFixEvidence: { findFirst: async () => null, findMany: async () => [], upsert: async ({ create }: any) => create },
     });
     const client = delegates() as any;
     client.$transaction = async (fn: any) => fn(delegates());
-    return { client, issue, items, issueLanes };
+    return { client, issue, items, issueLanes, history };
   }
 
   const commentOpts = {
@@ -3215,7 +3216,7 @@ describe("escalation demotion at ingestion (#1713)", () => {
   };
 
   it("demotes the issue and lands the follow-up item on the default lane for an open non-draft PR", async () => {
-    const { client, issue, items, issueLanes } = makeSettledClient({ lane: "frontier", labels: ["owner/default-owner"] });
+    const { client, issue, items, issueLanes, history } = makeSettledClient({ lane: "frontier", labels: ["owner/default-owner"] });
     await ingestCommentEvent(client, {
       ...commentOpts,
       prState: "open",
@@ -3227,10 +3228,16 @@ describe("escalation demotion at ingestion (#1713)", () => {
     expect(issueLanes).toHaveLength(1);
     expect(items).toHaveLength(1);
     expect(items[0].lane).toBe("NORMAL");
+    // The demotion ran before the enqueue, so the item it created carries the
+    // queue-side audit trail (#1713 review).
+    const demotionNotes = history.filter((h) => String(h.note ?? "").includes("#1713 demotion"));
+    expect(demotionNotes).toHaveLength(1);
+    expect(demotionNotes[0]).toMatchObject({ itemId: items[0].id, lane: "NORMAL" });
+    expect(String(demotionNotes[0].note)).toContain("frontier -> default");
   });
 
   it("keeps escalation routing for an escalation issue whose PR is still a draft", async () => {
-    const { client, issue, items, issueLanes } = makeSettledClient({ lane: "frontier", labels: ["owner/default-owner"] });
+    const { client, issue, items, issueLanes, history } = makeSettledClient({ lane: "frontier", labels: ["owner/default-owner"] });
     await ingestCommentEvent(client, {
       ...commentOpts,
       prState: "open",
@@ -3242,5 +3249,6 @@ describe("escalation demotion at ingestion (#1713)", () => {
     expect(issueLanes).toHaveLength(0);
     expect(items).toHaveLength(1);
     expect(items[0].lane).toBe("ESCALATED");
+    expect(history.filter((h) => String(h.note ?? "").includes("#1713 demotion"))).toHaveLength(0);
   });
 });

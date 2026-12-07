@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { resetLaneConfig, setLaneConfig } from "../lane-config";
-import { demoteEscalatedIssueForOpenPr, type EscalationDemotionInput } from "./escalation-demotion";
+import { demoteEscalatedIssueForOpenPr, recordEscalationDemotionAudit, type EscalationDemotionInput } from "./escalation-demotion";
 
 // A small working-copy fake client with rollback semantics: reads and CAS
 // writes run against a per-transaction working copy; a committed transaction
@@ -259,11 +259,14 @@ describe("demoteEscalatedIssueForOpenPr", () => {
     const client = makeDemoClient({ issueLane: "frontier", issueLabels: ["owner/default-owner"] });
     const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
 
-    expect(result).toEqual({ demoted: true, reason: "demoted" });
+    // No queue row existed yet, so the demotion could only audit the issue:
+    // `rowPresent: false` is the caller's signal to audit the item it enqueues.
+    expect(result).toEqual({ demoted: true, rowPresent: false, reason: "demoted" });
     expect(client.store.issue?.currentLane).toBe("default");
     expect(client.store.issueLanes).toHaveLength(1);
     expect(client.store.issueLanes[0]).toMatchObject({ issueId: "iss-1", lane: "default", confidence: "high" });
     expect(String(client.store.issueLanes[0].reason)).toContain("#1713 demotion");
+    expect(client.store.history).toHaveLength(0);
   });
 
   it("flips an escalation row to the default lane and re-resolves the claimant (#1695 transfer)", async () => {
@@ -276,7 +279,7 @@ describe("demoteEscalatedIssueForOpenPr", () => {
     });
     const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
 
-    expect(result.demoted).toBe(true);
+    expect(result).toMatchObject({ demoted: true, rowPresent: true });
     const row = client.store.items[0];
     expect(row.lane).toBe("NORMAL");
     expect(row.claimant).toBe("default-owner");
@@ -294,7 +297,7 @@ describe("demoteEscalatedIssueForOpenPr", () => {
     const client = makeDemoClient({ issueLane: "default" });
     const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
 
-    expect(result).toEqual({ demoted: false, reason: "no-escalation-lane" });
+    expect(result).toEqual({ demoted: false, rowPresent: false, reason: "no-escalation-lane" });
     expect(client.store.issueLanes).toHaveLength(0);
   });
 
@@ -302,7 +305,7 @@ describe("demoteEscalatedIssueForOpenPr", () => {
     const client = makeDemoClient({ issueLane: "default" });
     const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
 
-    expect(result).toEqual({ demoted: false, reason: "issue-not-escalation" });
+    expect(result).toEqual({ demoted: false, rowPresent: false, reason: "issue-not-escalation" });
     expect(client.store.issueLanes).toHaveLength(0);
   });
 
@@ -310,35 +313,35 @@ describe("demoteEscalatedIssueForOpenPr", () => {
     const client = makeDemoClient({ issueLane: "frontier", issueLabels: ["owner/default-owner"] });
     const result = await demoteEscalatedIssueForOpenPr(client, settledInput({ prIsDraft: true }));
 
-    expect(result).toEqual({ demoted: false, reason: "pr-draft-or-unknown" });
+    expect(result).toEqual({ demoted: false, rowPresent: false, reason: "pr-draft-or-unknown" });
     expect(client.store.issue?.currentLane).toBe("frontier");
   });
 
   it("does not demote on an unknown draft flag (fails closed)", async () => {
     const client = makeDemoClient({ issueLane: "frontier" });
     const result = await demoteEscalatedIssueForOpenPr(client, settledInput({ prIsDraft: undefined }));
-    expect(result).toEqual({ demoted: false, reason: "pr-draft-or-unknown" });
+    expect(result).toEqual({ demoted: false, rowPresent: false, reason: "pr-draft-or-unknown" });
   });
 
   it("does not demote a merged or closed PR", async () => {
     const merged = await demoteEscalatedIssueForOpenPr(makeDemoClient(), settledInput({ prMergedAt: "2026-01-01" }));
-    expect(merged).toEqual({ demoted: false, reason: "pr-merged" });
+    expect(merged).toEqual({ demoted: false, rowPresent: false, reason: "pr-merged" });
 
     const closed = await demoteEscalatedIssueForOpenPr(makeDemoClient(), settledInput({ prState: "closed" }));
-    expect(closed).toEqual({ demoted: false, reason: "pr-not-open" });
+    expect(closed).toEqual({ demoted: false, rowPresent: false, reason: "pr-not-open" });
   });
 
   it("does not demote with no published head", async () => {
     const client = makeDemoClient();
     const result = await demoteEscalatedIssueForOpenPr(client, settledInput({ headSha: null }));
-    expect(result).toEqual({ demoted: false, reason: "no-published-head" });
+    expect(result).toEqual({ demoted: false, rowPresent: false, reason: "no-published-head" });
   });
 
   it("refuses to demote under a live lease (run in flight)", async () => {
     const client = makeDemoClient({ issueLane: "frontier", issueLabels: ["owner/default-owner"], leaseAgent: "esc-agent" });
     const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
 
-    expect(result).toEqual({ demoted: false, reason: "run-in-flight" });
+    expect(result).toEqual({ demoted: false, rowPresent: false, reason: "run-in-flight" });
     expect(client.store.issue?.currentLane).toBe("frontier");
     expect(client.store.issueLanes).toHaveLength(0);
   });
@@ -350,7 +353,7 @@ describe("demoteEscalatedIssueForOpenPr", () => {
     });
     const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
 
-    expect(result).toEqual({ demoted: false, reason: "live-handout-in-flight" });
+    expect(result).toEqual({ demoted: false, rowPresent: false, reason: "live-handout-in-flight" });
     expect(client.store.items[0].lane).toBe("ESCALATED");
   });
 
@@ -360,7 +363,7 @@ describe("demoteEscalatedIssueForOpenPr", () => {
       existingRow: { dispatchedGeneration: 1 },
     });
     const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
-    expect(result).toEqual({ demoted: false, reason: "live-handout-in-flight" });
+    expect(result).toEqual({ demoted: false, rowPresent: false, reason: "live-handout-in-flight" });
   });
 
   it("never transfers an operator-sourced claimant (#1695 permanence)", async () => {
@@ -371,7 +374,7 @@ describe("demoteEscalatedIssueForOpenPr", () => {
     });
     const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
 
-    expect(result).toEqual({ demoted: false, reason: "operator-claimant" });
+    expect(result).toEqual({ demoted: false, rowPresent: false, reason: "operator-claimant" });
     expect(client.store.items[0].lane).toBe("ESCALATED");
     expect(client.store.items[0].claimant).toBe("operator-bot");
     expect(client.store.issue?.currentLane).toBe("frontier");
@@ -387,7 +390,7 @@ describe("demoteEscalatedIssueForOpenPr", () => {
     });
     const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
 
-    expect(result).toEqual({ demoted: false, reason: "human-claimant" });
+    expect(result).toEqual({ demoted: false, rowPresent: false, reason: "human-claimant" });
     expect(client.store.items[0].lane).toBe("ESCALATED");
     expect(client.store.issue?.currentLane).toBe("frontier");
   });
@@ -446,6 +449,55 @@ describe("demoteEscalatedIssueForOpenPr", () => {
     delete client.issue.updateMany;
     delete client.issueLane;
     const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
-    expect(result).toEqual({ demoted: false, reason: "surface-unavailable" });
+    expect(result).toEqual({ demoted: false, rowPresent: false, reason: "surface-unavailable" });
+  });
+});
+
+// The first settled follow-up demotes the issue while no queue row exists yet,
+// so the audit note belongs on the row the caller's enqueue then creates.
+describe("recordEscalationDemotionAudit (#1713 first-follow-up audit trail)", () => {
+  it("records the demotion note on the default-lane row the enqueue created", async () => {
+    const client = makeDemoClient({ issueLane: "frontier", existingRow: { lane: "NORMAL" } });
+    const before = structuredClone(client.store.items[0]);
+
+    const written = await recordEscalationDemotionAudit(client, settledInput());
+
+    expect(written).toBe(true);
+    expect(client.store.history).toHaveLength(1);
+    expect(client.store.history[0]).toMatchObject({ itemId: "row-1", action: "mark", lane: "NORMAL", status: "QUEUED" });
+    const note = String(client.store.history[0].note);
+    expect(note).toContain("#1713 demotion");
+    expect(note).toContain("org/repo#42");
+    expect(note).toContain("frontier -> default");
+    expect(note).toContain("#5");
+    // State-free: the note is the only write.
+    expect(client.store.items[0]).toEqual(before);
+    expect(client.store.issue?.currentLane).toBe("frontier");
+    expect(client.store.issueLanes).toHaveLength(0);
+  });
+
+  it("refuses a row that is not on the default lane (a concurrent re-classification)", async () => {
+    const client = makeDemoClient({ issueLane: "frontier", existingRow: { lane: "ESCALATED" } });
+    expect(await recordEscalationDemotionAudit(client, settledInput())).toBe(false);
+    expect(client.store.history).toHaveLength(0);
+  });
+
+  it("refuses when no row exists and when the write surface is absent", async () => {
+    expect(await recordEscalationDemotionAudit(makeDemoClient({ existingRow: null }), settledInput())).toBe(false);
+
+    const client = makeDemoClient({ existingRow: { lane: "NORMAL" } });
+    delete client.prFixQueueItem.findUnique;
+    expect(await recordEscalationDemotionAudit(client, settledInput())).toBe(false);
+
+    const noHistory = makeDemoClient({ existingRow: { lane: "NORMAL" } });
+    delete noHistory.prFixHistory;
+    expect(await recordEscalationDemotionAudit(noHistory, settledInput())).toBe(false);
+  });
+
+  it("is inert without an escalation lane configured (single-lane deployment)", async () => {
+    setLaneConfig({ lanes: [{ id: "default", title: "Default", claimable: true, role: "default" }] });
+    const client = makeDemoClient({ issueLane: "default", existingRow: { lane: "NORMAL" } });
+    expect(await recordEscalationDemotionAudit(client, settledInput())).toBe(false);
+    expect(client.store.history).toHaveLength(0);
   });
 });

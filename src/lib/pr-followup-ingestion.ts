@@ -8,7 +8,7 @@
  * (real-time GitHub event reception). Both paths converge on the same ingestion logic.
  */
 
-import { EnqueuePrFixInput, enqueuePrFixItem, normalizeQueueRepo, recordPrFixEvidenceBaseline, PrFixQueueClient, demoteEscalatedIssueForOpenPr } from "@/lib/pr-fix-queue";
+import { EnqueuePrFixInput, enqueuePrFixItem, normalizeQueueRepo, recordPrFixEvidenceBaseline, PrFixQueueClient, demoteEscalatedIssueForOpenPr, recordEscalationDemotionAudit, type EscalationDemotionInput } from "@/lib/pr-fix-queue";
 import { CONFLICTING_STATUSES, FAILURE_CONCLUSIONS } from "@/lib/linked-pr-health";
 import { rebaseWorkItem } from "@/lib/pr-fix-rebase";
 import { extractFailureMarker, extractFailureWorkflow, isScanFailure } from "@/lib/ci-failure-ingestion";
@@ -792,17 +792,22 @@ async function ingestEvent(client: PrFixQueueClient, event: PrFollowupEvent): Pr
   // the enqueue's #1503 escalation re-read sees the demoted issue. Best-effort:
   // a deferred demotion leaves the item escalation-classified and a later
   // follow-up retries it — ingestion itself never fails on it.
+  let demotionWithoutRow: EscalationDemotionInput | null = null;
   if (event.linkedIssue !== null && event.linkedIssue !== undefined) {
+    const demotionInput: EscalationDemotionInput = {
+      repoFullName: event.repoFullName,
+      prNumber: event.prNumber,
+      linkedIssue: event.linkedIssue,
+      prState: event.prState,
+      prMergedAt: event.prMergedAt,
+      prIsDraft: event.prIsDraft,
+      headSha: event.headSha,
+    };
     try {
-      await demoteEscalatedIssueForOpenPr(client, {
-        repoFullName: event.repoFullName,
-        prNumber: event.prNumber,
-        linkedIssue: event.linkedIssue,
-        prState: event.prState,
-        prMergedAt: event.prMergedAt,
-        prIsDraft: event.prIsDraft,
-        headSha: event.headSha,
-      });
+      const demotion = await demoteEscalatedIssueForOpenPr(client, demotionInput);
+      // No row existed to carry the demotion note, so this event's enqueue owns
+      // that audit trail.
+      if (demotion.demoted && !demotion.rowPresent) demotionWithoutRow = demotionInput;
     } catch (error) {
       console.warn("[pr-followup-ingestion] escalation demotion attempt failed (#1713)", {
         repo: event.repoFullName,
@@ -866,6 +871,22 @@ async function ingestEvent(client: PrFixQueueClient, event: PrFollowupEvent): Pr
     author: event.author,
     ...evidence,
   });
+
+  // #1713: the demotion had no row to audit before the enqueue created one; the
+  // item's history row is the audit trail the issue's demotion must leave on
+  // the queue. Best-effort like the demotion itself.
+  if (demotionWithoutRow) {
+    try {
+      await recordEscalationDemotionAudit(client, demotionWithoutRow);
+    } catch (error) {
+      console.warn("[pr-followup-ingestion] escalation demotion audit failed (#1713)", {
+        repo: event.repoFullName,
+        pr: event.prNumber,
+        issue: event.linkedIssue,
+        errorType: error instanceof Error ? error.name : typeof error,
+      });
+    }
+  }
 
   return evidenceKey;
 }
