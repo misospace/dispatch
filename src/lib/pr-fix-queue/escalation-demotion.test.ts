@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { resetLaneConfig, setLaneConfig } from "../lane-config";
-import { demoteEscalatedIssueForOpenPr, recordEscalationDemotionAudit, type EscalationDemotionInput } from "./escalation-demotion";
+import { demoteEscalatedIssueForOpenPr, escalationDemotionAuditNote, type EscalationDemotionInput } from "./escalation-demotion";
+import { enqueuePrFixItem } from "./enqueue";
 
 // A small working-copy fake client with rollback semantics: reads and CAS
 // writes run against a per-transaction working copy; a committed transaction
@@ -45,6 +46,8 @@ interface DemoOptions {
   forceIssueCasMiss?: boolean;
   /** Force the row CAS to lose (simulates a concurrent handout/claimant change). */
   forceRowCasMiss?: boolean;
+  /** Make the #1713 demotion-audit history write throw (other history writes succeed). */
+  failHistoryCreate?: boolean;
 }
 
 function scalarEq(whereVal: unknown, actual: unknown): boolean {
@@ -181,6 +184,9 @@ function makeDemoClient(opts: DemoOptions = {}) {
       },
       prFixHistory: {
         create: async ({ data }: any) => {
+          if (opts.failHistoryCreate && String(data?.note ?? "").includes("#1713 demotion")) {
+            throw new Error("audit write failed");
+          }
           target.history.push(data);
           return data;
         },
@@ -454,50 +460,81 @@ describe("demoteEscalatedIssueForOpenPr", () => {
 });
 
 // The first settled follow-up demotes the issue while no queue row exists yet,
-// so the audit note belongs on the row the caller's enqueue then creates.
-describe("recordEscalationDemotionAudit (#1713 first-follow-up audit trail)", () => {
-  it("records the demotion note on the default-lane row the enqueue created", async () => {
-    const client = makeDemoClient({ issueLane: "frontier", existingRow: { lane: "NORMAL" } });
-    const before = structuredClone(client.store.items[0]);
-
-    const written = await recordEscalationDemotionAudit(client, settledInput());
-
-    expect(written).toBe(true);
-    expect(client.store.history).toHaveLength(1);
-    expect(client.store.history[0]).toMatchObject({ itemId: "row-1", action: "mark", lane: "NORMAL", status: "QUEUED" });
-    const note = String(client.store.history[0].note);
+// so the audit note belongs on the row the caller's enqueue then creates — and
+// it must be written IN that transaction, so an item never commits without it.
+describe("escalationDemotionAuditNote (#1713 first-follow-up audit trail)", () => {
+  it("builds the note naming the PR, the lane transfer, and the linked issue", () => {
+    const note = escalationDemotionAuditNote(settledInput());
     expect(note).toContain("#1713 demotion");
     expect(note).toContain("org/repo#42");
     expect(note).toContain("frontier -> default");
     expect(note).toContain("#5");
-    // State-free: the note is the only write.
-    expect(client.store.items[0]).toEqual(before);
-    expect(client.store.issue?.currentLane).toBe("frontier");
-    expect(client.store.issueLanes).toHaveLength(0);
   });
 
-  it("refuses a row that is not on the default lane (a concurrent re-classification)", async () => {
-    const client = makeDemoClient({ issueLane: "frontier", existingRow: { lane: "ESCALATED" } });
-    expect(await recordEscalationDemotionAudit(client, settledInput())).toBe(false);
-    expect(client.store.history).toHaveLength(0);
-  });
-
-  it("refuses when no row exists and when the write surface is absent", async () => {
-    expect(await recordEscalationDemotionAudit(makeDemoClient({ existingRow: null }), settledInput())).toBe(false);
-
-    const client = makeDemoClient({ existingRow: { lane: "NORMAL" } });
-    delete client.prFixQueueItem.findUnique;
-    expect(await recordEscalationDemotionAudit(client, settledInput())).toBe(false);
-
-    const noHistory = makeDemoClient({ existingRow: { lane: "NORMAL" } });
-    delete noHistory.prFixHistory;
-    expect(await recordEscalationDemotionAudit(noHistory, settledInput())).toBe(false);
-  });
-
-  it("is inert without an escalation lane configured (single-lane deployment)", async () => {
+  it("is inert without an explicit escalation lane (single-lane deployment)", () => {
     setLaneConfig({ lanes: [{ id: "default", title: "Default", claimable: true, role: "default" }] });
-    const client = makeDemoClient({ issueLane: "default", existingRow: { lane: "NORMAL" } });
-    expect(await recordEscalationDemotionAudit(client, settledInput())).toBe(false);
-    expect(client.store.history).toHaveLength(0);
+    expect(escalationDemotionAuditNote(settledInput())).toBeNull();
   });
 });
+
+describe("#1713 demotion audit rides the enqueue transaction", () => {
+  function enqueueInput(note: string | null) {
+    return {
+      repo: "org/repo",
+      pr: 42,
+      lane: "NORMAL",
+      type: "REVIEW_FEEDBACK",
+      reason: "review feedback",
+      feedback: "fix the lint error",
+      evidenceKey: "ek-1",
+      issue: 5,
+      demotionAuditNote: note,
+    } as any;
+  }
+
+  it("commits the item and its audit note together", async () => {
+    const client = makeDemoClient({ issueLane: "default", issueLabels: ["owner/default-owner"] });
+    const note = escalationDemotionAuditNote(settledInput());
+
+    const item = await enqueuePrFixItem(client, enqueueInput(note));
+
+    expect(item.lane).toBe("NORMAL");
+    expect(client.store.items).toHaveLength(1);
+    const marks = client.store.history.filter((h: Record<string, unknown>) => String(h.note ?? "").includes("#1713 demotion"));
+    expect(marks).toHaveLength(1);
+    expect(marks[0]).toMatchObject({ itemId: item.id, action: "mark", lane: "NORMAL", status: "QUEUED" });
+    expect(String(marks[0].note)).toContain("frontier -> default");
+  });
+
+  it("rolls the item back when the audit write fails (no item without its audit trail)", async () => {
+    const client = makeDemoClient({ issueLane: "default", issueLabels: ["owner/default-owner"], failHistoryCreate: true });
+
+    await expect(enqueuePrFixItem(client, enqueueInput(escalationDemotionAuditNote(settledInput())))).rejects.toThrow();
+
+    // The swallowed best-effort write this replaces left the item committed and
+    // the audit missing; now neither exists.
+    expect(client.store.items).toHaveLength(0);
+    expect(client.store.history).toHaveLength(0);
+  });
+
+  it("writes no note on an escalation-lane item (the note would be false)", async () => {
+    // The linked issue is still escalation-classified, so the enqueue raises the
+    // row to ESCALATED; a "default lane" audit note must not be attached to it.
+    const client = makeDemoClient({ issueLane: "frontier", issueLabels: ["owner/default-owner"] });
+
+    const item = await enqueuePrFixItem(client, enqueueInput(escalationDemotionAuditNote(settledInput())));
+
+    expect(item.lane).toBe("ESCALATED");
+    expect(client.store.history.filter((h: Record<string, unknown>) => String(h.note ?? "").includes("#1713 demotion"))).toHaveLength(0);
+  });
+
+  it("writes nothing when no demotion owed an audit", async () => {
+    const client = makeDemoClient({ issueLane: "default", issueLabels: ["owner/default-owner"] });
+
+    await enqueuePrFixItem(client, enqueueInput(null));
+
+    expect(client.store.items).toHaveLength(1);
+    expect(client.store.history.filter((h: Record<string, unknown>) => String(h.note ?? "").includes("#1713 demotion"))).toHaveLength(0);
+  });
+});
+

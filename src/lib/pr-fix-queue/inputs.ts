@@ -68,6 +68,14 @@ export interface EnqueuePrFixInput {
   /** Ingestion source label recorded on the ledger row for audit
    * ("webhook" | "sync" | ...). */
   evidenceSource?: string | null;
+  /**
+   * #1713: the queue-item audit note for a demotion that ran before this item
+   * existed. Written on the item's transaction (never as a separate
+   * best-effort write) so an item created by the first settled follow-up can
+   * not commit without its audit trail. Internal to the ingestion caller:
+   * `parseEnqueuePrFixInput` never copies it from a request body.
+   */
+  demotionAuditNote?: string | null;
 }
 
 export interface CreateLinkedPrFixInput {

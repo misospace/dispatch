@@ -43,8 +43,9 @@ import type { PrFixQueueClient } from "./client";
  *   the next follow-up retries it — there is no half-applied lane split.
  *
  * The demotion runs BEFORE the event's enqueue, so on the first settled
- * follow-up there is no queue row to audit yet; `recordEscalationDemotionAudit`
- * writes that note onto the item the enqueue then creates.
+ * follow-up there is no queue row to audit yet; `escalationDemotionAuditNote`
+ * builds the note the caller hands to its own enqueue, which writes it in the
+ * SAME transaction as the item row (see `EnqueuePrFixInput.demotionAuditNote`).
  *
  * Fail-closed skips (write nothing): no explicit escalation lane (single-lane
  * deployments stay inert, matching #1503/#1695); the PR is not proven
@@ -79,8 +80,8 @@ export interface EscalationDemotionResult {
    * of the outcome (flipped by this demotion, or already on the default lane,
    * where the `IssueLane` row alone carries the audit). False on `demoted`
    * means there was NO row yet — the first settled follow-up — so the caller
-   * owes the queue-item audit trail to the item its own enqueue creates
-   * (`recordEscalationDemotionAudit`).
+   * owes the queue-item audit trail to its own enqueue
+   * (`escalationDemotionAuditNote` + `EnqueuePrFixInput.demotionAuditNote`).
    */
   rowPresent: boolean;
 }
@@ -290,46 +291,33 @@ export async function demoteEscalatedIssueForOpenPr(
 }
 
 /**
- * #1713 review: the queue-item audit trail for a demotion that ran BEFORE this
+ * #1713 review: the queue-item audit note for a demotion that ran BEFORE this
  * PR had a queue row. The demotion is deliberately ordered before the enqueue
  * (so this event's own item lands on the default lane and the enqueue's #1503
  * re-read sees the demoted issue), which means on the FIRST settled follow-up
- * there is no row to carry the `PrFixHistory` note. The caller hands the note
- * to the row its own enqueue just created.
+ * there is no row to carry the `PrFixHistory` note.
  *
- * Best-effort and state-free: it writes a history row and nothing else, so it
- * cannot disturb lane, claimant, generation, or a live attempt. It refuses a
- * row that is not on the default lane — after a concurrent re-classification
- * the note would be false — and an absent write surface is a no-op.
+ * This is a NOTE BUILDER, not a writer. A best-effort write after the enqueue
+ * could fail while the demotion and the item both stayed committed, leaving
+ * exactly the audit gap #1713 must not have; so the caller passes the note to
+ * `enqueuePrFixItem`, which records it in the SAME transaction as the item row.
+ * Either both land or neither does.
+ *
+ * Returns null when no demotion could have happened (no explicit escalation
+ * lane, or the default lane IS the escalation lane) — an inert deployment
+ * writes no note.
  */
-export async function recordEscalationDemotionAudit(
-  client: PrFixQueueClient,
-  input: EscalationDemotionInput,
-): Promise<boolean> {
+export function escalationDemotionAuditNote(input: EscalationDemotionInput): string | null {
   const escalationLane = getExplicitEscalationLane();
   const defaultLane = getDefaultClaimableLane();
-  if (!escalationLane || !defaultLane) return false;
-  if (typeof client.prFixQueueItem?.findUnique !== "function" || !client.prFixHistory) return false;
+  if (!escalationLane || !defaultLane || defaultLane.id === escalationLane.id) return null;
 
   const repo = normalizeQueueRepo(input.repoFullName);
-  const row = await client.prFixQueueItem.findUnique({
-    where: { repo_pr: { repo, pr: input.prNumber } },
-    select: { id: true, lane: true, status: true },
-  });
-  if (!row || row.lane !== "NORMAL") return false;
-
-  await client.prFixHistory.create({
-    data: {
-      itemId: row.id,
-      action: "mark",
-      status: row.status,
-      lane: "NORMAL",
-      note:
-        `#1713 demotion: ${repo}#${input.prNumber} design settled on an open, non-draft, ` +
-        `published PR. The demotion was applied before this item existed (the first settled ` +
-        `follow-up), so this row is its queue-item audit trail: linked issue #${input.linkedIssue} ` +
-        `re-classified ${escalationLane.id} -> ${defaultLane.id} and the item was enqueued on the default lane.`,
-    },
-  });
-  return true;
+  return (
+    `#1713 demotion: ${repo}#${input.prNumber} design settled on an open, non-draft, ` +
+    `published PR. The demotion was applied before this item existed (the first settled ` +
+    `follow-up), so this row is its queue-item audit trail: linked issue #${input.linkedIssue} ` +
+    `re-classified ${escalationLane.id} -> ${defaultLane.id} and the item was enqueued on the default lane.`
+  );
 }
+

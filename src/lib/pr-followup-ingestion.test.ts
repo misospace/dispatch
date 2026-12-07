@@ -3234,6 +3234,9 @@ describe("escalation demotion at ingestion (#1713)", () => {
     expect(demotionNotes).toHaveLength(1);
     expect(demotionNotes[0]).toMatchObject({ itemId: items[0].id, lane: "NORMAL" });
     expect(String(demotionNotes[0].note)).toContain("frontier -> default");
+    // The note is carried INTO the enqueue (which writes it in that
+    // transaction), not written best-effort after it.
+    expect(String(evidenceEnqueueInputs.at(-1)?.demotionAuditNote)).toContain("#1713 demotion");
   });
 
   it("keeps escalation routing for an escalation issue whose PR is still a draft", async () => {

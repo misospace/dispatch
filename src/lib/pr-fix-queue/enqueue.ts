@@ -48,6 +48,24 @@ function metadataPatch(input: EnqueuePrFixInput): Record<string, string | number
   return patch;
 }
 
+/**
+ * #1713: the escalation-demotion audit note rides the SAME transaction as the
+ * item write that created (or re-observed) the row, so an item the first
+ * settled follow-up created can never commit without its queue-side audit.
+ * Refused on a non-default-lane row: after a concurrent re-classification the
+ * note's claim would be false.
+ */
+async function recordDemotionAuditNote(
+  tx: PrFixQueueClient,
+  item: { id: string; lane: string; status: string },
+  note: string | null | undefined,
+) {
+  if (!note || item.lane !== "NORMAL") return;
+  await tx.prFixHistory.create({
+    data: { itemId: item.id, action: "mark", status: item.status, lane: "NORMAL", note },
+  });
+}
+
 export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: EnqueuePrFixInput) {
   // Fold the repo before any read or write: `(repo, pr)` is the ownership key
   // and must not depend on the caller's casing (#1145).
@@ -842,6 +860,7 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         historyData.note = decided.recoveryNote;
       }
       await tx.prFixHistory.create({ data: historyData });
+      await recordDemotionAuditNote(tx, updated, input.demotionAuditNote);
       return updated;
     }
 
@@ -892,6 +911,7 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         ...(nextStatus === "BLOCKED" ? { outcome: "human_decision" } : {}),
       },
     });
+    await recordDemotionAuditNote(tx, created, input.demotionAuditNote);
     return created;
   });
 
