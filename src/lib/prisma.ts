@@ -171,6 +171,22 @@ function asPrFixQueueTx(tx: Prisma.TransactionClient): PrFixQueueClient {
         );
         return rows[0] ?? null;
       },
+      // #1713 review: the demotion's Issue-before-queue lock (contract in
+      // client.ts). FOR UPDATE because the demotion X-writes this row later in
+      // the same transaction; an S→X upgrade while holding a queue-row lock
+      // can deadlock against a concurrent fence's FOR SHARE lock.
+      lockForUpdate: async (repo: string, issue: number) => {
+        const rows = await tx.$queryRaw<{ id: string; currentLane: string | null }[]>(
+          Prisma.sql`
+            SELECT i."id" AS "id", i."currentLane" AS "currentLane"
+            FROM "Issue" i
+            JOIN "Repository" r ON r."id" = i."repositoryId"
+            WHERE LOWER(r."fullName") = LOWER(${repo}) AND i."number" = ${issue}
+            FOR UPDATE OF i
+          `,
+        );
+        return rows[0] ?? null;
+      },
       // #1713: conditional (CAS) lane re-classification, forwarded through the
       // tx so the demotion's issue write and its audit row commit together.
       updateMany: (args: any) => tx.issue.updateMany(args),

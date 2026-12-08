@@ -10,6 +10,7 @@ import {
 } from "../pr-fix-ownership";
 import { getExplicitEscalationLane } from "./escalation-lane";
 import { prFixWorkerAgentIdentitySet } from "./handout-ownership";
+import { rebaseExecutorClaimantExclusion } from "./lane-admission";
 import { normalizeQueueRepo } from "./shared";
 import type { PrFixQueueClient } from "./client";
 
@@ -21,16 +22,25 @@ import type { PrFixQueueClient } from "./client";
  * Why this is safe under #1569 ("Dispatch never maps claimants to lanes"): the
  * transfer re-RESOLVES the recorded claimant from the authoritative issue
  * records (live lease → `agent/*` → `owner/*`, the #1695 recovery primitive),
- * it never invents a "default lane" identity. When the escalation run has
- * released the issue, re-resolution yields the default-lane owner; when the same
- * identity still owns it, it stays — re-resolution is the honest answer either
- * way. The durable routing change is the ISSUE lane (every enqueue re-reads it
+ * with the #1615 rebase-executor exclusion every sibling resolver passes. It
+ * never invents a "default lane" identity. When the escalation run has released
+ * the issue, re-resolution yields the default-lane owner; when the same identity
+ * still owns it, it stays. When re-resolution comes back UNRESOLVED
+ * ("missing"/"ambiguous") the recorded claimant is kept, not nulled: the
+ * hand-out gate refuses an unresolved claimant in every mode and no automated
+ * writer clears a recorded claimant (the contract backfills only NULL ones), so
+ * nulling here would strand the demoted follow-up instead of moving it. The
+ * durable routing change is the ISSUE lane (every enqueue re-reads it
  * through `linkedIssueEscalationClassified`), so `escalation` consumers stop
  * seeing follow-up work and the #1569 bidirectional isolation hands it to the
  * default lane.
  *
  * Race-safety ("demotion never clobbers a live attempt's ownership"): the whole
  * demotion is ONE transaction and every write is a compare-and-set:
+ * - the transaction's FIRST lock is the Issue row, `FOR UPDATE`
+ *   (`issue.lockForUpdate`) — the same Issue-before-queue order as the #1503
+ *   issuance fence, so a concurrent hand-out can never deadlock against the
+ *   demotion's queue-row CAS;
  * - the live lease and the row's live attempt (a hand-out at the current
  *   generation, or a dispatch stamp at it) are re-read under the transaction and
  *   refuse the demotion outright;
@@ -155,12 +165,17 @@ export async function demoteEscalatedIssueForOpenPr(
     if (typeof tx.issue.updateMany !== "function" || !tx.issueLane) {
       throw new Error("#1713 demotion: conditional-write surface absent in transaction");
     }
-    const issueRow = await tx.issue.findFirst({
-      where: { repository: { fullName: { equals: repo, mode: "insensitive" } }, number: input.linkedIssue },
-      select: { id: true, currentLane: true },
-    });
-    // Re-decide under the transaction: a concurrent operator re-classification
-    // since the pre-read is honored here (and again by the pinned update).
+    // Lock hierarchy (#1713 review): the #1503 issuance fence locks the linked
+    // Issue row before touching any queue row, so the demotion takes its Issue
+    // lock FIRST. Locking the queue row (its CAS) and only then the Issue row
+    // is the inverse order — a concurrent issuance holding the Issue share
+    // lock and waiting on the queue row would deadlock against us.
+    if (typeof tx.issue.lockForUpdate !== "function") {
+      throw new Error("#1713 demotion: issue-lock surface absent in transaction");
+    }
+    const issueRow = await tx.issue.lockForUpdate(repo, input.linkedIssue);
+    // Re-decide under the lock: a concurrent operator re-classification since
+    // the pre-read is honored here (and again by the pinned update).
     if (!issueRow || !laneMatchesConfigured(issueRow.currentLane, escalationLane.id)) {
       return skip("issue-not-escalation");
     }
@@ -201,28 +216,44 @@ export async function demoteEscalatedIssueForOpenPr(
       }
     }
 
-    // Re-resolve the claimant from the authoritative records (#1695). A failed
-    // read (null) defers the whole demotion rather than half-applying it.
-    // Only needed when there is an escalation row to transfer.
+    // Re-resolve the claimant from the authoritative records (#1695), with the
+    // #1615 rebase-executor exclusion every sibling resolver passes — this row
+    // is non-REBASE by the condition below, so a DISPATCH_REBASE_AGENTS name
+    // is never ownership evidence here. A failed read (null) defers the whole
+    // demotion rather than half-applying it.
     let claimantPatch: { claimant: string | null; claimantSource: string | null } | null = null;
+    let transferQueueRow = false;
     let resolvedNoteTail = "";
     if (row && row.lane === "ESCALATED" && row.type !== "REBASE") {
-      const resolution = await resolvePrFixClaimantFacts(tx, repo, input.linkedIssue, now);
+      transferQueueRow = true;
+      const resolution = await resolvePrFixClaimantFacts(
+        tx,
+        repo,
+        input.linkedIssue,
+        now,
+        rebaseExecutorClaimantExclusion(row.type),
+      );
       if (!resolution) return skip("claimant-read-unavailable");
+      const from = `${row.claimant ?? "(unset)"} (provenance "${row.claimantSource ?? "none"}")`;
       if (resolution.state === "resolved") {
         claimantPatch = { claimant: resolution.claimant, claimantSource: resolution.source };
+        resolvedNoteTail = `; claimant ${from} -> ${resolution.claimant} (provenance "${resolution.source}")`;
       } else {
-        claimantPatch = { claimant: null, claimantSource: resolution.state };
+        // Unresolved ("missing"/"ambiguous"): KEEP the recorded claimant.
+        // Nulling it is a clearing no other automated writer performs (the
+        // #1569 contract backfills only NULL claimants, enqueue/requeue/
+        // handout-ownership), and the hand-out gate refuses an unresolved
+        // row in every mode — nulling here would strand the very follow-up
+        // work this demotion moves to the default lane.
+        resolvedNoteTail = `; claimant re-resolution ${resolution.state} — kept recorded claimant ${from}`;
       }
-      const from = row.claimant ?? "(unset)";
-      const to = claimantPatch.claimant ?? claimantPatch.claimantSource;
-      resolvedNoteTail = `; claimant ${from} (provenance "${row.claimantSource ?? "none"}") -> ${to} (provenance "${claimantPatch.claimantSource}")`;
     }
 
-    // Row first: flip the escalation row to the default lane and re-resolve its
-    // claimant, pinned so a live attempt or a concurrent claimant change misses
-    // and aborts. A miss THROWS to roll back (nothing committed) and retry.
-    if (claimantPatch && row) {
+    // Row next (the Issue lock is already held): flip the escalation row to
+    // the default lane and transfer its claimant, pinned so a live attempt or
+    // a concurrent claimant change misses and aborts.
+    // A miss THROWS to roll back (nothing committed) and retry.
+    if (transferQueueRow && row) {
       const { count } = await tx.prFixQueueItem.updateMany({
         where: {
           id: row.id,
@@ -234,7 +265,7 @@ export async function demoteEscalatedIssueForOpenPr(
           claimant: row.claimant,
           claimantSource: row.claimantSource,
         },
-        data: { lane: "NORMAL", ...claimantPatch },
+        data: { lane: "NORMAL", ...(claimantPatch ?? {}) },
       });
       if (count !== 1) throw new Error(`#1713 demotion: row ${row.id} pin lost, rolling back`);
     }
@@ -260,7 +291,7 @@ export async function demoteEscalatedIssueForOpenPr(
       },
     });
 
-    if (claimantPatch && row) {
+    if (transferQueueRow && row) {
       await tx.prFixHistory.create({
         data: {
           itemId: row.id,

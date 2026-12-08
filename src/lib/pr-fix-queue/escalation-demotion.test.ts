@@ -48,6 +48,8 @@ interface DemoOptions {
   forceRowCasMiss?: boolean;
   /** Make the #1713 demotion-audit history write throw (other history writes succeed). */
   failHistoryCreate?: boolean;
+  /** Omit `issue.lockForUpdate` from the transaction surface (legacy client). */
+  omitIssueLock?: boolean;
 }
 
 function scalarEq(whereVal: unknown, actual: unknown): boolean {
@@ -84,6 +86,9 @@ function matchesItemWhere(item: Record<string, unknown>, where: Record<string, u
 
 function makeDemoClient(opts: DemoOptions = {}) {
   const repo = "org/repo";
+  // Observes lock/write order: the demotion must lock the Issue row before it
+  // CASes the queue row (#1503 fence order).
+  const calls: string[] = [];
   const store: DemoStore = {
     issue: {
       id: "iss-1",
@@ -141,6 +146,15 @@ function makeDemoClient(opts: DemoOptions = {}) {
           // Repo match is case-insensitive in production; the fixture uses one repo.
           return { id: target.issue.id, currentLane: target.issue.currentLane, labels: target.issue.labels };
         },
+        ...(opts.omitIssueLock
+          ? {}
+          : {
+              lockForUpdate: async (_repo: string, issueNumber: number) => {
+                calls.push("lock-issue");
+                if (!target.issue || target.issue.number !== issueNumber) return null;
+                return { id: target.issue.id, currentLane: target.issue.currentLane };
+              },
+            }),
         updateMany: async (args: any) => {
           if (!issueMatches(target, args.where)) return { count: 0 };
           if (opts.forceIssueCasMiss) return { count: 0 };
@@ -160,6 +174,7 @@ function makeDemoClient(opts: DemoOptions = {}) {
       prFixQueueItem: {
         findUnique: async ({ where }: any) => findItem(target, where),
         updateMany: async (args: any) => {
+          calls.push("queue-cas");
           const item = findItem(target, args.where);
           if (!item) return { count: 0 };
           if (opts.forceRowCasMiss) return { count: 0 };
@@ -205,6 +220,7 @@ function makeDemoClient(opts: DemoOptions = {}) {
 
   return {
     store,
+    calls,
     ...top,
     $transaction: async (fn: any) => {
       const working: DemoStore = structuredClone(store);
@@ -248,16 +264,20 @@ const LANE_CONFIG = {
 };
 
 const savedWorkerEnv = process.env.DISPATCH_PR_FIX_AGENTS;
+const savedRebaseEnv = process.env.DISPATCH_REBASE_AGENTS;
 
 beforeEach(() => {
   setLaneConfig(LANE_CONFIG);
   delete process.env.DISPATCH_PR_FIX_AGENTS;
+  delete process.env.DISPATCH_REBASE_AGENTS;
 });
 
 afterEach(() => {
   resetLaneConfig();
   if (savedWorkerEnv === undefined) delete process.env.DISPATCH_PR_FIX_AGENTS;
   else process.env.DISPATCH_PR_FIX_AGENTS = savedWorkerEnv;
+  if (savedRebaseEnv === undefined) delete process.env.DISPATCH_REBASE_AGENTS;
+  else process.env.DISPATCH_REBASE_AGENTS = savedRebaseEnv;
 });
 
 describe("demoteEscalatedIssueForOpenPr", () => {
@@ -416,6 +436,92 @@ describe("demoteEscalatedIssueForOpenPr", () => {
     expect(client.store.items[0].lane).toBe("NORMAL");
     expect(client.store.items[0].claimant).toBe("default-owner");
     expect(client.store.items[0].claimantSource).toBe("owner-label");
+  });
+
+  it("keeps the recorded claimant when re-resolution comes back missing (#1569 stranding)", async () => {
+    // The escalation run released the issue and no ownership record survives,
+    // so re-resolution answers "missing". Nulling the row's recorded claimant
+    // would strand the demoted follow-up: the hand-out gate refuses an
+    // unresolved claimant in every mode and no automated writer re-clears or
+    // re-resolves a recorded one (the contract backfills only NULL claimants).
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      issueLabels: [],
+      existingRow: { claimant: "esc-agent", claimantSource: "agent-label" },
+    });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+
+    expect(result).toMatchObject({ demoted: true, rowPresent: true });
+    const row = client.store.items[0];
+    expect(row.lane).toBe("NORMAL");
+    expect(row.claimant).toBe("esc-agent");
+    expect(row.claimantSource).toBe("agent-label");
+    expect(client.store.history).toHaveLength(1);
+    expect(String(client.store.history[0].note)).toContain("claimant re-resolution missing");
+    expect(String(client.store.history[0].note)).toContain("kept recorded claimant");
+  });
+
+  it("keeps the recorded claimant when re-resolution is ambiguous", async () => {
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      issueLabels: ["agent/one", "agent/two"],
+      existingRow: { claimant: "esc-agent", claimantSource: "agent-label" },
+    });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+
+    expect(result).toMatchObject({ demoted: true, rowPresent: true });
+    expect(client.store.items[0].lane).toBe("NORMAL");
+    expect(client.store.items[0].claimant).toBe("esc-agent");
+    expect(String(client.store.history[0].note)).toContain("claimant re-resolution ambiguous");
+  });
+
+  it("excludes the rebase-executor pool from demotion claimant resolution (#1615)", async () => {
+    process.env.DISPATCH_REBASE_AGENTS = "courier-rebase";
+    // The only surviving agent label names a rebase executor: not fix-work
+    // ownership, so the non-REBASE row must not transfer to it. With the
+    // exclusion the name falls through to "missing", which keeps the recorded
+    // claimant instead.
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      issueLabels: ["agent/courier-rebase"],
+      existingRow: { claimant: "esc-agent", claimantSource: "agent-label" },
+    });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+
+    expect(result).toMatchObject({ demoted: true, rowPresent: true });
+    expect(client.store.items[0].lane).toBe("NORMAL");
+    expect(client.store.items[0].claimant).toBe("esc-agent");
+    expect(String(client.store.history[0].note)).not.toContain("-> courier-rebase");
+  });
+
+  it("locks the Issue row before the queue row, matching the #1503 fence order", async () => {
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      issueLabels: ["owner/default-owner"],
+      existingRow: { claimant: "esc-agent", claimantSource: "agent-label" },
+    });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+
+    expect(result.demoted).toBe(true);
+    const lockAt = client.calls.indexOf("lock-issue");
+    const casAt = client.calls.indexOf("queue-cas");
+    expect(lockAt).toBeGreaterThanOrEqual(0);
+    expect(casAt).toBeGreaterThan(lockAt);
+  });
+
+  it("defers with zero writes when the transaction lacks the issue lock surface", async () => {
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      issueLabels: ["owner/default-owner"],
+      existingRow: { claimant: "esc-agent", claimantSource: "agent-label" },
+      omitIssueLock: true,
+    });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+
+    expect(result).toEqual({ demoted: false, rowPresent: false, reason: "rolled-back" });
+    expect(client.store.issue?.currentLane).toBe("frontier");
+    expect(client.store.items[0].lane).toBe("ESCALATED");
+    expect(client.store.history).toHaveLength(0);
   });
 
   it("rolls back and changes nothing when the issue-lane CAS loses the race", async () => {

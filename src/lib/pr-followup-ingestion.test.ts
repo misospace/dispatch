@@ -3173,6 +3173,8 @@ describe("escalation demotion at ingestion (#1713)", () => {
       issue: {
         findFirst: async ({ where }: any) =>
           where?.number === 5 && where?.repository ? issue : null,
+        lockForUpdate: async (_repo: string, num: number) =>
+          num === 5 ? { id: issue.id, currentLane: issue.currentLane } : null,
         updateMany: async ({ where, data }: any) => {
           if (where.id === issue.id && where.currentLane === issue.currentLane) {
             issue.currentLane = data.currentLane;
