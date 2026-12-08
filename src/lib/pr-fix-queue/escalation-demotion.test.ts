@@ -922,6 +922,100 @@ describe("demoteEscalatedIssueForOpenPr — sibling linked PRs (#1713 review)", 
       expect(gate).toMatchObject({ decision: "eligible", refusal: null });
     }
   });
+
+  it("defers the whole demotion when an affected row has no claimant at all (#1713 review)", async () => {
+    // The escalation row was ingested as "missing" (no claimant, no lease, no
+    // label). Transferring it would put a claimant-less row on the default lane,
+    // which the ownership gate refuses in EVERY mode and which no later demotion
+    // would revisit (the issue would already be default). So the demotion defers.
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      issueLabels: [],
+      existingRow: { pr: 42, claimant: null, claimantSource: "missing" },
+    });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+
+    expect(result).toEqual({ demoted: false, rowPresent: false, reason: "claimant-unresolved" });
+    const row = client.store.items[0];
+    expect(row.lane).toBe("ESCALATED");
+    expect(client.store.issue?.currentLane).toBe("frontier");
+    expect(client.store.issueLanes).toHaveLength(0);
+    expect(client.store.history).toHaveLength(0);
+
+    // The deferral is what the ownership gate requires: the row this demotion
+    // WOULD have written is refused as unresolved, in every rollout mode.
+    for (const mode of ["enforce", "audit", "off"] as const) {
+      const gate = evaluatePrFixHandoutOwnership(
+        { repo: "org/repo", pr: row.pr, lane: "NORMAL", claimant: row.claimant, claimantSource: row.claimantSource, fixType: row.type },
+        mode,
+        prFixWorkerAgentIdentitySet(),
+      );
+      expect(gate).toMatchObject({ decision: "refuse", refusal: "unresolved" });
+    }
+  });
+
+  it("defers the whole demotion when only a SIBLING row lacks a claimant (atomic, zero writes)", async () => {
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      issueLabels: [],
+      existingRow: { pr: 42, claimant: "esc-agent", claimantSource: "agent-label" },
+      extraRows: [{ pr: 43, id: "row-sibling-1", claimant: null, claimantSource: null }],
+    });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+
+    expect(result).toEqual({ demoted: false, rowPresent: false, reason: "claimant-unresolved" });
+    // The decision pass writes nothing, so the observed row is untouched too:
+    // no half-applied lane split, and no audit trail for a demotion that did not run.
+    expect(client.store.items.map((row: { lane: string }) => row.lane)).toEqual(["ESCALATED", "ESCALATED"]);
+    expect(client.store.issue?.currentLane).toBe("frontier");
+    expect(client.store.history).toHaveLength(0);
+  });
+
+  it("transfers a claimant-less row once the records resolve, and the later retry demotes everything", async () => {
+    // First observation: a sibling is unresolved (null claimant) → deferral.
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      issueLabels: [],
+      existingRow: { pr: 42, claimant: "esc-agent", claimantSource: "agent-label" },
+      extraRows: [{ pr: 43, id: "row-sibling-1", claimant: null, claimantSource: null }],
+    });
+    expect((await demoteEscalatedIssueForOpenPr(client, settledInput())).reason).toBe("claimant-unresolved");
+
+    // The durable eligibility marker held: the issue is still escalation-classified.
+    // An operator labels the issue, so re-resolution now resolves for every row.
+    client.store.issue!.labels = ["owner/default-owner"];
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+    expect(result).toMatchObject({ demoted: true, rowPresent: true });
+
+    const workerAgents = prFixWorkerAgentIdentitySet();
+    for (const row of client.store.items) {
+      expect(row.lane).toBe("NORMAL");
+      expect(row.claimant).toBe("default-owner");
+      expect(row.claimantSource).toBe("owner-label");
+      expect(
+        evaluatePrFixHandoutOwnership(
+          { repo: "org/repo", pr: row.pr, lane: row.lane, claimant: row.claimant, claimantSource: row.claimantSource, fixType: row.type },
+          "enforce",
+          workerAgents,
+        ),
+      ).toMatchObject({ decision: "eligible" });
+    }
+    expect(client.store.issue?.currentLane).toBe("default");
+  });
+
+  it("transfers an unrecorded claimant when re-resolution names one (the deferral is only for a truly ownerless row)", async () => {
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      issueLabels: ["owner/default-owner"],
+      existingRow: { pr: 42, claimant: null, claimantSource: null },
+    });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+
+    expect(result).toMatchObject({ demoted: true, rowPresent: true });
+    expect(client.store.items[0].lane).toBe("NORMAL");
+    expect(client.store.items[0].claimant).toBe("default-owner");
+    expect(String(client.store.history[0].note)).toContain("claimant (unset) (provenance \"none\") -> default-owner");
+  });
 });
 
 describe("escalationDemotionAuditNote (#1713 first-follow-up audit trail)", () => {

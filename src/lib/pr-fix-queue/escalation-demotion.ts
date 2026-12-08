@@ -49,10 +49,11 @@ import type { PrFixQueueClient } from "./client";
  *   change makes stale — the observed PR's row PLUS every SIBLING linked PR's
  *   stored ESCALATED row (an issue may have several). A partial demotion (issue
  *   flipped to default while a sibling stays escalation) is exactly the stranded
- *   state #1713 must not create, so it is all-or-nothing: a live attempt or a
- *   protected (operator/human-owned) claimant on ANY affected row defers the
- *   whole demotion — issue included — and the issue stays escalation-classified
- *   as the durable eligibility marker for the next settled follow-up to retry;
+ *   state #1713 must not create, so it is all-or-nothing: a live attempt, a
+ *   protected (operator/human-owned) claimant, or a row the transfer would leave
+ *   WITHOUT any claimant on ANY affected row defers the whole demotion — issue
+ *   included — and the issue stays escalation-classified as the durable
+ *   eligibility marker for the next settled follow-up to retry;
  *   otherwise every eligible non-REBASE sibling is transferred alongside the
  *   observed row. REBASE rows keep their mechanical lane (#1327) and are never
  *   in the transfer set;
@@ -80,8 +81,9 @@ import type { PrFixQueueClient } from "./client";
  * open/non-draft/published (an unknown draft flag is NOT settled); the issue is
  * not escalation-classified; a live lease or live hand-out is in flight; the
  * recorded claimant is operator- or human-owned (permanent unless the operator
- * acts, per #1695); the claimant read is unavailable; or the write surface is
- * absent.
+ * acts, per #1695); an affected row would land on the default lane with NO
+ * claimant at all (see the `claimant-unresolved` gate below); the claimant read
+ * is unavailable; or the write surface is absent.
  */
 
 export interface EscalationDemotionInput {
@@ -289,6 +291,14 @@ export async function demoteEscalatedIssueForOpenPr(
     // is non-REBASE, so the #1615 rebase-executor exclusion is identical across
     // them and the resolution keys only on the issue's live lease + labels. A
     // failed read defers the whole demotion rather than half-applying it.
+    //
+    // DECIDE FIRST, WRITE SECOND (#1713 review): the decision pass below performs
+    // NO write, so a deferral found on ANY row — including a row whose effective
+    // claimant would end up empty — cannot leave the rows already transferred in
+    // the same loop. Only after every row has a writable outcome does the apply
+    // pass CAS them, so the demotion stays all-or-nothing.
+    type TransferDecision = { row: DemotionRow; claimantPatch: { claimant: string | null; claimantSource: string | null } | null; noteTail: string };
+    const decisions: TransferDecision[] = [];
     let claimantResolution: Awaited<ReturnType<typeof resolvePrFixClaimantFacts>> = null;
     let claimantRead = false;
     for (const row of affected.values()) {
@@ -312,12 +322,10 @@ export async function demoteEscalatedIssueForOpenPr(
       // would strand the demoted follow-up, so keep the recorded claimant (as for
       // an unresolved re-resolution): only ingestion, the issuance backfill, and
       // operator writes establish human ownership (#1695). This is the same gate
-      // the transfer applies to the observed row, now applied to each sibling, and
-      // it guarantees the transferred-to-NORMAL row's claimant still passes the
-      // #1569/#1615 consumer ownership gate (`evaluatePrFixHandoutOwnership`).
+      // the transfer applies to the observed row, now applied to each sibling.
       const from = `${row.claimant ?? "(unset)"} (provenance "${row.claimantSource ?? "none"}")`;
       let claimantPatch: { claimant: string | null; claimantSource: string | null } | null = null;
-      let resolvedNoteTail: string;
+      let noteTail: string;
       if (
         resolution.state === "resolved" &&
         claimantIsHumanOwned(
@@ -329,21 +337,46 @@ export async function demoteEscalatedIssueForOpenPr(
           workerAgents,
         )
       ) {
-        resolvedNoteTail =
+        noteTail =
           `; claimant re-resolution named ${resolution.claimant} (provenance "${resolution.source}") ` +
           `outside the declared PR-fix worker space — human-owned, kept recorded claimant ${from}`;
       } else if (resolution.state === "resolved") {
         claimantPatch = { claimant: resolution.claimant, claimantSource: resolution.source };
-        resolvedNoteTail = `; claimant ${from} -> ${resolution.claimant} (provenance "${resolution.source}")`;
+        noteTail = `; claimant ${from} -> ${resolution.claimant} (provenance "${resolution.source}")`;
       } else {
         // Unresolved ("missing"/"ambiguous"): KEEP the recorded claimant. Nulling
         // it is a clearing no other automated writer performs (the #1569 contract
-        // backfills only NULL claimants), and the hand-out gate refuses an
-        // unresolved row in every mode — nulling here would strand the very
-        // follow-up work this demotion moves to the default lane.
-        resolvedNoteTail = `; claimant re-resolution ${resolution.state} — kept recorded claimant ${from}`;
+        // backfills only NULL claimants).
+        noteTail = `; claimant re-resolution ${resolution.state} — kept recorded claimant ${from}`;
       }
 
+      // #1569/#1713 review: a transferred row must arrive on the default lane with
+      // a claimant. Neither the recorded pair nor the re-resolution produced one,
+      // so transferring it would hand the default lane a row the ownership gate
+      // refuses in EVERY mode ("unresolved"), with no automated path back — and,
+      // because the issue is now default, no later demotion would revisit it. Defer
+      // the whole demotion instead: the issue stays escalation-classified, which IS
+      // the durable eligibility marker, and a later settled follow-up retries once
+      // the records resolve (a lease, a single `agent/*`/`owner/*` label, or an
+      // operator stamp — never an identity Dispatch would have to invent).
+      const effectiveClaimant = (claimantPatch?.claimant ?? row.claimant)?.trim() ?? "";
+      if (effectiveClaimant === "") {
+        // The one deferral that can persist across follow-ups, so name it: the row
+        // needs a claimant (re-ingestion, an operator requeue, or a stamp) before
+        // the routing change can land.
+        console.info("[pr-fix-queue] escalation demotion deferred: linked row has no claimant (#1713)", {
+          repo: input.repoFullName,
+          pr: input.prNumber,
+          issue: input.linkedIssue,
+          rowId: row.id,
+        });
+        return skip("claimant-unresolved");
+      }
+
+      decisions.push({ row, claimantPatch, noteTail });
+    }
+
+    for (const { row, claimantPatch, noteTail } of decisions) {
       // Row transfer, pinned so a live attempt or a concurrent claimant/lane/
       // generation change on THIS row misses and aborts the WHOLE demotion. Status
       // is NOT pinned: every non-QUEUED status is non-active (live attempts are
@@ -378,7 +411,7 @@ export async function demoteEscalatedIssueForOpenPr(
           action: "mark",
           status: row.status,
           lane: "NORMAL",
-          note: `${settled} Escalation lane -> default${resolvedNoteTail}. ${issueTail}`,
+          note: `${settled} Escalation lane -> default${noteTail}. ${issueTail}`,
         },
       });
     }

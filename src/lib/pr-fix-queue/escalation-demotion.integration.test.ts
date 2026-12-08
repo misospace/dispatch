@@ -72,7 +72,7 @@ suite("Escalation demotion lock boundary + end-to-end demotion against a real Po
   });
 
   /** Seed the repository + an escalation-classified issue owned by the default owner. */
-  async function seedIssue(currentLane: string = ESCALATION_LANE_ID) {
+  async function seedIssue(currentLane: string = ESCALATION_LANE_ID, labels: string[] = ["owner/default-owner"]) {
     const repository = await prisma.repository.create({
       data: { name: "escalation-demotion", owner: "integration", fullName: REPO },
     });
@@ -83,7 +83,7 @@ suite("Escalation demotion lock boundary + end-to-end demotion against a real Po
         title: "design issue",
         state: "OPEN",
         url: `https://github.com/${REPO}/issues/${ISSUE_NUMBER}`,
-        labels: ["owner/default-owner"],
+        labels,
         assignees: [],
         createdAt: new Date(),
         updatedAt: new Date(),
@@ -228,6 +228,50 @@ suite("Escalation demotion lock boundary + end-to-end demotion against a real Po
     const history = await prisma.prFixHistory.findFirst({ where: { itemId: row.id } });
     expect(history).toMatchObject({ itemId: row.id, lane: "NORMAL", status: "PARKED" });
     expect(String(history?.note)).toContain("#1713 demotion");
+  });
+
+  it("defers while an escalation row has no claimant, then transfers it once the records resolve (#1713 review)", async () => {
+    // An escalation row with NO claimant (legacy / recorded "missing") cannot be
+    // handed out on either lane. Transferring it to the default lane would strand
+    // it there with no retry, so the demotion defers; the escalation classification
+    // is what keeps it eligible for a later attempt.
+    const issue = await seedIssue(ESCALATION_LANE_ID, []);
+    const row = await prisma.prFixQueueItem.create({
+      data: {
+        repo: REPO,
+        pr: PR_NUMBER,
+        issue: ISSUE_NUMBER,
+        lane: "ESCALATED",
+        type: "REVIEW_FEEDBACK",
+        reason: "PR review: CHANGES_REQUESTED",
+        feedback: [],
+        evidenceKeys: [],
+        status: "QUEUED",
+        generation: 1,
+        agentHandouts: [],
+        claimant: null,
+        claimantSource: "missing",
+      },
+    });
+
+    const deferred = await demoteEscalatedIssueForOpenPr(asPrFixQueueClient(prisma), settledInput());
+    expect(deferred.reason).toBe("claimant-unresolved");
+    expect((await prisma.issue.findUnique({ where: { id: issue.id } }))?.currentLane).toBe(ESCALATION_LANE_ID);
+    expect((await prisma.prFixQueueItem.findUnique({ where: { id: row.id } }))?.lane).toBe("ESCALATED");
+    expect(await prisma.prFixHistory.findFirst({ where: { itemId: row.id } })).toBeNull();
+
+    // Ownership becomes resolvable from the authoritative records. The next settled
+    // follow-up retries through the SAME code path, and the row lands on the default
+    // lane WITH a claimant — the state the ownership gate accepts.
+    await prisma.issue.update({ where: { id: issue.id }, data: { labels: ["owner/default-owner"] } });
+    const demoted = await demoteEscalatedIssueForOpenPr(asPrFixQueueClient(prisma), settledInput());
+    expect(demoted).toMatchObject({ demoted: true, rowPresent: true });
+
+    const after = await prisma.prFixQueueItem.findUnique({ where: { id: row.id } });
+    expect(after?.lane).toBe("NORMAL");
+    expect(after?.claimant).toBe("default-owner");
+    expect(after?.claimantSource).toBe("owner-label");
+    expect((await prisma.issue.findUnique({ where: { id: issue.id } }))?.currentLane).toBe(DEFAULT_LANE_ID);
   });
 
   it("demotes every linked escalation row, and defers the whole issue while a sibling is live (#1713 sibling review)", async () => {
