@@ -32,6 +32,7 @@ const { mocks, writes } = vi.hoisted(() => {
 vi.mock("@/lib/prisma", () => ({ prisma: mocks }));
 
 import { GET } from "./route";
+import { resetAuthCaches } from "@/lib/auth";
 
 const URL = "http://localhost/api/needs-attention";
 
@@ -52,6 +53,8 @@ const PR_FIX_ROW = {
 
 describe("GET /api/needs-attention", () => {
   beforeEach(() => {
+    delete process.env.DISPATCH_AUTH_MODE;
+    resetAuthCaches();
     vi.clearAllMocks();
     mocks.prFixQueueItem.findMany.mockResolvedValue([]);
     mocks.agentExecution.findMany.mockResolvedValue([]);
