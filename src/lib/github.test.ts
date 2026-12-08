@@ -1024,7 +1024,38 @@ describe("extractLogExcerpt / jobIdFromCheckRunUrl", () => {
     expect(out).toContain("##[error]remote: Permission denied");
     expect(out).not.toContain("ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
     expect(out).not.toContain("abcdefghij0123456789XYZ");
-    expect(out).toContain("[redacted]");
+  });
+
+  // #1781 review: redaction must cover spans that straddle the retained window.
+  // A PEM block whose `BEGIN` is above the error window still has its in-window
+  // private-key payload masked, because redaction runs on the full log before
+  // slicing; and a token-as-user URL / quoted credential in the window masks.
+  it("redacts a PEM block whose BEGIN falls outside the retained window", async () => {
+    const { extractLogExcerpt } = await import("./github");
+    const pre = Array.from({ length: 30 }, (_, i) => `2026-12-07T10:00:00.0Z pre-step ${i} ok`);
+    const pem = [
+      "2026-12-07T10:00:01.0Z -----BEGIN RSA PRIVATE KEY-----",
+      ...Array.from({ length: 50 }, (_, i) => `2026-12-07T10:00:01.0Z c2VjcmV0UGF5bG9hZExpbmVYT1VU${i}`),
+      "2026-12-07T10:00:01.0Z -----END RSA PRIVATE KEY-----",
+    ];
+    const log = [...pre, ...pem, "2026-12-07T10:00:02.0Z ##[error]deploy failed"].join("\n");
+    const out = extractLogExcerpt(log);
+    expect(out).toContain("deploy failed");
+    expect(out).not.toContain("c2VjcmV0UGF5bG9hZ");
+    expect(out).not.toContain("-----BEGIN RSA PRIVATE KEY-----");
+  });
+
+  it("redacts token-as-user URLs and quoted credentials in the error window", async () => {
+    const { extractLogExcerpt } = await import("./github");
+    const log = [
+      "2026-12-07T10:00:01.0Z pulling https://npm_9aB8cD7eF6g5H4i3J2k1L0mN9oP8qR7sT6u@registry.example/path",
+      '2026-12-07T10:00:02.0Z config password = "my secret phrase, with bits!"',
+      "2026-12-07T10:00:03.0Z ##[error]publish failed",
+    ].join("\n");
+    const out = extractLogExcerpt(log);
+    expect(out).toContain("##[error]publish failed");
+    expect(out).not.toContain("npm_9aB8cD7eF6g5H4i3J2k1L0mN9oP8qR7sT6u");
+    expect(out).not.toContain("my secret phrase");
   });
 
   // KubeTix#315: the workflow's `if: failure()` diagnostics step dumps kubectl

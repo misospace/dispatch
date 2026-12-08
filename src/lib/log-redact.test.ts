@@ -133,6 +133,29 @@ describe("redactLogSecrets", () => {
     expect(out).toContain("aws-secret-access-key: [redacted]");
   });
 
+  it("masks a token-as-user URL with no password segment, keeping scheme and host", () => {
+    // #1781 review: an opaque registry token sits in the userinfo with no colon
+    // before `@`, so the `user:pass` rule never matches it.
+    const out = redactLogSecrets("pull https://npm_9aB8cD7eF6g5H4i3J2k1L0mN9oP8qR7sT6u@registry.example/path/ok");
+    expect(out).not.toContain("npm_9aB8cD7eF6g5H4i3J2k1L0mN9oP8qR7sT6u");
+    expect(out).toContain("https://[redacted]@registry.example/path/ok");
+  });
+
+  it("masks quoted credential values containing spaces and punctuation", () => {
+    // #1781 review: the unquoted value class only masked a token-shaped prefix,
+    // leaving the rest of a spaced/punctuated quoted credential exposed.
+    const out = redactLogSecrets(
+      'password = "my secret phrase, with bits!"\n' +
+        'API_TOKEN="a token value here ok"\n' +
+        'Authorization: "Basic dXNlcjpwYXNz d29yZDEyMzQ1Ng=="',
+    );
+    expect(out).not.toContain("my secret phrase");
+    expect(out).not.toContain("token value here");
+    expect(out).not.toContain("dXNlcjpwYXNz d29yZDEyMzQ1Ng");
+    expect(out).toContain('password = "[redacted]"');
+    expect(out).toContain('Authorization: "[redacted]"');
+  });
+
   it("leaves workflow/job/signature-relevant log content unmasked", () => {
     const benign = [
       "##[error] Process completed with exit code 1.",
