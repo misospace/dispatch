@@ -22,7 +22,11 @@ import type { PrFixQueueClient } from "./client";
  * Why this is safe under #1569 ("Dispatch never maps claimants to lanes"): the
  * transfer re-RESOLVES the recorded claimant from the authoritative issue
  * records (live lease → `agent/*` → `owner/*`, the #1695 recovery primitive),
- * with the #1615 rebase-executor exclusion every sibling resolver passes. It
+ * with the #1615 rebase-executor exclusion every sibling resolver passes, and
+ * with the same #1615 human-ownership check this module applies to the
+ * recorded claimant: a label-sourced resolution naming an identity outside the
+ * declared PR-fix worker space never overwrites it (only ingestion, the
+ * issuance backfill, and operator writes establish human ownership). It
  * never invents a "default lane" identity. When the escalation run has released
  * the issue, re-resolution yields the default-lane owner; when the same identity
  * still owns it, it stays. When re-resolution comes back UNRESOLVED
@@ -238,7 +242,22 @@ export async function demoteEscalatedIssueForOpenPr(
       );
       if (!resolution) return skip("claimant-read-unavailable");
       const from = `${row.claimant ?? "(unset)"} (provenance "${row.claimantSource ?? "none"}")`;
-      if (resolution.state === "resolved") {
+      if (resolution.state === "resolved" && claimantIsHumanOwned(
+        prFixOwnershipEvidence({ lane: row.lane, claimant: resolution.claimant, claimantSource: resolution.source }),
+        workerAgents,
+      )) {
+        // #1615: a RESOLVED identity is not automatically a WRITABLE one. A
+        // label-sourced name outside the declared PR-fix worker space is
+        // human-owned, and the hand-out gate refuses a human-owned row in
+        // every mode with no automated path back. Overwriting a workable
+        // recorded claimant with one would strand the demoted follow-up, so
+        // keep the recorded claimant (as for an unresolved re-resolution):
+        // only ingestion, the issuance backfill, and operator writes
+        // establish human ownership (#1695).
+        resolvedNoteTail =
+          `; claimant re-resolution named ${resolution.claimant} (provenance "${resolution.source}") ` +
+          `outside the declared PR-fix worker space — human-owned, kept recorded claimant ${from}`;
+      } else if (resolution.state === "resolved") {
         claimantPatch = { claimant: resolution.claimant, claimantSource: resolution.source };
         resolvedNoteTail = `; claimant ${from} -> ${resolution.claimant} (provenance "${resolution.source}")`;
       } else {

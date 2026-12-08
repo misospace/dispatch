@@ -514,6 +514,47 @@ describe("demoteEscalatedIssueForOpenPr", () => {
     expect(String(client.store.history[0].note)).not.toContain("-> courier-rebase");
   });
 
+  it("never transfers to a human-owned re-resolution outside the worker space (#1615 review)", async () => {
+    // The recorded claimant is a lease-authenticated worker (never human-owned),
+    // so the recorded-claimant skip does not fire. Re-resolution now names a
+    // non-worker through an unauthenticated source: writing it would make the
+    // row permanently human-owned, which the hand-out gate refuses in every
+    // mode with no automated path back. The lane still demotes; the claimant
+    // stays.
+    process.env.DISPATCH_PR_FIX_AGENTS = "esc-runner,fix-bot";
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      issueLabels: ["owner/human-alice"],
+      existingRow: { claimant: "esc-runner", claimantSource: "lease" },
+    });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+
+    expect(result).toMatchObject({ demoted: true, rowPresent: true });
+    const row = client.store.items[0];
+    expect(row.lane).toBe("NORMAL");
+    expect(row.claimant).toBe("esc-runner");
+    expect(row.claimantSource).toBe("lease");
+    expect(String(client.store.history[0].note)).toContain("human-owned");
+    expect(String(client.store.history[0].note)).toContain("kept recorded claimant");
+  });
+
+  it("transfers to a re-resolved claimant inside the declared worker space", async () => {
+    // Declaring the space must not disable the transfer itself: a resolution
+    // naming a declared worker is written exactly as before.
+    process.env.DISPATCH_PR_FIX_AGENTS = "esc-runner,default-bot";
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      issueLabels: ["agent/default-bot"],
+      existingRow: { claimant: "esc-runner", claimantSource: "lease" },
+    });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+
+    expect(result).toMatchObject({ demoted: true, rowPresent: true });
+    expect(client.store.items[0].lane).toBe("NORMAL");
+    expect(client.store.items[0].claimant).toBe("default-bot");
+    expect(client.store.items[0].claimantSource).toBe("agent-label");
+  });
+
   it("locks the Issue row before the queue row, matching the #1503 fence order", async () => {
     const client = makeDemoClient({
       issueLane: "frontier",

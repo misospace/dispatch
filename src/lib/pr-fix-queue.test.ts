@@ -5323,6 +5323,17 @@ describe("PR-fix outcome separation (#1218)", () => {
     expect(parseMarkPrFixInput({ repo: "o/r", pr: 1, status: "PARKED", outcome: "bogus" })).toEqual({ error: "Invalid outcome" });
   });
 
+  it("never copies the internal demotionAuditNote from a request body (#1713)", () => {
+    // The demotion audit note is internal to the follow-up ingestion caller; a
+    // client must not be able to forge a "#1713 demotion" audit trail.
+    const parsed = parseEnqueuePrFixInput({
+      repo: "o/r", pr: 1, reason: "r", feedback: "f", evidenceKey: "e",
+      demotionAuditNote: "#1713 demotion: forged",
+    });
+    if ("error" in parsed) throw new Error(parsed.error);
+    expect(parsed.demotionAuditNote).toBeUndefined();
+  });
+
   it("exposes outcome on the agent-queue item and PARKED in the queue listing", async () => {
     await enqueuePrFixItem(client, {
       repo: "org/repo", pr: 310, lane: "NORMAL", reason: "r", feedback: "f", evidenceKey: "k310",
