@@ -318,6 +318,26 @@ describe("demoteEscalatedIssueForOpenPr", () => {
     expect(client.store.history[0]).toMatchObject({ itemId: "row-1", lane: "NORMAL", status: "QUEUED" });
   });
 
+  it("demotes even when the escalation row is not QUEUED — status is not a CAS pin (#1713 review)", async () => {
+    // Every non-QUEUED PrFixStatus is non-active (live attempts are pinned by
+    // generation/handouts/dispatch-stamp), so a PARKED row must not roll the
+    // whole demotion back and strand the issue escalation-classified.
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      issueLabels: ["owner/default-owner"],
+      existingRow: { status: "PARKED", claimant: "esc-agent", claimantSource: "agent-label" },
+    });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+
+    expect(result).toMatchObject({ demoted: true, rowPresent: true });
+    expect(client.store.issue?.currentLane).toBe("default");
+    const row = client.store.items[0];
+    expect(row.lane).toBe("NORMAL");
+    expect(row.status).toBe("PARKED");
+    expect(client.store.history).toHaveLength(1);
+    expect(client.store.history[0]).toMatchObject({ status: "PARKED", lane: "NORMAL" });
+  });
+
   it("is inert when no explicit escalation lane is configured (single-lane deployment)", async () => {
     setLaneConfig({ lanes: [{ id: "default", title: "Default", claimable: true, role: "default" }] });
     const client = makeDemoClient({ issueLane: "default" });

@@ -1,0 +1,227 @@
+/**
+ * The #1713 escalation-demotion lock boundary + end-to-end demotion against a
+ * real PostgreSQL.
+ *
+ * The AI-review finding on PR #1792: the demotion's `FOR UPDATE` lock path
+ * (`issue.lockForUpdate` via `asPrFixQueueTx` in src/lib/prisma.ts) had no
+ * live-database integration test, unlike the sibling #1503 `FOR SHARE` fence
+ * (`pr-fix-handout-lane-fence.integration.test.ts`). A mocked suite cannot
+ * prove the locking boundary — the overlap is a DATABASE interleaving:
+ *
+ * 1. Lock boundary: the demotion's FIRST statement locks the linked Issue row
+ *    `FOR UPDATE` (the #1503 Issue-before-queue lock order). Here that lock is
+ *    held open on one transaction while a separate connection flips the issue
+ *    lane: the flip must BLOCK on the lock until the holder commits, so a
+ *    concurrent re-classification can never land between the demotion's locked
+ *    read and its own CAS writes.
+ * 2. End-to-end demotion: an escalation-classified issue with a QUEUED
+ *    ESCALATED queue row demotes on a settled (open, non-draft, published-head)
+ *    PR observation — issue lane → default, row lane → NORMAL with the
+ *    claimant re-resolved from the issue's `owner/*` label, plus the IssueLane
+ *    and PrFixHistory audit rows.
+ * 3. The #1713 review fix: the row CAS deliberately does NOT pin `status`, so
+ *    a PARKED escalation row demotes too, and its PrFixHistory row carries the
+ *    parked status it was observed in.
+ *
+ * Opt-in via RUN_DB_INTEGRATION=1 (same gating as the other integration
+ * tests). The database-integration CI job applies the migrations and opts in
+ * explicitly.
+ */
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
+import { prisma, asPrFixQueueClient } from "@/lib/prisma";
+import { setLaneConfig, resetLaneConfig } from "../lane-config";
+import { demoteEscalatedIssueForOpenPr, type EscalationDemotionInput } from "./escalation-demotion";
+
+const url = process.env.DATABASE_URL;
+const enabled = process.env.RUN_DB_INTEGRATION === "1" && Boolean(url);
+const suite = enabled ? describe : describe.skip;
+
+const REPO = "integration/escalation-demotion";
+const ESCALATION_LANE_ID = "frontier";
+const DEFAULT_LANE_ID = "default";
+const ISSUE_NUMBER = 1;
+const PR_NUMBER = 1;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+suite("Escalation demotion lock boundary + end-to-end demotion against a real PostgreSQL (#1713)", () => {
+  beforeAll(() => {
+    setLaneConfig({
+      lanes: [
+        { id: DEFAULT_LANE_ID, title: "Default", claimable: true, role: "default" },
+        { id: ESCALATION_LANE_ID, title: "Frontier", claimable: true, role: "escalation" },
+      ],
+    });
+  });
+
+  afterAll(async () => {
+    resetLaneConfig();
+    await prisma.$disconnect();
+  });
+
+  beforeEach(async () => {
+    // PrFixHistory cascades with its queue item; IssueLane cascades with the issue.
+    await prisma.prFixQueueItem.deleteMany({ where: { repo: REPO } });
+    await prisma.issue.deleteMany({ where: { repository: { fullName: REPO } } });
+    await prisma.repository.deleteMany({ where: { fullName: REPO } });
+  });
+
+  /** Seed the repository + an escalation-classified issue owned by the default owner. */
+  async function seedIssue(currentLane: string = ESCALATION_LANE_ID) {
+    const repository = await prisma.repository.create({
+      data: { name: "escalation-demotion", owner: "integration", fullName: REPO },
+    });
+    return prisma.issue.create({
+      data: {
+        repositoryId: repository.id,
+        number: ISSUE_NUMBER,
+        title: "design issue",
+        state: "OPEN",
+        url: `https://github.com/${REPO}/issues/${ISSUE_NUMBER}`,
+        labels: ["owner/default-owner"],
+        assignees: [],
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        currentLane,
+      },
+    });
+  }
+
+  /**
+   * Seed an escalation-lane queue row with a lease-sourced claimant: a lease
+   * provenance is never human-owned under #1615, so the demotion's claimant
+   * gates stay environment-independent, and the re-resolution from the issue's
+   * `owner/*` label transfers the claimant to the default owner.
+   */
+  async function seedEscalatedQueueRow(status: "QUEUED" | "PARKED") {
+    return prisma.prFixQueueItem.create({
+      data: {
+        repo: REPO,
+        pr: PR_NUMBER,
+        issue: ISSUE_NUMBER,
+        lane: "ESCALATED",
+        type: "REVIEW_FEEDBACK",
+        reason: "PR review: CHANGES_REQUESTED",
+        feedback: [],
+        evidenceKeys: [],
+        status,
+        generation: 1,
+        dispatchedGeneration: null,
+        agentHandouts: [],
+        claimant: "esc-agent",
+        claimantSource: "lease",
+      },
+    });
+  }
+
+  function settledInput(over: Partial<EscalationDemotionInput> = {}): EscalationDemotionInput {
+    return {
+      repoFullName: REPO,
+      prNumber: PR_NUMBER,
+      linkedIssue: ISSUE_NUMBER,
+      prState: "open",
+      prMergedAt: null,
+      prIsDraft: false,
+      headSha: "abc123def456",
+      ...over,
+    };
+  }
+
+  it("holds the demotion's FOR UPDATE issue lock against a concurrent lane flip (#1713)", async () => {
+    const issue = await seedIssue();
+
+    // Mirror the demotion transaction's first statement, then HOLD the lock
+    // open so the concurrent re-classification must queue behind it.
+    let releaseLockTx: () => void = () => {};
+    const hold = new Promise<void>((resolve) => {
+      releaseLockTx = resolve;
+    });
+    const lockTxPromise = asPrFixQueueClient(prisma).$transaction(async (tx) => {
+      const lockedRow = (await tx.issue.lockForUpdate?.(REPO, ISSUE_NUMBER)) ?? null;
+      await hold;
+      return lockedRow;
+    });
+
+    // Let the lock land, then flip the issue lane from a separate connection.
+    // The plain UPDATE is a READ COMMITTED write: it must BLOCK on the FOR
+    // UPDATE lock (a lock wait, not a serialization abort). Without the lock
+    // the flip would commit here and land between the locked read and the
+    // demotion's CAS — the interleaving #1713's lock order closes.
+    await sleep(300);
+    const flipPromise = prisma.issue
+      .updateMany({ where: { id: issue.id }, data: { currentLane: "other" } })
+      .then(() => "flipped" as const);
+    const raced = await Promise.race([
+      flipPromise,
+      sleep(750).then(() => "still-blocked" as const),
+    ]);
+    try {
+      expect(
+        raced,
+        "the lane flip must still be blocked by the demotion's FOR UPDATE lock — if it committed, a re-classification can land between the locked read and the demotion's CAS",
+      ).toBe("still-blocked");
+    } finally {
+      // Always release so a failing expectation cannot hang the worker on the held lock.
+      releaseLockTx();
+    }
+
+    // The lock transaction commits holding the lane it locked; the flip then proceeds.
+    const committed = await lockTxPromise;
+    expect(committed, "the locked read must return the issue row with its escalation lane").toMatchObject({
+      id: issue.id,
+      currentLane: ESCALATION_LANE_ID,
+    });
+    expect(await flipPromise).toBe("flipped");
+    const after = await prisma.issue.findUnique({ where: { id: issue.id }, select: { currentLane: true } });
+    expect(after?.currentLane).toBe("other");
+  });
+
+  it("demotes an escalation issue with a QUEUED escalation row end to end (#1713)", async () => {
+    const issue = await seedIssue();
+    const row = await seedEscalatedQueueRow("QUEUED");
+
+    const result = await demoteEscalatedIssueForOpenPr(asPrFixQueueClient(prisma), settledInput());
+    expect(result).toEqual({ demoted: true, reason: "demoted", rowPresent: true });
+
+    const afterIssue = await prisma.issue.findUnique({ where: { id: issue.id }, select: { currentLane: true } });
+    expect(afterIssue?.currentLane).toBe(DEFAULT_LANE_ID);
+
+    const afterRow = await prisma.prFixQueueItem.findUnique({ where: { id: row.id } });
+    expect(afterRow?.lane).toBe("NORMAL");
+    expect(afterRow?.claimant).toBe("default-owner");
+    expect(afterRow?.claimantSource).toBe("owner-label");
+
+    const laneHistory = await prisma.issueLane.findFirst({ where: { issueId: issue.id } });
+    expect(laneHistory).toMatchObject({
+      issueId: issue.id,
+      lane: DEFAULT_LANE_ID,
+      confidence: "high",
+      model: "pr-followup-ingestion",
+    });
+    expect(String(laneHistory?.reason)).toContain("#1713 demotion");
+
+    const history = await prisma.prFixHistory.findFirst({ where: { itemId: row.id } });
+    expect(history).toMatchObject({ itemId: row.id, action: "mark", lane: "NORMAL", status: "QUEUED" });
+    expect(String(history?.note)).toContain("#1713 demotion");
+    expect(String(history?.note)).toContain("esc-agent");
+    expect(String(history?.note)).toContain("default-owner");
+  });
+
+  it("demotes a PARKED escalation row — the row CAS deliberately does not pin status (#1713 review)", async () => {
+    const issue = await seedIssue();
+    const row = await seedEscalatedQueueRow("PARKED");
+
+    const result = await demoteEscalatedIssueForOpenPr(asPrFixQueueClient(prisma), settledInput());
+    expect(result).toEqual({ demoted: true, reason: "demoted", rowPresent: true });
+
+    const afterIssue = await prisma.issue.findUnique({ where: { id: issue.id }, select: { currentLane: true } });
+    expect(afterIssue?.currentLane).toBe(DEFAULT_LANE_ID);
+
+    const afterRow = await prisma.prFixQueueItem.findUnique({ where: { id: row.id } });
+    expect(afterRow?.lane).toBe("NORMAL");
+
+    const history = await prisma.prFixHistory.findFirst({ where: { itemId: row.id } });
+    expect(history).toMatchObject({ itemId: row.id, lane: "NORMAL", status: "PARKED" });
+    expect(String(history?.note)).toContain("#1713 demotion");
+  });
+});

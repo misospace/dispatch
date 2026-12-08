@@ -45,9 +45,12 @@ import type { PrFixQueueClient } from "./client";
  *   generation, or a dispatch stamp at it) are re-read under the transaction and
  *   refuse the demotion outright;
  * - the issue update pins the observed `currentLane`; the row update pins
- *   (lane ESCALATED, status QUEUED, generation, empty `agentHandouts`, no
- *   dispatch stamp at that generation, and the observed claimant+source pair) —
- *   the same shape as the #1503 correction CAS in escalation-lane.ts;
+ *   (lane ESCALATED, generation, empty `agentHandouts`, no dispatch stamp at
+ *   that generation, and the observed claimant+source pair). Status is
+ *   deliberately NOT pinned — every non-QUEUED `PrFixStatus` is non-active and
+ *   live attempts are covered by the generation/handout/dispatch-stamp pins,
+ *   so a status pin would only roll the demotion back on a parked/blocked row
+ *   and strand the issue escalation-classified (#1713 review);
  * - a pinned update that matches zero rows THROWS to roll the transaction back,
  *   so a concurrent lane/handout/claimant change aborts the whole demotion and
  *   the next follow-up retries it — there is no half-applied lane split.
@@ -251,14 +254,17 @@ export async function demoteEscalatedIssueForOpenPr(
 
     // Row next (the Issue lock is already held): flip the escalation row to
     // the default lane and transfer its claimant, pinned so a live attempt or
-    // a concurrent claimant change misses and aborts.
+    // a concurrent claimant/lane/generation change misses and aborts. Status is
+    // NOT pinned: every non-QUEUED status is a non-active state (live attempts
+    // are pinned by generation/handouts/dispatch-stamp), so pinning QUEUED
+    // would needlessly roll the whole demotion back on a parked/blocked/
+    // waiting row and strand the issue escalation-classified (#1713 review).
     // A miss THROWS to roll back (nothing committed) and retry.
     if (transferQueueRow && row) {
       const { count } = await tx.prFixQueueItem.updateMany({
         where: {
           id: row.id,
           lane: "ESCALATED",
-          status: "QUEUED",
           generation: row.generation,
           agentHandouts: { equals: [] },
           OR: [{ dispatchedGeneration: null }, { dispatchedGeneration: { not: row.generation } }],
@@ -296,7 +302,7 @@ export async function demoteEscalatedIssueForOpenPr(
         data: {
           itemId: row.id,
           action: "mark",
-          status: "QUEUED",
+          status: row.status,
           lane: "NORMAL",
           note:
             `#1713 demotion: ${repo}#${input.prNumber} design settled on an open, non-draft, ` +
