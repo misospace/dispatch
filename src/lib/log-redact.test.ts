@@ -57,6 +57,15 @@ describe("redactLogSecrets", () => {
     expect(out).toContain("Authorization: Bearer [redacted]");
   });
 
+  it("keeps quotes balanced around a masked standalone Bearer/Basic value", () => {
+    const out = redactLogSecrets(
+      'sent Bearer "abcdefghij0123456789XYZ" and Basic \'dXNlcjpwYXNzd29yZDEyMzQ1Ng==\' end',
+    );
+    expect(out).not.toContain("abcdefghij0123456789XYZ");
+    expect(out).toContain('Bearer "[redacted]"');
+    expect(out).toContain("Basic '[redacted]'");
+  });
+
   it("masks npm _authToken assignments", () => {
     const out = redactLogSecrets(
       "//registry.npmjs.org/:_authToken=npm_9aB8cD7eF6g5H4i3J2k1L0mN9oP8qR7sT6u",
@@ -71,6 +80,20 @@ describe("redactLogSecrets", () => {
     );
     expect(out).not.toContain("s3cr3tV4luePassw0rd");
     expect(out).toContain("https://gitlab-ci-token:[redacted]@gitlab.example.com/group/proj.git");
+  });
+
+  it("masks inline userinfo passwords for non-http database schemes", () => {
+    const out = redactLogSecrets(
+      "DATABASE_URL=postgres://svc:s3cr3tV4luePassw0rd@db.internal:5432/app\n" +
+        "MONGO_URI=mongodb://admin:t0talLySecretPassw0rd@mongo:27017\n" +
+        "REDIS_URL=redis://default:r3d1sSecretPassw0rd@redis:6379",
+    );
+    expect(out).not.toContain("s3cr3tV4luePassw0rd");
+    expect(out).not.toContain("t0talLySecretPassw0rd");
+    expect(out).not.toContain("r3d1sSecretPassw0rd");
+    expect(out).toContain("postgres://svc:[redacted]@db.internal:5432/app");
+    expect(out).toContain("mongodb://admin:[redacted]@mongo:27017");
+    expect(out).toContain("redis://default:[redacted]@redis:6379");
   });
 
   it("masks JWTs and PEM private key blocks", () => {
@@ -93,6 +116,23 @@ describe("redactLogSecrets", () => {
     expect(out).not.toContain("Sup3rLongPassw0rdValue");
   });
 
+  it("masks env-dump credential names and affixed prefixes", () => {
+    const out = redactLogSecrets(
+      "NPM_TOKEN=npm_9aB8cD7eF6g5H4i3J2k1L0mN9oP8qR7sT6u\n" +
+        "GH_TOKEN=gho_1234567890abcdefghijklmnopqrstuvwxyzABCD\n" +
+        "SONAR_TOKEN=sqp_a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8\n" +
+        "aws-secret-access-key: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n" +
+        "dockerPassword: Sup3rLongPassw0rdValue",
+    );
+    expect(out).not.toContain("npm_9aB8cD7eF6g5H4i3J2k1L0mN9oP8qR7sT6u");
+    expect(out).not.toContain("abcdefghijklmnopqrstuvwxyzABCD");
+    expect(out).not.toContain("sqp_a1b2c3d4e5f6");
+    expect(out).not.toContain("wJalrXUtnFEMI/K7MDENG");
+    expect(out).not.toContain("Sup3rLongPassw0rdValue");
+    expect(out).toContain("NPM_TOKEN=[redacted]");
+    expect(out).toContain("aws-secret-access-key: [redacted]");
+  });
+
   it("leaves workflow/job/signature-relevant log content unmasked", () => {
     const benign = [
       "##[error] Process completed with exit code 1.",
@@ -102,9 +142,21 @@ describe("redactLogSecrets", () => {
       "ref: refs/heads/main, commit: 4e149a031b2c",
       "${{ secrets.GITHUB_TOKEN }} is not expanded here",
       "password: required to continue",
+      "REDIS_URL=redis://redis:6379/0",
+      "TOKEN_REFRESH_URL=https://oauth2.googleapis.com/token",
+      "token_type=Bearer",
       "npm ERR! code ELIFECYCLE",
     ].join("\n");
     expect(redactLogSecrets(benign)).toBe(benign);
+  });
+
+  it("passes a large opaque blob through in linear time", () => {
+    // Quadratic backtracking on long scheme/credential-character runs would
+    // stall the sync job that redacts the excerpt; quantifiers must stay bounded.
+    const blob = ["x".repeat(500000), `a:${"y".repeat(500000)}`, `${"z".repeat(400000)}://`].join("\n");
+    const started = Date.now();
+    expect(redactLogSecrets(blob)).toBe(blob);
+    expect(Date.now() - started).toBeLessThan(2000);
   });
 
   it("is idempotent", () => {

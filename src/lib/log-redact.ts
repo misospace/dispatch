@@ -55,26 +55,34 @@ const RULES: RedactRule[] = [
     sub: (_m, prefix, quote) => `${prefix}${quote}${MASK}`,
   },
   // Standalone `Bearer`/`Basic` values without the header name; the 16-char
-  // floor keeps prose like "bearer token required" intact.
+  // floor keeps prose like "bearer token required" intact. The backreference
+  // consumes the closing quote, so the substitution must re-emit it.
   {
     re: /\b(bearer|basic)\s+(["']?)([A-Za-z0-9._~+/=-]{16,})\2/gi,
-    sub: (_m, scheme, quote) => `${scheme} ${quote}${MASK}`,
+    sub: (_m, scheme, quote) => `${scheme} ${quote}${MASK}${quote}`,
   },
   // npm `_authToken` / `_auth` assignments (`.npmrc` lines echoed by setup-node
   // debug or failed publish steps).
   { re: /(_auth(?:Token)?\s*=\s*)(["']?)([^\s"',]+)/gi, sub: maskValue },
-  // URLs with inline userinfo (`https://user:pass@host`) — the classic
-  // registry/git remote leak. The host is kept for diagnosis.
+  // URLs with inline userinfo (`scheme://user:pass@host`) — the classic
+  // registry/git-remote leak, and the shape `DATABASE_URL`-style env dumps
+  // print for Postgres/Mongo/Redis too. Any scheme is credential-bearing once
+  // a `user:pass@` segment appears, so the scheme is matched generically and
+  // kept, along with the host, for diagnosis. Every quantifier stays bounded:
+  // an unbounded run of scheme/token characters backtracks quadratically on
+  // large base64/hex log blobs.
   {
-    re: /(https?:\/\/)([^\s/@:]+):([^\s/@]+)@/g,
+    re: /\b([A-Za-z][A-Za-z0-9+.-]{0,39}:\/\/)([^\s/@:]{1,256}):([^\s/@]{1,512})@/g,
     sub: (_m, scheme, user) => `${scheme}${user}:${MASK}@`,
   },
-  // Generic `name: value` / `name=value` assignments where the name is
-  // credential-bearing. The 16-char value floor and the token-like character
+  // Generic credential-named assignments, including the env-dump names and
+  // prefixes (`NPM_TOKEN`, `GH_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `*_API_KEY`).
+  // The name is matched as a token/secret/credential/password/key word with
+  // optional affixes. The 16-char value floor and the token-like character
   // class keep ordinary sentences (`password: required`) and template
   // references (`secrets.GITHUB_TOKEN`) intact.
   {
-    re: /\b(password|passwd|secret|secret[_-]?access[_-]?key|aws_secret_access_key|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?token)(["']?\s*[:=]\s*["']?)([A-Za-z0-9/+._~-]{16,})/gi,
+    re: /\b([A-Za-z0-9_]*(?:password|passwd|passphrase|secret(?:[_-]?(?:access[_-]?)?key)?|credential|token|api[_-]?key|access[_-]?key|private[_-]?key)[A-Za-z0-9_]*)(["']?\s*[:=]\s*["']?)([A-Za-z0-9/+._~-]{16,})/gi,
     sub: maskValue,
   },
 ];
