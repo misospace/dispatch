@@ -55,6 +55,37 @@ function computeDefaultTimeoutMs(maxContextBytes: number): number {
   );
 }
 
+/**
+ * #1741 security invariant: `fetch` rejects a URL with userinfo via a `TypeError`
+ * that echoes the FULL URL, and the groomer persists thrown messages verbatim
+ * into `GroomingRun`/`AgentRun`/`AuditLog` error columns — so a base URL
+ * configured with `user:pass@` or `?token=` writes its own credentials into
+ * durable storage on every failed run. Reject at config load, naming the var but
+ * never the value. A query also cannot survive the request compose
+ * (`${baseUrl}/chat/completions`), so rejecting one breaks nothing that works.
+ * Scheme/host posture mirrors `getCourierAdmissionConfig` (#1690).
+ */
+function assertCredentialFreeBaseUrl(value: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error("DISPATCH_LLM_BASE_URL must be a valid http(s) URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("DISPATCH_LLM_BASE_URL must be an http(s) URL");
+  }
+  if (!parsed.hostname) {
+    throw new Error("DISPATCH_LLM_BASE_URL must include a host");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("DISPATCH_LLM_BASE_URL must not contain userinfo credentials");
+  }
+  if (parsed.search) {
+    throw new Error("DISPATCH_LLM_BASE_URL must not contain a query string");
+  }
+}
+
 function parseTrustedLogins(value: string | undefined): string[] {
   return (value ?? "")
     .split(/[\s,]+/)
@@ -117,6 +148,7 @@ export function getHostedGroomerConfig(): HostedGroomerConfig {
   if (!baseUrl) {
     throw new Error("DISPATCH_HOSTED_GROOMER_ENABLED requires DISPATCH_LLM_BASE_URL");
   }
+  assertCredentialFreeBaseUrl(baseUrl);
   if (!apiKey) {
     throw new Error("DISPATCH_HOSTED_GROOMER_ENABLED requires DISPATCH_LLM_API_KEY");
   }

@@ -113,7 +113,7 @@ Dispatch can optionally run issue grooming itself by calling an OpenAI-compatibl
 | Variable | Required | Description |
 |----------|----------|-------------|
 | `DISPATCH_HOSTED_GROOMER_ENABLED` | No | Enables `POST /api/groomer/run` when set to `true` or `1`. Defaults to disabled. |
-| `DISPATCH_LLM_BASE_URL` | Conditional | OpenAI-compatible base URL, without `/chat/completions`. Required when hosted grooming is enabled. |
+| `DISPATCH_LLM_BASE_URL` | Conditional | OpenAI-compatible base URL, without `/chat/completions`. Required when hosted grooming is enabled. Must be credential-free http(s): userinfo or a query string fails at config load (#1741). |
 | `DISPATCH_LLM_API_KEY` | Conditional | LLM provider API key. Required when hosted grooming is enabled. |
 | `DISPATCH_GROOMER_MODEL` | Conditional | Model name sent to the chat completions API. Required when hosted grooming is enabled. |
 | `DISPATCH_GROOMER_TIMEOUT_MS` | No | LLM request timeout. Defaults to a scaled value of `60s + 5s/KB of maxContextBytes`, clamped to 60s–300s. |
