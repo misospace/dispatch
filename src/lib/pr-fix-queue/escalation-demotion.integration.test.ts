@@ -27,7 +27,7 @@
  * tests). The database-integration CI job applies the migrations and opts in
  * explicitly.
  */
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
+import { describe, it, expect, afterAll, beforeEach } from "vitest";
 import { prisma, asPrFixQueueClient } from "@/lib/prisma";
 import { setLaneConfig, resetLaneConfig } from "../lane-config";
 import { demoteEscalatedIssueForOpenPr, type EscalationDemotionInput } from "./escalation-demotion";
@@ -45,7 +45,12 @@ const PR_NUMBER = 1;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 suite("Escalation demotion lock boundary + end-to-end demotion against a real PostgreSQL (#1713)", () => {
-  beforeAll(() => {
+  // The global vitest setup re-applies its 3-tier lane config (default "local")
+  // in its OWN beforeEach, which runs BEFORE this file's hooks. Setting the
+  // config in a beforeAll therefore gets overwritten before every test and the
+  // demotion lands on "local" — pin it in a beforeEach so it is the last write
+  // before each test runs.
+  beforeEach(() => {
     setLaneConfig({
       lanes: [
         { id: DEFAULT_LANE_ID, title: "Default", claimable: true, role: "default" },
