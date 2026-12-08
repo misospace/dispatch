@@ -93,12 +93,14 @@ export interface EscalationDemotionResult {
   /** Machine-readable outcome: "demoted" or a skip/defer reason. */
   reason: string;
   /**
-   * True when a queue row existed at demotion time, so that row is the record
-   * of the outcome (flipped by this demotion, or already on the default lane,
-   * where the `IssueLane` row alone carries the audit). False on `demoted`
-   * means there was NO row yet — the first settled follow-up — so the caller
-   * owes the queue-item audit trail to its own enqueue
-   * (`escalationDemotionAuditNote` + `EnqueuePrFixInput.demotionAuditNote`).
+   * True when a queue row existed at demotion time: this demotion audited THAT
+   * row in its own transaction — transferred it to the default lane, or
+   * recorded the outcome on a row it deliberately does not move (already on
+   * the default lane, or a REBASE row whose lane is its mechanical-lane
+   * contract). False on `demoted` means there was NO row yet — the first
+   * settled follow-up — so the caller owes the queue-item audit trail to its
+   * own enqueue (`escalationDemotionAuditNote` +
+   * `EnqueuePrFixInput.demotionAuditNote`).
    */
   rowPresent: boolean;
 }
@@ -316,17 +318,35 @@ export async function demoteEscalatedIssueForOpenPr(
       },
     });
 
-    if (transferQueueRow && row) {
+    // #1713 review (round 6): EVERY settled demotion that finds an existing
+    // queue row audits THAT row, not only the one it transfers — an `IssueLane`
+    // row alone left an already-default row and a deliberately-untouched REBASE
+    // row without the audit the transferred row gets. The history write is
+    // append-only (no CAS pin on a row this demotion never writes) and rides
+    // this transaction; only the no-row case defers its audit to the enqueue.
+    if (row) {
+      const settled =
+        `#1713 demotion: ${repo}#${input.prNumber} design settled on an open, non-draft, published PR.`;
+      const issueTail =
+        `Linked issue #${input.linkedIssue} re-classified ${escalationLane.id} -> ${defaultLaneId}.`;
+      const note = transferQueueRow
+        ? `${settled} Escalation lane -> default${resolvedNoteTail}. ${issueTail}`
+        : row.type === "REBASE"
+          ? `${settled} ${issueTail} This REBASE row deliberately keeps its lane (mechanical ` +
+            `rebase work has its own admission path, #1327); no row transfer was applied. This row ` +
+            `is the queue-item audit trail.`
+          : row.lane === "NORMAL"
+            ? `${settled} ${issueTail} This row was already on the default lane, so no row ` +
+              `transfer was needed. This row is the queue-item audit trail.`
+            : `${settled} ${issueTail} This row's stored lane "${row.lane}" is not the ` +
+              `escalation lane, so no row transfer was applied. This row is the queue-item audit trail.`;
       await tx.prFixHistory.create({
         data: {
           itemId: row.id,
           action: "mark",
           status: row.status,
-          lane: "NORMAL",
-          note:
-            `#1713 demotion: ${repo}#${input.prNumber} design settled on an open, non-draft, ` +
-            `published PR; escalation lane -> default${resolvedNoteTail}. ` +
-            `Linked issue #${input.linkedIssue} re-classified ${escalationLane.id} -> ${defaultLaneId}.`,
+          lane: transferQueueRow ? "NORMAL" : row.lane,
+          note,
         },
       });
     }

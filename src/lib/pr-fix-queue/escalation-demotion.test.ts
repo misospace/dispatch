@@ -338,6 +338,69 @@ describe("demoteEscalatedIssueForOpenPr", () => {
     expect(client.store.history[0]).toMatchObject({ status: "PARKED", lane: "NORMAL" });
   });
 
+  it("audits a row already on the default lane without transferring it (#1713 review)", async () => {
+    // The issue was escalation-classified AFTER this row landed on the default
+    // lane. The demotion still re-classifies the issue, and the existing row
+    // must carry the queue-item audit trail even though no row write happens.
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      existingRow: { lane: "NORMAL", claimant: "default-owner", claimantSource: "owner-label" },
+    });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+
+    expect(result).toMatchObject({ demoted: true, rowPresent: true });
+    expect(client.store.issue?.currentLane).toBe("default");
+    const row = client.store.items[0];
+    expect(row.lane).toBe("NORMAL");
+    // No re-resolution runs on a row this demotion does not transfer.
+    expect(row.claimant).toBe("default-owner");
+    expect(client.calls).not.toContain("queue-cas");
+    expect(client.store.history).toHaveLength(1);
+    expect(String(client.store.history[0].note)).toContain("#1713 demotion");
+    expect(String(client.store.history[0].note)).toContain("already on the default lane");
+    expect(client.store.history[0]).toMatchObject({ itemId: "row-1", lane: "NORMAL", status: "QUEUED" });
+  });
+
+  it("audits a REBASE row without moving it off its lane (#1713 review)", async () => {
+    // Mechanical rebase work keeps its own admission path; the demotion never
+    // flips its lane or transfers its claimant — but the row must still record
+    // the routing change.
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      issueLabels: ["agent/esc-agent"],
+      existingRow: { lane: "ESCALATED", type: "REBASE", claimant: "reb-agent", claimantSource: "agent-label" },
+    });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+
+    expect(result).toMatchObject({ demoted: true, rowPresent: true });
+    expect(client.store.issue?.currentLane).toBe("default");
+    const row = client.store.items[0];
+    expect(row.lane).toBe("ESCALATED");
+    expect(row.claimant).toBe("reb-agent");
+    expect(client.calls).not.toContain("queue-cas");
+    expect(client.store.history).toHaveLength(1);
+    expect(String(client.store.history[0].note)).toContain("#1713 demotion");
+    expect(String(client.store.history[0].note)).toContain("REBASE");
+    expect(client.store.history[0]).toMatchObject({ itemId: "row-1", lane: "ESCALATED", status: "QUEUED" });
+  });
+
+  it("audits a human-lane row that is never transferred with its true stored lane (#1713 review)", async () => {
+    // A NEEDS_HUMAN hold keeps its human lane; the audit note must state the
+    // stored lane honestly instead of claiming a default-lane transfer.
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      existingRow: { lane: "NEEDS_HUMAN", claimant: "default-owner", claimantSource: "owner-label" },
+    });
+    const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
+
+    expect(result).toMatchObject({ demoted: true, rowPresent: true });
+    expect(client.store.issue?.currentLane).toBe("default");
+    expect(client.store.items[0].lane).toBe("NEEDS_HUMAN");
+    expect(client.store.history).toHaveLength(1);
+    expect(String(client.store.history[0].note)).toContain("NEEDS_HUMAN");
+    expect(client.store.history[0]).toMatchObject({ lane: "NEEDS_HUMAN" });
+  });
+
   it("is inert when no explicit escalation lane is configured (single-lane deployment)", async () => {
     setLaneConfig({ lanes: [{ id: "default", title: "Default", claimable: true, role: "default" }] });
     const client = makeDemoClient({ issueLane: "default" });
