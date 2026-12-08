@@ -3187,6 +3187,12 @@ describe("escalation demotion at ingestion (#1713)", () => {
       lease: { findFirst: async () => null },
       prFixQueueItem: {
         findUnique: async () => (items.length ? { ...items[items.length - 1] } : null),
+        findMany: async ({ where }: any) =>
+          items.filter(
+            (it: any) =>
+              (where?.issue === undefined || it.issue === where.issue) &&
+              (where?.repo === undefined || String(it.repo).toLowerCase() === String(where.repo).toLowerCase()),
+          ),
         create: async ({ data }: any) => {
           const it = { id: `i${++seq}`, queuedAt: new Date(), updatedAt: new Date(), ...data };
           items.push(it);

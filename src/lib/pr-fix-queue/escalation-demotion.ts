@@ -45,7 +45,18 @@ import type { PrFixQueueClient } from "./client";
  *   (`issue.lockForUpdate`) — the same Issue-before-queue order as the #1503
  *   issuance fence, so a concurrent hand-out can never deadlock against the
  *   demotion's queue-row CAS;
- * - the live lease and the row's live attempt (a hand-out at the current
+ * - under that lock the demotion accounts for EVERY escalation row the routing
+ *   change makes stale — the observed PR's row PLUS every SIBLING linked PR's
+ *   stored ESCALATED row (an issue may have several). A partial demotion (issue
+ *   flipped to default while a sibling stays escalation) is exactly the stranded
+ *   state #1713 must not create, so it is all-or-nothing: a live attempt or a
+ *   protected (operator/human-owned) claimant on ANY affected row defers the
+ *   whole demotion — issue included — and the issue stays escalation-classified
+ *   as the durable eligibility marker for the next settled follow-up to retry;
+ *   otherwise every eligible non-REBASE sibling is transferred alongside the
+ *   observed row. REBASE rows keep their mechanical lane (#1327) and are never
+ *   in the transfer set;
+ * - the live lease and each row's live attempt (a hand-out at the current
  *   generation, or a dispatch stamp at it) are re-read under the transaction and
  *   refuse the demotion outright;
  * - the issue update pins the observed `currentLane`; the row update pins
@@ -93,14 +104,15 @@ export interface EscalationDemotionResult {
   /** Machine-readable outcome: "demoted" or a skip/defer reason. */
   reason: string;
   /**
-   * True when a queue row existed at demotion time: this demotion audited THAT
-   * row in its own transaction — transferred it to the default lane, or
-   * recorded the outcome on a row it deliberately does not move (already on
-   * the default lane, or a REBASE row whose lane is its mechanical-lane
-   * contract). False on `demoted` means there was NO row yet — the first
-   * settled follow-up — so the caller owes the queue-item audit trail to its
-   * own enqueue (`escalationDemotionAuditNote` +
-   * `EnqueuePrFixInput.demotionAuditNote`).
+   * True when the OBSERVED PR's own queue row existed at demotion time: the
+   * demotion audited THAT row in its own transaction — transferred it to the
+   * default lane, or recorded the outcome on a row it deliberately does not move
+   * (already on the default lane, or a REBASE row whose lane is its mechanical-lane
+   * contract). It is deliberately scoped to the observed PR's row, not "any linked
+   * row": a sibling's transfer does not cover this event's item. False on `demoted`
+   * means the observed PR had NO row yet — the first settled follow-up — so the
+   * caller owes the queue-item audit trail to its own enqueue
+   * (`escalationDemotionAuditNote` + `EnqueuePrFixInput.demotionAuditNote`).
    */
   rowPresent: boolean;
 }
@@ -123,6 +135,34 @@ function hasLiveAttempt(row: {
   const suffix = `@${row.generation}`;
   return (row.agentHandouts ?? []).some((entry) => entry.endsWith(suffix));
 }
+
+// The queue-row fields the demotion reads for every affected row: its own CAS
+// pins (lane/generation/handouts/dispatch-stamp/claimant pair), its audit
+// payload, and the lane/type/claimant the transfer and human-ownership gates
+// decide on. Shared so the observed row and its siblings are read identically.
+const DEMOTION_ROW_SELECT = {
+  id: true,
+  lane: true,
+  status: true,
+  type: true,
+  generation: true,
+  dispatchedGeneration: true,
+  agentHandouts: true,
+  claimant: true,
+  claimantSource: true,
+} as const;
+
+type DemotionRow = {
+  id: string;
+  lane: string;
+  status: string;
+  type: string;
+  generation: number;
+  dispatchedGeneration: number | null;
+  agentHandouts: readonly string[] | null;
+  claimant: string | null;
+  claimantSource: string | null;
+};
 
 export async function demoteEscalatedIssueForOpenPr(
   client: PrFixQueueClient,
@@ -199,63 +239,96 @@ export async function demoteEscalatedIssueForOpenPr(
       : null;
     if (lease) return skip("run-in-flight");
 
-    const row = await tx.prFixQueueItem.findUnique({
+    // #1713 review (sibling PRs): the routing change must account for EVERY
+    // escalation row it makes stale, not only the observed PR's. An issue can
+    // carry several linked PRs, each with its own escalation row while the issue
+    // was escalation-classified. Flipping only the observed row leaves a sibling
+    // stored ESCALATED forever: once the issue is on the default lane, later
+    // follow-ups skip at "issue-not-escalation", and `enqueue` keeps a stored
+    // ESCALATED row raised — so the sibling never follows the demoted issue back
+    // to the default lane. Gather every escalation row (the observed one plus each
+    // sibling), defer the WHOLE demotion if any is unsafe to move, and otherwise
+    // transfer them all in this one transaction. While any row defers the issue
+    // stays escalation-classified — that durable state is the eligibility marker,
+    // so the next settled follow-up retries — and there is never a half-applied
+    // lane split.
+    const observed = await tx.prFixQueueItem.findUnique({
       where: { repo_pr: { repo, pr: input.prNumber } },
-      select: {
-        id: true,
-        lane: true,
-        status: true,
-        type: true,
-        generation: true,
-        dispatchedGeneration: true,
-        agentHandouts: true,
-        claimant: true,
-        claimantSource: true,
-      },
+      select: DEMOTION_ROW_SELECT,
     });
+    // Rows this routing change is responsible for: every non-REBASE ESCALATED row
+    // linked to the issue, the observed PR's row included even if its stored
+    // `issue` is null. REBASE keeps its mechanical lane (#1327); rows already off
+    // the escalation lane (NORMAL / NEEDS_HUMAN) are not the escalation work being
+    // demoted. Keyed by id so the observed row is never processed twice.
+    const siblings = await tx.prFixQueueItem.findMany({
+      where: { repo, issue: input.linkedIssue },
+      select: DEMOTION_ROW_SELECT,
+    });
+    const affected = new Map<string, DemotionRow>();
+    for (const candidate of [observed, ...siblings] as (DemotionRow | null)[]) {
+      if (candidate && candidate.lane === "ESCALATED" && candidate.type !== "REBASE") {
+        affected.set(candidate.id, candidate);
+      }
+    }
 
-    if (row) {
+    // Defer (write nothing) if moving the set would disturb a live attempt or a
+    // protected ownership decision on ANY affected row — observed or sibling.
+    // Operator- and human-owned claimants are permanent unless the operator acts
+    // (#1695/#1615); a live hand-out is a run still in flight. An un-owned
+    // (unresolved) row is not exempt: it has no operator/human decision to preserve.
+    for (const row of affected.values()) {
       if (hasLiveAttempt(row)) return skip("live-handout-in-flight");
-      // Operator- and human-owned claimants are permanent unless the operator
-      // acts (#1695). An un-owned (unresolved) row is not exempt: it has no
-      // operator/human decision to preserve.
       if (row.claimantSource === "operator") return skip("operator-claimant");
       if (row.claimant && claimantIsHumanOwned(prFixOwnershipEvidence(row), workerAgents)) {
         return skip("human-claimant");
       }
     }
 
-    // Re-resolve the claimant from the authoritative records (#1695), with the
-    // #1615 rebase-executor exclusion every sibling resolver passes — this row
-    // is non-REBASE by the condition below, so a DISPATCH_REBASE_AGENTS name
-    // is never ownership evidence here. A failed read (null) defers the whole
-    // demotion rather than half-applying it.
-    let claimantPatch: { claimant: string | null; claimantSource: string | null } | null = null;
-    let transferQueueRow = false;
-    let resolvedNoteTail = "";
-    if (row && row.lane === "ESCALATED" && row.type !== "REBASE") {
-      transferQueueRow = true;
-      const resolution = await resolvePrFixClaimantFacts(
-        tx,
-        repo,
-        input.linkedIssue,
-        now,
-        rebaseExecutorClaimantExclusion(row.type),
-      );
-      if (!resolution) return skip("claimant-read-unavailable");
+    // One authoritative claimant read for the whole set (#1695): every affected row
+    // is non-REBASE, so the #1615 rebase-executor exclusion is identical across
+    // them and the resolution keys only on the issue's live lease + labels. A
+    // failed read defers the whole demotion rather than half-applying it.
+    let claimantResolution: Awaited<ReturnType<typeof resolvePrFixClaimantFacts>> = null;
+    let claimantRead = false;
+    for (const row of affected.values()) {
+      if (!claimantRead) {
+        claimantResolution = await resolvePrFixClaimantFacts(
+          tx,
+          repo,
+          input.linkedIssue,
+          now,
+          rebaseExecutorClaimantExclusion(row.type),
+        );
+        claimantRead = true;
+      }
+      if (!claimantResolution) return skip("claimant-read-unavailable");
+      const resolution = claimantResolution;
+
+      // #1615: a RESOLVED identity is not automatically a WRITABLE one. A
+      // label-sourced name outside the declared PR-fix worker space is human-owned,
+      // and the hand-out gate refuses a human-owned row in every mode with no
+      // automated path back. Overwriting a workable recorded claimant with one
+      // would strand the demoted follow-up, so keep the recorded claimant (as for
+      // an unresolved re-resolution): only ingestion, the issuance backfill, and
+      // operator writes establish human ownership (#1695). This is the same gate
+      // the transfer applies to the observed row, now applied to each sibling, and
+      // it guarantees the transferred-to-NORMAL row's claimant still passes the
+      // #1569/#1615 consumer ownership gate (`evaluatePrFixHandoutOwnership`).
       const from = `${row.claimant ?? "(unset)"} (provenance "${row.claimantSource ?? "none"}")`;
-      if (resolution.state === "resolved" && claimantIsHumanOwned(
-        prFixOwnershipEvidence({ lane: row.lane, claimant: resolution.claimant, claimantSource: resolution.source }),
-        workerAgents,
-      )) {
-        // #1615: a RESOLVED identity is not automatically a WRITABLE one. A
-        // label-sourced name outside the declared PR-fix worker space is
-        // human-owned, and the hand-out gate refuses a human-owned row in
-        // every mode with no automated path back. Overwriting a workable
-        // recorded claimant with one would strand the demoted follow-up, so
-        // keep the recorded claimant (as for an unresolved re-resolution):
-        // only ingestion, the issuance backfill, and operator writes
-        // establish human ownership (#1695).
+      let claimantPatch: { claimant: string | null; claimantSource: string | null } | null = null;
+      let resolvedNoteTail: string;
+      if (
+        resolution.state === "resolved" &&
+        claimantIsHumanOwned(
+          prFixOwnershipEvidence({
+            lane: row.lane,
+            claimant: resolution.claimant,
+            claimantSource: resolution.source,
+          }),
+          workerAgents,
+        )
+      ) {
         resolvedNoteTail =
           `; claimant re-resolution named ${resolution.claimant} (provenance "${resolution.source}") ` +
           `outside the declared PR-fix worker space — human-owned, kept recorded claimant ${from}`;
@@ -263,25 +336,21 @@ export async function demoteEscalatedIssueForOpenPr(
         claimantPatch = { claimant: resolution.claimant, claimantSource: resolution.source };
         resolvedNoteTail = `; claimant ${from} -> ${resolution.claimant} (provenance "${resolution.source}")`;
       } else {
-        // Unresolved ("missing"/"ambiguous"): KEEP the recorded claimant.
-        // Nulling it is a clearing no other automated writer performs (the
-        // #1569 contract backfills only NULL claimants, enqueue/requeue/
-        // handout-ownership), and the hand-out gate refuses an unresolved
-        // row in every mode — nulling here would strand the very follow-up
-        // work this demotion moves to the default lane.
+        // Unresolved ("missing"/"ambiguous"): KEEP the recorded claimant. Nulling
+        // it is a clearing no other automated writer performs (the #1569 contract
+        // backfills only NULL claimants), and the hand-out gate refuses an
+        // unresolved row in every mode — nulling here would strand the very
+        // follow-up work this demotion moves to the default lane.
         resolvedNoteTail = `; claimant re-resolution ${resolution.state} — kept recorded claimant ${from}`;
       }
-    }
 
-    // Row next (the Issue lock is already held): flip the escalation row to
-    // the default lane and transfer its claimant, pinned so a live attempt or
-    // a concurrent claimant/lane/generation change misses and aborts. Status is
-    // NOT pinned: every non-QUEUED status is a non-active state (live attempts
-    // are pinned by generation/handouts/dispatch-stamp), so pinning QUEUED
-    // would needlessly roll the whole demotion back on a parked/blocked/
-    // waiting row and strand the issue escalation-classified (#1713 review).
-    // A miss THROWS to roll back (nothing committed) and retry.
-    if (transferQueueRow && row) {
+      // Row transfer, pinned so a live attempt or a concurrent claimant/lane/
+      // generation change on THIS row misses and aborts the WHOLE demotion. Status
+      // is NOT pinned: every non-QUEUED status is non-active (live attempts are
+      // pinned by generation/handouts/dispatch-stamp), so pinning QUEUED would roll
+      // the whole demotion back on a parked/blocked/waiting sibling and strand the
+      // issue escalation-classified (#1713 review). A miss THROWS (nothing commits)
+      // and the next follow-up retries.
       const { count } = await tx.prFixQueueItem.updateMany({
         where: {
           id: row.id,
@@ -295,6 +364,23 @@ export async function demoteEscalatedIssueForOpenPr(
         data: { lane: "NORMAL", ...(claimantPatch ?? {}) },
       });
       if (count !== 1) throw new Error(`#1713 demotion: row ${row.id} pin lost, rolling back`);
+
+      // #1713 review (round 6 + sibling review): EVERY transferred escalation row —
+      // observed or sibling — audits ITSELF with the queue-item audit trail in this
+      // same transaction. Append-only, so no CAS pin is needed on the history write.
+      const settled =
+        `#1713 demotion: ${repo}#${input.prNumber} design settled on an open, non-draft, published PR.`;
+      const issueTail =
+        `Linked issue #${input.linkedIssue} re-classified ${escalationLane.id} -> ${defaultLaneId}.`;
+      await tx.prFixHistory.create({
+        data: {
+          itemId: row.id,
+          action: "mark",
+          status: row.status,
+          lane: "NORMAL",
+          note: `${settled} Escalation lane -> default${resolvedNoteTail}. ${issueTail}`,
+        },
+      });
     }
 
     // Issue lane: the durable routing change. Pinned on the observed lane so a
@@ -318,40 +404,40 @@ export async function demoteEscalatedIssueForOpenPr(
       },
     });
 
-    // #1713 review (round 6): EVERY settled demotion that finds an existing
-    // queue row audits THAT row, not only the one it transfers — an `IssueLane`
-    // row alone left an already-default row and a deliberately-untouched REBASE
-    // row without the audit the transferred row gets. The history write is
-    // append-only (no CAS pin on a row this demotion never writes) and rides
-    // this transaction; only the no-row case defers its audit to the enqueue.
-    if (row) {
+    // The observed row, when it exists but is NOT part of the escalation transfer
+    // set (already on the default lane, a REBASE row, or a human hold): the
+    // demotion does not move it, but this event's settled-design routing change
+    // must still be audited on it (#1713 review round 6). Siblings outside the
+    // escalation set are deliberately untouched and unaudited — only the observed
+    // PR's event owes THIS audit trail; a NORMAL sibling is already on the default
+    // lane and a REBASE/NEEDS_HUMAN sibling keeps its lane by design.
+    if (observed && !affected.has(observed.id)) {
       const settled =
         `#1713 demotion: ${repo}#${input.prNumber} design settled on an open, non-draft, published PR.`;
       const issueTail =
         `Linked issue #${input.linkedIssue} re-classified ${escalationLane.id} -> ${defaultLaneId}.`;
-      const note = transferQueueRow
-        ? `${settled} Escalation lane -> default${resolvedNoteTail}. ${issueTail}`
-        : row.type === "REBASE"
+      const note =
+        observed.type === "REBASE"
           ? `${settled} ${issueTail} This REBASE row deliberately keeps its lane (mechanical ` +
             `rebase work has its own admission path, #1327); no row transfer was applied. This row ` +
             `is the queue-item audit trail.`
-          : row.lane === "NORMAL"
+          : observed.lane === "NORMAL"
             ? `${settled} ${issueTail} This row was already on the default lane, so no row ` +
               `transfer was needed. This row is the queue-item audit trail.`
-            : `${settled} ${issueTail} This row's stored lane "${row.lane}" is not the ` +
+            : `${settled} ${issueTail} This row's stored lane "${observed.lane}" is not the ` +
               `escalation lane, so no row transfer was applied. This row is the queue-item audit trail.`;
       await tx.prFixHistory.create({
         data: {
-          itemId: row.id,
+          itemId: observed.id,
           action: "mark",
-          status: row.status,
-          lane: transferQueueRow ? "NORMAL" : row.lane,
+          status: observed.status,
+          lane: observed.lane,
           note,
         },
       });
     }
 
-    return { demoted: true, reason: "demoted", rowPresent: !!row } as EscalationDemotionResult;
+    return { demoted: true, reason: "demoted", rowPresent: !!observed } as EscalationDemotionResult;
   }).catch((error: unknown) => {
     // A caught throw means the transaction rolled back (a lost CAS pin or a
     // write error): nothing changed, and the next follow-up retries. Never let

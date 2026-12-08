@@ -836,6 +836,12 @@ async function ingestEvent(client: PrFixQueueClient, event: PrFollowupEvent): Pr
       const hasExplicitEscalationLane = getConfiguredLanes().some(
         (lane) => lane.claimable && lane.role === "escalation" && lane.id === escalationLane?.id,
       );
+      // #1713: only a STILL escalation-classified issue re-escalates a recurring
+      // scan failure. The demotion above ran first, so once the design is settled
+      // (open, non-draft, published PR) `currentLane` is the default lane and this
+      // branch stays inert by design — a scan failure on a PR against a demoted
+      // issue is follow-up work for the default lane, not a re-opening of the
+      // design phase. Intentional, not an oversight.
       if (
         signature &&
         isScanFailure(checkName, checkName, excerpt) &&
