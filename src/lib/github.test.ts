@@ -1010,6 +1010,23 @@ describe("extractLogExcerpt / jobIdFromCheckRunUrl", () => {
     expect(extractLogExcerpt("")).toBe("");
   });
 
+  // #1781: the excerpt is published into filed issues and agent feedback, so
+  // credentials echoed in the error region must not survive the fetch layer.
+  it("redacts credentials echoed in the error region", async () => {
+    const { extractLogExcerpt } = await import("./github");
+    const log = [
+      "2026-12-07T10:00:01.0Z ##[group]Run deploy",
+      "2026-12-07T10:00:02.0Z pushing https://x-access-token:ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8@github.com/o/r",
+      "2026-12-07T10:00:03.0Z Authorization: Bearer abcdefghij0123456789XYZ",
+      "2026-12-07T10:00:04.0Z ##[error]remote: Permission denied",
+    ].join("\n");
+    const out = extractLogExcerpt(log);
+    expect(out).toContain("##[error]remote: Permission denied");
+    expect(out).not.toContain("ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+    expect(out).not.toContain("abcdefghij0123456789XYZ");
+    expect(out).toContain("[redacted]");
+  });
+
   // KubeTix#315: the workflow's `if: failure()` diagnostics step dumps kubectl
   // output after the real failure, and a pod's probe spec reads "#failure=6",
   // which the old case-insensitive scan treated as the last error marker. The

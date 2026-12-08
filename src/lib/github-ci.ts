@@ -1,4 +1,5 @@
 import { GITHUB_API, getHeadersAsync, fetchPaginated, fetchWithRetry } from "./github-auth";
+import { redactLogSecrets } from "./log-redact";
 
 export interface GithubWorkflow {
   id: number;
@@ -323,7 +324,9 @@ export function extractLogExcerpt(rawLog: string, maxChars = 6000): string {
     slice = lines.slice(Math.max(0, end - 120), end);
   }
 
-  let excerpt = slice.join("\n").trim();
+  // Redact before the maxChars cut so a truncated tail can never split a
+  // credential and leak a raw prefix (#1781).
+  let excerpt = redactLogSecrets(slice.join("\n")).trim();
   if (excerpt.length > maxChars) {
     if (testAnchored) {
       const head = Math.floor(maxChars * 0.4);
