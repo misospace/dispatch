@@ -27,10 +27,19 @@
  * tests). The database-integration CI job applies the migrations and opts in
  * explicitly.
  */
-import { describe, it, expect, afterAll, beforeEach } from "vitest";
+import { describe, it, expect, afterAll, beforeEach, vi } from "vitest";
 import { prisma, asPrFixQueueClient } from "@/lib/prisma";
 import { setLaneConfig, resetLaneConfig } from "../lane-config";
 import { demoteEscalatedIssueForOpenPr, type EscalationDemotionInput } from "./escalation-demotion";
+import { enqueuePrFixItem } from "./enqueue";
+
+vi.mock("../pr-fix-surfacing", () => ({
+  surfacePrFixBlocked: vi.fn().mockResolvedValue({ labelApplied: false, commentPosted: false, errors: [] }),
+  surfacePrFixParked: vi.fn().mockResolvedValue({ labelRemoved: false, commentPosted: false, errors: [] }),
+  surfacePrFixRequeued: vi.fn().mockResolvedValue({ labelRemoved: false, commentPosted: false, errors: [] }),
+  surfacePrFixUnblocked: vi.fn().mockResolvedValue({ labelRemoved: false, commentPosted: false, errors: [] }),
+  extractUrlsFromText: vi.fn(() => []),
+}));
 
 const url = process.env.DATABASE_URL;
 const enabled = process.env.RUN_DB_INTEGRATION === "1" && Boolean(url);
@@ -319,5 +328,100 @@ suite("Escalation demotion lock boundary + end-to-end demotion against a real Po
       const mark = await prisma.prFixHistory.findFirst({ where: { itemId: id } });
       expect(String(mark?.note)).toContain("#1713 demotion");
     }
+  });
+
+  it("an escalation materialization holds the Issue FOR SHARE lock, blocking a concurrent demotion's FOR UPDATE enumeration (#1713 review)", async () => {
+    const issue = await seedIssue();
+    const observed = await seedEscalatedQueueRow("QUEUED");
+
+    // Model the enqueue / linked-materialization serialization boundary: the
+    // linked escalation lane is now materialized only under the Issue `FOR SHARE`
+    // lock, taken Issue-before-queue. Here the share lock is held open on one
+    // transaction while a previously-unseen sibling's ESCALATED row is written
+    // under it (a linked PR the demotion's enumeration has not seen). The
+    // demotion locks the same Issue row `FOR UPDATE` before enumerating, so it
+    // must block until this transaction commits — it cannot enumerate-and-commit
+    // the issue to default while the materialization's read→write window is open.
+    let releaseLockTx: () => void = () => {};
+    const hold = new Promise<void>((resolve) => {
+      releaseLockTx = resolve;
+    });
+    let siblingId = "";
+    const lockTxPromise = asPrFixQueueClient(prisma).$transaction(async (tx) => {
+      const lockedRow = (await tx.issue.findFirstLocked?.(REPO, ISSUE_NUMBER)) ?? null;
+      const sibling = await tx.prFixQueueItem.create({
+        data: {
+          repo: REPO,
+          pr: 2,
+          issue: ISSUE_NUMBER,
+          lane: "ESCALATED",
+          type: "REVIEW_FEEDBACK",
+          reason: "PR review: CHANGES_REQUESTED",
+          feedback: ["fix"],
+          evidenceKeys: [],
+          status: "QUEUED",
+          generation: 1,
+          dispatchedGeneration: null,
+          agentHandouts: [],
+          claimant: "esc-agent",
+          claimantSource: "lease",
+        },
+      });
+      siblingId = sibling.id;
+      await hold;
+      return lockedRow;
+    });
+
+    // Let the share lock land, then run the demotion on a separate connection.
+    // Without the share lock the demotion would commit here (enumerate existing
+    // rows — sibling absent — flip the issue to default) and the sibling below
+    // would strand as an escalation row on a demoted issue. With it, the demotion
+    // blocks on the `FOR UPDATE` lock wait.
+    await sleep(300);
+    const demotionPromise = demoteEscalatedIssueForOpenPr(asPrFixQueueClient(prisma), settledInput());
+    const raced = await Promise.race([
+      demotionPromise.then(() => "committed" as const),
+      sleep(750).then(() => "still-blocked" as const),
+    ]);
+    try {
+      expect(raced, "the demotion must still be blocked by the materialization's FOR SHARE lock — if it committed, the escalation lane is not serialized against the demotion").toBe("still-blocked");
+    } finally {
+      releaseLockTx();
+    }
+
+    // The materialization commits its escalation read; the demotion then proceeds
+    // and, enumerating under its `FOR UPDATE` lock, sees the committed sibling and
+    // transfers it with the observed row — no stranded escalation row.
+    const committed = await lockTxPromise;
+    expect(committed?.currentLane, "the locked materialization read saw the issue still escalation-classified").toBe(ESCALATION_LANE_ID);
+    expect(await demotionPromise).toMatchObject({ demoted: true });
+    expect((await prisma.issue.findUnique({ where: { id: issue.id } }))?.currentLane).toBe(DEFAULT_LANE_ID);
+    for (const id of [observed.id, siblingId]) {
+      expect((await prisma.prFixQueueItem.findUnique({ where: { id } }))?.lane, "every linked escalation row follows the demoted issue to the default lane").toBe("NORMAL");
+    }
+  });
+
+  it("enqueues a NEW linked sibling on the default lane AFTER the demotion committed (no stranded escalation row, second order)", async () => {
+    await seedIssue();
+    await seedEscalatedQueueRow("QUEUED");
+
+    const demoted = await demoteEscalatedIssueForOpenPr(asPrFixQueueClient(prisma), settledInput());
+    expect(demoted).toMatchObject({ demoted: true });
+
+    // The issue is now on the default lane. A previously-unseen linked sibling PR
+    // enqueues AFTER the demotion: its escalation re-read sees the default lane,
+    // so the row materializes on the default lane rather than as a stranded
+    // ESCALATED sibling the demotion would never revisit.
+    const sibling = await enqueuePrFixItem(asPrFixQueueClient(prisma), {
+      repo: REPO,
+      pr: 2,
+      lane: "NORMAL",
+      type: "REVIEW_FEEDBACK",
+      reason: "PR review: CHANGES_REQUESTED",
+      feedback: "fix",
+      evidenceKey: "review:sibling",
+      issue: ISSUE_NUMBER,
+    });
+    expect(sibling.lane).toBe("NORMAL");
   });
 });

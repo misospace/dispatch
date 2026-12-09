@@ -10,7 +10,7 @@ import { maxPrFixReclaims, normalizeQueueRepo, uniqueAppend } from "./shared";
 import { rebaseExecutorClaimantExclusion } from "./lane-admission";
 import { rebaseEpisodeIdentity } from "./rebase-transfer";
 import { type CreateLinkedPrFixInput, type EnqueuePrFixInput } from "./inputs";
-import { linkedIssueEscalationClassified } from "./escalation-lane";
+import { linkedIssueEscalationClassified, linkedIssueEscalationClassifiedLocked, type LinkedIssueEscalationClassification } from "./escalation-lane";
 import { appendPostDispatchEvidenceEntry, buildPrFixBlockedContext, carriesLedgerFields, encodePostDispatchEvidenceKey, readEvidenceLedgerView, recordEvidenceTransition, type EvidenceLedgerView, type EvidenceObservation } from "./evidence";
 import { attemptHeadAdvanced, maxPrFixStagnation } from "./external-wait";
 import { freshAttemptGeneration } from "./handout";
@@ -72,12 +72,17 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
   const input: EnqueuePrFixInput = { ...rawInput, repo: normalizeQueueRepo(rawInput.repo) };
   const lane = normalizePrFixLane(input.lane);
   const type = normalizePrFixType(input.type);
-  // #1503: the linked issue's authoritative escalation classification is
-  // resolved once per enqueue, BEFORE the transaction (the issue row is a
-  // separate aggregate; the hand-out gate re-checks it at every issuance, so
-  // a parent reclassifying inside this read→write window is refused there —
-  // and a correction this enqueue races can simply be re-applied by the next
-  // observation).
+  // #1503: the linked issue's authoritative escalation classification is read
+  // BEFORE the transaction as the OPTIMISTIC lane. The authoritative value for
+  // a linked non-REBASE item that this enqueue would RAISE to ESCALATED is
+  // re-read UNDER the Issue `FOR SHARE` lock inside the transaction below
+  // (#1713 review): that lock is what serializes this materialization against
+  // the #1713 demotion, which locks the same Issue row `FOR UPDATE` before
+  // enumerating and transferring the linked rows. Without it, an enqueue for a
+  // previously unseen sibling PR could read ESCALATED, then materialize its
+  // ESCALATED row AFTER a concurrent demotion had already enumerated the
+  // existing rows (this one absent) and committed the issue back to default —
+  // the exact stranded-sibling state #1713 closes.
   // #1503 review, tri-state: "UNKNOWN" (unavailable lookup) conservatively
   // KEEPS the supplied lane — enqueue is an ingestion-side convenience, and
   // the stored-ESCALATED arm in buildUpdate still protects already-raised
@@ -86,7 +91,7 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
   // REBASE is the declared mechanical exception (#1327): its exclusivity is
   // the DISPATCH_REBASE_AGENTS local-only pool, and raising a merge-conflict
   // row's lane would strand it with no eligible worker.
-  const escalation =
+  let escalation: LinkedIssueEscalationClassification | false =
     type !== "REBASE" && (await linkedIssueEscalationClassified(client, input.repo, input.issue));
   // #1569: ORIGINAL CLAIMANT resolution runs once per enqueue, alongside the
   // lane classification: linked issue → live Lease / single `agent/*` label /
@@ -109,15 +114,39 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
     rebaseExecutorClaimantExclusion(type),
   );
   const claimantPatch = ingestionClaimantPatch(claimantResolution);
-  // A NORMAL classification may be raised to the exclusive escalation lane by
-  // the linked issue; it never lowers ESCALATED, and it never touches a
-  // NEEDS_HUMAN human hold (BLOCKED stops dispatch anyway).
-  const authoritativeLane: PrFixLane =
-    escalation === "ESCALATED" && lane === "NORMAL" ? "ESCALATED" : lane;
-  const nextStatus: PrFixStatus = authoritativeLane === "NEEDS_HUMAN" ? "BLOCKED" : "QUEUED";
 
   let previousStatus: PrFixStatus | undefined;
   const item = await client.$transaction(async (tx) => {
+    // #1713 review: materialize the escalation lane only under the linked
+    // Issue's `FOR SHARE` lock, so this enqueue serializes against the #1713
+    // demotion (which takes the same Issue row `FOR UPDATE` before enumerating
+    // and transferring the linked rows) — Issue-before-queue, the same order as
+    // the demotion and the #1503 issuance fence, so none deadlocks against
+    // another. When the demotion is already in flight it holds the `FOR UPDATE`
+    // lock and this locked read blocks until it commits the issue back to
+    // default, so the re-read lands `NOT_ESCALATED` and the row is materialized
+    // on the default lane. When this enqueue holds the share lock first the
+    // demotion cannot enumerate-and-commit until this transaction releases it,
+    // so a row committed here on the escalation lane is seen by the demotion's
+    // enumeration and transferred with the rest. The lock is taken only when the
+    // optimistic read already raised a linked non-REBASE item to ESCALATED — the
+    // only materialization that can strand — and only when the transaction
+    // exposes the locking surface; an optimistic NORMAL/default row cannot
+    // strand, and a client without the lock keeps the optimistic lane (as the
+    // next observation re-derives it).
+    if (type !== "REBASE" && escalation === "ESCALATED" && typeof tx.issue.findFirstLocked === "function") {
+      const locked = await linkedIssueEscalationClassifiedLocked(tx, input.repo, input.issue);
+      // A definitive locked read is authoritative over the optimistic value;
+      // `UNKNOWN` (an errored/absent-row read) keeps it — an absent row proves
+      // no demotion ran, and an errored read aborts this transaction anyway.
+      if (locked !== "UNKNOWN") escalation = locked;
+    }
+    // A NORMAL classification may be raised to the exclusive escalation lane by
+    // the linked issue; it never lowers ESCALATED, and it never touches a
+    // NEEDS_HUMAN human hold (BLOCKED stops dispatch anyway).
+    const authoritativeLane: PrFixLane =
+      escalation === "ESCALATED" && lane === "NORMAL" ? "ESCALATED" : lane;
+    const nextStatus: PrFixStatus = authoritativeLane === "NEEDS_HUMAN" ? "BLOCKED" : "QUEUED";
     const existing = await tx.prFixQueueItem.findUnique({ where: { repo_pr: { repo: input.repo, pr: input.pr } } });
     // Deliberately the FIRST-read status: the #1134 pinned loop may re-decide
     // from fresher snapshots, and the post-transaction BLOCKED-surfacing
@@ -1097,12 +1126,27 @@ export async function createLinkedPrFixItem(
   const claimantPatch = ingestionClaimantPatch(claimantResolution);
   try {
     const item = await client.$transaction(async (tx) => {
+      // #1713 review: an escalation-lane materialization must not strand a
+      // sibling after a concurrent demotion moves the linked issue back to the
+      // default lane. Take the same Issue `FOR SHARE` lock the demotion
+      // serializes against (Issue-before-queue) and let a definitive locked read
+      // override the caller's ESCALATED lane to the default lane. A still-
+      // ESCALATED parent keeps the exclusive lane — the demotion, serialized
+      // behind this share lock, transfers it with the issue's other rows;
+      // `UNKNOWN` (errored/absent row) keeps it, since an absent row proves no
+      // demotion ran. Only an ESCALATED, non-REBASE materialization can strand,
+      // and only a locking-capable transaction takes the lock.
+      let lane = input.lane;
+      if (input.lane === "ESCALATED" && materializedType !== "REBASE" && typeof tx.issue.findFirstLocked === "function") {
+        const locked = await linkedIssueEscalationClassifiedLocked(tx, input.repo, input.issue);
+        if (locked === "NOT_ESCALATED") lane = "NORMAL";
+      }
       const item = await tx.prFixQueueItem.create({
         data: {
           repo: input.repo,
           pr: input.pr,
           issue: input.issue,
-          lane: input.lane,
+          lane,
           ...claimantPatch,
           // The caller picks the lane's type (#1327): a conflicted linked PR
           // materializes as REBASE, everything else stays the ordinary fix

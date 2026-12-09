@@ -7230,3 +7230,97 @@ describe("#1503 escalation-lane exclusivity", () => {
     });
   });
 });
+
+// ─── #1713 review: escalation-lane materialization serialized against the demotion ──
+//
+// The demotion takes the linked Issue `FOR UPDATE` lock before enumerating and
+// transferring the escalation rows. The enqueue and the linked-PR
+// materialization must therefore take the SAME Issue row `FOR SHARE` lock and
+// re-read the classification under it, so a sibling whose optimistic read still
+// saw ESCALATED cannot materialize its ESCALATED row AFTER a concurrent demotion
+// already enumerated the existing rows (this one absent) and committed the issue
+// back to the default lane — the stranded-sibling state #1713 closes. The fake's
+// transaction hands the callback the client itself, so overriding
+// `issue.findFirst` (optimistic) vs `issue.findFirstLocked` (locked) models the
+// demotion committing between the two reads.
+describe("#1713 review: escalation-lane materialization serialized against the demotion", () => {
+  let client: ReturnType<typeof makeClient>;
+  beforeEach(() => {
+    client = makeClient();
+  });
+
+  const frontier = { repo: "org/repo", number: 700, currentLane: "frontier" };
+
+  function enqueueSibling(pr: number, over: Partial<Parameters<typeof enqueuePrFixItem>[1]> = {}) {
+    return enqueuePrFixItem(client, {
+      repo: "org/repo", pr, lane: "NORMAL", type: "REVIEW_FEEDBACK",
+      reason: "PR review: CHANGES_REQUESTED", feedback: "fix", evidenceKey: `review:${pr}`, issue: 700,
+      ...over,
+    });
+  }
+
+  it("re-reads the escalation lane under the Issue lock when raising a linked non-REBASE row", async () => {
+    client.issueRows.push(frontier);
+    let lockedReads = 0;
+    (client.issue as any).findFirstLocked = async (repo: string, issue: number) => {
+      lockedReads += 1;
+      return client.issueRows.find((r) => r.number === issue && r.repo.toLowerCase() === repo.toLowerCase()) ?? null;
+    };
+    const item = await enqueueSibling(901);
+    expect(item.lane).toBe("ESCALATED");
+    expect(lockedReads, "the escalation materialization must hold the Issue FOR SHARE lock").toBe(1);
+  });
+
+  it("lands a NEW sibling on the default lane when a concurrent demotion committed first (locked NOT_ESCALATED wins over the optimistic ESCALATED)", async () => {
+    client.issueRows.push(frontier);
+    // Optimistic (pre-transaction) read still sees the issue escalation-
+    // classified; by the time the transaction takes the share lock the demotion
+    // has committed the issue back to default. The locked read is authoritative.
+    (client.issue as any).findFirst = async () => ({ id: "iss-700", labels: ["owner/default-owner"], currentLane: "frontier" });
+    (client.issue as any).findFirstLocked = async () => ({ currentLane: "local" });
+    const item = await enqueueSibling(902);
+    expect(item.lane, "a sibling materialized after the demotion must not strand on the escalation lane").toBe("NORMAL");
+  });
+
+  it("keeps the raised lane when the locked read is UNVERIFIABLE (an errored read never launders frontier work to NORMAL)", async () => {
+    client.issueRows.push(frontier);
+    (client.issue as any).findFirst = async () => ({ id: "iss-700", labels: ["owner/default-owner"], currentLane: "frontier" });
+    (client.issue as any).findFirstLocked = async () => {
+      throw new Error("connection reset");
+    };
+    const item = await enqueueSibling(903);
+    expect(item.lane).toBe("ESCALATED");
+  });
+
+  it("takes no lock for a non-escalation linked enqueue or a mechanical REBASE item", async () => {
+    let lockedReads = 0;
+    (client.issue as any).findFirstLocked = async () => {
+      lockedReads += 1;
+      return null;
+    };
+    client.issueRows.push({ repo: "org/repo", number: 710, currentLane: "local" });
+    await enqueuePrFixItem(client, { repo: "org/repo", pr: 904, lane: "NORMAL", type: "REVIEW_FEEDBACK", reason: "r", feedback: "f", evidenceKey: "e:904", issue: 710 });
+    client.issueRows.push(frontier);
+    await enqueueSibling(905, { type: "REBASE", reason: "Mechanical rebase: PR CONFLICTING against base (#1327)", feedback: "rebase", evidenceKey: "merge_state:org/repo#905" });
+    expect(lockedReads, "a NORMAL-materialized or REBASE enqueue must not touch the lock").toBe(0);
+  });
+
+  it("createLinkedPrFixItem lands a NEW ESCALATED sibling on the default lane once a concurrent demotion moved the issue (locked NOT_ESCALATED)", async () => {
+    client.issueRows.push(frontier);
+    (client.issue as any).findFirstLocked = async () => ({ currentLane: "local" });
+    const { item } = await createLinkedPrFixItem(client, {
+      repo: "org/repo", pr: 21, issue: 700, lane: "ESCALATED",
+      reason: "failing_checks", feedback: ["failing_checks"], evidenceKey: "linked-health:700:x",
+    });
+    expect(item.lane).toBe("NORMAL");
+  });
+
+  it("createLinkedPrFixItem keeps the exclusive lane under the lock while the parent is still escalation-classified", async () => {
+    client.issueRows.push(frontier);
+    const { item } = await createLinkedPrFixItem(client, {
+      repo: "org/repo", pr: 22, issue: 700, lane: "ESCALATED",
+      reason: "failing_checks", feedback: ["failing_checks"], evidenceKey: "linked-health:700:y",
+    });
+    expect(item.lane).toBe("ESCALATED");
+  });
+});
