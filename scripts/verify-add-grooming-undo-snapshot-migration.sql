@@ -1,7 +1,7 @@
--- Verify the #1736 grooming-undo-snapshot migration against the copy of the
--- production schema.
+-- Verify the #1736 and #1770 grooming-undo-snapshot migrations against the
+-- copy of the production schema.
 --
--- Run after the migration has been (re)deployed onto a database that already
+-- Run after the migrations have been (re)deployed onto a database that already
 -- carried the production schema and production-shaped Issue rows. It proves:
 -- 1. the table landed with the columns the undo contract writes, the
 --    (applicationKey, stepName) uniqueness the upsert keys on, the read
@@ -13,7 +13,9 @@
 -- 3. the migration back-fills nothing: no snapshot row exists for the
 --    pre-existing issues, because no run under this code has landed yet,
 -- 4. the pre-existing production-shaped Issue rows survived untouched,
--- 5. the migration record is present after the deploy.
+-- 5. both migration records are present after the deploy,
+-- 6. the #1770 review columns landed: the durable invalidation tombstone on
+--    GroomingUndoSnapshot and the landing receipt stamp on GroomingRun.
 DO $$
 DECLARE
   survived integer;
@@ -28,6 +30,7 @@ BEGIN
   -- The columns the two writers persist, with the exact nullness the undo
   -- facts rely on: identity and outcome are required, every before/after
   -- dimension is optional ("unavailable"), the label arrays default to empty.
+  -- The #1770 review migration adds the durable invalidation tombstone.
   IF (
     SELECT count(*) FROM information_schema.columns
     WHERE table_schema = 'public' AND table_name = 'GroomingUndoSnapshot'
@@ -35,9 +38,9 @@ BEGIN
         'id', 'applicationKey', 'groomingRunId', 'issueId', 'repoFullName',
         'issueNumber', 'stepName', 'outcome', 'labelsBefore', 'labelsAfter',
         'laneBefore', 'laneAfter', 'reasonBefore', 'reasonAfter',
-        'provenance', 'createdAt'
+        'provenance', 'invalidated', 'createdAt'
       )
-  ) <> 16 THEN
+  ) <> 17 THEN
     RAISE EXCEPTION 'GroomingUndoSnapshot is missing at least one contract column';
   END IF;
 
@@ -57,6 +60,46 @@ BEGIN
       AND is_nullable = 'NO'
   ) THEN
     RAISE EXCEPTION 'a before/after undo dimension is NOT NULL: an unprovable pre-state must render as unavailable, not block the write';
+  END IF;
+
+  -- The #1770 review migration adds the durable invalidation tombstone. It
+  -- must be NOT NULL with a default of false: absence cannot distinguish
+  -- "never recorded" from "invalidated", so the tombstone survives and the
+  -- dimension is never re-recorded under the same key.
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'GroomingUndoSnapshot'
+      AND column_name = 'invalidated'
+      AND is_nullable = 'NO'
+  ) THEN
+    RAISE EXCEPTION 'the invalidated column is missing or nullable on GroomingUndoSnapshot';
+  END IF;
+
+  -- The #1770 review migration adds the landing receipt stamp on GroomingRun.
+  -- It must be nullable: a run that never landed a local step keeps NULL.
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'GroomingRun'
+      AND column_name = 'undoLandedAt'
+      AND is_nullable = 'YES'
+  ) THEN
+    RAISE EXCEPTION 'the undoLandedAt column is missing or not nullable on GroomingRun';
+  END IF;
+
+  -- The landing receipt index supports the coalesce rule: "which run last
+  -- landed a step for this application key" is a lookup on (applicationKey,
+  -- undoLandedAt), so the index must exist.
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_index i
+    JOIN pg_class c ON c.oid = i.indrelid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_attribute att ON att.attrelid = c.oid AND att.attnum = ANY (i.indkey)
+    WHERE n.nspname = 'public' AND c.relname = 'GroomingRun'
+      AND att.attname IN ('applicationKey', 'undoLandedAt')
+    GROUP BY i.oid
+    HAVING count(DISTINCT att.attname) = 2
+  ) THEN
+    RAISE EXCEPTION 'the (applicationKey, undoLandedAt) index is missing on GroomingRun';
   END IF;
 
   -- The upsert keys on this uniqueness; without it a re-apply duplicates rows
@@ -117,7 +160,13 @@ BEGIN
   IF NOT EXISTS (
     SELECT 1 FROM "_prisma_migrations" WHERE migration_name = '20261204000000_add_grooming_undo_snapshot'
   ) THEN
-    RAISE EXCEPTION 'the migration record is missing after deploy';
+    RAISE EXCEPTION 'the first migration record is missing after deploy';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM "_prisma_migrations" WHERE migration_name = '20261209000000_add_grooming_undo_snapshot_invalidated'
+  ) THEN
+    RAISE EXCEPTION 'the second migration record is missing after deploy';
   END IF;
 END
 $$;

@@ -333,9 +333,11 @@ jobs:
           npx prisma db execute --file scripts/verify-add-pr-fix-semantic-conflict-migration.sql
           npx prisma db execute --file scripts/verify-pr-fix-queue-item-structure-semantic-conflict.sql
       # The #1736 grooming-undo-snapshot migration against a COPY OF THE
-      # PRODUCTION SCHEMA. The migration is purely additive (one new table),
-      # so the exercise proves it creates that table on a database that
-      # already carries production-shaped Issue rows: the pre-existing rows
+      # PRODUCTION SCHEMA, including the #1770 review migration that adds the
+      # durable invalidation column and landing receipt. Both migrations are
+      # purely additive (one new table, one new column, one new stamp column),
+      # so the exercise proves they create and extend that table on a database
+      # that already carries production-shaped Issue rows: the pre-existing rows
       # survive untouched, the table back-fills nothing (the only writer is
       # code landing with it), and the (applicationKey, stepName) uniqueness
       # plus the cascading Issue FK behave for real.
@@ -346,6 +348,7 @@ jobs:
           DATABASE_URL: "postgresql://test:test@localhost:5432/dispatch_production_copy_undo"
         run: |
           npx prisma migrate resolve --applied 20261204000000_add_grooming_undo_snapshot
+          npx prisma migrate resolve --applied 20261209000000_add_grooming_undo_snapshot_invalidated
           npm run db:deploy
           npx prisma db execute --file scripts/seed-production-copy-issues.sql
           npx prisma db execute --file scripts/revert-add-grooming-undo-snapshot-migration.sql
