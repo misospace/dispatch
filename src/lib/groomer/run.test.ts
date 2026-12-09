@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
 import type { GroomingCandidate } from "./selector";
 import type { GroomingPlanDraft, ReleaseSignal } from "./plan";
 import { clearedReleaseSignalProjection } from "./plan";
+import { undoSnapshotIsConsumable } from "./mutation-applier";
 import type { HostedGroomerConfig } from "./config";
 import type { ExploreResult } from "./explore";
 import type { GroomingEvidenceSnapshot } from "./evidence-snapshot";
@@ -50,6 +51,11 @@ const { mocks } = vi.hoisted(() => ({
     issueRow: {} as Record<string, unknown>,
     /** Simulated GroomingUndoSnapshot table, shared by both snapshot writers. */
     undoRows: [] as Array<Record<string, any>>,
+    /**
+     * Simulated applied-stage GroomingRun receipts (#1770 review): entries in
+     * createdAt order; the last entry for a key is that key's latest landing.
+     */
+    runReceipts: [] as Array<{ applicationKey: string; id: string }>,
     prisma: {
       $transaction: vi.fn(),
       $queryRaw: vi.fn(),
@@ -62,7 +68,6 @@ const { mocks } = vi.hoisted(() => ({
         findUnique: vi.fn(),
         create: vi.fn(),
         update: vi.fn(),
-        delete: vi.fn(),
       },
       /** Simulated GroomingUndoSnapshot table, shared by both snapshot writers. */
       undoRows: [] as Array<Record<string, any>>,
@@ -375,6 +380,7 @@ describe("runHostedGroomer", () => {
     // stepName) like the unique constraint, so tests observe the same
     // create/coalesce/invalidate transitions the real store performs.
     mocks.undoRows = [];
+    mocks.runReceipts = [];
     const undoKey = (where: { applicationKey_stepName: { applicationKey: string; stepName: string } }) =>
       `${where.applicationKey_stepName.applicationKey}|${where.applicationKey_stepName.stepName}`;
     const findUndoRow = (key: string) => mocks.undoRows.find((row) => row._key === key);
@@ -396,10 +402,16 @@ describe("runHostedGroomer", () => {
       if (!found) return null;
       const { _key, ...rest } = found;
       void _key;
-      return { provenance: rest.provenance, laneAfter: rest.laneAfter, reasonAfter: rest.reasonAfter };
+      return {
+        provenance: rest.provenance,
+        laneAfter: rest.laneAfter,
+        reasonAfter: rest.reasonAfter,
+        invalidated: rest.invalidated ?? false,
+        groomingRunId: rest.groomingRunId ?? null,
+      };
     });
     mocks.prisma.groomingUndoSnapshot.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => {
-      mocks.undoRows.push({ _key: `${data.applicationKey}|${data.stepName}`, ...data });
+      mocks.undoRows.push({ _key: `${data.applicationKey}|${data.stepName}`, invalidated: false, ...data });
       return data;
     });
     mocks.prisma.groomingUndoSnapshot.update.mockImplementation(
@@ -410,11 +422,6 @@ describe("runHostedGroomer", () => {
         return existing;
       },
     );
-    mocks.prisma.groomingUndoSnapshot.delete.mockImplementation(async ({ where }: { where: Parameters<typeof undoKey>[0] }) => {
-      const index = mocks.undoRows.findIndex((row) => row._key === undoKey(where));
-      if (index < 0) throw new Error("P2025: undo snapshot row not found");
-      return mocks.undoRows.splice(index, 1)[0];
-    });
     mocks.prisma.groomerPendingReply.updateMany.mockResolvedValue({ count: 0 });
     mocks.prisma.groomerPendingReply.upsert.mockImplementation(async ({ where, create }) => {
       const existing = mocks.pendingReplies.find((reply) => reply.applicationKey === where.applicationKey);
@@ -425,7 +432,30 @@ describe("runHostedGroomer", () => {
     mocks.prisma.automationRepo.findUnique.mockResolvedValue(mockAutomationRepo);
     mocks.prisma.groomingRun.create.mockResolvedValue(mockGroomingRun);
     mocks.prisma.groomingRun.update.mockResolvedValue({ ...mockGroomingRun, stage: "planned" });
-    mocks.prisma.groomingRun.findFirst.mockResolvedValue(null);
+    // The landing stamp (#1770 review) is written inside the Issue-update
+    // transaction; the simulated receipt table advances exactly when a
+    // transaction carries an undoLandedAt stamp, mirroring the real store.
+    mocks.prisma.groomingRun.update.mockImplementation(
+      async (args: { where: { id: string }; data: Record<string, unknown> }) => {
+        if ("undoLandedAt" in args.data && typeof args.data.applicationKey === "string") {
+          mocks.runReceipts.push({ applicationKey: args.data.applicationKey, id: args.where.id });
+        }
+        return { ...mockGroomingRun, stage: "planned" };
+      },
+    );
+    // The receipt query (#1770 review) seeks the key's latest landing stamp
+    // excluding the current run; the mock requires the stamp filter to be
+    // present, so dropping it would fail every coalesce test. Every other
+    // findFirst (the comment-cooldown lookup, say) keeps answering null.
+    mocks.prisma.groomingRun.findFirst.mockImplementation(
+      async (args?: { where?: { applicationKey?: string; undoLandedAt?: unknown; id?: { not?: string } } }) => {
+        const where = args?.where;
+        if (!where?.applicationKey || !where.undoLandedAt) return null;
+        const self = where.id?.not;
+        const landed = mocks.runReceipts.filter((entry) => entry.applicationKey === where.applicationKey && entry.id !== self);
+        return landed.length > 0 ? { id: landed[landed.length - 1].id } : null;
+      },
+    );
     mocks.prisma.groomingRun.findMany.mockResolvedValue([]);
     mocks.prisma.issue.update.mockResolvedValue({ id: "issue-42" });
     // The Issue.releaseSignal column is simulated: an issue.update whose data
@@ -2148,10 +2178,27 @@ describe("runHostedGroomer", () => {
         data: { currentLane: "local" },
       });
 
-      // The write lands, and the obsolete undo target is gone — not silently
-      // retained as a row claiming the latest mutation replaced "backlog".
+      // The write lands, and the obsolete undo target is tombstoned — not
+      // silently retained as a row claiming the latest mutation replaced
+      // "backlog", and not deleted (absence could not tell an invalidated
+      // record apart from a never-recorded one).
       expect(mocks.issueRow.currentLane).toBe("local");
-      expect(laneRows()).toEqual([]);
+      expect(laneRows()).toHaveLength(1);
+      expect(laneRows()[0]).toMatchObject({ invalidated: true, laneBefore: "backlog", laneAfter: "local" });
+
+      // A later same-key landing never re-creates the dimension over a
+      // tombstone: undo stays unavailable, not reborn as if continuity had
+      // never broken.
+      mocks.issueRow.currentLane = "local";
+      await updateIssueWithUndoSnapshots(mocks.prisma as never, {
+        ...baseInput,
+        groomingRunId: "run-3",
+        outcome: "applied",
+        data: { currentLane: "hotpath" },
+      });
+      expect(mocks.issueRow.currentLane).toBe("hotpath");
+      expect(laneRows()).toHaveLength(1);
+      expect(laneRows()[0]).toMatchObject({ invalidated: true, laneAfter: "local", groomingRunId: "run-1" });
     });
 
     it("coalesces a continuous same-key resume, keeping the original before and refreshing after and outcome", async () => {
@@ -2172,14 +2219,60 @@ describe("runHostedGroomer", () => {
       expect(laneRows()[0]).toMatchObject({
         groomingRunId: "run-2",
         outcome: "applied",
+        invalidated: false,
         laneBefore: "backlog",
         laneAfter: "hotpath",
       });
     });
 
-    it("refuses to coalesce into a row carrying a different provenance", async () => {
+    it("retires the stale row when a failed-store landing still committed its write (#1770 counterexample)", async () => {
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      // run-1 lands A->B and records the row.
+      mocks.issueRow.currentLane = "backlog";
+      await updateIssueWithUndoSnapshots(mocks.prisma as never, {
+        ...baseInput,
+        outcome: "partial",
+        data: { currentLane: "local" },
+      });
+      // An operator sets C. The same-key retry commits C->B while every
+      // snapshot-store write fails: the A/B row survives un-invalidated, and
+      // the live value B again equals its after side.
+      mocks.issueRow.currentLane = "escalated";
+      mocks.prisma.groomingUndoSnapshot.findUnique.mockRejectedValueOnce(new Error("snapshot store down"));
+      await updateIssueWithUndoSnapshots(mocks.prisma as never, {
+        ...baseInput,
+        groomingRunId: "run-2",
+        outcome: "applied",
+        data: { currentLane: "local" },
+      });
+      expect(mocks.issueRow.currentLane).toBe("local");
+      expect(laneRows()[0]).toMatchObject({ groomingRunId: "run-1", laneAfter: "local" });
+      expect(laneRows()[0].invalidated).not.toBe(true);
+      // run-2's landing stamp committed inside the Issue-update transaction,
+      // so the retained row already names a superseded run: the consumability
+      // contract rejects it without needing the failed tombstone write.
+      expect(undoSnapshotIsConsumable({ invalidated: false, groomingRunId: "run-1" }, "run-2")).toBe(false);
+      warnSpy.mockRestore();
+
+      // Healthy same-key landing: continuity would now pass (the stored after
+      // side equals the live value this write replaces), but the row is not
+      // receipt-current — tombstone it, never absorb the skipped decision.
+      mocks.issueRow.currentLane = "local";
+      await updateIssueWithUndoSnapshots(mocks.prisma as never, {
+        ...baseInput,
+        groomingRunId: "run-3",
+        outcome: "applied",
+        data: { currentLane: "hotpath" },
+      });
+      expect(mocks.issueRow.currentLane).toBe("hotpath");
+      expect(laneRows()).toHaveLength(1);
+      expect(laneRows()[0]).toMatchObject({ invalidated: true, groomingRunId: "run-1", laneAfter: "local" });
+    });
+
+    it("refuses to coalesce into a row carrying a different provenance and leaves that row untouched", async () => {
       // An operator-provenance row already holds this key+step (e.g. a
-      // transferred record): continuity requires the same provenance.
+      // transferred record): one source never coalesces OR invalidates
+      // another source's record.
       mocks.undoRows.push({
         _key: "key-aa|lane",
         applicationKey: "key-aa",
@@ -2196,7 +2289,9 @@ describe("runHostedGroomer", () => {
       });
 
       expect(mocks.issueRow.currentLane).toBe("hotpath");
-      expect(laneRows()).toEqual([]);
+      expect(laneRows()).toHaveLength(1);
+      expect(laneRows()[0]).toMatchObject({ provenance: "operator", laneAfter: "local" });
+      expect(laneRows()[0].invalidated).not.toBe(true);
     });
 
     it("lands the Issue update when snapshot recording fails and leaves nothing behind", async () => {

@@ -30,6 +30,7 @@ import {
   renderManagedBody,
   undoSnapshotAfterData,
   undoSnapshotCoalesces,
+  undoSnapshotIsConsumable,
   type ApplicationRecord,
   type ApplicationStore,
   type ApplierGitHub,
@@ -2117,30 +2118,59 @@ describe("makePrismaApplicationStore", () => {
       provenance: "hosted-groomer",
       laneAfter: null,
       reasonAfter: null,
+      invalidated: false,
+      groomingRunId: "run-1",
       ...overrides,
     });
 
     it("coalesces only when the stored after side equals the value the new write replaces", () => {
       expect(
-        undoSnapshotCoalesces(stored({ laneAfter: "normal" }), { stepName: "lane", outcome: "applied", laneBefore: "normal", laneAfter: "local" }, "hosted-groomer"),
+        undoSnapshotCoalesces(stored({ laneAfter: "normal" }), { stepName: "lane", outcome: "applied", laneBefore: "normal", laneAfter: "local" }, "hosted-groomer", "run-1"),
       ).toBe(true);
       // An intervening local write moved the column: stored after no longer
       // equals this write's actual before, so the stored row cannot absorb it.
       expect(
-        undoSnapshotCoalesces(stored({ laneAfter: "normal" }), { stepName: "lane", outcome: "applied", laneBefore: "escalated", laneAfter: "local" }, "hosted-groomer"),
+        undoSnapshotCoalesces(stored({ laneAfter: "normal" }), { stepName: "lane", outcome: "applied", laneBefore: "escalated", laneAfter: "local" }, "hosted-groomer", "run-1"),
       ).toBe(false);
     });
 
     it("applies the same continuity rule to reason fields and refuses a provenance mismatch", () => {
       expect(
-        undoSnapshotCoalesces(stored({ reasonAfter: "old text" }), { stepName: "reason:needsInfoReason", outcome: "applied", reasonBefore: "old text", reasonAfter: "new text" }, "hosted-groomer"),
+        undoSnapshotCoalesces(stored({ reasonAfter: "old text" }), { stepName: "reason:needsInfoReason", outcome: "applied", reasonBefore: "old text", reasonAfter: "new text" }, "hosted-groomer", "run-1"),
       ).toBe(true);
       expect(
-        undoSnapshotCoalesces(stored({ reasonAfter: "old text" }), { stepName: "reason:needsInfoReason", outcome: "applied", reasonBefore: "operator text", reasonAfter: "new text" }, "hosted-groomer"),
+        undoSnapshotCoalesces(stored({ reasonAfter: "old text" }), { stepName: "reason:needsInfoReason", outcome: "applied", reasonBefore: "operator text", reasonAfter: "new text" }, "hosted-groomer", "run-1"),
       ).toBe(false);
       expect(
-        undoSnapshotCoalesces(stored({ laneAfter: "normal", provenance: "operator" }), { stepName: "lane", outcome: "applied", laneBefore: "normal", laneAfter: "local" }, "hosted-groomer"),
+        undoSnapshotCoalesces(stored({ laneAfter: "normal", provenance: "operator" }), { stepName: "lane", outcome: "applied", laneBefore: "normal", laneAfter: "local" }, "hosted-groomer", "run-1"),
       ).toBe(false);
+    });
+
+    it("refuses a tombstone and a row that is not the key's latest landing (#1770 review)", () => {
+      const continuous = { stepName: "lane", outcome: "applied", laneBefore: "normal", laneAfter: "local" } as const;
+      expect(
+        undoSnapshotCoalesces(stored({ laneAfter: "normal", invalidated: true }), continuous, "hosted-groomer", "run-1"),
+      ).toBe(false);
+      // A retained row whose invalidation write failed: continuity would
+      // pass, but a newer run is the key's receipt — the row must not absorb.
+      expect(
+        undoSnapshotCoalesces(stored({ laneAfter: "normal", groomingRunId: "run-1" }), continuous, "hosted-groomer", "run-2"),
+      ).toBe(false);
+      expect(
+        undoSnapshotCoalesces(stored({ laneAfter: "normal" }), continuous, "hosted-groomer", null),
+      ).toBe(false);
+    });
+  });
+
+  describe("undoSnapshotIsConsumable", () => {
+    it("consumes only an un-tombstoned row naming the key's latest landing", () => {
+      expect(undoSnapshotIsConsumable({ invalidated: false, groomingRunId: "run-2" }, "run-2")).toBe(true);
+      expect(undoSnapshotIsConsumable({ invalidated: true, groomingRunId: "run-2" }, "run-2")).toBe(false);
+      // The reviewer's counterexample: the retained A/B row still names
+      // run-1 while run-2 landed — unconsumable even though the live value
+      // matches the row's after side again.
+      expect(undoSnapshotIsConsumable({ invalidated: false, groomingRunId: "run-1" }, "run-2")).toBe(false);
+      expect(undoSnapshotIsConsumable({ invalidated: false, groomingRunId: null }, null)).toBe(false);
     });
   });
 

@@ -1123,6 +1123,12 @@ model GroomingRun {
   // Apply-time validation and idempotent application (#1063).
   applicationKey       String?
   applyOutcome         String?
+  // Undo landing stamp (#1770 review): written by the same transaction that
+  // commits this run's groomer Issue update, so it certifies the landing even
+  // when the run then dies before completing. A run row without it landed no
+  // local step and is never a landing receipt; replays and dry runs never
+  // stamp.
+  undoLandedAt         DateTime?
   preconditions        Json?
   preconditionFailures String[]              @default([])
   applications         GroomingApplication[]
@@ -1132,6 +1138,7 @@ model GroomingRun {
   @@index([repoId])
   @@index([agentRunId])
   @@index([applicationKey])
+  @@index([applicationKey, undoLandedAt])
   @@index([status])
   @@index([dryRun])
   @@index([createdAt])
@@ -1173,14 +1180,16 @@ model GroomingApplication {
 // A typed before/after snapshot of one landed groomer mutation (#1736). One row
 // per landed dimension: the `labels` row is recorded by the applier at its
 // confirmed GitHub write, and the `lane`/`reason:<column>` rows are recorded by
-// the groomer run atomically with the local Issue update that actually moved
-// them — so a row can never describe an intended write that did not land. Dry
-// runs, observe plans, failed writes and replays record nothing. Keyed by the
-// application key plus the step: a re-apply of the same key refreshes the after
-// side only, so `before` stays the original pre-state even when a retry lands
-// more after an earlier partial. Nullable before/after columns let a dimension
-// whose pre-state could not be read stay out of the table entirely rather than
-// appear as a wrong value.
+// the groomer run alongside the local Issue update that actually moved them,
+// in a separate best-effort transaction — a row can never describe an intended
+// write that did not land, and an optional-record failure never strands the
+// ordinary write (a landed move may lack its row: unavailable undo, never a
+// rolled-back grooming). Dry runs, observe plans, failed writes and replays
+// record nothing. Keyed by the application key plus the step: a re-apply of
+// the same key refreshes the after side only, so `before` stays the original
+// pre-state even when a retry lands more after an earlier partial. Nullable
+// before/after columns let a dimension whose pre-state could not be read stay
+// out of the table entirely rather than appear as a wrong value.
 model GroomingUndoSnapshot {
   id             String   @id @default(cuid())
   applicationKey String
@@ -1207,6 +1216,15 @@ model GroomingUndoSnapshot {
   // Provenance discriminator: which automation produced this snapshot, so a
   // later source writing the same shape stays distinguishable.
   provenance     String   @default("hosted-groomer")
+  // Durable invalidation (#1770 review): a same-key landing that could not
+  // continue this row (an intervening local write, or a retained row that is
+  // no longer the key's latest landing) tombstones it rather than deleting it.
+  // Absence cannot distinguish "never recorded" from "invalidated", so the
+  // tombstone survives and the dimension is never re-recorded under the same
+  // key. A consumer must also require the run-receipt rule in
+  // undoSnapshotIsConsumable, which stays authoritative even when the
+  // tombstone write itself failed.
+  invalidated    Boolean  @default(false)
   createdAt      DateTime @default(now())
 
   issue Issue @relation(fields: [issueId], references: [id], onDelete: Cascade)

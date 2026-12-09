@@ -711,7 +711,7 @@ export type UndoReasonField = "needsInfoReason" | "blockedReason" | "notReadyRea
  * A landed mutation an undo snapshot covers (#1736). One `GroomingUndoSnapshot`
  * row per name per application: `labels` (recorded by the applier at its
  * confirmed GitHub write), `lane` and a per-column `reason:<column>` (recorded
- * by run.ts atomically with the local Issue update that actually moved them).
+ * by run.ts alongside the local Issue update that actually moved them).
  * A reason that moves between columns is two rows, so field identity is never
  * flattened away. Only the matching before/after pair is populated.
  */
@@ -790,29 +790,67 @@ export interface StoredUndoSnapshotContinuation {
   provenance: string;
   laneAfter: string | null;
   reasonAfter: string | null;
+  invalidated: boolean;
+  groomingRunId: string | null;
 }
 
 /**
  * Whether a stored same-key snapshot row may absorb this lane/reason landing
- * (#1770 review). Coalescing keeps the stored `before` only while the new
- * landing continues the stored one: its after side equals the value this write
- * actually replaces (read under the Issue row lock) and the row carries the
- * same provenance. Lane and reason columns are local-only — unlike `labels`
- * they are invisible to the application key's evidence digest — so an
- * intervening maintainer write CAN land under the same key; when it does, the
- * stored undo target is obsolete and the honest answer is that undo for that
- * dimension is unavailable, never a coalesced row that silently drops the
- * intervening decision.
+ * (#1770 review). Three conditions, all required:
+ *
+ * 1. The row is not a tombstone. A tombstone means undo for this
+ *    key+dimension was permanently invalidated; it is never re-absorbed and
+ *    the dimension is never re-recorded under the same key.
+ * 2. The row is receipt-current: its `groomingRunId` is the run that most
+ *    recently landed a step for this application key. Absence of a tombstone
+ *    cannot distinguish "continuous" from "tombstone write failed" — a
+ *    discontinuous landing whose invalidation write also failed would
+ *    otherwise leave a row whose after side still matches the live value and
+ *    whose continuity check passes again on the next attempt. The landing
+ *    receipt is a `GroomingRun` row written by the ordinary groomer path,
+ *    independent of the snapshot store, so a retained stale row stays
+ *    provably non-coalescible across retries and partial store failures.
+ * 3. Continuity: the row's after side equals the value this write actually
+ *    replaces (read under the Issue row lock) and the provenance matches.
+ *    Lane and reason columns are local-only — unlike `labels` they are
+ *    invisible to the application key's evidence digest — so an intervening
+ *    maintainer write CAN land under the same key; when it does, the stored
+ *    undo target is obsolete and the honest answer is that undo for that
+ *    dimension is unavailable, never a coalesced row that silently drops the
+ *    intervening decision.
  */
 export function undoSnapshotCoalesces(
   stored: StoredUndoSnapshotContinuation,
   snapshot: UndoSnapshotRecord,
   provenance: string,
+  latestLandingRunId: string | null,
 ): boolean {
+  if (stored.invalidated) return false;
   if (stored.provenance !== provenance) return false;
+  if (latestLandingRunId === null || stored.groomingRunId !== latestLandingRunId) return false;
   const actualBefore = snapshot.stepName === "lane" ? snapshot.laneBefore ?? null : snapshot.reasonBefore ?? null;
   const storedAfter = snapshot.stepName === "lane" ? stored.laneAfter ?? null : stored.reasonAfter ?? null;
   return storedAfter === actualBefore;
+}
+
+/**
+ * The consumability contract for a stored undo snapshot (#1770 review): a
+ * future undo may consume a row only when it is not tombstoned AND its
+ * `groomingRunId` names the run that most recently landed a step for this
+ * application key. A row whose landing run is no longer the key's latest
+ * describes a pre-state an intervening write already replaced — the inverse
+ * would skip that decision — so it must be treated as unavailable, even when
+ * its after side happens to equal the live value again. A consumer must also
+ * check the row's after side against the current live value: this contract
+ * retires rows across landings, not across operator edits made after the
+ * latest landing.
+ */
+export function undoSnapshotIsConsumable(
+  stored: { invalidated: boolean; groomingRunId: string | null },
+  latestLandingRunId: string | null,
+): boolean {
+  if (stored.invalidated) return false;
+  return latestLandingRunId !== null && stored.groomingRunId === latestLandingRunId;
 }
 
 export interface ApplicationStore {
@@ -875,7 +913,9 @@ export interface ApplicationStore {
    * write, whose key binds the evidence digest, so same-key coalescing cannot
    * absorb a maintainer label move; the local-only `lane`/`reason` dimensions
    * are recorded by run.ts at the Issue update that lands them, behind the
-   * continuity check in `undoSnapshotCoalesces`.
+   * continuity check in `undoSnapshotCoalesces`. This upsert never reads
+   * `invalidated`: tombstones are a lane/reason rule, and a consumer of any
+   * dimension gates on `undoSnapshotIsConsumable` regardless.
    */
   recordUndoSnapshots(input: UndoSnapshotBase & { snapshots: UndoSnapshotRecord[] }): Promise<void>;
 }

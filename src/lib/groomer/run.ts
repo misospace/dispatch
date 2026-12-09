@@ -1791,13 +1791,30 @@ export function buildIssueUndoSnapshots(
  * strand the ordinary groomer write. A snapshot failure that rolled the Issue
  * update back would lose the lane/reason move outright — the application is
  * already finalized, so the same-key retry takes the replay branch and does
- * not repeat lane/reason writes. Recording after the commit keeps the facts
- * truthful in both directions: a row only ever describes a landed move, and a
- * failure simply leaves that dimension without an undo record (omitted, never
- * fabricated). Coalescing into an existing same-key row requires continuity —
- * a stored row whose after side no longer equals this write's actual before
- * (an intervening local write) is deleted rather than silently absorbed,
- * because its undo target would then skip that decision.
+ * not repeat lane/reason writes. This is a deliberately scoped best-effort
+ * availability contract (#1736): every row describes only a landed move, but
+ * NOT every landed move is guaranteed an inverse. Absence means unavailable,
+ * never fabricated.
+ *
+ * Safety — never a consumable stale inverse — is durable even when the
+ * snapshot store itself fails mid-record (#1770 review):
+ *
+ * - Coalescing into an existing same-key row requires continuity AND
+ *   receipt-currentness: the stored row's `groomingRunId` must be the run
+ *   holding the key's latest landing stamp. The stamp is written inside the
+ *   Issue-update transaction below, so a landing that commits but whose
+ *   snapshot recording fails — or whose run then dies before completing —
+ *   still retires every older row: a retained row names a superseded run and
+ *   stays non-coalescible and non-consumable. Replays and dry runs land
+ *   nothing and never stamp.
+ * - A row that fails either check is tombstoned (`invalidated = true`), not
+ *   deleted. Deleting lost two facts: a failed delete left the stale row
+ *   live while the live value could match its after side again, and a
+ *   successful delete let a later landing re-create the key+dimension as
+ *   though continuity never broke. A tombstone is permanent for that
+ *   key+dimension: undo stays unavailable and is never re-recorded.
+ * - A row carrying a different provenance is left untouched — one source
+ *   never invalidates another's record.
  *
  * The applier records the `labels` dimension at its own confirmed GitHub
  * write. Exported for the direct storage-layer tests.
@@ -1814,6 +1831,14 @@ export async function updateIssueWithUndoSnapshots(
       where: { id: input.issueId },
       select: { currentLane: true, needsInfoReason: true, blockedReason: true, notReadyReason: true },
     });
+    // Landing stamp (#1770 review): "this run committed its local update for
+    // this key" is recorded atomically with the write it certifies, so the
+    // receipt advances even if the run dies or its optional snapshot
+    // recording fails. The run row always exists here — this run created it.
+    await tx.groomingRun.update({
+      where: { id: input.groomingRunId },
+      data: { applicationKey: input.applicationKey, undoLandedAt: new Date() },
+    });
     await tx.issue.update({ where: { id: input.issueId }, data: input.data });
     return preState;
   });
@@ -1822,23 +1847,44 @@ export async function updateIssueWithUndoSnapshots(
   if (snapshots.length === 0) return;
   try {
     await client.$transaction(async (tx) => {
+      // The landing receipt for this key: the latest OTHER run whose
+      // landing stamp committed (replays and dry runs never stamp, and a run
+      // that died after committing its write still counts). Ordinary-path
+      // state written inside the Issue-update transaction — checkable no
+      // matter how often this snapshot transaction fails.
+      const receipt = await tx.groomingRun.findFirst({
+        where: {
+          applicationKey: input.applicationKey,
+          undoLandedAt: { not: null },
+          id: { not: input.groomingRunId },
+        },
+        orderBy: [{ undoLandedAt: "desc" }, { id: "asc" }],
+        select: { id: true },
+      });
+      const latestLandingRunId = receipt?.id ?? null;
       for (const snapshot of snapshots) {
         const where = {
           applicationKey_stepName: { applicationKey: input.applicationKey, stepName: snapshot.stepName },
         };
         const stored = await tx.groomingUndoSnapshot.findUnique({
           where,
-          select: { provenance: true, laneAfter: true, reasonAfter: true },
+          select: { provenance: true, laneAfter: true, reasonAfter: true, invalidated: true, groomingRunId: true },
         });
         if (!stored) {
           await tx.groomingUndoSnapshot.create({ data: undoSnapshotCreateData(input, snapshot) });
-        } else if (undoSnapshotCoalesces(stored, snapshot, input.provenance)) {
+        } else if (stored.invalidated || stored.provenance !== input.provenance) {
+          // A tombstone stays a tombstone; another source's row stays
+          // untouched. Neither is re-recorded under this key.
+        } else if (undoSnapshotCoalesces(stored, snapshot, input.provenance, latestLandingRunId)) {
           await tx.groomingUndoSnapshot.update({
             where,
             data: { groomingRunId: input.groomingRunId, ...undoSnapshotAfterData(snapshot) },
           });
         } else {
-          await tx.groomingUndoSnapshot.delete({ where });
+          // Discontinuous, or retained from a landing that is no longer the
+          // key's latest: durably invalid, never silently absorbed, never
+          // re-recorded after this point.
+          await tx.groomingUndoSnapshot.update({ where, data: { invalidated: true } });
         }
       }
     });
