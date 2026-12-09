@@ -1058,6 +1058,33 @@ describe("extractLogExcerpt / jobIdFromCheckRunUrl", () => {
     expect(out).not.toContain("my secret phrase");
   });
 
+  // #1781 re-review: quoted JSON keys, the other quote type inside a value,
+  // escaped quotes, and unterminated quotes must mask as complete spans through
+  // the excerpt funnel — ordinary JSON/config/log representations, not arbitrary
+  // secret detection.
+  it("redacts quoted credential spans through extractLogExcerpt", async () => {
+    const { extractLogExcerpt } = await import("./github");
+    const log = [
+      "2026-12-07T10:00:01.0Z ##[group]Run deploy",
+      '2026-12-07T10:00:02.0Z {"password": "my secret phrase, with bits!"}',
+      '2026-12-07T10:00:03.0Z {"password": "abcdefghijklmnop rest of synthetic secret"}',
+      "2026-12-07T10:00:04.0Z password = \"synthetic apostrophe's phrase\"",
+      "2026-12-07T10:00:05.0Z password = 'synthetic \"double\" quoted phrase'",
+      '2026-12-07T10:00:06.0Z password = "synthetic escaped\\" quote phrase"',
+      '2026-12-07T10:00:07.0Z password = "unterminated secret value here',
+      "2026-12-07T10:00:08.0Z ##[error]deploy failed",
+    ].join("\n");
+    const out = extractLogExcerpt(log);
+    expect(out).toContain("deploy failed");
+    expect(out).not.toContain("my secret phrase");
+    expect(out).not.toContain("rest of synthetic secret");
+    expect(out).not.toContain("synthetic apostrophe");
+    expect(out).not.toContain('synthetic "double"');
+    expect(out).not.toContain("quote phrase");
+    expect(out).not.toContain("unterminated secret value");
+    expect(out).toContain("[redacted]");
+  });
+
   // KubeTix#315: the workflow's `if: failure()` diagnostics step dumps kubectl
   // output after the real failure, and a pod's probe spec reads "#failure=6",
   // which the old case-insensitive scan treated as the last error marker. The

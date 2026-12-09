@@ -329,8 +329,9 @@ export function extractLogExcerpt(rawLog: string, maxChars = 6000): string {
     slice = lines.slice(Math.max(0, end - 120), end);
   }
 
-  // Already redacted (before slicing). The maxChars cut can only split the
-  // fixed `[redacted]` mask text, never a real credential (#1781).
+  // Redaction ran on the full log before slicing, so the maxChars cut can only
+  // fragment the fixed `[redacted]` mask text or pass through content the
+  // shape-based rules let through; it exposes nothing already masked (#1781).
   let excerpt = slice.join("\n").trim();
   if (excerpt.length > maxChars) {
     if (testAnchored) {

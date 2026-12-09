@@ -156,6 +156,40 @@ describe("redactLogSecrets", () => {
     expect(out).toContain('Authorization: "[redacted]"');
   });
 
+  it("masks quoted credentials with JSON keys, the other quote type, and escapes", () => {
+    // #1781 re-review: the quoted-assignment rule rejected quoted (JSON) keys,
+    // excluded the other quote type from the value, and ended masking at an
+    // escaped `\"`, leaving ordinary JSON/config/log representations unmasked.
+    const out = redactLogSecrets(
+      '{"password": "my secret phrase, with bits!"}\n' +
+        '{"password": "abcdefghijklmnop rest of synthetic secret"}\n' +
+        'password = "synthetic apostrophe\'s phrase"\n' +
+        'password = "synthetic escaped\\" quote phrase"\n' +
+        "password = 'single quoted secret value'\n" +
+        'password = \'single "double" quoted secret value\'',
+    );
+    expect(out).not.toContain("my secret phrase");
+    expect(out).not.toContain("rest of synthetic secret");
+    expect(out).not.toContain("synthetic apostrophe");
+    expect(out).not.toContain("quote phrase");
+    expect(out).not.toContain("single quoted secret");
+    expect(out).not.toContain('single "double" quoted');
+    expect(out).toContain('"password": "[redacted]"');
+    expect(out).toContain('password = "[redacted]"');
+    expect(out).toContain("password = '[redacted]'");
+  });
+
+  it("masks an unterminated quoted credential value to end of line", () => {
+    // Malformed quotes mask conservatively rather than leak; a terminated value
+    // earlier on the line keeps its own mask and is not re-processed.
+    const out = redactLogSecrets('password = "unterminated secret value here');
+    expect(out).not.toContain("unterminated secret value");
+    expect(out).toBe('password = "[redacted]');
+    const mixed = redactLogSecrets('token = "abc" secret = "unterminated tail value');
+    expect(mixed).not.toContain("unterminated tail value");
+    expect(mixed).toBe('token = "[redacted]" secret = "[redacted]');
+  });
+
   it("leaves workflow/job/signature-relevant log content unmasked", () => {
     const benign = [
       "##[error] Process completed with exit code 1.",

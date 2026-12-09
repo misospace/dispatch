@@ -4,9 +4,12 @@
  * CI logs routinely echo credentials (env dumps, auth URLs, token headers), and
  * the error-context window kept by `extractLogExcerpt` is exactly where those
  * echoes land before the excerpt is embedded into a filed GitHub issue or
- * handed to agents as feedback. This module masks the common credential shapes
- * so the excerpt is safe to publish; structural log content (error markers,
- * job/workflow text, credential-free URLs) must pass through untouched.
+ * handed to agents as feedback. This module masks the credential shapes it
+ * enumerates below (known token formats, auth/userinfo URLs, credential-named
+ * assignments, PEM blocks) as likely secrets. It is shape-based, not a general
+ * secret detector, so a redacted excerpt is not guaranteed secret-free;
+ * structural log content (error markers, job/workflow text, credential-free
+ * URLs) must pass through untouched.
  */
 
 const MASK = "[redacted]";
@@ -98,13 +101,28 @@ const RULES: RedactRule[] = [
     },
   },
   // Generic credential-named assignments with a QUOTED value, including spaces
-  // and punctuation (`password = "my secret phrase, with bits!"`). Runs before
-  // the unquoted rule so the whole value masks, not just a token-shaped prefix;
-  // the quotes are re-emitted balanced. An empty quoted value is left as-is.
+  // and punctuation (`password = "my secret phrase, with bits!"`) and JSON keys
+  // (`{"password": "…"}`). The name may carry a closing quote; the value span is
+  // delimiter-specific and honors backslash escapes, so a `\"` inside a
+  // double-quoted value does not end the mask early. Runs before the unquoted
+  // rule so the whole value masks, not just a token-shaped prefix; the quotes
+  // are re-emitted balanced. An empty quoted value is left as-is.
   {
-    re: new RegExp(`\\b(${CRED_NAME})(\\s*[:=]\\s*)(["'])([^"'\\n]*?)\\3`, "gi"),
+    re: new RegExp(
+      `\\b(${CRED_NAME})(["']?\\s*[:=]\\s*)(["'])((?:\\\\.|(?!\\3)[^\\\\\\n])*?)\\3`,
+      "gi",
+    ),
     sub: (_m: string, name: string, sep: string, quote: string, value: string) =>
       value ? `${name}${sep}${quote}${MASK}${quote}` : `${name}${sep}${quote}${value}${quote}`,
+  },
+  // Malformed quotes: an opening quote with no matching close on the line masks
+  // from the quote to end of line (conservative — mask rather than leak). The
+  // lookahead keeps it off values the terminated rule above already masked,
+  // since those always re-emit their closing quote.
+  {
+    re: new RegExp(`\\b(${CRED_NAME})(["']?\\s*[:=]\\s*)(["'])(?![^\\n]*\\3)([^\\n]*)`, "gi"),
+    sub: (_m: string, name: string, sep: string, quote: string) =>
+      `${name}${sep}${quote}${MASK}`,
   },
   // Generic credential-named assignments, including the env-dump names and
   // prefixes (`NPM_TOKEN`, `GH_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `*_API_KEY`).
