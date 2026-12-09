@@ -346,12 +346,13 @@ async function executeGroomerRun(
       return null;
     }
     // Fail fast at selection cost (#1588): an in-flight candidate whose row
-    // carries a retired lane id can never produce a valid lane stamp — the
-    // planned-stage clamp refuses the same id after the full evidence
-    // collection and model call. Refuse here, after the lease-contention
-    // defer so a worker-held issue still defers exactly as before, so the
-    // run fails and backs off without burning an LLM assessment on every
-    // backoff cycle.
+    // carries a retired lane id can never produce a valid lane stamp. Refuse
+    // here, after the lease-contention defer so a worker-held issue still
+    // defers exactly as before, so the run fails and backs off instead of
+    // recording an invalid lane (#1772 moved the ordinary in-flight refusal
+    // before the model call too, but a retired lane id is a configuration
+    // fault, not a skippable groom; the refusal block below asserts the same
+    // id for a claim the cache has not synced yet).
     if (inFlightStatus(candidate.labels)) assertValidLaneForWrite(candidate.currentLane);
     if (!observe) {
       // Observe (#1542) is read-only over Dispatch queue state: `upsertLease`
@@ -510,6 +511,92 @@ async function executeGroomerRun(
         contextWarnings: [],
         appliedMutations: unverifiable,
       };
+    }
+
+    // An issue already claimed or under review (status/in-progress or
+    // status/in-review) is not the groomer's to move (#1090). The refusal is
+    // deterministic, so it happens here — right after the read-only evidence
+    // snapshot and its unreadable gate (#1772) — and not after repository
+    // context, exploration and model inference: a held issue costs one cheap
+    // capture, never a full billed run for zero changes. Checked on both
+    // sources, as the old planned-stage refusal was: Dispatch's cache and the
+    // live snapshot, so a claim the cache has not synced yet is still
+    // respected. Targeted and forced runs refuse too — force lifts lease
+    // contention and cooldown selection, never the in-flight fence. No plan
+    // exists, so the result and the durable record carry none: the truthful
+    // receipt is the skip itself (cooldown stamp, skipped AgentRun, audit
+    // trail, terminal GroomingRunRecord).
+    const inFlight = inFlightStatus(candidate.labels) ?? inFlightStatus(evidence.issue.labels);
+    if (inFlight) {
+      // Same fail-closed lane check the cached fail-fast above (#1588) applies
+      // to a claim only the live snapshot shows, so a retired lane id fails
+      // and backs off on either source instead of skipping silently.
+      assertValidLaneForWrite(candidate.currentLane);
+      const skipped: Record<string, unknown> = { skipped: "in_flight_status", inFlightStatus: inFlight };
+      const refusalResult = (): GroomerRunResult => ({
+        candidateNumber: candidate.number,
+        repoFullName: candidate.repoFullName,
+        dryRun,
+        mode,
+        output: null,
+        plannedLabels: [...candidate.labels],
+        groomingRunId: groomingRun.id,
+        contextWarnings: [],
+        appliedMutations: skipped,
+      });
+      if (dryRun) {
+        // Observe (#1542): auto would refuse here before any exploration or
+        // model call, so record the durable would-refuse and write nothing —
+        // no plan, no preview, no disposition pretending an assessment ran.
+        if (observe) observeDisposition = "would_refuse";
+        await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
+          status: "dry_run_completed",
+          stage: "selected",
+          appliedMutations: skipped,
+          ...(observe ? { observeDisposition } : {}),
+        });
+        return {
+          ...refusalResult(),
+          ...(observe && observeDisposition !== null ? { observeDisposition } : {}),
+        };
+      }
+      // Only the Dispatch-local groomedAt stamp is written, so the 24h
+      // re-groom cooldown still applies and an eligible in-flight issue is
+      // not re-selected (and re-billed) every scheduler tick.
+      await deps.prisma.issue.update({
+        where: { id: candidate.id },
+        data: { groomedAt: new Date(), groomedBy: "hosted-groomer" },
+      });
+      const skippedRun = await deps.prisma.agentRun.create({
+        data: {
+          agentName: "hosted-groomer",
+          runType: "groom",
+          status: "completed",
+          startedAt: new Date(),
+          finishedAt: new Date(),
+          summary: `No mutations applied: issue is ${inFlight}`,
+          issueId: candidate.id,
+          touchedIssueUrls: [candidate.url],
+        },
+      });
+      await deps.prisma.auditLog.create({
+        data: {
+          actor: "hosted-groomer",
+          action: "groom",
+          repoFullName: candidate.repoFullName,
+          issueNumber: candidate.number,
+          beforeLabels: candidate.labels,
+          afterLabels: candidate.labels,
+          success: true,
+        },
+      });
+      await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
+        status: "completed",
+        stage: "skipped",
+        appliedMutations: skipped,
+        agentRunId: skippedRun.id,
+      });
+      return refusalResult();
     }
 
     const engagementWarnings: string[] = [];
@@ -832,26 +919,6 @@ async function executeGroomerRun(
       ...(Object.keys(diff.withheld).length > 0 ? { withheld: diff.withheld } : {}),
     };
 
-    // An issue already claimed or under review (status/in-progress or
-    // status/in-review) is not the groomer's to move. The plan is recorded,
-    // but no label, lane, title/body, comment or close mutation is applied.
-    // Checked on both Dispatch's cache and the live snapshot, so a claim the
-    // cache has not synced yet is still respected.
-    const inFlight = inFlightStatus(candidate.labels) ?? inFlightStatus(analyzed.labels);
-    if (inFlight) {
-      newLabels = [...candidate.labels];
-      Object.assign(mutationPlan, {
-        skippedReason: "in_flight_status",
-        inFlightStatus: inFlight,
-        willComment: false,
-        willCloseIssue: false,
-        willCreateChildren: false,
-        titleRewritten: false,
-        bodyEnriched: false,
-      });
-      delete mutationPlan.applicationKey;
-    }
-
     // Persist stage planned. contextWarnings is written again so the model
     // stage's repair and degradation warnings (dispatch#1126) stay on the run.
     await updateGroomingRunRecord(deps.prisma, groomingRun.id, {
@@ -859,20 +926,17 @@ async function executeGroomerRun(
       rawOutput,
       contextWarnings: [...contextWarnings, ...(exploration?.warnings ?? [])],
       validatedOutput: plan,
-      labelsToAdd: inFlight ? [] : output.labelsToAdd,
-      labelsToRemove: inFlight ? [] : output.labelsToRemove,
+      labelsToAdd: output.labelsToAdd,
+      labelsToRemove: output.labelsToRemove,
       labelsAfter: newLabels,
       // Fail-closed lane stamp (#1588): an unknown lane id is never recorded.
-      // For an in-flight candidate the stamp mirrors the lane the row carries
-      // — the selector fills a missing lane with the configured backlog lane
-      // or leaves it null, never a fabricated id — so a row that still holds
-      // a retired lane id fails the run (and backs off) instead of recording
-      // an invalid lane. A non-in-flight run stamps the newly assigned
-      // configured lane and rewrites Issue.currentLane with it, which repairs
-      // such a row.
-      laneAfter: assertValidLaneForWrite(inFlight ? candidate.currentLane : output.lane.id),
+      // The stamp is the newly assigned configured lane and the applied path
+      // rewrites Issue.currentLane with it, which repairs a row that still
+      // holds a retired id; an in-flight row never reaches this stage — the
+      // run refused before the model call (#1772).
+      laneAfter: assertValidLaneForWrite(output.lane.id),
       mutationPlan,
-      commentBodyPreview: inFlight ? null : (diff.comment?.slice(0, 500) ?? null),
+      commentBodyPreview: diff.comment?.slice(0, 500) ?? null,
     });
     stage = "planned";
 
@@ -890,57 +954,6 @@ async function executeGroomerRun(
       mutationPlan,
       ...extra,
     });
-
-    if (inFlight && dryRun) {
-      if (observe) observeDisposition = "would_refuse";
-      await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
-        status: "dry_run_completed",
-        stage: "planned",
-        ...(observe ? { observeDisposition } : {}),
-      });
-      return result({});
-    }
-
-    if (inFlight) {
-      // Only the Dispatch-local groomedAt stamp is written, so the 24h
-      // re-groom cooldown still applies and an eligible in-flight issue is
-      // not re-selected (and re-billed) every scheduler tick.
-      const skipped: Record<string, unknown> = { skipped: "in_flight_status", inFlightStatus: inFlight };
-      await deps.prisma.issue.update({
-        where: { id: candidate.id },
-        data: { groomedAt: new Date(), groomedBy: "hosted-groomer" },
-      });
-      const skippedRun = await deps.prisma.agentRun.create({
-        data: {
-          agentName: "hosted-groomer",
-          runType: "groom",
-          status: "completed",
-          startedAt: new Date(),
-          finishedAt: new Date(),
-          summary: `No mutations applied: issue is ${inFlight}`,
-          issueId: candidate.id,
-          touchedIssueUrls: [candidate.url],
-        },
-      });
-      await deps.prisma.auditLog.create({
-        data: {
-          actor: "hosted-groomer",
-          action: "groom",
-          repoFullName: candidate.repoFullName,
-          issueNumber: candidate.number,
-          beforeLabels: candidate.labels,
-          afterLabels: candidate.labels,
-          success: true,
-        },
-      });
-      await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
-        status: "completed",
-        stage: "skipped",
-        appliedMutations: skipped,
-        agentRunId: skippedRun.id,
-      });
-      return result({ appliedMutations: skipped });
-    }
 
     // Precondition validation (dispatch#1063): immediately before the first
     // write, re-read the live issue, recent comments and the default-branch
@@ -1455,9 +1468,9 @@ async function executeGroomerRun(
     // deliberate clear apart from its own lost write. Written on a fresh
     // applied outcome; a replay re-asserts it only to heal a lost or
     // superseded write (this write landing is not guaranteed — it happens
-    // after the application finalized — see the replay path), and the
-    // in-flight skip path deletes the applicationKey and returns before this
-    // block.
+    // after the application finalized — see the replay path). The in-flight
+    // refusal returns before this block (#1772), so a skipped run never owns
+    // the projection.
     issueData.releaseSignal = diff.releaseSignal
       ? { ...diff.releaseSignal, provenance: { groomingRunId: groomingRun.id, applicationKey, appliedAt: new Date().toISOString() } }
       : clearedReleaseSignalProjection({ groomingRunId: groomingRun.id, applicationKey, appliedAt: new Date().toISOString() });
@@ -1842,10 +1855,10 @@ export async function updateIssueWithUndoSnapshots(
  * stage runs (#1588). Seed only what the write-time clamp itself would
  * accept — a configured id, or an alias resolved to its configured id — and
  * null when the candidate's row carries an id the lane config does not
- * recognize. A run that later refuses that id (the in-flight fail-fast or the
- * planned-stage clamp) then never leaves an unknown lane id persisted as a
- * lane stamp on the failed run's row. `laneBefore` still records the raw
- * prior id on purpose: it records prior state, not a new assignment.
+ * recognize. A run that later refuses that id (the in-flight fail-fast, or a
+ * write-time clamp) then never leaves an unknown lane id persisted as a lane
+ * stamp on the failed run's row. `laneBefore` still records the raw prior id
+ * on purpose: it records prior state, not a new assignment.
  */
 function provisionalLaneStampOf(laneId: string | null): string | null {
   if (!laneId) return null;

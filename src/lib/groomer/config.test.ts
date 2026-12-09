@@ -355,3 +355,100 @@ describe("groomer config", () => {
     expect(config.groomerToken).toBe("scheduled-token");
   });
 });
+
+// #1741: DISPATCH_LLM_BASE_URL is operator configuration and may carry a
+// credential. Node fetch echoes a userinfo URL (credentials included) in its
+// TypeError, and the groomer persists thrown messages into
+// GroomingRun/AgentRun/AuditLog error columns — so the resolver must reject
+// such values at config load with a message that never echoes the value.
+describe("groomer config: DISPATCH_LLM_BASE_URL validation (#1741)", () => {
+  beforeEach(() => {
+    clearManagedEnv();
+    process.env.DISPATCH_HOSTED_GROOMER_ENABLED = "true";
+    process.env.DISPATCH_LLM_API_KEY = "test-key";
+    process.env.DISPATCH_GROOMER_MODEL = "gpt-4o-mini";
+  });
+
+  afterAll(() => {
+    clearManagedEnv();
+  });
+
+  function capturedError(): Error {
+    try {
+      getHostedGroomerConfig();
+    } catch (error) {
+      expect(error).toBeInstanceOf(Error);
+      return error as Error;
+    }
+    throw new Error("expected getHostedGroomerConfig() to throw");
+  }
+
+  it("rejects userinfo credentials at config load", () => {
+    process.env.DISPATCH_LLM_BASE_URL = "https://user:secretpw@llm.example.com/v1";
+    expect(() => getHostedGroomerConfig()).toThrow(/userinfo/);
+  });
+
+  it("never echoes the userinfo credential in the rejection", () => {
+    process.env.DISPATCH_LLM_BASE_URL = "https://user:secretpw@llm.example.com/v1";
+    const message = capturedError().message;
+    expect(message).not.toContain("secretpw");
+    expect(message).not.toContain("user@");
+    expect(message).not.toContain("llm.example.com");
+  });
+
+  it("rejects a token-as-user URL without echoing the token", () => {
+    process.env.DISPATCH_LLM_BASE_URL = "https://sk-live-abcdef0123456789@llm.example.com/v1";
+    const message = capturedError().message;
+    expect(message).toMatch(/userinfo/);
+    expect(message).not.toContain("sk-live-abcdef0123456789");
+  });
+
+  it("rejects percent-encoded userinfo without echoing it", () => {
+    process.env.DISPATCH_LLM_BASE_URL = "https://user:p%40ssw0rd@llm.example.com/v1";
+    const message = capturedError().message;
+    expect(message).toMatch(/userinfo/);
+    expect(message).not.toContain("p%40ssw0rd");
+    expect(message).not.toContain("p@ssw0rd");
+  });
+
+  it("rejects a query string without echoing the query credential", () => {
+    process.env.DISPATCH_LLM_BASE_URL = "https://llm.example.com/v1?token=***";
+    const message = capturedError().message;
+    expect(message).toMatch(/query/);
+    expect(message).not.toContain("tok_query_123");
+    expect(message).not.toContain("llm.example.com");
+  });
+
+  it("rejects a non-http(s) scheme", () => {
+    process.env.DISPATCH_LLM_BASE_URL = "ftp://llm.example.com/v1";
+    expect(() => getHostedGroomerConfig()).toThrow(/http\(s\)/);
+  });
+
+  it("rejects an unparsable URL without echoing it", () => {
+    process.env.DISPATCH_LLM_BASE_URL = "https://user:secretpw@bad host/v1";
+    const message = capturedError().message;
+    expect(message).toMatch(/valid http\(s\) URL/);
+    expect(message).not.toContain("secretpw");
+    expect(message).not.toContain("bad host");
+  });
+
+  it("keeps a valid credential-free base URL working unchanged", () => {
+    process.env.DISPATCH_LLM_BASE_URL = "https://litellm.internal:4000/v1";
+    const config = getHostedGroomerConfig();
+    expect(config.enabled).toBe(true);
+    expect(config.llmBaseUrl).toBe("https://litellm.internal:4000/v1");
+  });
+
+  it("accepts a trailing empty query", () => {
+    process.env.DISPATCH_LLM_BASE_URL = "https://litellm.internal/v1?";
+    expect(getHostedGroomerConfig().llmBaseUrl).toBe("https://litellm.internal/v1?");
+  });
+
+  it("a disabled groomer does not validate the base URL", () => {
+    delete process.env.DISPATCH_HOSTED_GROOMER_ENABLED;
+    process.env.DISPATCH_LLM_BASE_URL = "https://user:secretpw@llm.example.com/v1";
+    const config = getHostedGroomerConfig();
+    expect(config.enabled).toBe(false);
+    expect(config.llmBaseUrl).toBeNull();
+  });
+});
