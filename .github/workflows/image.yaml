@@ -139,7 +139,9 @@ jobs:
         run: |
           set -euo pipefail
           IMAGE="$(printf '%s\n' "$TAGS" | head -n1)"
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
+          # Same-repo PRs and main/tags push the image without loading it, and
+          # docker image inspect never pulls; fetch it when the daemon lacks it.
+          if ! docker image inspect "$IMAGE" > /dev/null 2>&1; then
             docker pull "$IMAGE"
           fi
           echo "Verifying license artifacts in image: $IMAGE"
@@ -320,7 +322,9 @@ jobs:
         run: |
           set -euo pipefail
           IMAGE="$(printf '%s\n' "$TAGS" | head -n1)"
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
+          # Same contract as the runner gate: fetch the built image when the
+          # local daemon lacks it, because inspect never pulls.
+          if ! docker image inspect "$IMAGE" > /dev/null 2>&1; then
             docker pull "$IMAGE"
           fi
           echo "Verifying license artifacts in image: $IMAGE"
