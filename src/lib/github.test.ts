@@ -1085,6 +1085,25 @@ describe("extractLogExcerpt / jobIdFromCheckRunUrl", () => {
     expect(out).toContain("[redacted]");
   });
 
+  // #1781 review: a quoted Authorization value holding the other quote type,
+  // or missing its closing quote, must mask as a complete span through the
+  // excerpt funnel.
+  it("redacts quoted and unterminated Authorization values through extractLogExcerpt", async () => {
+    const { extractLogExcerpt } = await import("./github");
+    const log = [
+      "2026-12-07T10:00:01.0Z ##[group]Run deploy",
+      '2026-12-07T10:00:02.0Z Authorization: "tok\'en"',
+      '2026-12-07T10:00:03.0Z Authorization: \'Bearer has "double" quotes\'',
+      '2026-12-07T10:00:04.0Z Authorization: "unterminated secret tail',
+      "2026-12-07T10:00:05.0Z ##[error]deploy failed",
+    ].join("\n");
+    const out = extractLogExcerpt(log);
+    expect(out).toContain("##[error]deploy failed");
+    expect(out).not.toContain("tok'en");
+    expect(out).not.toContain('has "double" quotes');
+    expect(out).not.toContain("unterminated secret tail");
+  });
+
   // KubeTix#315: the workflow's `if: failure()` diagnostics step dumps kubectl
   // output after the real failure, and a pod's probe spec reads "#failure=6",
   // which the old case-insensitive scan treated as the last error marker. The

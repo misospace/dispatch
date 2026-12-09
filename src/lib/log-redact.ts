@@ -63,10 +63,19 @@ const RULES: RedactRule[] = [
   // quoted or bare, JSON (`"authorization": "…"`) or log-line shaped. The
   // quoted form is handled first so a value containing spaces (e.g.
   // `Authorization: "Basic dXNlcjpwYXNz d29yZA=="`) masks in full, not just a
-  // token-shaped prefix, and the quotes stay balanced.
+  // token-shaped prefix. The value span is delimiter-specific and honors
+  // backslash escapes, so `Authorization: "tok'en"` and a `\"` inside a
+  // double-quoted value mask as complete spans with balanced quotes.
   {
-    re: /\b(authorization["']?\s*[:=]\s*)(["'])([^"'\n]*?)\2/gi,
-    sub: (_m, prefix, quote) => `${prefix}${quote}${MASK}${quote}`,
+    re: /\b(authorization["']?\s*[:=]\s*)(["'])((?:\\.|(?!\2)[^\\\n])*?)\2/gi,
+    sub: (_m: string, prefix: string, quote: string, value: string) =>
+      value ? `${prefix}${quote}${MASK}${quote}` : `${prefix}${quote}${value}${quote}`,
+  },
+  // Malformed quotes: an opening quote with no matching close on the line masks
+  // to end of line (conservative), mirroring the generic credential fallback.
+  {
+    re: /\b(authorization["']?\s*[:=]\s*)(["'])(?![^\n]*\2)([^\n]*)/gi,
+    sub: (_m: string, prefix: string, quote: string) => `${prefix}${quote}${MASK}`,
   },
   {
     re: /\b(authorization["']?\s*[:=]\s*["']?(?:bearer\s+|basic\s+)?)(["']?)([^\s"',;]{8,})/gi,

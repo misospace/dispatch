@@ -66,6 +66,28 @@ describe("redactLogSecrets", () => {
     expect(out).toContain("Basic '[redacted]'");
   });
 
+  it("masks quoted Authorization values holding the other quote type and escapes", () => {
+    // #1781 review: the quoted Authorization value class excluded both quote
+    // types, so `Authorization: "tok'en"` and an escaped `\"` were not masked.
+    const out = redactLogSecrets(
+      'Authorization: "tok\'en"\n' +
+        'Authorization: \'Bearer has "double" quotes\'\n' +
+        '{"authorization": "escaped \\" quote value"}',
+    );
+    expect(out).not.toContain("tok'en");
+    expect(out).not.toContain('has "double" quotes');
+    expect(out).not.toContain("escaped");
+    expect(out).toContain('Authorization: "[redacted]"');
+    expect(out).toContain("Authorization: '[redacted]'");
+  });
+
+  it("masks an unterminated quoted Authorization value to end of line", () => {
+    // #1781 review: no closing quote must mask conservatively, not leak.
+    const out = redactLogSecrets('Authorization: "secret value with spaces');
+    expect(out).not.toContain("secret value with spaces");
+    expect(out).toBe('Authorization: "[redacted]');
+  });
+
   it("masks npm _authToken assignments", () => {
     const out = redactLogSecrets(
       "//registry.npmjs.org/:_authToken=npm_9aB8cD7eF6g5H4i3J2k1L0mN9oP8qR7sT6u",
