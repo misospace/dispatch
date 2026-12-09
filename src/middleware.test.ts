@@ -640,6 +640,19 @@ describe("security headers", () => {
     expect(scriptSrc).not.toContain("'unsafe-inline'");
   });
 
+  it("pins base-uri to 'self' in the served CSP", async () => {
+    // Without an explicit base-uri, <base href> injection (e.g. via a
+    // compromised or injected markup) can redirect every relative URL of the
+    // page to an attacker-controlled origin. The template carries
+    // `base-uri 'self'` (dispatch#1755); this pins it into the served policy.
+    process.env.DISPATCH_AUTH_MODE = "disabled";
+
+    const res = await middleware(makeRequest("/board"));
+
+    const csp = res.headers.get("content-security-policy") ?? "";
+    expect(csp).toContain("base-uri 'self'");
+  });
+
   it("forwards the same CSP to the App Router through Next's request-header override", async () => {
     // Mutating the NextRequest object in memory is not enough: Next forwards
     // request headers to the App Router only through the
