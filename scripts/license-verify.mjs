@@ -13,6 +13,9 @@
 //   node scripts/license-verify.mjs image --label runner \
 //     --doc-dir <dir extracted from /usr/share/doc/dispatch> --oci-license <spdx>
 //
+// Image mode also holds the extracted copies byte-for-byte against the tracked
+// LICENSE/NOTICE at the repository root, so a truncated or drifted copy fails.
+//
 // Node builtins only, deliberately: the image-build jobs in
 // .github/workflows/image.yaml check the repository out and never run `npm ci`,
 // so one `import yaml` would turn the gate into a crash instead of a verdict.
@@ -32,13 +35,15 @@ export const IMAGE_DOC_DIR = "/usr/share/doc/dispatch";
 export const OCI_LICENSE_LABEL = "org.opencontainers.image.licenses";
 export const CHART_LICENSE_ANNOTATION = "artifacthub.io/license";
 
-// The bundled library chart whose terms the chart gate tracks. Its own
-// Chart.yaml declares no license field (verified against upstream common
-// 5.3.0), so what this gate can prove without network access is that the
-// dependency is still declared against the reviewed repository at an exact
-// version and that the committed lock resolves to exactly that: the packaged
-// chart then carries the upstream chart and its attribution, not a drifted or
-// vendored copy. The upstream project is Apache-2.0 by its repository license.
+// The bundled library chart whose terms the chart gate tracks. The gate proves
+// declaration and pinning offline, not the dependency's own terms: helm's lock
+// digest hashes the dependency request, not the artifact bytes, so lock parity
+// says nothing about what upstream serves today. The dependency's terms are a
+// reviewed fact about the pinned version, re-checked on every bump: common
+// 5.3.0's own Chart.yaml declares no license field, its package carries the
+// upstream Apache-2.0 LICENSE, and bjw-s-labs/helm-charts is Apache-2.0 by its
+// repository license (all verified 2026-12-09 against the served
+// library/common-5.3.0.tgz).
 export const THIRD_PARTY_CHART = Object.freeze({
   name: "common",
   repository: "https://bjw-s-labs.github.io/helm-charts",
@@ -71,9 +76,18 @@ function verdict(checks) {
  * Verifies a license bundle: the required files, their content, and the OCI
  * license label when one was supplied. `files` maps a required file name to its
  * text, or to null when the file is absent. `where` names the artifact in the
- * diagnostics.
+ * diagnostics. `trackedFiles`, when supplied, maps each required file name to
+ * the repository's tracked copy; the artifact copy must then be byte-identical
+ * to it, which catches a silently truncated or drifted copy that a length
+ * threshold alone would pass.
+ *
+ * @param {object} options
+ * @param {string} options.where
+ * @param {Record<string, string | null>} options.files
+ * @param {string} [options.ociLicense]
+ * @param {Record<string, string | null>} [options.trackedFiles]
  */
-export function evaluateLicenseBundle({ where, files, ociLicense }) {
+export function evaluateLicenseBundle({ where, files, ociLicense, trackedFiles }) {
   const checks = [];
 
   for (const name of REQUIRED_DOC_FILES) {
@@ -133,6 +147,35 @@ export function evaluateLicenseBundle({ where, files, ociLicense }) {
           "no statement that independently licensed third-party components retain their own terms",
         ),
       );
+    }
+  }
+
+  if (trackedFiles !== undefined) {
+    for (const name of REQUIRED_DOC_FILES) {
+      const extracted = files ? files[name] : null;
+      // A missing file already failed the required-file check above; comparing
+      // nothing would only add noise.
+      if (extracted === null || extracted === undefined) continue;
+      const tracked = trackedFiles[name];
+      if (tracked === null || tracked === undefined) {
+        checks.push(
+          fail(
+            `${name} matches tracked source`,
+            `the tracked ${name} is unreadable at the repository root, so the copy cannot be compared`,
+          ),
+        );
+      } else if (extracted !== tracked) {
+        checks.push(
+          fail(
+            `${name} matches tracked source`,
+            `the copy is not byte-identical to the tracked ${name} (silent truncation or drift)`,
+          ),
+        );
+      } else {
+        checks.push(
+          pass(`${name} matches tracked source`, `byte-identical to the tracked ${name} (${tracked.length} bytes)`),
+        );
+      }
     }
   }
 
@@ -498,12 +541,18 @@ function main(argv) {
     const files = Object.fromEntries(
       REQUIRED_DOC_FILES.map((name) => [name, readOrNull(path.join(options.docDir, name))]),
     );
+    // The build job checks the repository out, so the image copies can be held
+    // to the tracked files byte-for-byte instead of a length heuristic.
+    const trackedFiles = Object.fromEntries(
+      REQUIRED_DOC_FILES.map((name) => [name, readOrNull(path.join(options.repoRoot, name))]),
+    );
     results.push([
       options.label,
       evaluateLicenseBundle({
         where: `${options.label} image ${IMAGE_DOC_DIR}`,
         files,
         ociLicense: options.ociLicense,
+        trackedFiles,
       }),
     ]);
   }

@@ -1,6 +1,8 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CHART_LICENSE_ANNOTATION,
@@ -187,6 +189,60 @@ describe("evaluateLicenseBundle negatives (#1722)", () => {
     });
     expect(failedNames(result)).toEqual([]);
     expect(result.ok).toBe(true);
+  });
+});
+
+describe("evaluateLicenseBundle tracked-source comparison (#1722)", () => {
+  const full = licenseText(30000);
+
+  it("passes when the copies are byte-identical to the tracked files", () => {
+    const files = goodFiles();
+    const result = evaluateLicenseBundle({
+      where: "fixture",
+      files,
+      trackedFiles: { LICENSE: files.LICENSE, NOTICE: files.NOTICE },
+    });
+    expect(failedNames(result)).toEqual([]);
+    expect(result.ok).toBe(true);
+  });
+
+  it("fails when the image LICENSE copy is truncated above the length threshold", () => {
+    // 25000 chars clears the 20000-char floor, so only the byte comparison
+    // can catch this silent truncation.
+    const result = evaluateLicenseBundle({
+      where: "fixture",
+      files: { LICENSE: full.slice(0, 25000), NOTICE: GOOD_NOTICE },
+      trackedFiles: { LICENSE: full, NOTICE: GOOD_NOTICE },
+    });
+    expect(failedNames(result)).toEqual(["LICENSE matches tracked source"]);
+  });
+
+  it("fails when a tracked file is unreadable", () => {
+    const files = goodFiles();
+    const result = evaluateLicenseBundle({
+      where: "fixture",
+      files,
+      trackedFiles: { LICENSE: null, NOTICE: files.NOTICE },
+    });
+    expect(failedNames(result)).toEqual(["LICENSE matches tracked source"]);
+  });
+
+  it("adds no comparison checks when trackedFiles is absent", () => {
+    const result = bundle(goodFiles());
+    expect(
+      result.checks.some((check) => check.name.includes("matches tracked source")),
+    ).toBe(false);
+  });
+
+  it("does not double-report a missing file", () => {
+    const files = goodFiles();
+    files.LICENSE = null;
+    const result = evaluateLicenseBundle({
+      where: "fixture",
+      files,
+      trackedFiles: { LICENSE: full, NOTICE: files.NOTICE },
+    });
+    expect(failedNames(result)).toEqual(["LICENSE"]);
   });
 });
 
@@ -489,6 +545,100 @@ describe("image workflow license gate wiring (#1722)", () => {
     expect(
       readRepoFile(".github", "workflows", "image.yaml"),
     ).toContain("node scripts/license-verify.mjs chart");
+  });
+
+  it("pins the canonical OCI license id in both metadata steps", () => {
+    // metadata-action copies GitHub's detected license id (AGPL-3.0) into the
+    // label and build-push-action --label overrides the Dockerfile LABEL, so
+    // both metadata steps must pin the canonical id or the gate goes red.
+    const metaSteps = readWorkflowSteps().filter((step) =>
+      step.body.includes("docker/metadata-action"),
+    );
+    expect(metaSteps.length).toBe(2);
+    for (const step of metaSteps) {
+      expect(step.body).toContain(`${OCI_LICENSE_LABEL}=${EXPECTED_LICENSE}`);
+    }
+  });
+});
+
+// --- CLI path handling (#1722, review minor) ---------------------------------
+
+describe("license gate CLI path handling (#1722)", () => {
+  function runGate(...args: string[]): { status: number | null; output: string } {
+    const result = spawnSync(process.execPath, [GATE_SCRIPT_PATH, ...args], {
+      encoding: "utf8",
+    });
+    return { status: result.status, output: `${result.stdout ?? ""}${result.stderr ?? ""}` };
+  }
+
+  function linkedDocDir(): string {
+    const dir = mkdtempSync(join(tmpdir(), "dispatch-license-docs-"));
+    // Symlinks keep the fixture copies byte-identical to the tracked files and
+    // exercise the same readFileSync path a docker-cp directory takes.
+    for (const name of REQUIRED_DOC_FILES) {
+      symlinkSync(join(process.cwd(), name), join(dir, name));
+    }
+    return dir;
+  }
+
+  it("passes image mode when the doc dir copies match the tracked files", () => {
+    const dir = linkedDocDir();
+    try {
+      const run = runGate(
+        "image",
+        "--label",
+        "runner",
+        "--doc-dir",
+        dir,
+        "--oci-license",
+        EXPECTED_LICENSE,
+      );
+      expect(run.status).toBe(0);
+      expect(run.output).toContain("license gate [runner]: PASS");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed when the doc dir does not exist", () => {
+    const run = runGate(
+      "image",
+      "--label",
+      "runner",
+      "--doc-dir",
+      join(process.cwd(), "no-such-license-docs"),
+      "--oci-license",
+      EXPECTED_LICENSE,
+    );
+    expect(run.status).toBe(1);
+    expect(run.output).toContain("FAIL");
+  });
+
+  it("fails closed when the doc dir path is a regular file", () => {
+    const run = runGate(
+      "image",
+      "--label",
+      "runner",
+      "--doc-dir",
+      join(process.cwd(), "NOTICE"),
+      "--oci-license",
+      EXPECTED_LICENSE,
+    );
+    expect(run.status).toBe(1);
+    expect(run.output).toContain("FAIL");
+  });
+
+  it("fails closed when the chart dir does not exist", () => {
+    const run = runGate("chart", "--chart-dir", join(process.cwd(), "no-such-chart-dir"));
+    expect(run.status).toBe(1);
+    expect(run.output).toContain("FAIL");
+  });
+
+  it("exits 2 with usage on missing required flags or unknown options", () => {
+    expect(runGate("image").status).toBe(2);
+    expect(
+      runGate("image", "--label", "runner", "--doc-dir", process.cwd(), "--bogus").status,
+    ).toBe(2);
   });
 });
 

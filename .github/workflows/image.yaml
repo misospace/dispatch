@@ -53,6 +53,11 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
+          # metadata-action copies GitHub's detected license id (AGPL-3.0) into
+          # org.opencontainers.image.licenses, and build-push-action --label
+          # flags override the Dockerfile LABEL, so pin the canonical id here.
+          labels: |
+            org.opencontainers.image.licenses=AGPL-3.0-only
 
       - name: Build Docker image
         id: build
@@ -212,6 +217,10 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
+          # Same override as the runner job: keep the built image's OCI license
+          # label at the canonical id instead of GitHub's detected AGPL-3.0.
+          labels: |
+            org.opencontainers.image.licenses=AGPL-3.0-only
 
       - name: Build Docker image
         id: build
