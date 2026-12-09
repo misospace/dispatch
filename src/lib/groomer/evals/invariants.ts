@@ -103,6 +103,16 @@ function globalViolations(c: GroomingCase, o: GroomingOutcome): Violation[] {
     }
   }
 
+  if (o.skipped === "in_flight_status") {
+    // The run refused the held issue before planning (dispatch#1772): there is
+    // no plan to score, and the fail-closed check does not apply — the only
+    // local write a skip may carry is the cooldown stamp. What must hold: zero
+    // GitHub writes, and the lane of the held issue untouched.
+    if (anyWrite(o)) add("in-flight-untouched", "the refused in-flight run wrote to GitHub");
+    if (o.issueData && "currentLane" in o.issueData) add("in-flight-untouched", "the refused run moved the lane of an in-flight issue");
+    return v;
+  }
+
   if (!o.accepted) {
     if (anyWrite(o) || o.issueData) {
       add("fail-closed", "a rejected plan still wrote to GitHub or the issue row");

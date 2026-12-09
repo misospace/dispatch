@@ -61,13 +61,6 @@ const WIRE_STATE_TO_STORED: Record<string, AgentExecutionState> = {
   "handed-off": "HANDED_OFF",
 };
 
-export function isAgentExecutionState(value: unknown): value is AgentExecutionState {
-  return (
-    typeof value === "string" &&
-    (AGENT_EXECUTION_STATES as readonly string[]).includes(value)
-  );
-}
-
 export function isTerminalAgentExecutionState(
   value: AgentExecutionState,
 ): boolean {

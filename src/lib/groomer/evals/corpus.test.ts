@@ -54,7 +54,20 @@ async function assertCandidate(c: GroomingCase, candidate: CaseCandidate): Promi
   const at = label(c, candidate);
   const { expect: want } = candidate;
 
-  if (!want.accepted) {
+  if (!want.accepted && "refusedInFlight" in want) {
+    expect(outcome.skipped, `${at} expected the in-flight refusal receipt, got a planned run`).toBe("in_flight_status");
+    expect(outcome.plan, `${at} a refused in-flight run must not produce a plan`).toBeUndefined();
+    expect(outcome.modelCalled, `${at} a refused in-flight run must not invoke the model`).toBe(false);
+    expect(outcome.repositoryContextCalled, `${at} a refused in-flight run must not build repository context`).toBe(false);
+    expect(outcome.explorationCalled, `${at} a refused in-flight run must not explore the repository`).toBe(false);
+    expect(outcome.writes, `${at} a refused in-flight run must write nothing to GitHub`).toEqual({
+      labels: [],
+      titleBody: [],
+      comments: [],
+      closes: 0,
+      children: [],
+    });
+  } else if (!want.accepted) {
     expect(outcome.accepted, `${at} expected rejection for "${want.rejectedFor}", but the plan was accepted`).toBe(false);
     expect(
       outcome.errors.some((e) => e.includes(want.rejectedFor)),

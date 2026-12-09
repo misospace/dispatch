@@ -56,10 +56,6 @@ import { DEFAULT_LEASE_TTL_MS } from "./lease";
 export const OWNERSHIP_DISPOSITIONS = ["completed", "released", "blocked", "handed_off"] as const;
 export type OwnershipDisposition = (typeof OWNERSHIP_DISPOSITIONS)[number];
 
-export function isOwnershipDisposition(value: unknown): value is OwnershipDisposition {
-  return typeof value === "string" && (OWNERSHIP_DISPOSITIONS as readonly string[]).includes(value);
-}
-
 // ─── Windows (configuration, not code constants — design §8.3) ──────────────
 
 export const MIN_WINDOW_MS = 60_000; // 1 minute

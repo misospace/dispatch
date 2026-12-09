@@ -183,6 +183,27 @@ describe("POST /api/issues/webhook", () => {
       const body = await res.json();
       expect(body.error).toContain("Invalid webhook signature");
     });
+
+    it("rejects with 401, not 500, for a non-ASCII signature of the expected string length (#1716)", async () => {
+      delete process.env.WEBHOOK_GATEWAY_MODE;
+      process.env.WEBHOOK_SECRET = WEBHOOK_SECRET;
+
+      const res = await POST(
+        new Request("http://localhost/api/issues/webhook", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-github-event": "issues",
+            "x-hub-signature-256": `sha256=${"é".repeat(64)}`,
+          },
+          body: JSON.stringify(makeIssuesEvent()),
+        }),
+      );
+
+      expect(res.status).toBe(401);
+      const body = await res.json();
+      expect(body.error).toContain("Invalid webhook signature");
+    });
   });
 
   describe("label cache updates (valid signature)", () => {

@@ -97,6 +97,15 @@ export async function fetchIssue(
 // paged through without end.
 const REOPEN_TIMELINE_MAX_PAGES = 5;
 
+// The timeline route documents `exclude`: a comma-separated list of timeline
+// event names to drop. Live-verified against api.github.com (#1734): the
+// vocabulary is the payload event names — `commented`, `labeled`, … — and a
+// name outside it (e.g. `comment`) answers 400, which would fail every close,
+// so extend this only with names re-checked against the live API. `reopened`
+// entries survive the trim unchanged on every timeline sampled.
+const REOPEN_TIMELINE_EXCLUDE =
+  "commented,cross-referenced,subscribed,mentioned,unsubscribed,labeled,unlabeled";
+
 /**
  * The bounded read could not answer the reopen question, and retrying cannot
  * (#1727). Terminal for the reconciler: the close parks for operator action
@@ -157,11 +166,13 @@ export async function fetchReopenAfter(
   // The "List timeline events for an issue" route: its `reopened` event type is
   // documented as available to the timeline endpoint (see
   // docs.github.com/rest/using-the-rest-api/issue-event-types), not only to the
-  // deprecated `/events` route. `since` is not a documented parameter there, so
-  // the strictly-after compare below is the bound that counts; it is kept as a
-  // server-side hint only.
+  // deprecated `/events` route. The documented `exclude` list trims
+  // high-volume, low-signal events so the bounded page window covers lifecycle
+  // events on long-lived issues (#1734). `since` is not a documented parameter
+  // there, so the strictly-after compare below is the bound that counts; it is
+  // kept as a server-side hint only, and `exclude` changes neither authority.
   let url: string | null =
-    `${GITHUB_API}/repos/${owner}/${repo}/issues/${issueNumber}/timeline?since=${since.toISOString()}&per_page=100`;
+    `${GITHUB_API}/repos/${owner}/${repo}/issues/${issueNumber}/timeline?since=${since.toISOString()}&per_page=100&exclude=${REOPEN_TIMELINE_EXCLUDE}`;
   let latest: Date | null = null;
   for (let page = 0; page < REOPEN_TIMELINE_MAX_PAGES && url !== null; page++) {
     const response = await fetchWithRetry(url, { headers: await getHeadersAsync() });
