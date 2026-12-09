@@ -275,7 +275,9 @@ export async function runCandidate(
       },
     },
     // Undo snapshots (#1736), keyed the way Postgres enforces it: an upsert
-    // refreshes the after side only, never the original before state.
+    // refreshes the after side only, never the original before state. The
+    // lane/reason writer (#1770) reads-then-creates/updates instead of upsert,
+    // so all four share this one map and composite key.
     groomingUndoSnapshot: {
       upsert: async ({
         where,
@@ -294,6 +296,36 @@ export async function runCandidate(
         }
         const row = structuredClone(create);
         undoSnapshots.set(key, row);
+        return row;
+      },
+      findUnique: async ({
+        where,
+      }: {
+        where: { applicationKey_stepName: { applicationKey: string; stepName: string } };
+      }) => {
+        const key = `${where.applicationKey_stepName.applicationKey}\u0000${where.applicationKey_stepName.stepName}`;
+        return undoSnapshots.get(key) ?? null;
+      },
+      create: async ({ data }: { data: Record<string, unknown> }) => {
+        const key = `${String(data.applicationKey)}\u0000${String(data.stepName)}`;
+        if (undoSnapshots.has(key)) {
+          throw Object.assign(new Error("Unique constraint failed on the fields: (`applicationKey`,`stepName`)"), { code: "P2002" });
+        }
+        const row = { invalidated: false, ...structuredClone(data) };
+        undoSnapshots.set(key, row);
+        return row;
+      },
+      update: async ({
+        where,
+        data,
+      }: {
+        where: { applicationKey_stepName: { applicationKey: string; stepName: string } };
+        data: Record<string, unknown>;
+      }) => {
+        const key = `${where.applicationKey_stepName.applicationKey}\u0000${where.applicationKey_stepName.stepName}`;
+        const row = undoSnapshots.get(key);
+        if (!row) throw new Error("No GroomingUndoSnapshot row matches the given update criteria");
+        Object.assign(row, structuredClone(data));
         return row;
       },
     },
