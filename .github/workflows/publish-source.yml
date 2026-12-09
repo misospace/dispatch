@@ -1,0 +1,308 @@
+---
+# Attaches the corresponding source and the release provenance file to every
+# published release (dispatch#1724).
+#
+# Keyed off `release: published` because both release paths end there:
+# release-please cuts the tag and the release when the standing release PR
+# merges, and publish-release.yml does the same for an operator-driven manual
+# release. Both act with a GitHub App token, and an App-token release triggers
+# this workflow (a release made with the default GITHUB_TOKEN would not).
+#
+# The images and the chart are published by other workflows off the same event,
+# so their digests are observed, not assumed: this job waits for each artifact
+# to appear and fails with the missing name if it never does. A red run means
+# the release has no provenance claim, and re-running it (workflow_dispatch)
+# after the sibling workflow succeeds completes the pair.
+name: Publish Source
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to re-attach source and provenance to (for example v0.5.77)'
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: publish-source-${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish-source:
+    name: Publish Source
+    runs-on: ubuntu-latest
+    permissions:
+      # contents: write uploads release assets; packages: read reads the image
+      # and chart manifests back out of GHCR. Nothing here pushes an artifact.
+      contents: write
+      packages: read
+    env:
+      REGISTRY_HOST: ghcr.io
+      TOKEN_ENDPOINT: https://ghcr.io/token
+      MANIFEST_BASE: https://ghcr.io/v2
+      # GHCR repository paths, matching the tags image.yaml and publish-chart.yaml push.
+      IMAGE_PATH: ${{ github.repository }}
+      MCP_IMAGE_PATH: ${{ github.repository }}-mcp
+      CHART_PATH: ${{ github.repository_owner }}/charts/dispatch
+      # The runner image build is the slow artifact, so the wait covers all
+      # three rather than each on its own clock.
+      DIGEST_WAIT_SECONDS: "1800"
+    steps:
+      - name: Resolve release tag
+        id: release
+        env:
+          TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TAG:-}" ]; then
+            echo "No release tag resolved from the event or the dispatch input"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Tag $TAG is not a semver release tag"
+            exit 1
+          fi
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.release.outputs.tag }}
+          persist-credentials: false
+
+      - name: Verify the tagged revision is the release
+        id: commit
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          COMMIT=$(git rev-parse HEAD)
+          # release-please and `npm version` stamp package.json in the same
+          # commit the tag points at, so a tag that drifted off the release
+          # cannot produce an archive that claims this version.
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          if [ "$PKG_VERSION" != "$VERSION" ]; then
+            echo "Tagged revision $COMMIT carries package.json $PKG_VERSION, not $VERSION"
+            exit 1
+          fi
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+
+      - name: Package the corresponding source
+        id: source
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="dispatch-source-${VERSION}.tar.gz"
+          # git archive drops working-tree state and normalizes ownership to
+          # uid/gid 0 with no user or group names, and stamps every entry with
+          # the commit time. gzip -n keeps the build timestamp out of the gzip
+          # header. Re-running this step on the same commit yields the same
+          # bytes, so the published digest stays checkable.
+          git archive --format=tar --prefix="dispatch-${VERSION}/" HEAD | gzip -cn > "$RUNNER_TEMP/$ARCHIVE"
+          # Completeness, not a plausibility guess: the archive must carry every
+          # file the commit tracks, and it must carry the license text with it.
+          # The listing goes to a file first -- grep -q straight off tar would
+          # kill tar with SIGPIPE and pipefail would read that as a failure.
+          tar -tzf "$RUNNER_TEMP/$ARCHIVE" > "$RUNNER_TEMP/$ARCHIVE.list"
+          tracked=$(git ls-tree -r --name-only HEAD | wc -l)
+          packaged=$(sed -n '/\/$/!p' "$RUNNER_TEMP/$ARCHIVE.list" | wc -l)
+          if [ "$packaged" -ne "$tracked" ]; then
+            echo "Archive carries ${packaged} files; the tagged commit tracks ${tracked}"
+            exit 1
+          fi
+          for required in LICENSE NOTICE; do
+            if ! grep -qx "dispatch-${VERSION}/${required}" "$RUNNER_TEMP/$ARCHIVE.list"; then
+              echo "Archive is missing ${required}, so it would not convey the license"
+              exit 1
+            fi
+          done
+          # Corresponding source means real bytes: an LFS-tracked file would
+          # archive as a pointer. None are tracked today; this keeps the claim
+          # honest if that ever changes.
+          if [ -n "$(git ls-files -- '*.gitattributes' | xargs -r grep -sl 'filter=lfs')" ]; then
+            echo "Git LFS is configured, so git archive would publish pointer files instead of source"
+            exit 1
+          fi
+          sha256sum "$RUNNER_TEMP/$ARCHIVE" | awk '{print $1}' > "$RUNNER_TEMP/$ARCHIVE.sha256"
+          {
+            echo "name=$ARCHIVE"
+            echo "sha256=$(cat "$RUNNER_TEMP/$ARCHIVE.sha256")"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Resolve image and chart digests
+        id: digests
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Registry-API HEAD read: the digest is the manifest's own identity,
+          # so it needs no pull and works for both images and the OCI chart.
+          manifest_headers() { # manifest_headers <path> <reference> <use-credential: yes|no>
+            local path="$1" reference="$2" credential="$3" token=""
+            if [ "$credential" = "yes" ]; then
+              token=$(curl -fsS --max-time 30 -u "github-actions:${GH_TOKEN}" \
+                "${TOKEN_ENDPOINT}?service=${REGISTRY_HOST}&scope=repository:${path}:pull" | jq -er '.token') || return 1
+            else
+              # A pull scope the Actions token is not granted still has to be
+              # readable when the package itself is public, so ask anonymously
+              # before giving up on the artifact.
+              token=$(curl -fsS --max-time 30 \
+                "${TOKEN_ENDPOINT}?service=${REGISTRY_HOST}&scope=repository:${path}:pull" | jq -er '.token') || return 1
+            fi
+            curl -fsSIL --max-time 30 \
+              -H "Authorization: Bearer ${token}" \
+              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.artifact.manifest.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
+              "${MANIFEST_BASE}/${path}/manifests/${reference}"
+          }
+
+          registry_digest() { # registry_digest <path> <reference>
+            local path="$1" reference="$2" headers="" digest=""
+            headers=$(manifest_headers "$path" "$reference" yes) || headers=$(manifest_headers "$path" "$reference" no) || return 1
+            # Every consumer reads to the end: a head -n1 that closes early
+            # would trip pipefail the same way grep -q would.
+            digest=$(printf '%s\n' "$headers" | tr -d '\r' \
+              | grep -i '^docker-content-digest:' | awk '{ value = $2 } END { print value }') || return 1
+            # Only a digest that parses is a resolved digest: a truncated or
+            # unexpected header must keep the wait going, not reach the file.
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+            printf '%s' "$digest"
+          }
+
+          image_digest="" mcp_digest="" chart_digest=""
+          deadline=$(( $(date +%s) + DIGEST_WAIT_SECONDS ))
+          while :; do
+            [ -n "$image_digest" ] || image_digest=$(registry_digest "$IMAGE_PATH" "$VERSION") || image_digest=""
+            [ -n "$mcp_digest" ] || mcp_digest=$(registry_digest "$MCP_IMAGE_PATH" "$VERSION") || mcp_digest=""
+            [ -n "$chart_digest" ] || chart_digest=$(registry_digest "$CHART_PATH" "$VERSION") || chart_digest=""
+            if [ -n "$image_digest" ] && [ -n "$mcp_digest" ] && [ -n "$chart_digest" ]; then
+              break
+            fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              missing=""
+              [ -n "$image_digest" ] || missing="${missing} ${REGISTRY_HOST}/${IMAGE_PATH}:${VERSION}"
+              [ -n "$mcp_digest" ] || missing="${missing} ${REGISTRY_HOST}/${MCP_IMAGE_PATH}:${VERSION}"
+              [ -n "$chart_digest" ] || missing="${missing} oci://${REGISTRY_HOST}/${CHART_PATH}:${VERSION}"
+              echo "No digest after ${DIGEST_WAIT_SECONDS}s for:${missing}"
+              echo "Nothing partial is published. Re-run this workflow with the release tag once the workflow that publishes the missing artifact succeeds."
+              exit 1
+            fi
+            sleep 30
+          done
+          {
+            echo "image=$image_digest"
+            echo "mcp-image=$mcp_digest"
+            echo "chart=$chart_digest"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Write the release provenance file
+        id: provenance
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          TAG: ${{ steps.release.outputs.tag }}
+          COMMIT: ${{ steps.commit.outputs.commit }}
+          SOURCE_NAME: ${{ steps.source.outputs.name }}
+          SOURCE_SHA256: ${{ steps.source.outputs.sha256 }}
+          IMAGE_DIGEST: ${{ steps.digests.outputs.image }}
+          MCP_DIGEST: ${{ steps.digests.outputs.mcp-image }}
+          CHART_DIGEST: ${{ steps.digests.outputs.chart }}
+        run: |
+          set -euo pipefail
+          FILE="dispatch-provenance-${VERSION}.json"
+          jq -n \
+            --arg schema "dispatch.dev/release-provenance@v1" \
+            --arg repository "$GITHUB_REPOSITORY" \
+            --arg version "$VERSION" \
+            --arg tag "$TAG" \
+            --arg commit "$COMMIT" \
+            --arg generatedAt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg releaseUrl "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG}" \
+            --arg observedBy "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --arg sourceName "$SOURCE_NAME" \
+            --arg sourceSha256 "$SOURCE_SHA256" \
+            --arg imageRef "${REGISTRY_HOST}/${IMAGE_PATH}:${VERSION}" \
+            --arg imageDigest "$IMAGE_DIGEST" \
+            --arg mcpRef "${REGISTRY_HOST}/${MCP_IMAGE_PATH}:${VERSION}" \
+            --arg mcpDigest "$MCP_DIGEST" \
+            --arg chartRef "oci://${REGISTRY_HOST}/${CHART_PATH}:${VERSION}" \
+            --arg chartDigest "$CHART_DIGEST" \
+            '{
+              schema: $schema,
+              repository: $repository,
+              version: $version,
+              tag: $tag,
+              commit: $commit,
+              generatedAt: $generatedAt,
+              releaseUrl: $releaseUrl,
+              observedBy: $observedBy,
+              source: {
+                name: $sourceName,
+                format: "tar.gz",
+                prefix: ("dispatch-" + $version + "/"),
+                sha256: $sourceSha256,
+                ownership: "uid 0, gid 0, numeric; entry mtimes are the tagged commit time; gzip header carries no timestamp"
+              },
+              image: { reference: $imageRef, digest: $imageDigest },
+              mcpImage: { reference: $mcpRef, digest: $mcpDigest },
+              chart: { reference: $chartRef, digest: $chartDigest }
+            }' > "$RUNNER_TEMP/$FILE"
+          # The file must be self-consistent before it is published: an empty
+          # field would be a provenance claim with a hole in it.
+          jq -e --arg sourceSha256 "$SOURCE_SHA256" '
+            .commit and .tag and .version
+            and (.source.sha256 == $sourceSha256)
+            and (.source.sha256 | test("^[0-9a-f]{64}$"))
+            and (.image.digest | test("^sha256:[0-9a-f]{64}$"))
+            and (.mcpImage.digest | test("^sha256:[0-9a-f]{64}$"))
+            and (.chart.digest | test("^sha256:[0-9a-f]{64}$"))
+          ' "$RUNNER_TEMP/$FILE" > /dev/null
+          echo "name=$FILE" >> "$GITHUB_OUTPUT"
+
+      - name: Attach the assets to the release
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          SOURCE_NAME: ${{ steps.source.outputs.name }}
+          PROVENANCE_NAME: ${{ steps.provenance.outputs.name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # --clobber keeps a recovery re-run idempotent: the asset is replaced,
+          # never duplicated under a "(1)" name.
+          gh release upload "$TAG" \
+            "$RUNNER_TEMP/$SOURCE_NAME" \
+            "$RUNNER_TEMP/$PROVENANCE_NAME" \
+            --clobber --repo "$GITHUB_REPOSITORY"
+
+      - name: Summarize
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          VERSION: ${{ steps.release.outputs.version }}
+          COMMIT: ${{ steps.commit.outputs.commit }}
+          SOURCE_NAME: ${{ steps.source.outputs.name }}
+          SOURCE_SHA256: ${{ steps.source.outputs.sha256 }}
+          IMAGE_DIGEST: ${{ steps.digests.outputs.image }}
+          MCP_DIGEST: ${{ steps.digests.outputs.mcp-image }}
+          CHART_DIGEST: ${{ steps.digests.outputs.chart }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Release artifacts for ${TAG}"
+            echo ""
+            echo "| Artifact | Digest |"
+            echo "| --- | --- |"
+            echo "| \`${SOURCE_NAME}\` | \`sha256:${SOURCE_SHA256}\` |"
+            echo "| \`${REGISTRY_HOST}/${IMAGE_PATH}:${VERSION}\` | \`${IMAGE_DIGEST}\` |"
+            echo "| \`${REGISTRY_HOST}/${MCP_IMAGE_PATH}:${VERSION}\` | \`${MCP_DIGEST}\` |"
+            echo "| \`oci://${REGISTRY_HOST}/${CHART_PATH}:${VERSION}\` | \`${CHART_DIGEST}\` |"
+            echo ""
+            echo "Tagged commit: \`${COMMIT}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

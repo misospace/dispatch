@@ -26,4 +26,10 @@ The build workflow pins the label value to `AGPL-3.0-only` in both metadata step
 
 The chart gate proves declaration and pinning, not the dependency's own terms. It checks that `Chart.yaml` declares `license: AGPL-3.0-only`, that the `artifacthub.io/license` annotation agrees, that the `common` dependency is declared against the reviewed repository at an exact version, and that `Chart.lock` matches the declaration. Helm's lock digest hashes the dependency request, not the artifact bytes, so lock parity says nothing about what the upstream repository serves today. The dependency's terms are therefore a reviewed fact about the pinned version, re-checked on every bump: `common` 5.3.0's own `Chart.yaml` declares no license field, its package carries the upstream Apache-2.0 `LICENSE`, and bjw-s-labs/helm-charts is Apache-2.0 by its repository license (verified 2026-12-09 against the served `library/common-5.3.0.tgz`).
 
-Automating version-specific source offers stays follow-up work. The gates check the license text and the license metadata; they do not show that a modified deployment has offered its source to remote users.
+## What a release conveys
+
+Every release publishes its own corresponding source: `dispatch-source-<version>.tar.gz`, built with `git archive` from the exact commit the tag points at and carrying `LICENSE` and `NOTICE`. The release also carries `dispatch-provenance-<version>.json`, which names that commit and records the digest of the archive, of both published images and of the Helm chart (dispatch#1724). `.github/workflows/publish-source.yml` writes both, and [operations.md](operations.md) is the check list for an operator who downloads them.
+
+This closes the version-matching gap that a plain "canonical source" link leaves open: the archive for a release is that release's source, not whatever main happens to hold. It does not speak for a modified deployment, which owes its own corresponding source and its own section 13 offer.
+
+Automating the section 13 offer for a modified deployment stays follow-up work. The gates check the license text and the license metadata, and the release assets convey the upstream source; none of them shows that a modified deployment has offered its source to remote users.
