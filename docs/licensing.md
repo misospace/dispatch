@@ -12,4 +12,18 @@ No stable Prisma release omits that dependency: 7.10.1 is the newest 7.x, every 
 
 A dependency-tree relationship alone does not establish a combined work or complete redistribution compliance.
 
-Automating version-specific source offers and verifying actual published artifacts are separate follow-up work, not completed by this license declaration.
+## What CI verifies about the shipped artifacts
+
+CI reads the artifacts back instead of trusting the build recipe (dispatch#1722). `scripts/license-verify.mjs` checks that:
+
+- Both published images carry the full AGPL-3.0 text and the notice under `/usr/share/doc/dispatch`, and both declare the `org.opencontainers.image.licenses` label. The image copies are compared byte-for-byte with the tracked `LICENSE` and `NOTICE`, so a truncated or drifted copy fails.
+- The Dockerfile stages copy the license files and set that label, so a build that drops them fails even before the image runs.
+- The Helm chart declares `license: AGPL-3.0-only`, its `artifacthub.io/license` annotation says the same, and the bundled `common` dependency is pinned to an exact version that `charts/dispatch/Chart.lock` agrees with.
+
+The image checks run in `.github/workflows/image.yaml`; the chart check runs there too, on every build. Run `node scripts/license-verify.mjs` to check everything a plain checkout can prove.
+
+The build workflow pins the label value to `AGPL-3.0-only` in both metadata steps. `docker/metadata-action` otherwise copies GitHub's detected license id (`AGPL-3.0`) into `org.opencontainers.image.licenses`, and the build's `--label` flags override the Dockerfile `LABEL`, so the built image would carry the wrong id.
+
+The chart gate proves declaration and pinning, not the dependency's own terms. It checks that `Chart.yaml` declares `license: AGPL-3.0-only`, that the `artifacthub.io/license` annotation agrees, that the `common` dependency is declared against the reviewed repository at an exact version, and that `Chart.lock` matches the declaration. Helm's lock digest hashes the dependency request, not the artifact bytes, so lock parity says nothing about what the upstream repository serves today. The dependency's terms are therefore a reviewed fact about the pinned version, re-checked on every bump: `common` 5.3.0's own `Chart.yaml` declares no license field, its package carries the upstream Apache-2.0 `LICENSE`, and bjw-s-labs/helm-charts is Apache-2.0 by its repository license (verified 2026-12-09 against the served `library/common-5.3.0.tgz`).
+
+Automating version-specific source offers stays follow-up work. The gates check the license text and the license metadata; they do not show that a modified deployment has offered its source to remote users.
