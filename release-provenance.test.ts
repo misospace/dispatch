@@ -369,6 +369,15 @@ describe("operator-facing release documentation (#1724)", () => {
     expect(operations).toContain("do not deploy");
   });
 
+  it("keeps the accepting section from claiming a deployed-source identity", () => {
+    // The archive names the tagged commit and the file records tag observations, so
+    // neither states what a running installation executes. The operator instruction
+    // must say that and send the reader to the pinned digest instead.
+    expect(operations).not.toMatch(/state which source revision that installation runs/i);
+    expect(operations).toMatch(/do not prove that a running installation executes that source/i);
+    expect(operations).toMatch(/compare the digest you pinned in step 1/i);
+  });
+
   it("keeps licensing.md and NOTICE pointing at the per-release source", () => {
     expect(licensing).toContain("dispatch-source-<version>.tar.gz");
     expect(licensing).toContain("operations.md");

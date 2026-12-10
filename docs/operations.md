@@ -113,9 +113,14 @@ After they pass:
 
 1. Deploy by digest, not by a moving tag. Pin the image digest in your values and the
    chart digest in whatever records your installations.
-2. Keep the archive and the provenance file with the deployment record. Together they
-   state which source revision that installation runs, which is what an AGPL section
-   13 source offer has to point at. See [licensing.md](licensing.md).
+2. Keep the archive and the provenance file with the deployment record. They record the
+   source revision the tag named, and the digests the version tags pointed to at
+   `generatedAt`. They do not prove that a running installation executes that source.
+   A version tag can be repointed, and every check above can still pass. To know what
+   an installation runs, compare the digest you pinned in step 1 with the image digest
+   the node pulled (the `imageID` read above). An AGPL section 13 source offer has to
+   point at the source of the build you distribute. Store the archive, the pinned
+   digest, and that comparison together. See [licensing.md](licensing.md).
 3. Read `LICENSE` and `NOTICE` inside the archive. Both images also carry them under
    `/usr/share/doc/dispatch`.
 4. Re-check the third-party terms that moved in this release. The chart's `common`
