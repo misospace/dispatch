@@ -39,6 +39,14 @@ export interface ModelStageInput {
    */
   deadline?: number;
   /**
+   * Called once when the repair stage is reached, with the effective cap the
+   * turn ran under — the short cap that caused a skip included, since that is
+   * when the configured timeout overstates reality. Never called when the
+   * first answer validates and the stage is not reached. Attribution only:
+   * a throw here must not change the run.
+   */
+  onRepairBudget?: (effectiveTimeoutMs: number) => void;
+  /**
    * What this run's exploration could not establish (dispatch#1452), or null
    * when the tool loop is disabled or the exploration did not run. The
    * validator resolves a needs_info verdict's declared gap against it.
@@ -142,6 +150,11 @@ async function modelStage(input: ModelStageInput): Promise<ModelStageResult> {
   // One repair turn, bounded by what the run has left.
   const remaining = input.deadline === undefined ? llm.timeoutMs : input.deadline - Date.now();
   const repairTimeoutMs = Math.min(llm.timeoutMs, remaining);
+  try {
+    input.onRepairBudget?.(repairTimeoutMs);
+  } catch {
+    /* budget attribution is best-effort; the repair turn's own path stands */
+  }
   let repair: Attempt | null = null;
   if (repairTimeoutMs >= Math.min(llm.timeoutMs, MIN_REPAIR_TIMEOUT_MS)) {
     try {

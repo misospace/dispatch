@@ -12,7 +12,7 @@ import {
 const budgets: GroomerInferenceBudgets = {
   exploration: { maxTotalBytes: 65536, maxFileBytes: 4096, timeoutMs: 120000, maxRounds: 12, source: "small" },
   planning: { timeoutMs: 60000, maxContextBytes: 8192 },
-  repair: { timeoutMs: 60000 },
+  repair: { timeoutMs: 60000, effectiveTimeoutMs: null },
 };
 
 function bindings() {
@@ -147,6 +147,30 @@ describe("createInferenceLedger", () => {
     ledger.record(call({ stage: "repair" }));
     expect(first.calls).toHaveLength(1);
     expect(ledger.snapshot().calls).toHaveLength(2);
+  });
+
+  it("narrows the repair budget to the observed cap without rewriting earlier snapshots", () => {
+    const ledger = createInferenceLedger({ bindings: bindings(), budgets });
+    const before = ledger.snapshot();
+    expect(before.budgets.repair).toEqual({ timeoutMs: 60000, effectiveTimeoutMs: null });
+    ledger.observeRepairBudget(30000);
+    expect(ledger.snapshot().budgets.repair).toEqual({ timeoutMs: 60000, effectiveTimeoutMs: 30000 });
+    expect(before.budgets.repair).toEqual({ timeoutMs: 60000, effectiveTimeoutMs: null });
+  });
+
+  it("records a past-deadline repair cap as zero, distinct from an unreached stage", () => {
+    const ledger = createInferenceLedger({ bindings: bindings(), budgets });
+    ledger.observeRepairBudget(-30000);
+    expect(ledger.snapshot().budgets.repair?.effectiveTimeoutMs).toBe(0);
+  });
+
+  it("tolerates observing a repair budget the run never declared", () => {
+    const ledger = createInferenceLedger({
+      bindings: bindings(),
+      budgets: { ...budgets, repair: null },
+    });
+    expect(() => ledger.observeRepairBudget(30000)).not.toThrow();
+    expect(ledger.snapshot().budgets.repair).toBeNull();
   });
 });
 

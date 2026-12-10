@@ -89,7 +89,16 @@ export interface PlanningInferenceBudget {
 }
 
 export interface RepairInferenceBudget {
+  /** The configured per-call cap (`llm.timeoutMs`) the repair turn could get. */
   timeoutMs: number;
+  /**
+   * The cap the repair turn actually ran under — `min(llm.timeoutMs,
+   * remaining run time)` — recorded once the stage is reached. A cap below the
+   * repair turn's floor is recorded too: that is exactly when the configured
+   * cap would overstate what the turn got. Null until the run reaches the
+   * repair stage (the first answer validated, or the run failed earlier).
+   */
+  effectiveTimeoutMs: number | null;
 }
 
 /** The limits each stage runs under; null where the stage does not apply. */
@@ -203,6 +212,11 @@ function normalizeBudgetNumber(value: unknown): number | null {
 export interface InferenceLedger {
   /** Record one logical call. Never throws; malformed records are dropped. */
   record(call: GroomerInferenceCall): void;
+  /**
+   * Narrow the repair stage's budget to the cap its turn actually ran under
+   * (or was skipped under). A no-op when no repair budget was recorded.
+   */
+  observeRepairBudget(effectiveTimeoutMs: number): void;
   /** The persistence-safe snapshot, safe to call at any point of the run. */
   snapshot(): GroomerInferenceUsageRecord;
 }
@@ -236,7 +250,13 @@ export function createInferenceLedger(input: {
             timeoutMs: boundedCount(input.budgets.planning.timeoutMs),
             maxContextBytes: boundedCount(input.budgets.planning.maxContextBytes),
           },
-    repair: input.budgets.repair === null ? null : { timeoutMs: boundedCount(input.budgets.repair.timeoutMs) },
+    repair:
+      input.budgets.repair === null
+        ? null
+        : {
+            timeoutMs: boundedCount(input.budgets.repair.timeoutMs),
+            effectiveTimeoutMs: normalizeBudgetNumber(input.budgets.repair.effectiveTimeoutMs),
+          },
   };
   return {
     record(call) {
@@ -247,11 +267,19 @@ export function createInferenceLedger(input: {
       const normalized = normalizeCall(call);
       if (normalized !== null) calls.push(normalized);
     },
+    observeRepairBudget(effectiveTimeoutMs) {
+      if (budgets.repair !== null) budgets.repair.effectiveTimeoutMs = boundedCount(effectiveTimeoutMs);
+    },
     snapshot() {
       return {
         schemaVersion: 1,
         bindings: { ...bindings },
-        budgets,
+        budgets: {
+          exploration: budgets.exploration,
+          planning: budgets.planning,
+          // Cloned so a later observation cannot rewrite an earlier snapshot.
+          repair: budgets.repair === null ? null : { ...budgets.repair },
+        },
         calls: calls.map((call) => ({ ...call, usage: call.usage === null ? null : { ...call.usage } })),
         callsTruncated: truncated,
       };
