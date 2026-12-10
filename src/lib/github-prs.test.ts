@@ -1,0 +1,551 @@
+// @vitest-environment node
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { __resetGitHubAppState } from "./github-auth";
+import {
+  fetchClosedPullRequests,
+  fetchLinkedPrHealthInput,
+  fetchPullRequestCheckFailures,
+  fetchPullRequestCommitMessages,
+  fetchPullRequestDetail,
+  fetchPullRequestHeadSha,
+  fetchPullRequestHealthSignals,
+  fetchPullRequestLabels,
+  fetchPullRequestListingEvidence,
+  fetchPullRequestMergeState,
+  fetchPullRequestPresence,
+  fetchPullRequestState,
+  fetchPullRequests,
+  type GithubPR,
+} from "./github-prs";
+
+// #1784: co-located coverage for the github-prs fetchers. Token-mode bearer
+// auth (github-prs-head-repo pattern): the real getHeadersAsync()/
+// fetchWithRetry()/fetchPaginated() run; only global fetch is stubbed.
+process.env.GITHUB_TOKEN = "test-token-for-github-prs-tests";
+
+const fetchMock = vi.fn();
+
+const T1 = "2026-01-01T00:00:00Z";
+const T2 = "2026-01-02T00:00:00Z";
+const T3 = "2026-01-03T00:00:00Z";
+
+function jsonResponse(status: number, value: unknown, link?: string) {
+  const headers = new Map<string, string>();
+  if (link) headers.set("link", link);
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (name: string) => headers.get(name.toLowerCase()) ?? null },
+    json: async () => value,
+    text: async () => JSON.stringify(value),
+  } as unknown as Response;
+}
+
+function prRecord(number: number, createdAt: string) {
+  return {
+    number,
+    url: `https://github.com/org/repo/pull/${number}`,
+    title: `PR ${number}`,
+    state: "open",
+    user: { login: `author-${number}` },
+    head: { ref: `branch-${number}` },
+    base: { ref: "main" },
+    created_at: createdAt,
+    updated_at: createdAt,
+    merged_at: null,
+    draft: false,
+  };
+}
+
+function review(login: string, state: string, submittedAt: string) {
+  return { user: { login }, state, submitted_at: submittedAt };
+}
+
+beforeAll(() => {
+  vi.stubGlobal("fetch", fetchMock);
+});
+
+beforeEach(() => {
+  __resetGitHubAppState();
+  delete process.env.GITHUB_APP_ID;
+  delete process.env.GITHUB_APP_INSTALLATION_ID;
+  delete process.env.GITHUB_APP_PRIVATE_KEY;
+  process.env.GITHUB_TOKEN = "test-token-for-github-prs-tests";
+  fetchMock.mockReset();
+});
+
+afterEach(() => {
+  delete process.env.GITHUB_TOKEN;
+});
+
+afterAll(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("fetchPullRequestListingEvidence (#1784)", () => {
+  it("reports a complete listing with collected numbers for a single page without a next link", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, [prRecord(3, T3), prRecord(2, T3)]));
+
+    await expect(fetchPullRequestListingEvidence("org/repo", null)).resolves.toEqual({
+      numbers: new Set([3, 2]),
+      complete: true,
+      numbersUsable: true,
+      absentProvenFrom: null,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("follows the rel=next link across pages and completes on the last page", async () => {
+    const page2Url =
+      "https://api.github.com/repos/org/repo/pulls?state=all&sort=created&direction=desc&per_page=100&page=2";
+    fetchMock.mockImplementation(async (url: string) =>
+      url === page2Url
+        ? jsonResponse(200, [prRecord(2, T2)])
+        : jsonResponse(200, [prRecord(3, T3)], `<${page2Url}>; rel="next"`),
+    );
+
+    await expect(fetchPullRequestListingEvidence("org/repo", null)).resolves.toEqual({
+      numbers: new Set([3, 2]),
+      complete: true,
+      numbersUsable: true,
+      absentProvenFrom: 3,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1]![0]).toBe(page2Url);
+  });
+
+  it("stops the read and reports numbersUsable=false on a record without a number", async () => {
+    const page2Url =
+      "https://api.github.com/repos/org/repo/pulls?state=all&sort=created&direction=desc&per_page=100&page=2";
+    fetchMock.mockResolvedValue(
+      jsonResponse(200, [prRecord(3, T3), { created_at: T3 }], `<${page2Url}>; rel="next"`),
+    );
+
+    await expect(fetchPullRequestListingEvidence("org/repo", null)).resolves.toEqual({
+      numbers: new Set([3]),
+      complete: false,
+      numbersUsable: false,
+      absentProvenFrom: null,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops early when the candidate number appears in the listing", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, [prRecord(4, T3), prRecord(2, T2)]));
+
+    await expect(fetchPullRequestListingEvidence("org/repo", 2)).resolves.toEqual({
+      numbers: new Set([4, 2]),
+      complete: false,
+      numbersUsable: true,
+      absentProvenFrom: 4,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("proves absence from a closed created-at group and stops once the candidate is passed", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, [prRecord(10, T3), prRecord(8, T2), prRecord(7, T1)]));
+
+    await expect(fetchPullRequestListingEvidence("org/repo", 9)).resolves.toEqual({
+      numbers: new Set([10, 8, 7]),
+      complete: false,
+      numbersUsable: true,
+      absentProvenFrom: 8,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("voids the order proof when a record lacks created_at but still collects numbers", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, [prRecord(3, T3), { number: 2 }]));
+
+    await expect(fetchPullRequestListingEvidence("org/repo", null)).resolves.toEqual({
+      numbers: new Set([3, 2]),
+      complete: true,
+      numbersUsable: true,
+      absentProvenFrom: null,
+    });
+  });
+
+  it("voids the order proof when records arrive out of created-at order", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, [prRecord(3, T2), prRecord(2, T3)]));
+
+    await expect(fetchPullRequestListingEvidence("org/repo", null)).resolves.toEqual({
+      numbers: new Set([3, 2]),
+      complete: true,
+      numbersUsable: true,
+      absentProvenFrom: null,
+    });
+  });
+
+  it("returns null when the listing read hits a non-2xx response", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(403, { message: "forbidden" }));
+
+    await expect(fetchPullRequestListingEvidence("org/repo", 2)).resolves.toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("fetchPullRequests / fetchClosedPullRequests (#1784)", () => {
+  it("paginates fetchPullRequests across pages linked by the Link header", async () => {
+    const page2Url = "https://api.github.com/repos/org/repo/pulls?state=open&per_page=100&page=2";
+    fetchMock.mockImplementation(async (url: string) =>
+      url === page2Url
+        ? jsonResponse(200, [prRecord(2, T2)])
+        : jsonResponse(200, [prRecord(3, T3)], `<${page2Url}>; rel="next"`),
+    );
+
+    const prs = await fetchPullRequests("org/repo");
+
+    expect(prs.map((pr) => pr.number)).toEqual([3, 2]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1]![0]).toBe(page2Url);
+  });
+
+  it("caps fetchClosedPullRequests at maxItems without following the next link", async () => {
+    const page2Url =
+      "https://api.github.com/repos/org/repo/pulls?state=closed&sort=updated&direction=desc&per_page=100&page=2";
+    fetchMock.mockResolvedValue(
+      jsonResponse(200, [prRecord(3, T3), prRecord(2, T2), prRecord(1, T1)], `<${page2Url}>; rel="next"`),
+    );
+
+    const prs = await fetchClosedPullRequests("org/repo", 2);
+
+    expect(prs.map((pr) => pr.number)).toEqual([3, 2]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("fetchPullRequestHealthSignals (#1784)", () => {
+  it("derives the decision from each reviewer's newest review by submitted_at", async () => {
+    fetchMock.mockImplementation(async (url: string) =>
+      url.includes("/reviews")
+        ? jsonResponse(200, [
+            review("alice", "CHANGES_REQUESTED", T1),
+            review("alice", "APPROVED", T2),
+            review("bob", "COMMENTED", T1),
+          ])
+        : jsonResponse(200, { mergeable_state: "dirty" }),
+    );
+
+    await expect(fetchPullRequestHealthSignals("org/repo", 42)).resolves.toEqual({
+      reviewDecision: "APPROVED",
+      mergeStateStatus: "dirty",
+    });
+  });
+
+  it("lets CHANGES_REQUESTED beat APPROVED across reviewers", async () => {
+    fetchMock.mockImplementation(async (url: string) =>
+      url.includes("/reviews")
+        ? jsonResponse(200, [review("alice", "APPROVED", T1), review("bob", "CHANGES_REQUESTED", T2)])
+        : jsonResponse(200, { mergeable_state: "clean" }),
+    );
+
+    await expect(fetchPullRequestHealthSignals("org/repo", 42)).resolves.toEqual({
+      reviewDecision: "CHANGES_REQUESTED",
+      mergeStateStatus: "clean",
+    });
+  });
+
+  it("ignores DISMISSED reviews without superseding the reviewer's other reviews", async () => {
+    fetchMock.mockImplementation(async (url: string) =>
+      url.includes("/reviews")
+        ? jsonResponse(200, [review("alice", "APPROVED", T1), review("alice", "DISMISSED", T2)])
+        : jsonResponse(200, { mergeable_state: "clean" }),
+    );
+
+    await expect(fetchPullRequestHealthSignals("org/repo", 42)).resolves.toEqual({
+      reviewDecision: "APPROVED",
+      mergeStateStatus: "clean",
+    });
+  });
+
+  it("returns a null reviewDecision when no review carries a deciding state", async () => {
+    fetchMock.mockImplementation(async (url: string) =>
+      url.includes("/reviews")
+        ? jsonResponse(200, [review("alice", "COMMENTED", T1), review("bob", "DISMISSED", T2)])
+        : jsonResponse(200, { mergeable_state: "clean" }),
+    );
+
+    await expect(fetchPullRequestHealthSignals("org/repo", 42)).resolves.toEqual({
+      reviewDecision: null,
+      mergeStateStatus: "clean",
+    });
+  });
+
+  it("maps a failing detail leg to a null mergeStateStatus while reviews still resolve", async () => {
+    fetchMock.mockImplementation(async (url: string) =>
+      url.includes("/reviews")
+        ? jsonResponse(200, [review("alice", "CHANGES_REQUESTED", T1)])
+        : jsonResponse(403, { message: "forbidden" }),
+    );
+
+    await expect(fetchPullRequestHealthSignals("org/repo", 42)).resolves.toEqual({
+      reviewDecision: "CHANGES_REQUESTED",
+      mergeStateStatus: null,
+    });
+  });
+
+  it("maps a failing reviews leg to a null reviewDecision while merge state still resolves", async () => {
+    fetchMock.mockImplementation(async (url: string) =>
+      url.includes("/reviews")
+        ? jsonResponse(403, { message: "forbidden" })
+        : jsonResponse(200, { mergeable_state: "clean" }),
+    );
+
+    await expect(fetchPullRequestHealthSignals("org/repo", 42)).resolves.toEqual({
+      reviewDecision: null,
+      mergeStateStatus: "clean",
+    });
+  });
+});
+
+describe("fetchPullRequestPresence (#1784)", () => {
+  it("returns present on a 2xx response", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, { number: 42 }));
+
+    await expect(fetchPullRequestPresence("org/repo", 42)).resolves.toBe("present");
+  });
+
+  it("returns deleted on a 404 response", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(404, { message: "Not Found" }));
+
+    await expect(fetchPullRequestPresence("org/repo", 42)).resolves.toBe("deleted");
+  });
+
+  it("returns unknown on a non-404 error status", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(403, { message: "forbidden" }));
+
+    await expect(fetchPullRequestPresence("org/repo", 42)).resolves.toBe("unknown");
+  });
+
+  it("returns unknown when the fetch rejects", async () => {
+    fetchMock.mockRejectedValue(new Error("network down"));
+
+    await expect(fetchPullRequestPresence("org/repo", 42)).resolves.toBe("unknown");
+  });
+});
+
+describe("fetchPullRequestMergeState (#1784)", () => {
+  it("maps mergeable_state and mergeable on a 2xx response", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, { mergeable_state: "dirty", mergeable: false }));
+
+    await expect(fetchPullRequestMergeState("org/repo", 42)).resolves.toEqual({
+      mergeableState: "dirty",
+      mergeable: false,
+    });
+  });
+
+  it("returns nulls on a non-2xx response", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(404, { message: "Not Found" }));
+
+    await expect(fetchPullRequestMergeState("org/repo", 42)).resolves.toEqual({
+      mergeableState: null,
+      mergeable: null,
+    });
+  });
+
+  it("returns nulls when the fetch rejects", async () => {
+    fetchMock.mockRejectedValue(new Error("network down"));
+
+    await expect(fetchPullRequestMergeState("org/repo", 42)).resolves.toEqual({
+      mergeableState: null,
+      mergeable: null,
+    });
+  });
+});
+
+describe("fetchPullRequestCheckFailures (#1784)", () => {
+  it("keeps failure-shaped conclusions case-insensitively and maps missing names to unknown", async () => {
+    fetchMock.mockResolvedValue(
+      jsonResponse(200, {
+        check_runs: [
+          { name: "lint", conclusion: "FAILURE" },
+          { name: "docs", conclusion: "success" },
+          { conclusion: "cancelled" },
+          { name: "nightly", conclusion: "Timed_Out" },
+          { name: "gate", conclusion: "action_required" },
+          { name: "skip", conclusion: "skipped" },
+        ],
+      }),
+    );
+
+    await expect(fetchPullRequestCheckFailures("org/repo", "feature/x")).resolves.toEqual([
+      { name: "lint", conclusion: "FAILURE" },
+      { name: "unknown", conclusion: "cancelled" },
+      { name: "nightly", conclusion: "Timed_Out" },
+      { name: "gate", conclusion: "action_required" },
+    ]);
+  });
+
+  it("returns an empty list on a non-2xx response", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(403, { message: "forbidden" }));
+
+    await expect(fetchPullRequestCheckFailures("org/repo", "main")).resolves.toEqual([]);
+  });
+
+  it("returns an empty list when the fetch rejects", async () => {
+    fetchMock.mockRejectedValue(new Error("network down"));
+
+    await expect(fetchPullRequestCheckFailures("org/repo", "main")).resolves.toEqual([]);
+  });
+});
+
+describe("fetchPullRequestDetail (#1784)", () => {
+  it("maps the full detail payload", async () => {
+    fetchMock.mockResolvedValue(
+      jsonResponse(200, {
+        state: "open",
+        merged_at: null,
+        draft: false,
+        head: { sha: "abc123", ref: "feature", repo: { full_name: "fork/repo" } },
+        user: { login: "alice" },
+        title: "Title",
+        body: "Body",
+        html_url: "https://github.com/org/repo/pull/42",
+      }),
+    );
+
+    await expect(fetchPullRequestDetail("org/repo", 42)).resolves.toEqual({
+      state: "open",
+      mergedAt: null,
+      draft: false,
+      headSha: "abc123",
+      headRef: "feature",
+      headRepoFullName: "fork/repo",
+      author: "alice",
+      title: "Title",
+      body: "Body",
+      htmlUrl: "https://github.com/org/repo/pull/42",
+    });
+  });
+
+  it("returns null on a non-2xx response", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(404, { message: "Not Found" }));
+
+    await expect(fetchPullRequestDetail("org/repo", 42)).resolves.toBeNull();
+  });
+
+  it("returns null when the fetch rejects", async () => {
+    fetchMock.mockRejectedValue(new Error("network down"));
+
+    await expect(fetchPullRequestDetail("org/repo", 42)).resolves.toBeNull();
+  });
+});
+
+describe("fetchPullRequestState (#1784)", () => {
+  it("maps state and merged_at on a 2xx response", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, { state: "closed", merged_at: T2 }));
+
+    await expect(fetchPullRequestState("org/repo", 42)).resolves.toEqual({ state: "closed", mergedAt: T2 });
+  });
+
+  it("returns nulls on a non-2xx response", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(404, { message: "Not Found" }));
+
+    await expect(fetchPullRequestState("org/repo", 42)).resolves.toEqual({ state: null, mergedAt: null });
+  });
+});
+
+describe("fetchPullRequestHeadSha (#1784)", () => {
+  it("returns head.sha on a 2xx response", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, { head: { sha: "sha-1" } }));
+
+    await expect(fetchPullRequestHeadSha("org/repo", 42)).resolves.toBe("sha-1");
+  });
+
+  it("returns null on a non-2xx response", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(404, { message: "Not Found" }));
+
+    await expect(fetchPullRequestHeadSha("org/repo", 42)).resolves.toBeNull();
+  });
+});
+
+describe("fetchPullRequestLabels (#1784)", () => {
+  it("collects label names and skips records without one", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, [{ name: "bug" }, {}, { name: "p1" }]));
+
+    await expect(fetchPullRequestLabels("org/repo", 42)).resolves.toEqual(["bug", "p1"]);
+  });
+
+  it("returns null on a non-2xx response", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(403, { message: "forbidden" }));
+
+    await expect(fetchPullRequestLabels("org/repo", 42)).resolves.toBeNull();
+  });
+});
+
+describe("fetchPullRequestCommitMessages (#1784)", () => {
+  it("maps commit messages and drops empty ones", async () => {
+    fetchMock.mockResolvedValue(
+      jsonResponse(200, [{ commit: { message: "first" } }, { commit: { message: "" } }, {}]),
+    );
+
+    await expect(fetchPullRequestCommitMessages("org/repo", 42)).resolves.toEqual(["first"]);
+  });
+});
+
+describe("fetchLinkedPrHealthInput (#1784)", () => {
+  it("maps merged/closed/open states and merges the health signals", async () => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes("/reviews")) return jsonResponse(200, [review("alice", "CHANGES_REQUESTED", T1)]);
+      if (url.includes("/check-runs")) {
+        return jsonResponse(200, { check_runs: [{ name: "ci", conclusion: "failure" }] });
+      }
+      return jsonResponse(200, { mergeable_state: "dirty" });
+    });
+
+    const base: GithubPR = {
+      number: 42,
+      url: "https://github.com/org/repo/pull/42",
+      title: "PR 42",
+      state: "open",
+      user: { login: "alice" },
+      head: { ref: "feature-x" },
+      base: { ref: "main" },
+      created_at: T1,
+      updated_at: T1,
+      merged_at: null,
+      draft: false,
+    };
+
+    const open = await fetchLinkedPrHealthInput("org/repo", base);
+    expect(open).toEqual({
+      url: base.url,
+      number: 42,
+      state: "open",
+      draft: false,
+      mergedAt: null,
+      mergeStateStatus: "dirty",
+      reviewDecision: "CHANGES_REQUESTED",
+      checkFailures: [{ name: "ci", conclusion: "failure" }],
+    });
+
+    const merged = await fetchLinkedPrHealthInput("org/repo", { ...base, state: "closed", merged_at: T2 });
+    expect(merged.state).toBe("merged");
+    expect(merged.mergedAt).toBe(T2);
+
+    const closed = await fetchLinkedPrHealthInput("org/repo", { ...base, state: "closed" });
+    expect(closed.state).toBe("closed");
+  });
+});
+
+describe("fetchPullRequestHeadSha retry behavior (#1784)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("retries a 503 and resolves with the retried response", async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(503, { message: "server error" }))
+      .mockResolvedValueOnce(jsonResponse(200, { head: { sha: "sha-after-retry" } }));
+
+    const promise = fetchPullRequestHeadSha("org/repo", 42);
+    await vi.advanceTimersByTimeAsync(2000);
+
+    await expect(promise).resolves.toBe("sha-after-retry");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
