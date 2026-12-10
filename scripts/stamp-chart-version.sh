@@ -3,15 +3,22 @@
 # path. sed touches only the two column-0 version lines, so a YAML
 # re-serializer (yq -i, js-yaml dump) cannot normalize the folded description
 # scalar, and the anchors cannot match the indented dependency version. The
-# caller validates the version format first (manual-release.yml), so the
-# value carries no sed metachars. CI coverage: chart-stamp.test.ts.
+# version is validated here, not only by the caller, so it can never carry a
+# sed or grep metacharacter. CI coverage: chart-stamp.test.ts.
 set -euo pipefail
 
 VERSION="${1:?usage: stamp-chart-version.sh <version> [chart.yaml path]}"
 CHART="${2:-charts/dispatch/Chart.yaml}"
 
-sed -i -E "s/^version: .*/version: ${VERSION}/; s/^appVersion: .*/appVersion: ${VERSION}/" "$CHART"
-if ! grep -qx "version: ${VERSION}" "$CHART" || ! grep -qx "appVersion: ${VERSION}" "$CHART"; then
+# Same shape the release workflows accept: digits, dots, and the semver
+# pre-release suffix. A rejected version never reaches sed or grep.
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+  echo "Invalid version: ${VERSION}" >&2
+  exit 1
+fi
+
+sed -i -E "s|^version: .*|version: ${VERSION}|; s|^appVersion: .*|appVersion: ${VERSION}|" "$CHART"
+if ! grep -Fqx "version: ${VERSION}" "$CHART" || ! grep -Fqx "appVersion: ${VERSION}" "$CHART"; then
   echo "Chart.yaml stamp did not apply version ${VERSION} at the top level" >&2
   exit 1
 fi
