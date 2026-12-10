@@ -8,8 +8,34 @@
 controllers:
   main:
     replicas: 1
+    pod:
+      # -- Pod security context. The runner image ships a non-root `nextjs`
+      # user at uid/gid 1001 (Dockerfile), so pin it here: runAsNonRoot makes a
+      # node refuse the pod instead of silently running it as root, and fsGroup
+      # keeps any mounted volume group-writable for that user.
+      # Overrides merge with these defaults; `null` drops the pod context
+      # entirely (nothing then forces the pod to run as non-root), while `{}`
+      # keeps the defaults.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
     containers:
       main:
+        # -- Container security context. Overrides merge with these defaults;
+        # `null` drops the container context entirely (no
+        # allowPrivilegeEscalation, no capability drop), while `{}` keeps the
+        # defaults.
+        securityContext:
+          allowPrivilegeEscalation: false
+          # False on purpose: Next.js writes to /app/.next/cache and Node/Prisma
+          # use /tmp. Set true only together with writable mounts for both.
+          readOnlyRootFilesystem: false
+          capabilities:
+            drop: ["ALL"]
         image:
           # -- Image repository.
           repository: ghcr.io/misospace/dispatch
@@ -100,6 +126,29 @@ migrations:
   # Disable only if migrations are handled elsewhere; the server pod always
   # starts with SKIP_DB_MIGRATIONS=true regardless.
   enabled: true
+  # -- Pod security context for the hook Job. Same non-root uid as the app
+  # image; the migrate container runs the same binary tree as the server.
+  # Overrides merge with these defaults; `null` drops the pod context
+  # entirely (nothing then forces the Job to run as non-root), while `{}`
+  # keeps the defaults.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1001
+    runAsGroup: 1001
+    fsGroup: 1001
+    seccompProfile:
+      type: RuntimeDefault
+  # -- Container security context for the migrate container.
+  # readOnlyRootFilesystem stays false: the Prisma CLI writes temp/engine files
+  # under /tmp during deploy.
+  # Overrides merge with these defaults; `null` drops the container context
+  # entirely (no allowPrivilegeEscalation, no capability drop), while `{}`
+  # keeps the defaults.
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: false
+    capabilities:
+      drop: ["ALL"]
   # -- Env for the migration Job (needs DATABASE_URL). Map form, same as
   # container env above.
   env: {}
