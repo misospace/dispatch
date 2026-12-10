@@ -145,7 +145,8 @@ export async function fetchPackages(repoFullName: string): Promise<GithubPackage
     return await fetchPaginated<GithubPackageInfo>(url);
   } catch (error) {
     // A 404 means packages are disabled or inaccessible for this token, not "none found".
-    if (error instanceof Error && error.message.includes("404")) return [];
+    // Anchor to the status prefix so a stray "404" in a repo name or body text cannot match.
+    if (error instanceof Error && /^GitHub API error: 404\b/.test(error.message)) return [];
     throw error;
   }
 }

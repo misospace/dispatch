@@ -319,6 +319,14 @@ describe("fetchPackages (#1784, #1810)", () => {
 
     await expect(fetchPackages("org/repo")).rejects.toThrow("GitHub API error: 403");
   });
+
+  it("rethrows a non-404 failure whose message contains 404 (repo name bait)", async () => {
+    // A 200 non-array body triggers fetchPaginated's "expected array response" throw,
+    // whose message embeds the URL — and the repo name carries "404".
+    fetchMock.mockResolvedValue(jsonResponse(200, { message: "not an array" }));
+
+    await expect(fetchPackages("org/repo-404")).rejects.toThrow("expected array response");
+  });
 });
 
 describe("fetchFailedJobLogExcerpt (#1784)", () => {
