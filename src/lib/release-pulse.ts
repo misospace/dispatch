@@ -27,6 +27,7 @@
 
 import {
   buildIssueLifecycleTimeline,
+  resolvePrNumber,
   type IssueLifecycleTimeline,
   type LifecycleEventRecord,
 } from "./issue-lifecycle-read";
@@ -168,24 +169,6 @@ export function isReleasePulseReady(repo: ReleasePulseRepoInput): boolean {
 const FOLLOW_UP_URL_PATTERN =
   /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/(issues|pull)\/(\d+)$/;
 
-/**
- * Which PR a `pr_merged` row is about: the metadata's number when it carries
- * one, else the `pr-<n>` sourceEventId. Mirrors the lifecycle reader's own
- * resolution so "merge evidence the timeline could not turn into PR
- * evidence" is detected identically.
- */
-function prNumberOf(row: {
-  sourceEventId: string | null;
-  metadata: Record<string, unknown> | null;
-}): number | null {
-  const metadata = row.metadata ?? {};
-  if (typeof metadata.pullRequestNumber === "number" && Number.isFinite(metadata.pullRequestNumber)) {
-    return metadata.pullRequestNumber;
-  }
-  const match = row.sourceEventId?.match(/^pr-(\d+)$/);
-  return match ? Number(match[1]) : null;
-}
-
 /** Legacy type-label fallback: deterministic kind, or null when internal-equivalent. */
 function legacyKindFromLabels(labels: string[]): "feature" | "fix" | null {
   if (labels.includes("type/bug") || labels.includes("type/security")) return "fix";
@@ -224,7 +207,7 @@ function mergeObservationOf(
 ): UsableMergeObservation | "unresolvable" | null {
   if (event.kind !== "pr_merged") return null;
   const occurredMs = toMillis(event.occurredAt);
-  const prNumber = prNumberOf(event);
+  const prNumber = resolvePrNumber(event);
   const metadata = event.metadata ?? {};
   const hasUnparseableSourceStamp =
     (typeof metadata.mergedAtRaw === "string" && metadata.mergedAtRaw.length > 0) ||

@@ -17,7 +17,7 @@ The feature is disabled by default.
 | Variable | Default | Description |
 | --- | --- | --- |
 | `DISPATCH_HOSTED_GROOMER_ENABLED` | `false` | Enables `POST /api/groomer/run` when set to `true` or `1`. |
-| `DISPATCH_LLM_BASE_URL` | required when enabled | OpenAI-compatible base URL, without `/chat/completions`. |
+| `DISPATCH_LLM_BASE_URL` | required when enabled | OpenAI-compatible base URL, without `/chat/completions`. Must be a credential-free http(s) URL: userinfo (`user:pass@`) or a query string fails at config load (#1741). |
 | `DISPATCH_LLM_API_KEY` | required when enabled | LLM provider API key. |
 | `DISPATCH_GROOMER_MODEL` | required when enabled | Model sent to the chat completions API. Must be set explicitly when the hosted groomer is enabled. |
 | `DISPATCH_GROOMER_TIMEOUT_MS` | Scaled | LLM request timeout. Defaults to `60s + 5s/KB of maxContextBytes`, clamped to 60s–300s. |
@@ -124,6 +124,81 @@ Two paths must keep carrying the id, and tests cover both:
 One-shot calls stay unpinned on purpose: any caller outside these two paths
 sends no session id and keeps LiteLLM's normal per-request routing.
 
+## Inference usage attribution (#1790)
+
+A run's model spend is attributed to the stage and the model that produced it,
+not just to the run. Every `GroomingRun` row can carry an `inferenceUsage`
+record: the effective model binding of each stage (exploration, planning,
+repair), the budgets each stage runs under, and one bounded record per logical
+model call.
+
+Each call record carries:
+
+- the model alias the stage asked for (`requestedModel`), and the identity the
+  provider reported on the response (`reportedModel`) when the response names
+  one. `reportedModel` is response metadata, not a verified deployment: a
+  gateway such as LiteLLM can echo the requested alias. The ledger stores both
+  and never merges them;
+- logical calls versus transport attempts: one logical call can span transient
+  retries and the `json_schema` → `json_object` fallback, and the record counts
+  the HTTP requests behind it and flags the downgrade;
+- the provider-reported token counts (input, output, cached input, reasoning)
+  when the response carries them. A response with no usage reports `null`,
+  which is not the same as a reported zero, and a reported zero stays zero;
+- elapsed milliseconds and the call's outcome: `ok`, `failed`, `timeout`,
+  `refused` (a 2xx with no usable completion), or `parse_failed` (an answer
+  that was not JSON, which triggers the repair turn). A usable completion is
+  text the caller can read or tool calls it can run. An empty `choices` list,
+  or a message with neither, is `refused`: an HTTP success alone is not a
+  completion, for a plan call or for an exploration round. The exploration loop
+  ends on either shape and keeps what it already gathered.
+
+The stages map onto the run's own paths: every exploration round of the tool
+loop is one call (`src/lib/groomer/explore.ts`), the plan call and its
+retries/fallback are one call (`src/lib/groomer/llm.ts`), and the repair turn
+of the model stage is its own call, attributed to `repair`
+(`src/lib/groomer/model-stage.ts`).
+
+The repair budget carries two caps: `timeoutMs` is the configured per-call cap
+the turn could get, and `effectiveTimeoutMs` is the cap it actually ran under —
+the smaller of that cap and the run's remaining time. It stays null while the
+run has not reached the repair stage (its first answer validated), and a cap
+too short to run the turn is recorded as-is — a past-deadline turn reads as
+zero — because that is when the configured cap would overstate what the turn
+got. A truncated or skipped repair turn is therefore never read as having had
+the full timeout.
+
+Partial and failed runs keep their receipt: the record persists with every run
+write — the explored and planned stage updates and every terminal write — so a
+run that died after exploration still carries the exploration rounds. A run
+that skipped inference altogether (a lease-contention defer, an in-flight
+refusal, an unreadable issue) records its bindings and budgets with an empty
+call list; the ledger never fabricates usage for a call that did not happen.
+
+The record is bounded telemetry: a fixed stage and outcome vocabulary,
+sanitized model strings, and a hard cap on recorded calls (later calls set
+`callsTruncated` instead of growing the row). It never carries prompts,
+credentials or repository content.
+
+When #1789's opt-in exploration model binding lands, exploration asks under
+its own model: the per-call records always carry the model each stage actually
+requested, and the binding record follows the configuration the run resolved.
+
+The read side projects the record into the run's operator view
+(`buildGroomingRunView`): per-stage logical calls, transport attempts, token
+sums over the calls that reported them (with the count of calls that reported
+none), elapsed time, outcome counts and the schema-downgrade count. For models
+it lists, per stage, the distinct requested aliases (`requestedModels`) and the
+distinct reported identities (`reportedModels`), plus `reportedModelStatus`:
+`unknown` when no call named one, `single` when every naming call named the
+same one, `mixed` when they disagreed. The view therefore attributes a stage's
+totals to no single reported identity: a `mixed` or `unknown` status says the
+identity behind those totals is not established. Each list is bounded to eight
+entries, and the raw `inferenceUsage.calls` record on the run detail API keeps
+the per-call pairing of requested alias, reported identity and usage. Rows that
+predate the contract carry no record, and the view reads `null` for them;
+existing history consumers keep working unchanged.
+
 ## Endpoint
 
 ```http
@@ -207,7 +282,7 @@ A ready verdict that breaks any rule is a validation error: the run fails as ret
 Other rules the validator enforces:
 
 - Status is derived from actionability (`ready` → `status/ready`, `blocked` → `status/blocked`, `already_done` → `status/done`, otherwise `status/backlog`); the plan cannot set `status/*` or `agent/*` labels. After an applied groom the derived status is the only `status/*` label: every other one is removed, including statuses the groomer does not own (such as `status/needs-review`), as the external groom route already does.
-- An issue carrying `status/in-progress` or `status/in-review` (claimed, or with an open PR) is never moved, including on targeted runs. Its plan is recorded on the run, with `mutationPlan.skippedReason: "in_flight_status"`, but no label, lane, title/body, comment or close mutation is applied. Only `groomedAt` is stamped, so the 24h re-groom cooldown still applies.
+- An issue carrying `status/in-progress` or `status/in-review` (claimed, or with an open PR) is never moved, including on targeted and forced runs. The refusal is deterministic and happens early (dispatch#1772): right after the read-only evidence snapshot — checked against both Dispatch's cache and the live snapshot — and before repository context, exploration and any model call, so a held issue never pays for an assessment. No plan is recorded; the durable receipt is the skip itself: `appliedMutations: {skipped: "in_flight_status"}` on the run (in observe, `observeDisposition: would_refuse` on the run record and nothing else — no cooldown stamp, no `AgentRun`, no audit entry), plus a skipped `AgentRun`, an audit entry, and only `groomedAt` stamped in auto, so the 24h re-groom cooldown still applies.
 - A non-ready verdict is placed in the non-claimable lane, so a lane alone never promotes an issue. A ready verdict placed there is moved to the default lane (implementation) or escalation lane (design). Both moves are recorded in `contextWarnings`.
 - `already_done` is the only close the runner applies; see [Close policy](#close-policy).
 - `duplicate` and `superseded` closes are recorded recommendations only; each must cite a matching `relatedWork` entry.
@@ -263,7 +338,7 @@ A decomposition that fails any rule is withheld: no child is created and the par
 
 ### Compatibility
 
-`GroomingRun.validatedOutput` stores the full plan. `mutationPlan` keeps its existing fields and adds `planSchemaVersion`, `evidenceDigest`, `readiness`, `closeRecommendation`, `applicationKey`, `preconditions` and `willCreateChildren` (true when the plan's decomposition children will be created; forced false for in-flight plans, including their dry-run previews, which apply nothing) and, when a policy withheld something, `withheld`. The run path applies mutations through `toGroomerOutput`, the legacy view that `POST /api/groomer/run` still returns as `output` (with the plan alongside as `plan`). A rejected plan's raw output and `validationErrors` are kept on the run. Runs recorded before the plan contract still render on `/groomer` (also reachable via `/automation/groomer`, which redirects there), marked `legacy`, with no readiness claim.
+`GroomingRun.validatedOutput` stores the full plan. `mutationPlan` keeps its existing fields and adds `planSchemaVersion`, `evidenceDigest`, `readiness`, `closeRecommendation`, `applicationKey`, `preconditions` and `willCreateChildren` (true when the plan's decomposition children will be created) and, when a policy withheld something, `withheld`. An in-flight refusal never builds a `mutationPlan` at all (#1772). The run path applies mutations through `toGroomerOutput`, the legacy view that `POST /api/groomer/run` still returns as `output` (with the plan alongside as `plan`). A rejected plan's raw output and `validationErrors` are kept on the run. Runs recorded before the plan contract still render on `/groomer` (also reachable via `/automation/groomer`, which redirects there), marked `legacy`, with no readiness claim.
 
 ## Applying a plan
 
@@ -357,6 +432,7 @@ Each run's row also carries an operator view (#1067) that answers the debugging 
 - **Pipeline and freshness** — the run's status and stage (evidence collection, plan validation, precondition validation, mutation application are all distinguishable via the `stage` progression), plus the apply-time precondition result: each check (issue, comments, head) with pass/changed/unverifiable status and what changed, so a stale-aborted run shows exactly why it was refused.
 - **Idempotent application** — the `applicationKey` and `applyOutcome`, with a replay visibly marked and described as "nothing was written", distinct from a fresh application, along with how many applications were recorded for the key and the latest application timestamp (populated on both the list and detail views).
 - **High-impact decisions** — the close recommendation's reason, rationale and cited evidence refs; a ready promotion with its admission (implementation or escalation) and the evidence refs that authorized it; and a decomposition with its reason, cited evidence refs and links to the child issues created or reused. Each decision also carries the plan verdict's confidence (`high`/`medium`/`low`, or `unknown` when a legacy run's output predates the verdict contract), since the close, promotion and decomposition policies are confidence-gated.
+- **Inference usage** (#1790) — per-stage logical calls, transport attempts, reported token sums (with the count of calls that reported none, so missing usage never reads as zero), elapsed time, outcome counts and the schema-downgrade count, plus the run's effective stage bindings. Rows that predate the contract project `null` and stay readable.
 
 The primary operator view never carries comment bodies, proposed bodies, raw model output or file contents. Those raw debugging fields — including the full `validatedOutput` plan (proposed bodies, comment drafts, briefs), the `mutationPlan` and the applied mutations — remain available on the detail API (`GET /api/groomer/runs/[id]`), which returns the full row; the list API strips them and attaches the operator view, so the verdict cell renders from the view's plan summary alone.
 

@@ -3,8 +3,10 @@ import type { GroomingCandidate } from "./selector";
 import type { GroomingPlanDraft, ReleaseSignal } from "./plan";
 import { clearedReleaseSignalProjection } from "./plan";
 import type { HostedGroomerConfig } from "./config";
-import type { ExploreResult } from "./explore";
+import type { ExploreResult, ExploreOptions } from "./explore";
 import type { GroomingEvidenceSnapshot } from "./evidence-snapshot";
+import type { CallLlmOptions } from "./llm";
+import type { GroomerInferenceCall } from "./inference-ledger";
 
 const mockToken = "test-agent-token";
 process.env.DISPATCH_AGENT_TOKEN = mockToken;
@@ -2693,53 +2695,74 @@ Investigate session handling in auth module.`;
         expect(mocks.prisma.issueLane.create).not.toHaveBeenCalled();
       };
 
-      it("records the plan but applies nothing to a status/in-progress issue", async () => {
+      it("refuses a status/in-progress issue before context, exploration or the model (dispatch#1772)", async () => {
         const claimed = { ...mockCandidate, labels: ["status/in-progress", "agent/alpha"], currentLane: "local" };
         mocks.selectGroomingCandidate.mockResolvedValue(claimed);
-        mocks.callGroomerLLM.mockResolvedValue(
-          notReadyDraft("blocked", { mutations: { labelsToAdd: ["priority/p2"], githubComment: "Parking this." } }),
-        );
 
         const result = await runHostedGroomer();
 
+        // The refusal is deterministic: it needs no assessment at all.
+        expect(mocks.callGroomerLLM).not.toHaveBeenCalled();
+        expect(mocks.buildRepositoryContext).not.toHaveBeenCalled();
+        expect(mocks.exploreRepository).not.toHaveBeenCalled();
+        expect(mocks.fetchCollaboratorPermission).not.toHaveBeenCalled();
         expectNoGitHubMutation();
         expect(result!.plannedLabels).toEqual(["status/in-progress", "agent/alpha"]);
-        expect(result!.plan!.verdict.actionability).toBe("blocked");
+        expect(result!.output).toBeNull();
+        expect(result!.plan).toBeUndefined();
+        expect(result!.mutationPlan).toBeUndefined();
         expect(result!.appliedMutations).toEqual({ skipped: "in_flight_status", inFlightStatus: "status/in-progress" });
         // Only the cooldown stamp is written locally: no lane, status reason or summary.
+        expect(mocks.prisma.issue.update).toHaveBeenCalledTimes(1);
         expect(mocks.prisma.issue.update).toHaveBeenCalledWith({
           where: { id: "issue-42" },
           data: { groomedAt: expect.any(Date), groomedBy: "hosted-groomer" },
         });
-        const plannedCall = mocks.prisma.groomingRun.update.mock.calls.find((call) => call[0]?.data?.stage === "planned");
-        expect(plannedCall![0].data).toMatchObject({
-          validatedOutput: result!.plan,
-          labelsToAdd: [],
-          labelsToRemove: [],
-          labelsAfter: ["status/in-progress", "agent/alpha"],
-          laneAfter: "local",
-          mutationPlan: expect.objectContaining({ skippedReason: "in_flight_status", willComment: false }),
-        });
-        expect(mocks.prisma.groomingRun.update).toHaveBeenCalledWith(
-          expect.objectContaining({ data: expect.objectContaining({ status: "completed", stage: "skipped" }) }),
+        expect(mocks.prisma.agentRun.create).toHaveBeenCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({ summary: "No mutations applied: issue is status/in-progress" }),
+          }),
         );
+        expect(mocks.prisma.auditLog.create).toHaveBeenCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({
+              actor: "hosted-groomer",
+              action: "groom",
+              beforeLabels: claimed.labels,
+              afterLabels: claimed.labels,
+              success: true,
+            }),
+          }),
+        );
+        expect(mocks.prisma.groomingRun.update.mock.calls.some((call) => call[0]?.data?.stage === "planned")).toBe(false);
+        expect(mocks.prisma.groomingRun.update).toHaveBeenCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({
+              status: "completed",
+              stage: "skipped",
+              appliedMutations: { skipped: "in_flight_status", inFlightStatus: "status/in-progress" },
+              agentRunId: "run-1",
+            }),
+          }),
+        );
+        // Auto still mints the lease; the finally fenced-releases what this run minted.
+        expect(mocks.upsertLease).toHaveBeenCalledTimes(1);
+        expect(mocks.releaseLeaseIfUnchanged).toHaveBeenCalledWith({ id: "lease-1" });
       });
 
       it("leaves a status/in-review issue untouched on a targeted run, even for already_done", async () => {
         const inReview = { ...mockCandidate, labels: ["status/in-review", "priority/p1"] };
         mocks.selectGroomingCandidate.mockResolvedValue(inReview);
-        mocks.callGroomerLLM.mockResolvedValue(
-          notReadyDraft("already_done", {
-            mutations: { close: { reason: "already_done", rationale: "gone", evidenceRefs: ["repo:src/auth/login.ts"], criteria: GROUNDED_CRITERIA } },
-          }),
-        );
 
         const result = await runHostedGroomer({ repoFullName: "org/repo", issueNumber: 42 });
 
         expect(mocks.selectGroomingCandidate).toHaveBeenCalledWith({ repoFullName: "org/repo", issueNumber: 42, freshnessBackfill: true, admissionRegroom: true });
+        expect(mocks.callGroomerLLM).not.toHaveBeenCalled();
+        expect(mocks.buildRepositoryContext).not.toHaveBeenCalled();
+        expect(mocks.exploreRepository).not.toHaveBeenCalled();
         expectNoGitHubMutation();
         expect(result!.plannedLabels).toEqual(["status/in-review", "priority/p1"]);
-        expect(result!.mutationPlan).toMatchObject({ skippedReason: "in_flight_status", inFlightStatus: "status/in-review", willCloseIssue: false });
+        expect(result!.appliedMutations).toEqual({ skipped: "in_flight_status", inFlightStatus: "status/in-review" });
         expect(mocks.prisma.issue.update).not.toHaveBeenCalledWith(
           expect.objectContaining({ data: expect.objectContaining({ state: "closed" }) }),
         );
@@ -2751,9 +2774,33 @@ Investigate session handling in auth module.`;
 
         const result = await runHostedGroomer();
 
-        expect(result!.mutationPlan).toMatchObject({ skippedReason: "in_flight_status", inFlightStatus: "status/in-progress" });
+        expect(result!.output).toBeNull();
+        expect(result!.observeDisposition).toBe("would_refuse");
         expect(result!.plannedLabels).toEqual(["status/in-progress"]);
+        expect(result!.appliedMutations).toEqual({ skipped: "in_flight_status", inFlightStatus: "status/in-progress" });
         expect(mocks.prisma.issue.update).not.toHaveBeenCalled();
+        expect(mocks.upsertLease).not.toHaveBeenCalled();
+        const terminal = mocks.prisma.groomingRun.update.mock.calls.findLast((call) => "completedAt" in call[0].data);
+        expect(terminal![0].data).toMatchObject({
+          status: "dry_run_completed",
+          stage: "selected",
+          observeDisposition: "would_refuse",
+          appliedMutations: { skipped: "in_flight_status", inFlightStatus: "status/in-progress" },
+        });
+      });
+
+      it("force does not lift the in-flight fence on a targeted run (dispatch#1772)", async () => {
+        const claimed = { ...mockCandidate, labels: ["status/in-progress", "agent/alpha"] };
+        mocks.selectGroomingCandidate.mockResolvedValue(claimed);
+
+        const result = await runHostedGroomer({ repoFullName: "org/repo", issueNumber: 42, force: true });
+
+        expect(result!.appliedMutations).toEqual({ skipped: "in_flight_status", inFlightStatus: "status/in-progress" });
+        expect(result!.plan).toBeUndefined();
+        expect(mocks.callGroomerLLM).not.toHaveBeenCalled();
+        expect(mocks.buildRepositoryContext).not.toHaveBeenCalled();
+        expect(mocks.exploreRepository).not.toHaveBeenCalled();
+        expectNoGitHubMutation();
       });
     });
 
@@ -3972,12 +4019,16 @@ Investigate session handling in auth module.`;
       });
     });
 
-    describe("in-flight skip (dispatch#1090) is unchanged", () => {
+    describe("in-flight skip (dispatch#1090, refused early per #1772)", () => {
       it("skips when only the live snapshot shows the claim (Dispatch's cache has not synced it)", async () => {
         mocks.collectGroomingEvidenceSnapshot.mockResolvedValue(liveEvidence({}, { labels: ["priority/p0", "status/in-progress"] }));
         const result = await runHostedGroomer();
         expectNoGitHubWrites();
-        expect(result!.mutationPlan).toMatchObject({ skippedReason: "in_flight_status", inFlightStatus: "status/in-progress" });
+        expect(result!.appliedMutations).toEqual({ skipped: "in_flight_status", inFlightStatus: "status/in-progress" });
+        // A live-only claim is refused before the run costs any assessment work.
+        expect(mocks.callGroomerLLM).not.toHaveBeenCalled();
+        expect(mocks.buildRepositoryContext).not.toHaveBeenCalled();
+        expect(mocks.exploreRepository).not.toHaveBeenCalled();
         expect(completedRun()).toMatchObject({ status: "completed", stage: "skipped" });
         expect(mocks.prisma.groomingApplication.create).not.toHaveBeenCalled();
       });
@@ -4885,8 +4936,16 @@ Investigate session handling in auth module.`;
       mocks.selectGroomingCandidate.mockResolvedValue({ ...mockCandidate, labels: ["status/in-progress"] });
       const result = await runHostedGroomer();
       expectNoMutations();
+      // The refusal precedes the model call, and observe never mints a lease (#1772).
+      expect(mocks.callGroomerLLM).not.toHaveBeenCalled();
+      expect(mocks.upsertLease).not.toHaveBeenCalled();
       expect(result).toMatchObject({ mode: "observe", observeDisposition: "would_refuse" });
-      expect(completedRun()).toMatchObject({ status: "dry_run_completed", observeDisposition: "would_refuse" });
+      expect(completedRun()).toMatchObject({
+        status: "dry_run_completed",
+        stage: "selected",
+        observeDisposition: "would_refuse",
+        appliedMutations: { skipped: "in_flight_status", inFlightStatus: "status/in-progress" },
+      });
     });
 
     it("never acquires or releases the hosted-groomer lease (#1542)", async () => {
@@ -5197,6 +5256,33 @@ Investigate session handling in auth module.`;
       );
     });
 
+    it("fails the same way when only the live snapshot shows the in-flight claim", async () => {
+      const claimed = { ...mockCandidate, currentLane: "prehistoric-lane" };
+      mocks.selectGroomingCandidate.mockResolvedValue(claimed);
+      mocks.collectGroomingEvidenceSnapshot.mockResolvedValue({
+        ...mockEvidence,
+        issue: { ...mockEvidence.issue, labels: ["priority/p0", "status/in-progress"] },
+      });
+
+      await expect(runHostedGroomer()).rejects.toThrow(/unknown lane id "prehistoric-lane"/);
+
+      // A retired lane id is a configuration fault on either source: the run
+      // fails and backs off instead of skipping silently (dispatch#1588).
+      expect(mocks.callGroomerLLM).not.toHaveBeenCalled();
+      expect(mocks.updateIssueLabels).not.toHaveBeenCalled();
+      expect(mocks.prisma.issue.update).not.toHaveBeenCalledWith(
+        expect.objectContaining({ data: expect.objectContaining({ currentLane: expect.anything() }) }),
+      );
+      expect(mocks.prisma.groomingRun.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            status: "failed",
+            errorMessage: expect.stringContaining('unknown lane id "prehistoric-lane"'),
+          }),
+        }),
+      );
+    });
+
     it("resolves an aliased stored lane at the laneAfter stamp instead of failing", async () => {
       const claimed = {
         ...mockCandidate,
@@ -5204,9 +5290,6 @@ Investigate session handling in auth module.`;
         currentLane: "normal", // alias → local in the test lane config
       };
       mocks.selectGroomingCandidate.mockResolvedValue(claimed);
-      mocks.callGroomerLLM.mockResolvedValue(
-        notReadyDraft("blocked", { mutations: { labelsToAdd: ["priority/p2"], githubComment: "Parking this." } }),
-      );
 
       const result = await runHostedGroomer();
       expect(result).not.toBeNull();
@@ -5219,10 +5302,12 @@ Investigate session handling in auth module.`;
           }),
         }),
       );
-      const plannedCall = mocks.prisma.groomingRun.update.mock.calls.find(
-        (call) => call[0]?.data?.stage === "planned",
+      // The in-flight refusal (#1772) completes with the skip receipt; no plan is ever recorded.
+      expect(mocks.callGroomerLLM).not.toHaveBeenCalled();
+      expect(mocks.prisma.groomingRun.update.mock.calls.some((call) => call[0]?.data?.stage === "planned")).toBe(false);
+      expect(mocks.prisma.groomingRun.update).toHaveBeenCalledWith(
+        expect.objectContaining({ data: expect.objectContaining({ status: "completed", stage: "skipped" }) }),
       );
-      expect(plannedCall![0].data).toMatchObject({ laneAfter: "local" });
       // The Issue row itself is never rewritten by the groomer for in-flight work.
       expect(mocks.prisma.issue.update).not.toHaveBeenCalledWith(
         expect.objectContaining({ data: expect.objectContaining({ currentLane: expect.anything() }) }),
@@ -5246,19 +5331,18 @@ Investigate session handling in auth module.`;
         currentLane: null,
       };
       mocks.selectGroomingCandidate.mockResolvedValue(claimed);
-      mocks.callGroomerLLM.mockResolvedValue(
-        notReadyDraft("blocked", {
-          verdict: { lane: { id: "local", confidence: "medium", reason: "not ready yet" } },
-          mutations: { labelsToAdd: ["priority/p2"], githubComment: "Parking this." },
-        }),
-      );
 
       const result = await runHostedGroomer();
       expect(result).not.toBeNull();
-      const plannedCall = mocks.prisma.groomingRun.update.mock.calls.find(
-        (call) => call[0]?.data?.stage === "planned",
+      // A null lane seeds null; the refusal (#1772) completes with the skip receipt.
+      expect(mocks.prisma.groomingRun.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ laneAfter: null }),
+        }),
       );
-      expect(plannedCall![0].data).toMatchObject({ laneAfter: null });
+      expect(mocks.prisma.groomingRun.update).toHaveBeenCalledWith(
+        expect.objectContaining({ data: expect.objectContaining({ status: "completed", stage: "skipped" }) }),
+      );
     });
 
     it("fails closed when the row stores the retired 'backlog' id and no backlog lane is configured", async () => {
@@ -5310,6 +5394,211 @@ Investigate session handling in auth module.`;
             errorMessage: expect.stringContaining('unknown lane id "backlog"'),
           }),
         }),
+      );
+    });
+  });
+
+  describe("inference ledger attribution (dispatch#1790)", () => {
+    function inferenceCall(overrides: Partial<GroomerInferenceCall> = {}): GroomerInferenceCall {
+      return {
+        stage: "planning",
+        requestedModel: "gpt-4o-mini",
+        reportedModel: "gpt-4o-mini-served",
+        transportAttempts: 1,
+        schemaDowngraded: false,
+        usage: { inputTokens: 100, outputTokens: 10, cachedInputTokens: null, reasoningTokens: null },
+        elapsedMs: 1200,
+        outcome: "ok",
+        ...overrides,
+      };
+    }
+
+    function finalRunData(): Record<string, unknown> {
+      const call = mocks.prisma.groomingRun.update.mock.calls.findLast((c) => "completedAt" in (c[0]?.data ?? {}));
+      return (call?.[0]?.data ?? {}) as Record<string, unknown>;
+    }
+
+    it("records the plan call under the planning stage on the terminal receipt", async () => {
+      mocks.callGroomerLLM.mockImplementation(async (options: CallLlmOptions) => {
+        options.report?.(inferenceCall({ stage: options.stage ?? "planning" }));
+        return mockOutput;
+      });
+
+      await runHostedGroomer();
+
+      const inference = finalRunData().inferenceUsage as Record<string, unknown>;
+      expect(inference).toBeDefined();
+      expect(inference.bindings).toEqual({
+        exploration: "gpt-4o-mini",
+        planning: "gpt-4o-mini",
+        repair: "gpt-4o-mini",
+      });
+      // The tool loop is off in the default config: exploration has no budget.
+      // The first answer validated, so the repair stage was never reached and
+      // its effective cap stays null rather than claiming the full timeout.
+      expect(inference.budgets).toEqual({
+        exploration: null,
+        planning: { timeoutMs: 60000, maxContextBytes: 8192 },
+        repair: { timeoutMs: 60000, effectiveTimeoutMs: null },
+      });
+      const calls = inference.calls as Array<Record<string, unknown>>;
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toMatchObject({ stage: "planning", requestedModel: "gpt-4o-mini", outcome: "ok" });
+    });
+
+    it("records exploration rounds under the exploration stage and lands them on the explored receipt", async () => {
+      mocks.getHostedGroomerConfig.mockReturnValue({ ...mockConfig, toolLoopEnabled: true });
+      mocks.exploreRepository.mockImplementation(async (options: ExploreOptions) => {
+        options.report?.(inferenceCall({ stage: "exploration" }));
+        return mockExploration;
+      });
+      mocks.callGroomerLLM.mockImplementation(async (options: CallLlmOptions) => {
+        options.report?.(inferenceCall());
+        return mockOutput;
+      });
+
+      await runHostedGroomer();
+
+      const exploredCall = mocks.prisma.groomingRun.update.mock.calls.find((c) => c[0]?.data?.stage === "explored");
+      const exploredInference = exploredCall?.[0]?.data?.inferenceUsage as { calls: Array<{ stage: string }> } | undefined;
+      // The exploration usage survives on the explored stage even before the
+      // plan stage runs.
+      expect(exploredInference?.calls.map((c) => c.stage)).toEqual(["exploration"]);
+
+      const finalInference = finalRunData().inferenceUsage as { calls: Array<{ stage: string }> };
+      expect(finalInference.calls.map((c) => c.stage)).toEqual(["exploration", "planning"]);
+    });
+
+    it("attributes the repair turn to the repair stage", async () => {
+      const raw = planDraft({ verdict: { evidenceRefs: ["repo:src/invented.ts"] } });
+      mocks.callGroomerLLM.mockImplementation(async (options: CallLlmOptions) => {
+        options.report?.(inferenceCall({ stage: options.stage ?? "planning" }));
+        return raw;
+      });
+
+      await expect(runHostedGroomer()).rejects.toThrow(/unknown evidence reference/);
+
+      const finalInference = finalRunData().inferenceUsage as { calls: Array<{ stage: string }> };
+      expect(finalInference.calls.map((c) => c.stage)).toEqual(["planning", "repair"]);
+    });
+
+    describe("the repair stage's effective budget", () => {
+      const invalidDraft = planDraft({ verdict: { evidenceRefs: ["repo:src/invented.ts"] } });
+
+      function repairBudget(): Record<string, unknown> | null {
+        const inference = finalRunData().inferenceUsage as { budgets: { repair: Record<string, unknown> | null } };
+        return inference.budgets.repair;
+      }
+
+      it("records the full configured cap when the run has time to spare", async () => {
+        mocks.callGroomerLLM.mockResolvedValue(invalidDraft);
+
+        await expect(runHostedGroomer()).rejects.toThrow(/unknown evidence reference/);
+
+        expect(repairBudget()).toEqual({ timeoutMs: 60000, effectiveTimeoutMs: 60000 });
+      });
+
+      it("records the truncated cap the repair turn actually ran under", async () => {
+        const start = Date.parse("2026-09-28T12:00:00.000Z");
+        const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+        mocks.callGroomerLLM
+          .mockImplementationOnce(async () => {
+            // The first call took 8.5 of the lease's 10 minutes; 1 is reserved for applying.
+            clock.mockReturnValue(start + 8.5 * 60_000);
+            return invalidDraft;
+          })
+          .mockResolvedValueOnce(mockOutput);
+
+        try {
+          await runHostedGroomer();
+          expect(repairBudget()).toEqual({ timeoutMs: 60000, effectiveTimeoutMs: 30_000 });
+        } finally {
+          clock.mockRestore();
+        }
+      });
+
+      it("records the short cap that caused the repair turn to be skipped", async () => {
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        const start = Date.parse("2026-09-28T12:00:00.000Z");
+        const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+        mocks.callGroomerLLM.mockImplementationOnce(async () => {
+          clock.mockReturnValue(start + 8.75 * 60_000);
+          return invalidDraft;
+        });
+
+        try {
+          await expect(runHostedGroomer()).rejects.toThrow(/unknown evidence reference/);
+          expect(mocks.callGroomerLLM).toHaveBeenCalledTimes(1);
+          // 15s remained under the apply reserve: below the 30s repair floor,
+          // so the turn was skipped — and the receipt says 15s, not 60s.
+          expect(repairBudget()).toEqual({ timeoutMs: 60000, effectiveTimeoutMs: 15_000 });
+        } finally {
+          clock.mockRestore();
+          warn.mockRestore();
+        }
+      });
+    });
+
+    it("keeps a deterministically skipped run's receipt free of fabricated usage", async () => {
+      mocks.findActiveLeasesForIssue.mockResolvedValue([{ agentName: "other-agent" }]);
+
+      await runHostedGroomer();
+
+      const deferred = mocks.prisma.groomingRun.update.mock.calls.find((c) => c[0]?.data?.status === "deferred");
+      const inference = deferred?.[0]?.data?.inferenceUsage as
+        | { calls: unknown[]; bindings: Record<string, string>; budgets: Record<string, unknown> }
+        | undefined;
+      expect(inference?.calls).toEqual([]);
+      expect(inference?.bindings.planning).toBe("gpt-4o-mini");
+      expect(inference?.budgets.planning).toEqual({ timeoutMs: 60000, maxContextBytes: 8192 });
+      expect(mocks.callGroomerLLM).not.toHaveBeenCalled();
+    });
+
+    it("records the #1789 exploration binding when the config carries one", async () => {
+      mocks.getHostedGroomerConfig.mockReturnValue({ ...mockConfig, exploreModel: "explore-small" } as HostedGroomerConfig);
+      mocks.callGroomerLLM.mockImplementation(async (options: CallLlmOptions) => {
+        options.report?.(inferenceCall());
+        return mockOutput;
+      });
+
+      await runHostedGroomer();
+
+      const inference = finalRunData().inferenceUsage as { bindings: Record<string, string> };
+      expect(inference.bindings.exploration).toBe("explore-small");
+      expect(inference.bindings.planning).toBe("gpt-4o-mini");
+      expect(inference.bindings.repair).toBe("gpt-4o-mini");
+    });
+
+    it("records the exploration binding the exploration call actually asks under", async () => {
+      mocks.getHostedGroomerConfig.mockReturnValue({ ...mockConfig, toolLoopEnabled: true });
+      mocks.exploreRepository.mockResolvedValue(mockExploration);
+      mocks.callGroomerLLM.mockImplementation(async (options: CallLlmOptions) => {
+        options.report?.(inferenceCall());
+        return mockOutput;
+      });
+
+      await runHostedGroomer();
+
+      const askedModel = (mocks.exploreRepository.mock.calls[0]?.[0] ?? {}) as { model?: string };
+      const inference = finalRunData().inferenceUsage as { bindings: Record<string, string> };
+      // The recorded binding is the model the run asked for on the wire, never
+      // a configured alias it did not use. #1789 gives exploration its own
+      // binding and switches this call to it; until then both sides are
+      // `config.model`, and a binding that drifted from the call is a bug.
+      expect(askedModel.model).toBe("gpt-4o-mini");
+      expect(inference.bindings.exploration).toBe(askedModel.model);
+    });
+
+    it("hands the ledger report to the exploration loop and the plan call", async () => {
+      mocks.getHostedGroomerConfig.mockReturnValue({ ...mockConfig, toolLoopEnabled: true });
+      mocks.exploreRepository.mockResolvedValue(mockExploration);
+      mocks.callGroomerLLM.mockResolvedValue(mockOutput);
+
+      await runHostedGroomer();
+
+      expect(mocks.exploreRepository).toHaveBeenCalledWith(expect.objectContaining({ report: expect.any(Function) }));
+      expect(mocks.callGroomerLLM).toHaveBeenCalledWith(
+        expect.objectContaining({ stage: "planning", report: expect.any(Function) }),
       );
     });
   });

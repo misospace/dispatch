@@ -1321,3 +1321,195 @@ describe("exploreRepository session affinity (dispatch#1677)", () => {
     expect(headersOf(spy)[0]).not.toHaveProperty(LITELLM_SESSION_HEADER);
   });
 });
+
+describe("exploreRepository inference ledger (dispatch#1790)", () => {
+  /** A fetch that returns the given completions, each optionally carrying usage and a served model. */
+  function completionFetch(...completions: Array<Record<string, unknown>>): typeof fetch {
+    let i = 0;
+    return vi.fn().mockImplementation(async () => {
+      const completion = completions[Math.min(i, completions.length - 1)];
+      i++;
+      return {
+        ok: completion.ok !== false,
+        status: (completion.status as number) ?? 200,
+        json: async () => ({
+          model: completion.model ?? "local-pool-served",
+          choices: [{ message: completion.message ?? { content: "done", tool_calls: [] } }],
+          ...(completion.usage !== undefined ? { usage: completion.usage } : {}),
+        }),
+        text: async () => "",
+      };
+    }) as unknown as typeof fetch;
+  }
+
+  it("reports one record per round, stamped exploration, with usage and the reported model", async () => {
+    const fetchImpl = completionFetch(
+      {
+        message: { content: null, tool_calls: [toolCall("1", "submit_findings", { files: ["a.ts"], ask: "why", notes: "" })] },
+        usage: { prompt_tokens: 500, completion_tokens: 40 },
+        model: "local-pool-served",
+      },
+    );
+    const deps = makeDeps({}, fetchImpl);
+    const reports: Array<Record<string, unknown>> = [];
+
+    const result = await exploreRepository({ ...options, report: (call) => reports.push(call as never) }, deps);
+
+    expect(result.files).toEqual(["a.ts"]);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(reports).toHaveLength(1);
+    expect(reports[0]).toMatchObject({
+      stage: "exploration",
+      requestedModel: "local-pool",
+      reportedModel: "local-pool-served",
+      transportAttempts: 1,
+      schemaDowngraded: false,
+      outcome: "ok",
+      usage: { inputTokens: 500, outputTokens: 40, cachedInputTokens: null, reasoningTokens: null },
+    });
+  });
+
+  it("reports every round of a multi-round investigation", async () => {
+    const fetchImpl = completionFetch(
+      { message: { content: null, tool_calls: [toolCall("1", "read_file", { path: "a.ts" })] } },
+      { message: { content: null, tool_calls: [toolCall("2", "submit_findings", { files: ["a.ts"], ask: "why", notes: "" })] } },
+    );
+    const deps = makeDeps({ readFile: vi.fn().mockResolvedValue("x") }, fetchImpl);
+    const reports: Array<Record<string, unknown>> = [];
+
+    await exploreRepository({ ...options, report: (call) => reports.push(call as never) }, deps);
+
+    expect(reports).toHaveLength(2);
+    expect(reports.every((report) => report.stage === "exploration" && report.outcome === "ok")).toBe(true);
+  });
+
+  it("records a round without usage as missing usage, not zero", async () => {
+    const fetchImpl = completionFetch({ message: { content: "prose answer", tool_calls: undefined } });
+    const deps = makeDeps({}, fetchImpl);
+    const reports: Array<{ usage: unknown; outcome: string }> = [];
+
+    await exploreRepository({ ...options, report: (call) => reports.push(call as never) }, deps);
+
+    // A prose answer ends the loop; the round still completed.
+    expect(reports).toHaveLength(1);
+    expect(reports[0].outcome).toBe("ok");
+    expect(reports[0].usage).toBeNull();
+  });
+
+  it("reports a non-ok round as failed and keeps the outage gap behavior", async () => {
+    const fetchImpl = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 503,
+      json: async () => ({}),
+      text: async () => "upstream down",
+    }) as unknown as typeof fetch;
+    const deps = makeDeps({}, fetchImpl);
+    const reports: Array<{ outcome: string }> = [];
+
+    const result = await exploreRepository({ ...options, report: (call) => reports.push(call as never) }, deps);
+
+    expect(result.gaps.unavailable).toBe(true);
+    expect(reports).toHaveLength(1);
+    expect(reports[0].outcome).toBe("failed");
+  });
+
+  it("reports an aborted round as timeout while the loop degrades as before", async () => {
+    const abort = new Error("aborted");
+    abort.name = "AbortError";
+    const fetchImpl = vi.fn().mockRejectedValue(abort) as unknown as typeof fetch;
+    const deps = makeDeps({}, fetchImpl);
+    const reports: Array<{ outcome: string }> = [];
+
+    const result = await exploreRepository({ ...options, report: (call) => reports.push(call as never) }, deps);
+
+    expect(result.gaps.aborted).toBe(true);
+    expect(reports).toHaveLength(1);
+    expect(reports[0].outcome).toBe("timeout");
+  });
+
+  it("runs unchanged when no report is attached", async () => {
+    const fetchImpl = completionFetch({
+      message: { content: null, tool_calls: [toolCall("1", "submit_findings", { files: ["a.ts"], ask: "why", notes: "" })] },
+    });
+    const result = await exploreRepository(options, makeDeps({}, fetchImpl));
+    expect(result.files).toEqual(["a.ts"]);
+  });
+
+  /** A 2xx JSON completion with an arbitrary body, for the unusable-response shapes. */
+  function rawCompletionFetch(body: Record<string, unknown>): typeof fetch {
+    return vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => body,
+      text: async () => "",
+    }) as unknown as typeof fetch;
+  }
+
+  it.each([
+    { label: "no choices", body: { model: "local-pool", choices: [] } },
+    { label: "a message with neither content nor tool calls", body: { model: "local-pool", choices: [{ message: {} }] } },
+    { label: "blank content and no tool calls", body: { model: "local-pool", choices: [{ message: { content: "   ", tool_calls: [] } }] } },
+  ])("records a 2xx with $label as refused, not ok", async ({ body }) => {
+    const fetchImpl = rawCompletionFetch(body);
+    const reports: Array<{ outcome: string; usage: unknown }> = [];
+
+    const result = await exploreRepository(
+      { ...options, report: (call) => reports.push(call as never) },
+      makeDeps({}, fetchImpl),
+    );
+
+    expect(reports).toHaveLength(1);
+    expect(reports[0].outcome).toBe("refused");
+    // The round still ends the loop with what the run has, as a prose answer does.
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(result.toolCalls).toEqual([]);
+  });
+
+  it("records an unusable 2xx without usage as missing usage and no outage gap", async () => {
+    const reports: Array<{ usage: unknown }> = [];
+    const result = await exploreRepository(
+      { ...options, report: (call) => reports.push(call as never) },
+      makeDeps({}, rawCompletionFetch({ model: "local-pool", choices: [] })),
+    );
+
+    expect(reports[0].usage).toBeNull();
+    expect(result.gaps.unavailable).toBe(false);
+    expect(result.warnings).toEqual([]);
+  });
+
+  it("records a round that returned tool calls as ok even with no text", async () => {
+    const fetchImpl = completionFetch({
+      message: { content: null, tool_calls: [toolCall("1", "submit_findings", { files: ["a.ts"], ask: "why", notes: "" })] },
+    });
+    const reports: Array<{ outcome: string }> = [];
+
+    await exploreRepository({ ...options, report: (call) => reports.push(call as never) }, makeDeps({}, fetchImpl));
+
+    expect(reports[0].outcome).toBe("ok");
+  });
+
+  it("does not charge tool-execution time to the model request in elapsedMs", async () => {
+    const fetchImpl = completionFetch(
+      { message: { content: null, tool_calls: [toolCall("1", "read_file", { path: "a.ts" })] } },
+      { message: { content: null, tool_calls: [toolCall("2", "submit_findings", { files: ["a.ts"], ask: "why", notes: "" })] } },
+    );
+    const deps = makeDeps(
+      {
+        readFile: vi.fn().mockImplementation(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 200));
+          return "x";
+        }),
+      },
+      fetchImpl,
+    );
+    const reports: Array<{ elapsedMs: number }> = [];
+
+    await exploreRepository({ ...options, report: (call) => reports.push(call as never) }, deps);
+
+    expect(reports).toHaveLength(2);
+    // The 200ms read delay belongs to the tool loop, not to either round's
+    // model request, which the mock fetch answers immediately.
+    expect(reports[0].elapsedMs).toBeLessThan(200);
+    expect(reports[1].elapsedMs).toBeLessThan(200);
+  });
+});

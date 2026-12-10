@@ -5,6 +5,7 @@ on:
     paths:
       - charts/dispatch/**
       - scripts/check-helm-probes.py
+      - scripts/check-helm-securitycontext.py
       - .github/workflows/helm-lint.yaml
 
 jobs:
@@ -17,7 +18,7 @@ jobs:
       - name: Setup Helm
         uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
-          version: v4.3.2
+          version: v4.3.3
 
       - name: Build chart dependencies
         run: |
@@ -34,6 +35,9 @@ jobs:
         run: |
           python3 -m pip install --disable-pip-version-check PyYAML==6.0.2
           python3 scripts/check-helm-probes.py /tmp/dispatch-rendered.yaml
+
+      - name: Check rendered securityContext (defaults)
+        run: python3 scripts/check-helm-securitycontext.py /tmp/dispatch-rendered.yaml
 
       - name: Template chart (custom values)
         run: |
@@ -66,3 +70,78 @@ jobs:
                     key: uri
           EOF
           helm template dispatch charts/dispatch --values /tmp/test-values.yaml
+
+      # Same override-fixture pattern as check-helm-securitycontext.py expects:
+      # the rendered contexts must equal chart defaults deep-merged with these
+      # values, for the Deployment AND the migrate hook Job.
+      - name: Template chart (securityContext overrides)
+        run: |
+          cat > /tmp/sc-overrides.yaml <<'EOF'
+          controllers:
+            main:
+              pod:
+                securityContext:
+                  runAsUser: 65534
+                  runAsGroup: 65534
+                  fsGroup: 65534
+              containers:
+                main:
+                  securityContext:
+                    capabilities:
+                      drop: ["ALL", "NET_RAW"]
+          migrations:
+            podSecurityContext:
+              runAsUser: 65534
+              runAsGroup: 65534
+              fsGroup: 65534
+            securityContext:
+              capabilities:
+                add: ["NET_RAW"]
+          EOF
+          helm template dispatch charts/dispatch --values /tmp/sc-overrides.yaml > /tmp/dispatch-sc-overrides.yaml
+
+      - name: Check rendered securityContext (overrides)
+        run: |
+          python3 scripts/check-helm-securitycontext.py /tmp/dispatch-sc-overrides.yaml /tmp/sc-overrides.yaml
+
+      # A `null` context is dropped by Helm, so the render must carry no
+      # securityContext at all; `{}` coalesces back to the chart defaults.
+      - name: Template chart (null securityContext)
+        run: |
+          cat > /tmp/sc-null.yaml <<'EOF'
+          controllers:
+            main:
+              pod:
+                securityContext: null
+              containers:
+                main:
+                  securityContext: null
+          migrations:
+            podSecurityContext: null
+            securityContext: null
+          EOF
+          helm template dispatch charts/dispatch --values /tmp/sc-null.yaml > /tmp/dispatch-sc-null.yaml
+
+      - name: Check rendered securityContext (null drop)
+        run: |
+          python3 scripts/check-helm-securitycontext.py /tmp/dispatch-sc-null.yaml /tmp/sc-null.yaml
+
+      - name: Template chart (empty securityContext)
+        run: |
+          cat > /tmp/sc-empty.yaml <<'EOF'
+          controllers:
+            main:
+              pod:
+                securityContext: {}
+              containers:
+                main:
+                  securityContext: {}
+          migrations:
+            podSecurityContext: {}
+            securityContext: {}
+          EOF
+          helm template dispatch charts/dispatch --values /tmp/sc-empty.yaml > /tmp/dispatch-sc-empty.yaml
+
+      - name: Check rendered securityContext (empty keeps defaults)
+        run: |
+          python3 scripts/check-helm-securitycontext.py /tmp/dispatch-sc-empty.yaml /tmp/sc-empty.yaml

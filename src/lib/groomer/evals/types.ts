@@ -106,6 +106,15 @@ export type CandidateExpectation =
       rejectedFor: string;
     }
   | {
+      accepted: false;
+      /**
+       * The run refused the issue before planning (dispatch#1772): an in-flight
+       * issue never reaches the model, so no plan is produced to score and the
+       * case asserts the refusal itself — no model invocation, no writes.
+       */
+      refusedInFlight: true;
+    }
+  | {
       accepted: true;
       /** The single status the plan derives. */
       status: StatusLabel;

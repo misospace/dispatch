@@ -55,6 +55,14 @@ export interface GroomingOutcome {
   /** Local Issue columns the run wrote (grooming fields + freshness baseline). */
   issueData: Record<string, unknown> | null;
   mutationPlan?: Record<string, unknown>;
+  /** Why the run skipped without planning, e.g. "in_flight_status" (dispatch#1772). */
+  skipped?: string;
+  /** Whether the candidate output reached the model at all. */
+  modelCalled: boolean;
+  /** Whether the run reached repository exploration. */
+  explorationCalled: boolean;
+  /** Whether the run reached pinned repository-context building. */
+  repositoryContextCalled: boolean;
 }
 
 const RUN_CONFIG: HostedGroomerConfig = {
@@ -208,6 +216,9 @@ export async function runCandidate(
     },
   };
 
+  let modelCalled = false;
+  let explorationCalled = false;
+  let repositoryContextCalled = false;
   const applications: ApplicationRows = options.applications ?? new Map();
   const childClaims: ChildClaimRows = options.childClaims ?? new Map();
   const runId = options.runId ?? `run-${c.id}`;
@@ -283,6 +294,7 @@ export async function runCandidate(
       return context;
     },
     callLLM: async (args) => {
+      modelCalled = true;
       catalog = args.evidenceCatalog ?? null;
       if (args.repair && candidate.repair !== undefined) return candidate.repair as Record<string, unknown>;
       return candidate.output as Record<string, unknown>;
@@ -319,8 +331,14 @@ export async function runCandidate(
     releaseLeaseIfUnchanged: async () => 1,
     fetchCollaboratorPermission: async () => ({ status: "ok", permission: "write" }),
     prisma: prisma as unknown as GroomerDeps["prisma"],
-    buildRepositoryContext: async () => ({ text: "", sources: [], warnings: [], bytes: 0, queries: [], emptyQueries: [] }),
-    exploreRepository: async () => exploration,
+    buildRepositoryContext: async () => {
+      repositoryContextCalled = true;
+      return { text: "", sources: [], warnings: [], bytes: 0, queries: [], emptyQueries: [] };
+    },
+    exploreRepository: async () => {
+      explorationCalled = true;
+      return exploration;
+    },
     collectEvidence: (input) =>
       collectGroomingEvidenceSnapshot(input, {
         fetchIssue: async () => liveIssue(c),
@@ -354,6 +372,11 @@ export async function runCandidate(
     writes,
     issueData,
     mutationPlan: result?.mutationPlan,
+    skipped:
+      typeof result?.appliedMutations?.skipped === "string" ? result.appliedMutations.skipped : undefined,
+    modelCalled,
+    explorationCalled,
+    repositoryContextCalled,
   };
 }
 

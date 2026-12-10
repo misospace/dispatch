@@ -1,5 +1,6 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import { TEST_AGENT_TOKEN as mockToken, makeDispatchEnvMock } from "@/test/route-helpers";
+import { Prisma } from "@prisma/client";
+import { TEST_AGENT_TOKEN as mockToken, makeDispatchEnvMock, authedRequest } from "@/test/route-helpers";
 
 process.env.DISPATCH_AGENT_TOKEN = mockToken;
 
@@ -7,62 +8,228 @@ vi.mock("@/lib/dispatch-env", () => makeDispatchEnvMock());
 
 const { mocks } = vi.hoisted(() => ({
   mocks: {
-    deleteMany: vi.fn().mockResolvedValue({ count: 5 }),
+    transaction: vi.fn(),
+    queryRaw: vi.fn(),
+    deleteMany: vi.fn(),
+    agentRunFindMany: vi.fn(),
+    agentWorkFindMany: vi.fn(),
+    leaseFindMany: vi.fn(),
+    groomingRunFindMany: vi.fn(),
+    groomingApplicationFindMany: vi.fn(),
+    issueMutationGuardFindMany: vi.fn(),
+    groomerPendingReplyFindMany: vi.fn(),
+    issueHandoffSettlementFindMany: vi.fn(),
+    ownershipReleaseIntentFindMany: vi.fn(),
+    ownershipReconcileCandidateFindMany: vi.fn(),
+    groomingChildClaimFindMany: vi.fn(),
+    noPrConclusionFindMany: vi.fn(),
+    blockedExternalParkFindMany: vi.fn(),
   },
 }));
 
+// The transaction client the route's callback runs on: the raw candidate lock
+// read, the 13 live-state dependent lookups, and the batched delete.
+const txClient = {
+  $queryRaw: mocks.queryRaw,
+  issue: { deleteMany: mocks.deleteMany },
+  agentRun: { findMany: mocks.agentRunFindMany },
+  agentWork: { findMany: mocks.agentWorkFindMany },
+  lease: { findMany: mocks.leaseFindMany },
+  groomingRun: { findMany: mocks.groomingRunFindMany },
+  groomingApplication: { findMany: mocks.groomingApplicationFindMany },
+  issueMutationGuard: { findMany: mocks.issueMutationGuardFindMany },
+  groomerPendingReply: { findMany: mocks.groomerPendingReplyFindMany },
+  issueHandoffSettlement: { findMany: mocks.issueHandoffSettlementFindMany },
+  ownershipReleaseIntent: { findMany: mocks.ownershipReleaseIntentFindMany },
+  ownershipReconcileCandidate: { findMany: mocks.ownershipReconcileCandidateFindMany },
+  groomingChildClaim: { findMany: mocks.groomingChildClaimFindMany },
+  noPrConclusion: { findMany: mocks.noPrConclusionFindMany },
+  blockedExternalPark: { findMany: mocks.blockedExternalParkFindMany },
+};
+
+const dependentFindManyMocks = [
+  mocks.agentRunFindMany,
+  mocks.agentWorkFindMany,
+  mocks.leaseFindMany,
+  mocks.groomingRunFindMany,
+  mocks.groomingApplicationFindMany,
+  mocks.issueMutationGuardFindMany,
+  mocks.groomerPendingReplyFindMany,
+  mocks.issueHandoffSettlementFindMany,
+  mocks.ownershipReleaseIntentFindMany,
+  mocks.ownershipReconcileCandidateFindMany,
+  mocks.groomingChildClaimFindMany,
+  mocks.noPrConclusionFindMany,
+  mocks.blockedExternalParkFindMany,
+];
+
 vi.mock("@/lib/prisma", () => ({
   prisma: {
-    issue: { deleteMany: mocks.deleteMany },
+    $transaction: mocks.transaction,
   },
 }));
 
 import { POST } from "./route";
 
+function pruneRequest(): Request {
+  return authedRequest("http://localhost/api/issues/prune-closed", { method: "POST" });
+}
+
 describe("POST /api/issues/prune-closed — auth", () => {
   it("returns 401 when no authorization header is provided", async () => {
-    const res = await POST(new Request("http://localhost/api/issues/prune-closed", {
+    const res = await POST(authedRequest("http://localhost/api/issues/prune-closed", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      includeAuth: false,
     }));
     expect(res.status).toBe(401);
   });
 
   it("returns 401 when token is incorrect", async () => {
-    const res = await POST(new Request("http://localhost/api/issues/prune-closed", {
+    const res = await POST(authedRequest("http://localhost/api/issues/prune-closed", {
       method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: "Bearer wrong-token" },
+      token: "wrong-token",
     }));
     expect(res.status).toBe(401);
   });
 });
 
-describe("POST /api/issues/prune-closed — business logic", () => {
-  beforeEach(() => { vi.clearAllMocks(); mocks.deleteMany.mockResolvedValue({ count: 3 }); });
+describe("POST /api/issues/prune-closed — retention prune", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.transaction.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) => fn(txClient));
+    mocks.queryRaw.mockResolvedValue([]);
+    mocks.deleteMany.mockResolvedValue({ count: 0 });
+    for (const mock of dependentFindManyMocks) mock.mockResolvedValue([]);
+  });
 
-  it("prunes closed issues and returns count", async () => {
-    const res = await POST(new Request("http://localhost/api/issues/prune-closed", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${mockToken}` },
+  it("prunes closed issues past the cutoff and reports zero exclusions", async () => {
+    mocks.queryRaw.mockResolvedValue([{ id: "issue-a" }, { id: "issue-b" }]);
+    mocks.deleteMany.mockImplementation(async ({ where }: { where: { id: { in: string[] } } }) => ({
+      count: where.id.in.length,
     }));
+
+    const res = await POST(pruneRequest());
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.success).toBe(true);
-    expect(body.prunedCount).toBe(3);
-    expect(mocks.deleteMany).toHaveBeenCalledWith({
-      where: {
-        state: "closed",
-        closedAt: expect.any(Object),
-      },
+    expect(body.prunedCount).toBe(2);
+    expect(body.excludedCount).toBe(0);
+    expect(body.retentionDays).toBe(30);
+    expect(mocks.deleteMany).toHaveBeenCalledWith({ where: { id: { in: ["issue-a", "issue-b"] } } });
+  });
+
+  it("excludes candidates carrying live-state dependents and reports the excluded count", async () => {
+    mocks.queryRaw.mockResolvedValue([{ id: "issue-a" }, { id: "issue-b" }, { id: "issue-c" }]);
+    mocks.leaseFindMany.mockResolvedValue([{ issueId: "issue-b" }]);
+    mocks.deleteMany.mockImplementation(async ({ where }: { where: { id: { in: string[] } } }) => ({
+      count: where.id.in.length,
+    }));
+
+    const res = await POST(pruneRequest());
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.prunedCount).toBe(2);
+    expect(body.excludedCount).toBe(1);
+    expect(mocks.deleteMany).toHaveBeenCalledWith({ where: { id: { in: ["issue-a", "issue-c"] } } });
+  });
+
+  it("excludes a candidate whose dependent hangs off the parent link", async () => {
+    mocks.queryRaw.mockResolvedValue([{ id: "issue-a" }, { id: "issue-b" }]);
+    mocks.groomingChildClaimFindMany.mockResolvedValue([{ parentIssueId: "issue-b" }]);
+    mocks.deleteMany.mockImplementation(async ({ where }: { where: { id: { in: string[] } } }) => ({
+      count: where.id.in.length,
+    }));
+
+    const res = await POST(pruneRequest());
+    const body = await res.json();
+    expect(body.prunedCount).toBe(1);
+    expect(body.excludedCount).toBe(1);
+    expect(mocks.deleteMany).toHaveBeenCalledWith({ where: { id: { in: ["issue-a"] } } });
+  });
+
+  it("excludes a candidate even when several dependents share one issue", async () => {
+    mocks.queryRaw.mockResolvedValue([{ id: "issue-a" }, { id: "issue-b" }]);
+    mocks.leaseFindMany.mockResolvedValue([{ issueId: "issue-b" }]);
+    mocks.agentRunFindMany.mockResolvedValue([{ issueId: "issue-b" }]);
+    mocks.noPrConclusionFindMany.mockResolvedValue([{ issueId: "issue-b" }]);
+    mocks.deleteMany.mockImplementation(async ({ where }: { where: { id: { in: string[] } } }) => ({
+      count: where.id.in.length,
+    }));
+
+    const res = await POST(pruneRequest());
+    const body = await res.json();
+    expect(body.prunedCount).toBe(1);
+    expect(body.excludedCount).toBe(1);
+    expect(mocks.deleteMany).toHaveBeenCalledWith({ where: { id: { in: ["issue-a"] } } });
+  });
+
+  it("skips the delete and reports nothing when no closed issue is past the cutoff", async () => {
+    const res = await POST(pruneRequest());
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.prunedCount).toBe(0);
+    expect(body.excludedCount).toBe(0);
+    expect(mocks.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("runs the pass in a READ COMMITTED transaction with an explicit timeout", async () => {
+    await POST(pruneRequest());
+    // The timeout overrides Prisma's 5s interactive-transaction default so a
+    // large retention pass is not failed whole before the next scheduled run.
+    expect(mocks.transaction).toHaveBeenCalledWith(expect.any(Function), {
+      isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+      timeout: 120_000,
     });
+  });
+
+  it("batches dependent lookups and deletes to stay under the parameter limit", async () => {
+    const ids = Array.from({ length: 1200 }, (_, i) => `issue-${i}`);
+    mocks.queryRaw.mockResolvedValue(ids.map((id) => ({ id })));
+    mocks.deleteMany.mockImplementation(async ({ where }: { where: { id: { in: string[] } } }) => ({
+      count: where.id.in.length,
+    }));
+
+    const res = await POST(pruneRequest());
+    const body = await res.json();
+    expect(body.prunedCount).toBe(1200);
+    expect(body.excludedCount).toBe(0);
+    // 1200 candidates split into 500/500/200 batches.
+    expect(mocks.leaseFindMany).toHaveBeenCalledTimes(3);
+    expect(mocks.deleteMany).toHaveBeenCalledTimes(3);
+    expect(mocks.leaseFindMany.mock.calls[0]?.[0]).toEqual({
+      where: { issueId: { in: ids.slice(0, 500) } },
+      distinct: ["issueId"],
+      select: { issueId: true },
+    });
+    expect(mocks.deleteMany.mock.calls[2]?.[0]).toEqual({ where: { id: { in: ids.slice(1000) } } });
+  });
+
+  it("runs the dependent lookups one at a time instead of fanning them out", async () => {
+    // An interactive transaction is pinned to a single connection, so running
+    // the lookups concurrently buys no parallelism — it only piles queued
+    // statements onto the transaction that already holds the candidate lock.
+    // This pins that order: a fan-out puts every lookup in flight at once.
+    let inFlight = 0;
+    let maxInFlight = 0;
+    for (const mock of dependentFindManyMocks) {
+      mock.mockImplementation(async () => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        inFlight -= 1;
+        return [];
+      });
+    }
+    mocks.queryRaw.mockResolvedValue([{ id: "issue-a" }, { id: "issue-b" }]);
+
+    const res = await POST(pruneRequest());
+    expect(res.status).toBe(200);
+    expect(maxInFlight).toBe(1);
   });
 
   it("respects DISPATCH_CLOSED_ISSUE_RETENTION_DAYS env var", async () => {
     process.env.DISPATCH_CLOSED_ISSUE_RETENTION_DAYS = "7";
-    const res = await POST(new Request("http://localhost/api/issues/prune-closed", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${mockToken}` },
-    }));
+    const res = await POST(pruneRequest());
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.retentionDays).toBe(7);

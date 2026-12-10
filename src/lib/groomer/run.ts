@@ -32,7 +32,8 @@ import {
   type GroomingEvidenceSnapshot,
 } from "./evidence-snapshot";
 import type { RepositoryContextInput, RepositoryContextConfig } from "./repository-context";
-import { createGroomingRunRecord, completeGroomingRunRecord, updateGroomingRunRecord } from "./history";
+import { createGroomingRunRecord, completeGroomingRunRecord, updateGroomingRunRecord, type UpdateGroomingRunData } from "./history";
+import { createInferenceLedger, type GroomerInferenceCall } from "./inference-ledger";
 import { explorationCallsForFreshness } from "./freshness";
 import { freshnessBaselineIssueData } from "./freshness-invalidation";
 import { groomerSessionId } from "./session-affinity";
@@ -291,6 +292,42 @@ async function executeGroomerRun(
   // one id for its whole life and two runs never share a pin.
   const sessionId = groomerSessionId(groomingRun.id);
 
+  // Inference usage attribution (#1790): what each stage of this run asked
+  // for and what it spent. The bindings record the effective per-stage model
+  // (exploration may carry its own binding once #1789 lands; this run records
+  // whatever it actually requests), the budgets record the limits each stage
+  // runs under. The ledger persists with every run write, so a failed,
+  // partial or deterministically skipped run still carries its receipt — with
+  // an empty call list and no fabricated usage when no inference ran.
+  const ledger = createInferenceLedger({
+    bindings: {
+      exploration: explorationBindingOf(config),
+      planning: config.model,
+      repair: config.model,
+    },
+    budgets: {
+      exploration: config.toolLoopEnabled
+        ? {
+            maxTotalBytes: config.exploration.maxTotalBytes,
+            maxFileBytes: config.exploration.maxFileBytes,
+            timeoutMs: config.exploration.timeoutMs,
+            maxRounds: config.maxRounds,
+            source: config.exploration.source,
+          }
+        : null,
+      planning: { timeoutMs: config.timeoutMs, maxContextBytes: config.maxContextBytes },
+      // Seeded null so a truncated or skipped repair turn is never read as
+      // having had the full timeout.
+      repair: { timeoutMs: config.timeoutMs, effectiveTimeoutMs: null },
+    },
+  });
+  const reportInference = (call: GroomerInferenceCall): void => ledger.record(call);
+  // Every terminal write carries the ledger snapshot, so the run's inference
+  // receipt lands on whatever row state it ends in — completed, deferred,
+  // failed, stale or skipped.
+  const completeRun = (data: UpdateGroomingRunData) =>
+    completeGroomingRunRecord(deps.prisma, groomingRun.id, { ...data, inferenceUsage: ledger.snapshot() });
+
   // #1362: `upsertLease` RENEWS an existing (agent, issue) row instead of
   // creating one, and a plain renewal keeps that row's own claim token — the
   // receipt belongs to whoever minted it, not to this run. Only release the
@@ -329,23 +366,24 @@ async function executeGroomerRun(
         // assessment would defer here, i.e. decline to act. Record the
         // refusal on the durable receipt and stop, still without touching
         // lease or queue state.
-        await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
+        await completeRun({
           status: "dry_run_completed", stage, observeDisposition: "would_refuse",
         });
       } else {
-        await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
+        await completeRun({
           status: "deferred", stage, errorMessage: null, retryable: true,
         });
       }
       return null;
     }
     // Fail fast at selection cost (#1588): an in-flight candidate whose row
-    // carries a retired lane id can never produce a valid lane stamp — the
-    // planned-stage clamp refuses the same id after the full evidence
-    // collection and model call. Refuse here, after the lease-contention
-    // defer so a worker-held issue still defers exactly as before, so the
-    // run fails and backs off without burning an LLM assessment on every
-    // backoff cycle.
+    // carries a retired lane id can never produce a valid lane stamp. Refuse
+    // here, after the lease-contention defer so a worker-held issue still
+    // defers exactly as before, so the run fails and backs off instead of
+    // recording an invalid lane (#1772 moved the ordinary in-flight refusal
+    // before the model call too, but a retired lane id is a configuration
+    // fault, not a skippable groom; the refusal block below asserts the same
+    // id for a claim the cache has not synced yet).
     if (inFlightStatus(candidate.labels)) assertValidLaneForWrite(candidate.currentLane);
     if (!observe) {
       // Observe (#1542) is read-only over Dispatch queue state: `upsertLease`
@@ -447,7 +485,7 @@ async function executeGroomerRun(
       const evidenceSummary = { evidence: summarizeEvidenceForPersistence(evidence) };
       if (dryRun) {
         if (observe) observeDisposition = "assessment_unavailable";
-        await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
+        await completeRun({
           status: "dry_run_completed",
           stage: "selected",
           contextSummary: evidenceSummary,
@@ -482,7 +520,7 @@ async function executeGroomerRun(
           touchedIssueUrls: [candidate.url],
         },
       });
-      await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
+      await completeRun({
         status: "unverifiable",
         stage: "selected",
         contextSummary: evidenceSummary,
@@ -504,6 +542,92 @@ async function executeGroomerRun(
         contextWarnings: [],
         appliedMutations: unverifiable,
       };
+    }
+
+    // An issue already claimed or under review (status/in-progress or
+    // status/in-review) is not the groomer's to move (#1090). The refusal is
+    // deterministic, so it happens here — right after the read-only evidence
+    // snapshot and its unreadable gate (#1772) — and not after repository
+    // context, exploration and model inference: a held issue costs one cheap
+    // capture, never a full billed run for zero changes. Checked on both
+    // sources, as the old planned-stage refusal was: Dispatch's cache and the
+    // live snapshot, so a claim the cache has not synced yet is still
+    // respected. Targeted and forced runs refuse too — force lifts lease
+    // contention and cooldown selection, never the in-flight fence. No plan
+    // exists, so the result and the durable record carry none: the truthful
+    // receipt is the skip itself (cooldown stamp, skipped AgentRun, audit
+    // trail, terminal GroomingRunRecord).
+    const inFlight = inFlightStatus(candidate.labels) ?? inFlightStatus(evidence.issue.labels);
+    if (inFlight) {
+      // Same fail-closed lane check the cached fail-fast above (#1588) applies
+      // to a claim only the live snapshot shows, so a retired lane id fails
+      // and backs off on either source instead of skipping silently.
+      assertValidLaneForWrite(candidate.currentLane);
+      const skipped: Record<string, unknown> = { skipped: "in_flight_status", inFlightStatus: inFlight };
+      const refusalResult = (): GroomerRunResult => ({
+        candidateNumber: candidate.number,
+        repoFullName: candidate.repoFullName,
+        dryRun,
+        mode,
+        output: null,
+        plannedLabels: [...candidate.labels],
+        groomingRunId: groomingRun.id,
+        contextWarnings: [],
+        appliedMutations: skipped,
+      });
+      if (dryRun) {
+        // Observe (#1542): auto would refuse here before any exploration or
+        // model call, so record the durable would-refuse and write nothing —
+        // no plan, no preview, no disposition pretending an assessment ran.
+        if (observe) observeDisposition = "would_refuse";
+        await completeRun({
+          status: "dry_run_completed",
+          stage: "selected",
+          appliedMutations: skipped,
+          ...(observe ? { observeDisposition } : {}),
+        });
+        return {
+          ...refusalResult(),
+          ...(observe && observeDisposition !== null ? { observeDisposition } : {}),
+        };
+      }
+      // Only the Dispatch-local groomedAt stamp is written, so the 24h
+      // re-groom cooldown still applies and an eligible in-flight issue is
+      // not re-selected (and re-billed) every scheduler tick.
+      await deps.prisma.issue.update({
+        where: { id: candidate.id },
+        data: { groomedAt: new Date(), groomedBy: "hosted-groomer" },
+      });
+      const skippedRun = await deps.prisma.agentRun.create({
+        data: {
+          agentName: "hosted-groomer",
+          runType: "groom",
+          status: "completed",
+          startedAt: new Date(),
+          finishedAt: new Date(),
+          summary: `No mutations applied: issue is ${inFlight}`,
+          issueId: candidate.id,
+          touchedIssueUrls: [candidate.url],
+        },
+      });
+      await deps.prisma.auditLog.create({
+        data: {
+          actor: "hosted-groomer",
+          action: "groom",
+          repoFullName: candidate.repoFullName,
+          issueNumber: candidate.number,
+          beforeLabels: candidate.labels,
+          afterLabels: candidate.labels,
+          success: true,
+        },
+      });
+      await completeRun({
+        status: "completed",
+        stage: "skipped",
+        appliedMutations: skipped,
+        agentRunId: skippedRun.id,
+      });
+      return refusalResult();
     }
 
     const engagementWarnings: string[] = [];
@@ -632,6 +756,7 @@ async function executeGroomerRun(
           maxDirEntries: config.maxDirEntries,
           pinnedRef: evidence.headSha ?? undefined,
           sessionId,
+          report: reportInference,
         })
       : null;
 
@@ -649,6 +774,10 @@ async function executeGroomerRun(
       await updateGroomingRunRecord(deps.prisma, groomingRun.id, {
         stage: "explored",
         contextWarnings: [...contextWarnings, ...exploration.warnings],
+        // The exploration ledger snapshot lands here too, so the exploration
+        // rounds' usage survives even when the plan stage fails afterwards
+        // (#1790).
+        inferenceUsage: ledger.snapshot(),
         // The exploration findings are model-authored (ask, files, notes and the
         // recorded tool-call arguments) and are persisted here, before the plan
         // stage, so they bypass model-stage sanitization: strip NUL and the other
@@ -707,10 +836,13 @@ async function executeGroomerRun(
         explorationFindings: exploration?.findings,
         evidenceCatalog,
         sessionId,
+        stage: "planning",
+        report: reportInference,
       },
       catalog: evidenceCatalog,
       deadline: leaseExpiresAt - LEASE_APPLY_RESERVE_MS,
       investigation: exploration ? exploration.gaps : null,
+      onRepairBudget: (effectiveTimeoutMs) => ledger.observeRepairBudget(effectiveTimeoutMs),
     });
     const { rawOutput, validation } = modelStage;
     contextWarnings.push(...modelStage.warnings);
@@ -718,6 +850,7 @@ async function executeGroomerRun(
       await updateGroomingRunRecord(deps.prisma, groomingRun.id, {
         rawOutput,
         validationErrors: validation.errors ?? [],
+        inferenceUsage: ledger.snapshot(),
       }).catch(() => {
         /* the validation failure below is the error that matters */
       });
@@ -826,47 +959,25 @@ async function executeGroomerRun(
       ...(Object.keys(diff.withheld).length > 0 ? { withheld: diff.withheld } : {}),
     };
 
-    // An issue already claimed or under review (status/in-progress or
-    // status/in-review) is not the groomer's to move. The plan is recorded,
-    // but no label, lane, title/body, comment or close mutation is applied.
-    // Checked on both Dispatch's cache and the live snapshot, so a claim the
-    // cache has not synced yet is still respected.
-    const inFlight = inFlightStatus(candidate.labels) ?? inFlightStatus(analyzed.labels);
-    if (inFlight) {
-      newLabels = [...candidate.labels];
-      Object.assign(mutationPlan, {
-        skippedReason: "in_flight_status",
-        inFlightStatus: inFlight,
-        willComment: false,
-        willCloseIssue: false,
-        willCreateChildren: false,
-        titleRewritten: false,
-        bodyEnriched: false,
-      });
-      delete mutationPlan.applicationKey;
-    }
-
     // Persist stage planned. contextWarnings is written again so the model
     // stage's repair and degradation warnings (dispatch#1126) stay on the run.
     await updateGroomingRunRecord(deps.prisma, groomingRun.id, {
       stage: "planned",
       rawOutput,
       contextWarnings: [...contextWarnings, ...(exploration?.warnings ?? [])],
+      inferenceUsage: ledger.snapshot(),
       validatedOutput: plan,
-      labelsToAdd: inFlight ? [] : output.labelsToAdd,
-      labelsToRemove: inFlight ? [] : output.labelsToRemove,
+      labelsToAdd: output.labelsToAdd,
+      labelsToRemove: output.labelsToRemove,
       labelsAfter: newLabels,
       // Fail-closed lane stamp (#1588): an unknown lane id is never recorded.
-      // For an in-flight candidate the stamp mirrors the lane the row carries
-      // — the selector fills a missing lane with the configured backlog lane
-      // or leaves it null, never a fabricated id — so a row that still holds
-      // a retired lane id fails the run (and backs off) instead of recording
-      // an invalid lane. A non-in-flight run stamps the newly assigned
-      // configured lane and rewrites Issue.currentLane with it, which repairs
-      // such a row.
-      laneAfter: assertValidLaneForWrite(inFlight ? candidate.currentLane : output.lane.id),
+      // The stamp is the newly assigned configured lane and the applied path
+      // rewrites Issue.currentLane with it, which repairs a row that still
+      // holds a retired id; an in-flight row never reaches this stage — the
+      // run refused before the model call (#1772).
+      laneAfter: assertValidLaneForWrite(output.lane.id),
       mutationPlan,
-      commentBodyPreview: inFlight ? null : (diff.comment?.slice(0, 500) ?? null),
+      commentBodyPreview: diff.comment?.slice(0, 500) ?? null,
     });
     stage = "planned";
 
@@ -884,57 +995,6 @@ async function executeGroomerRun(
       mutationPlan,
       ...extra,
     });
-
-    if (inFlight && dryRun) {
-      if (observe) observeDisposition = "would_refuse";
-      await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
-        status: "dry_run_completed",
-        stage: "planned",
-        ...(observe ? { observeDisposition } : {}),
-      });
-      return result({});
-    }
-
-    if (inFlight) {
-      // Only the Dispatch-local groomedAt stamp is written, so the 24h
-      // re-groom cooldown still applies and an eligible in-flight issue is
-      // not re-selected (and re-billed) every scheduler tick.
-      const skipped: Record<string, unknown> = { skipped: "in_flight_status", inFlightStatus: inFlight };
-      await deps.prisma.issue.update({
-        where: { id: candidate.id },
-        data: { groomedAt: new Date(), groomedBy: "hosted-groomer" },
-      });
-      const skippedRun = await deps.prisma.agentRun.create({
-        data: {
-          agentName: "hosted-groomer",
-          runType: "groom",
-          status: "completed",
-          startedAt: new Date(),
-          finishedAt: new Date(),
-          summary: `No mutations applied: issue is ${inFlight}`,
-          issueId: candidate.id,
-          touchedIssueUrls: [candidate.url],
-        },
-      });
-      await deps.prisma.auditLog.create({
-        data: {
-          actor: "hosted-groomer",
-          action: "groom",
-          repoFullName: candidate.repoFullName,
-          issueNumber: candidate.number,
-          beforeLabels: candidate.labels,
-          afterLabels: candidate.labels,
-          success: true,
-        },
-      });
-      await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
-        status: "completed",
-        stage: "skipped",
-        appliedMutations: skipped,
-        agentRunId: skippedRun.id,
-      });
-      return result({ appliedMutations: skipped });
-    }
 
     // Precondition validation (dispatch#1063): immediately before the first
     // write, re-read the live issue, recent comments and the default-branch
@@ -1045,7 +1105,7 @@ async function executeGroomerRun(
           commentHeldOnly: commentGate?.status === "held",
         });
       }
-      await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
+      await completeRun({
         status: "dry_run_completed",
         stage: "planned",
         ...validationFields,
@@ -1095,7 +1155,7 @@ async function executeGroomerRun(
           notes: JSON.stringify({ outcome, preconditionFailures: preconditions.failures }),
         },
       });
-      await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
+      await completeRun({
         status: outcome,
         stage: "validated",
         ...validationFields,
@@ -1234,7 +1294,7 @@ async function executeGroomerRun(
           touchedIssueUrls: [candidate.url],
         },
       });
-      await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
+      await completeRun({
         status: "completed",
         stage: "skipped",
         ...validationFields,
@@ -1387,7 +1447,7 @@ async function executeGroomerRun(
           notes: JSON.stringify({ outcome: "replayed", applicationKey }),
         },
       });
-      await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
+      await completeRun({
         status: "completed",
         stage: "applied",
         ...validationFields,
@@ -1448,9 +1508,9 @@ async function executeGroomerRun(
     // deliberate clear apart from its own lost write. Written on a fresh
     // applied outcome; a replay re-asserts it only to heal a lost or
     // superseded write (this write landing is not guaranteed — it happens
-    // after the application finalized — see the replay path), and the
-    // in-flight skip path deletes the applicationKey and returns before this
-    // block.
+    // after the application finalized — see the replay path). The in-flight
+    // refusal returns before this block (#1772), so a skipped run never owns
+    // the projection.
     issueData.releaseSignal = diff.releaseSignal
       ? { ...diff.releaseSignal, provenance: { groomingRunId: groomingRun.id, applicationKey, appliedAt: new Date().toISOString() } }
       : clearedReleaseSignalProjection({ groomingRunId: groomingRun.id, applicationKey, appliedAt: new Date().toISOString() });
@@ -1610,7 +1670,7 @@ async function executeGroomerRun(
     // Complete GroomingRun. A partial application is explicit in history
     // and retryable: every landed step is recorded, so a retry of the same
     // application replays them instead of repeating them.
-    await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
+    await completeRun({
       status: partial ? "partial" : "completed",
       stage: "applied",
       ...validationFields,
@@ -1627,7 +1687,7 @@ async function executeGroomerRun(
     const message = error instanceof Error ? error.message : "Unknown groomer error";
 
     if (stage === "lease_acquisition" && error instanceof IssueMutationBusyError) {
-      await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
+      await completeRun({
         status: "deferred", stage, errorMessage: null, retryable: true,
       });
       return null;
@@ -1635,7 +1695,7 @@ async function executeGroomerRun(
 
     // Complete GroomingRun as failed
     try {
-      await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
+      await completeRun({
         status: "failed",
         stage,
         errorMessage: message,
@@ -1696,6 +1756,20 @@ async function executeGroomerRun(
   }
 }
 
+/**
+ * The model the exploration stage asks under for the ledger's binding record
+ * (#1790). #1789 gives exploration its own optional model binding
+ * (`DISPATCH_GROOMER_EXPLORE_MODEL`, resolved into `config.exploreModel`);
+ * until that lands, and on configs that do not carry it, exploration asks
+ * for the run's model. Read defensively so the record stays correct across
+ * that merge in either order — the per-call records always carry the model
+ * each stage actually requested.
+ */
+function explorationBindingOf(config: ReturnType<typeof getHostedGroomerConfig>): string {
+  const bound = (config as { exploreModel?: unknown }).exploreModel;
+  return typeof bound === "string" && bound.trim() ? bound : config.model;
+}
+
 function candidateSourceOf(candidate: { selectionReason?: string }): string {
   switch (candidate.selectionReason) {
     case "targeted":
@@ -1713,10 +1787,10 @@ function candidateSourceOf(candidate: { selectionReason?: string }): string {
  * stage runs (#1588). Seed only what the write-time clamp itself would
  * accept — a configured id, or an alias resolved to its configured id — and
  * null when the candidate's row carries an id the lane config does not
- * recognize. A run that later refuses that id (the in-flight fail-fast or the
- * planned-stage clamp) then never leaves an unknown lane id persisted as a
- * lane stamp on the failed run's row. `laneBefore` still records the raw
- * prior id on purpose: it records prior state, not a new assignment.
+ * recognize. A run that later refuses that id (the in-flight fail-fast, or a
+ * write-time clamp) then never leaves an unknown lane id persisted as a lane
+ * stamp on the failed run's row. `laneBefore` still records the raw prior id
+ * on purpose: it records prior state, not a new assignment.
  */
 function provisionalLaneStampOf(laneId: string | null): string | null {
   if (!laneId) return null;
