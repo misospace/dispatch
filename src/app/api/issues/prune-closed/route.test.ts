@@ -172,10 +172,13 @@ describe("POST /api/issues/prune-closed — retention prune", () => {
     expect(mocks.deleteMany).not.toHaveBeenCalled();
   });
 
-  it("runs the pass in a READ COMMITTED transaction", async () => {
+  it("runs the pass in a READ COMMITTED transaction with an explicit timeout", async () => {
     await POST(pruneRequest());
+    // The timeout overrides Prisma's 5s interactive-transaction default so a
+    // large retention pass is not failed whole before the next scheduled run.
     expect(mocks.transaction).toHaveBeenCalledWith(expect.any(Function), {
       isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+      timeout: 120_000,
     });
   });
 
