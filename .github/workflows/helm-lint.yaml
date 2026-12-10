@@ -103,3 +103,45 @@ jobs:
       - name: Check rendered securityContext (overrides)
         run: |
           python3 scripts/check-helm-securitycontext.py /tmp/dispatch-sc-overrides.yaml /tmp/sc-overrides.yaml
+
+      # A `null` context is dropped by Helm, so the render must carry no
+      # securityContext at all; `{}` coalesces back to the chart defaults.
+      - name: Template chart (null securityContext)
+        run: |
+          cat > /tmp/sc-null.yaml <<'EOF'
+          controllers:
+            main:
+              pod:
+                securityContext: null
+              containers:
+                main:
+                  securityContext: null
+          migrations:
+            podSecurityContext: null
+            securityContext: null
+          EOF
+          helm template dispatch charts/dispatch --values /tmp/sc-null.yaml > /tmp/dispatch-sc-null.yaml
+
+      - name: Check rendered securityContext (null drop)
+        run: |
+          python3 scripts/check-helm-securitycontext.py /tmp/dispatch-sc-null.yaml /tmp/sc-null.yaml
+
+      - name: Template chart (empty securityContext)
+        run: |
+          cat > /tmp/sc-empty.yaml <<'EOF'
+          controllers:
+            main:
+              pod:
+                securityContext: {}
+              containers:
+                main:
+                  securityContext: {}
+          migrations:
+            podSecurityContext: {}
+            securityContext: {}
+          EOF
+          helm template dispatch charts/dispatch --values /tmp/sc-empty.yaml > /tmp/dispatch-sc-empty.yaml
+
+      - name: Check rendered securityContext (empty keeps defaults)
+        run: |
+          python3 scripts/check-helm-securitycontext.py /tmp/dispatch-sc-empty.yaml /tmp/sc-empty.yaml

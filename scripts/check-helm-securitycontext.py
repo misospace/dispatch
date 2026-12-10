@@ -6,7 +6,9 @@ the chart defaults must carry the hardened floor (runAsNonRoot, RuntimeDefault
 seccomp, dropped capabilities). With an override file, every rendered context
 must equal the chart defaults deep-merged with that file, which proves values
 flow through to both the Deployment and the migrate hook Job and that nothing
-is silently dropped or merged stale.
+is silently dropped or merged stale. A context overridden with `null` is
+dropped by Helm, so the render must carry no context at all for it; `{}`
+coalesces back to the chart defaults.
 """
 import copy
 import sys
@@ -21,6 +23,15 @@ def fail(message):
 
 USAGE = f"usage: {sys.argv[0]} rendered.yaml [override-values.yaml]"
 CHART_VALUES = Path(__file__).resolve().parent.parent / "charts" / "dispatch" / "values.yaml"
+
+ABSENT = object()
+
+CONTEXT_PATHS = {
+    "deployment pod": ("controllers", "main", "pod", "securityContext"),
+    "main container": ("controllers", "main", "containers", "main", "securityContext"),
+    "job pod": ("migrations", "podSecurityContext"),
+    "migrate container": ("migrations", "securityContext"),
+}
 
 if len(sys.argv) not in (2, 3):
     fail(USAGE)
@@ -37,20 +48,27 @@ if len(sys.argv) == 3:
 def deep_merge(base, extra):
     merged = copy.deepcopy(base)
     for key, value in extra.items():
-        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+        if value is None:
+            merged.pop(key, None)
+        elif isinstance(value, dict) and isinstance(merged.get(key), dict):
             merged[key] = deep_merge(merged[key], value)
         else:
             merged[key] = copy.deepcopy(value)
     return merged
 
 
-values = deep_merge(yaml.safe_load(CHART_VALUES.read_text(encoding="utf-8")) or {}, overrides)
-expected = {
-    "deployment pod": values["controllers"]["main"]["pod"]["securityContext"],
-    "main container": values["controllers"]["main"]["containers"]["main"]["securityContext"],
-    "job pod": values["migrations"]["podSecurityContext"],
-    "migrate container": values["migrations"]["securityContext"],
-}
+def lookup(mapping, path):
+    current = mapping
+    for key in path:
+        if not isinstance(current, dict) or key not in current:
+            return ABSENT
+        current = current[key]
+    return current
+
+
+defaults = yaml.safe_load(CHART_VALUES.read_text(encoding="utf-8")) or {}
+merged_values = deep_merge(defaults, overrides)
+expected = {label: lookup(merged_values, path) for label, path in CONTEXT_PATHS.items()}
 
 
 deployment = next(
@@ -87,20 +105,27 @@ targets = {
 }
 
 for label, spec in targets.items():
+    want = expected[label]
+    if want is ABSENT or want == {}:
+        if "securityContext" in spec:
+            fail(
+                f"{label} securityContext must be absent after the override\n"
+                f"  rendered: {spec['securityContext']}"
+            )
+        continue
     rendered = spec.get("securityContext") or {}
-    want = expected[label] or {}
     if rendered != want:
         fail(f"{label} securityContext mismatch\n  expected: {want}\n  rendered: {rendered}")
 
 if not overrides:
     for label in ("deployment pod", "job pod"):
-        context = expected[label]
+        context = expected[label] if isinstance(expected[label], dict) else {}
         if context.get("runAsNonRoot") is not True:
             fail(f"{label} must set runAsNonRoot: true")
         if context.get("seccompProfile", {}).get("type") != "RuntimeDefault":
             fail(f"{label} must set seccompProfile.type: RuntimeDefault")
     for label in ("main container", "migrate container"):
-        context = expected[label]
+        context = expected[label] if isinstance(expected[label], dict) else {}
         if context.get("allowPrivilegeEscalation") is not False:
             fail(f"{label} must set allowPrivilegeEscalation: false")
         if "ALL" not in (context.get("capabilities", {}) or {}).get("drop", []):
