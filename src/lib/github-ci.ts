@@ -142,8 +142,9 @@ export interface GithubPackageInfo {
 export async function fetchPackages(repoFullName: string): Promise<GithubPackageInfo[]> {
   const url = `${GITHUB_API}/repos/${repoFullName}/packages?per_page=100`;
   try {
-    return fetchPaginated<GithubPackageInfo>(url);
+    return await fetchPaginated<GithubPackageInfo>(url);
   } catch (error) {
+    // A 404 means packages are disabled or inaccessible for this token, not "none found".
     if (error instanceof Error && error.message.includes("404")) return [];
     throw error;
   }
