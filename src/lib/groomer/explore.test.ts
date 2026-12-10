@@ -1342,7 +1342,7 @@ describe("exploreRepository inference ledger (dispatch#1790)", () => {
     }) as unknown as typeof fetch;
   }
 
-  it("reports one record per round, stamped exploration, with usage and the served model", async () => {
+  it("reports one record per round, stamped exploration, with usage and the reported model", async () => {
     const fetchImpl = completionFetch(
       {
         message: { content: null, tool_calls: [toolCall("1", "submit_findings", { files: ["a.ts"], ask: "why", notes: "" })] },
@@ -1361,7 +1361,7 @@ describe("exploreRepository inference ledger (dispatch#1790)", () => {
     expect(reports[0]).toMatchObject({
       stage: "exploration",
       requestedModel: "local-pool",
-      servedModel: "local-pool-served",
+      reportedModel: "local-pool-served",
       transportAttempts: 1,
       schemaDowngraded: false,
       outcome: "ok",
@@ -1433,5 +1433,58 @@ describe("exploreRepository inference ledger (dispatch#1790)", () => {
     });
     const result = await exploreRepository(options, makeDeps({}, fetchImpl));
     expect(result.files).toEqual(["a.ts"]);
+  });
+
+  /** A 2xx JSON completion with an arbitrary body, for the unusable-response shapes. */
+  function rawCompletionFetch(body: Record<string, unknown>): typeof fetch {
+    return vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => body,
+      text: async () => "",
+    }) as unknown as typeof fetch;
+  }
+
+  it.each([
+    { label: "no choices", body: { model: "local-pool", choices: [] } },
+    { label: "a message with neither content nor tool calls", body: { model: "local-pool", choices: [{ message: {} }] } },
+    { label: "blank content and no tool calls", body: { model: "local-pool", choices: [{ message: { content: "   ", tool_calls: [] } }] } },
+  ])("records a 2xx with $label as refused, not ok", async ({ body }) => {
+    const fetchImpl = rawCompletionFetch(body);
+    const reports: Array<{ outcome: string; usage: unknown }> = [];
+
+    const result = await exploreRepository(
+      { ...options, report: (call) => reports.push(call as never) },
+      makeDeps({}, fetchImpl),
+    );
+
+    expect(reports).toHaveLength(1);
+    expect(reports[0].outcome).toBe("refused");
+    // The round still ends the loop with what the run has, as a prose answer does.
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(result.toolCalls).toEqual([]);
+  });
+
+  it("records an unusable 2xx without usage as missing usage and no outage gap", async () => {
+    const reports: Array<{ usage: unknown }> = [];
+    const result = await exploreRepository(
+      { ...options, report: (call) => reports.push(call as never) },
+      makeDeps({}, rawCompletionFetch({ model: "local-pool", choices: [] })),
+    );
+
+    expect(reports[0].usage).toBeNull();
+    expect(result.gaps.unavailable).toBe(false);
+    expect(result.warnings).toEqual([]);
+  });
+
+  it("records a round that returned tool calls as ok even with no text", async () => {
+    const fetchImpl = completionFetch({
+      message: { content: null, tool_calls: [toolCall("1", "submit_findings", { files: ["a.ts"], ask: "why", notes: "" })] },
+    });
+    const reports: Array<{ outcome: string }> = [];
+
+    await exploreRepository({ ...options, report: (call) => reports.push(call as never) }, makeDeps({}, fetchImpl));
+
+    expect(reports[0].outcome).toBe("ok");
   });
 });

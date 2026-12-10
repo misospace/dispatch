@@ -5403,7 +5403,7 @@ Investigate session handling in auth module.`;
       return {
         stage: "planning",
         requestedModel: "gpt-4o-mini",
-        servedModel: "gpt-4o-mini-served",
+        reportedModel: "gpt-4o-mini-served",
         transportAttempts: 1,
         schemaDowngraded: false,
         usage: { inputTokens: 100, outputTokens: 10, cachedInputTokens: null, reasoningTokens: null },
@@ -5508,6 +5508,26 @@ Investigate session handling in auth module.`;
       expect(inference.bindings.exploration).toBe("explore-small");
       expect(inference.bindings.planning).toBe("gpt-4o-mini");
       expect(inference.bindings.repair).toBe("gpt-4o-mini");
+    });
+
+    it("records the exploration binding the exploration call actually asks under", async () => {
+      mocks.getHostedGroomerConfig.mockReturnValue({ ...mockConfig, toolLoopEnabled: true });
+      mocks.exploreRepository.mockResolvedValue(mockExploration);
+      mocks.callGroomerLLM.mockImplementation(async (options: CallLlmOptions) => {
+        options.report?.(inferenceCall());
+        return mockOutput;
+      });
+
+      await runHostedGroomer();
+
+      const askedModel = (mocks.exploreRepository.mock.calls[0]?.[0] ?? {}) as { model?: string };
+      const inference = finalRunData().inferenceUsage as { bindings: Record<string, string> };
+      // The recorded binding is the model the run asked for on the wire, never
+      // a configured alias it did not use. #1789 gives exploration its own
+      // binding and switches this call to it; until then both sides are
+      // `config.model`, and a binding that drifted from the call is a bug.
+      expect(askedModel.model).toBe("gpt-4o-mini");
+      expect(inference.bindings.exploration).toBe(askedModel.model);
     });
 
     it("hands the ledger report to the exploration loop and the plan call", async () => {

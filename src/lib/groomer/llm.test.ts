@@ -774,7 +774,7 @@ describe("callGroomerLLM inference ledger (dispatch#1790)", () => {
     expect(reports[0]).toMatchObject({
       stage: "planning",
       requestedModel: "gpt-4o-mini",
-      servedModel: "llama-3-3b-q8",
+      reportedModel: "llama-3-3b-q8",
       transportAttempts: 1,
       schemaDowngraded: false,
       outcome: "ok",

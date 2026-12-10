@@ -134,9 +134,11 @@ model call.
 
 Each call record carries:
 
-- the model alias the stage asked for, and the model the backend reported
-  serving when the response names one — the requested alias and the verified
-  deployment stay distinguishable;
+- the model alias the stage asked for (`requestedModel`), and the identity the
+  provider reported on the response (`reportedModel`) when the response names
+  one. `reportedModel` is response metadata, not a verified deployment: a
+  gateway such as LiteLLM can echo the requested alias. The ledger stores both
+  and never merges them;
 - logical calls versus transport attempts: one logical call can span transient
   retries and the `json_schema` → `json_object` fallback, and the record counts
   the HTTP requests behind it and flags the downgrade;
@@ -144,8 +146,12 @@ Each call record carries:
   when the response carries them. A response with no usage reports `null`,
   which is not the same as a reported zero, and a reported zero stays zero;
 - elapsed milliseconds and the call's outcome: `ok`, `failed`, `timeout`,
-  `refused` (a 2xx with no usable content), or `parse_failed` (an answer that
-  was not JSON, which triggers the repair turn).
+  `refused` (a 2xx with no usable completion), or `parse_failed` (an answer
+  that was not JSON, which triggers the repair turn). A usable completion is
+  text the caller can read or tool calls it can run. An empty `choices` list,
+  or a message with neither, is `refused`: an HTTP success alone is not a
+  completion, for a plan call or for an exploration round. The exploration loop
+  ends on either shape and keeps what it already gathered.
 
 The stages map onto the run's own paths: every exploration round of the tool
 loop is one call (`src/lib/groomer/explore.ts`), the plan call and its
@@ -172,7 +178,15 @@ requested, and the binding record follows the configuration the run resolved.
 The read side projects the record into the run's operator view
 (`buildGroomingRunView`): per-stage logical calls, transport attempts, token
 sums over the calls that reported them (with the count of calls that reported
-none), elapsed time, outcome counts and the schema-downgrade count. Rows that
+none), elapsed time, outcome counts and the schema-downgrade count. For models
+it lists, per stage, the distinct requested aliases (`requestedModels`) and the
+distinct reported identities (`reportedModels`), plus `reportedModelStatus`:
+`unknown` when no call named one, `single` when every naming call named the
+same one, `mixed` when they disagreed. The view therefore attributes a stage's
+totals to no single reported identity: a `mixed` or `unknown` status says the
+identity behind those totals is not established. Each list is bounded to eight
+entries, and the raw `inferenceUsage.calls` record on the run detail API keeps
+the per-call pairing of requested alias, reported identity and usage. Rows that
 predate the contract carry no record, and the view reads `null` for them;
 existing history consumers keep working unchanged.
 

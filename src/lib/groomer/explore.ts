@@ -11,7 +11,7 @@ import { sanitizeModelJson, sanitizeModelText } from "./sanitize";
 import { litellmSessionHeaders } from "./session-affinity";
 import {
   extractInferenceUsage,
-  extractServedModel,
+  extractReportedModel,
   reportInferenceCall,
   type GroomerInferenceCall,
   type GroomerInferenceOutcome,
@@ -368,7 +368,7 @@ export async function exploreRepository(
       // failed until a usable completion body proves otherwise.
       const roundStartedAt = Date.now();
       let outcome: GroomerInferenceOutcome = "failed";
-      let servedModel: string | null = null;
+      let reportedModel: string | null = null;
       let usage: GroomerInferenceTokens | null = null;
       try {
         const response = await deps.fetchImpl(`${options.baseUrl}/chat/completions`, {
@@ -398,13 +398,18 @@ export async function exploreRepository(
         }
 
         const data = await response.json();
-        servedModel = extractServedModel(data);
+        reportedModel = extractReportedModel(data);
         usage = extractInferenceUsage(data);
-        outcome = "ok";
         const message = data.choices?.[0]?.message;
         const toolCalls = message?.tool_calls;
+        const hasToolCalls = Array.isArray(toolCalls) && toolCalls.length > 0;
+        // A 2xx is not a completion. No choices, or a message with neither text
+        // nor tool calls, is a refused or filtered answer: record `refused`, as
+        // llm.ts does for an empty plan response. Control flow is unchanged.
+        const hasText = typeof message?.content === "string" && message.content.trim().length > 0;
+        outcome = hasToolCalls || hasText ? "ok" : "refused";
 
-        if (!Array.isArray(toolCalls) || toolCalls.length === 0) {
+        if (!hasToolCalls) {
           // The model answered in prose instead of calling a tool. Nothing more
           // to gather; keep whatever it already looked at.
           break;
@@ -602,7 +607,7 @@ export async function exploreRepository(
         reportInferenceCall(options.report, {
           stage: "exploration",
           requestedModel: options.model,
-          servedModel,
+          reportedModel,
           transportAttempts: 1,
           schemaDowngraded: false,
           usage,

@@ -100,6 +100,14 @@ export interface GroomingRunApplicationView {
 }
 
 /**
+ * What the providers reported across one stage's calls. `unknown` when no call
+ * named an identity, `single` when every naming call named the same one,
+ * `mixed` when they disagreed. A stage's totals are therefore never read as
+ * one model's spend.
+ */
+export type GroomingRunReportedModelStatus = "unknown" | "single" | "mixed";
+
+/**
  * Per-stage inference usage rollup (#1790), projected from the run's
  * `inferenceUsage` record. Token sums cover the calls that reported the
  * number; `null` means no call reported it, which is not the same as zero —
@@ -109,9 +117,21 @@ export interface GroomingRunApplicationView {
  * entry rather than a fabricated zero.
  */
 export interface GroomingRunInferenceStageView {
-  requestedModel: string | null;
-  /** The first served model the backend named for the stage, when it named one. */
-  servedModel: string | null;
+  /**
+   * Requested aliases the stage's calls carried, in first-seen order. One
+   * entry for a stage that kept its binding; several means it changed
+   * mid-stage.
+   */
+  requestedModels: string[];
+  /**
+   * Distinct identities the providers reported on the stage's responses, in
+   * first-seen order. This is response metadata, not a verified deployment: a
+   * gateway can echo the requested alias. Stage totals are reported beside
+   * `reportedModelStatus` and are never attributed to one identity; the
+   * per-call pairing stays on the raw `inferenceUsage.calls` record.
+   */
+  reportedModels: string[];
+  reportedModelStatus: GroomingRunReportedModelStatus;
   logicalCalls: number;
   transportAttempts: number;
   elapsedMs: number;
@@ -403,6 +423,25 @@ function sumInferenceToken(calls: Obj[], field: string): number | null {
   return sum;
 }
 
+/** Bound the distinct-identity lists; the raw per-call record keeps every value. */
+const MAX_STAGE_MODELS = 8;
+
+function distinctStageModels(calls: Obj[], field: string): string[] {
+  const seen: string[] = [];
+  for (const call of calls) {
+    const model = str(call[field]);
+    if (model === null || seen.includes(model)) continue;
+    if (seen.length >= MAX_STAGE_MODELS) break;
+    seen.push(model);
+  }
+  return seen;
+}
+
+function reportedModelStatus(reportedModels: string[]): GroomingRunReportedModelStatus {
+  if (reportedModels.length === 0) return "unknown";
+  return reportedModels.length === 1 ? "single" : "mixed";
+}
+
 function inferenceStageView(calls: Obj[]): GroomingRunInferenceStageView {
   const outcomes: GroomingRunInferenceStageView["outcomes"] = { ok: 0, failed: 0, timeout: 0, refused: 0, parseFailed: 0 };
   let transportAttempts = 0;
@@ -410,8 +449,6 @@ function inferenceStageView(calls: Obj[]): GroomingRunInferenceStageView {
   let schemaDowngradedCalls = 0;
   let callsWithUsage = 0;
   let callsWithoutUsage = 0;
-  let requestedModel: string | null = null;
-  let servedModel: string | null = null;
   for (const call of calls) {
     const outcomeKey = typeof call.outcome === "string" ? INFERENCE_OUTCOME_KEYS[call.outcome] : undefined;
     if (outcomeKey !== undefined) outcomes[outcomeKey] += 1;
@@ -422,12 +459,12 @@ function inferenceStageView(calls: Obj[]): GroomingRunInferenceStageView {
     if (call.schemaDowngraded === true) schemaDowngradedCalls += 1;
     if (isObj(call.usage)) callsWithUsage += 1;
     else callsWithoutUsage += 1;
-    if (requestedModel === null) requestedModel = str(call.requestedModel);
-    if (servedModel === null) servedModel = str(call.servedModel);
   }
+  const reportedModels = distinctStageModels(calls, "reportedModel");
   return {
-    requestedModel,
-    servedModel,
+    requestedModels: distinctStageModels(calls, "requestedModel"),
+    reportedModels,
+    reportedModelStatus: reportedModelStatus(reportedModels),
     logicalCalls: calls.length,
     transportAttempts,
     elapsedMs,

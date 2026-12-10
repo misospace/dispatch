@@ -8,7 +8,7 @@ import { sanitizeForStorage, sanitizeModelText } from "./sanitize";
 import { litellmSessionHeaders } from "./session-affinity";
 import {
   extractInferenceUsage,
-  extractServedModel,
+  extractReportedModel,
   reportInferenceCall,
   type GroomerInferenceCall,
   type GroomerInferenceOutcome,
@@ -363,7 +363,7 @@ export async function callGroomerLLM(options: CallLlmOptions): Promise<unknown> 
   const startedAt = Date.now();
   const tally: AttemptTally = { transportAttempts: 0, schemaDowngraded: false };
   let outcome: GroomerInferenceOutcome = "failed";
-  let servedModel: string | null = null;
+  let reportedModel: string | null = null;
   let usage: GroomerInferenceTokens | null = null;
 
   try {
@@ -385,7 +385,7 @@ export async function callGroomerLLM(options: CallLlmOptions): Promise<unknown> 
     }
 
     const data = await response.json();
-    servedModel = extractServedModel(data);
+    reportedModel = extractReportedModel(data);
     usage = extractInferenceUsage(data);
     const content = data.choices?.[0]?.message?.content;
     if (!content || typeof content !== "string") {
@@ -423,7 +423,7 @@ export async function callGroomerLLM(options: CallLlmOptions): Promise<unknown> 
     reportInferenceCall(options.report, {
       stage: options.stage ?? "planning",
       requestedModel: options.model,
-      servedModel,
+      reportedModel,
       transportAttempts: tally.transportAttempts,
       schemaDowngraded: tally.schemaDowngraded,
       usage,

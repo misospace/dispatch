@@ -3,7 +3,7 @@ import {
   MAX_RECORDED_INFERENCE_CALLS,
   createInferenceLedger,
   extractInferenceUsage,
-  extractServedModel,
+  extractReportedModel,
   reportInferenceCall,
   type GroomerInferenceBudgets,
   type GroomerInferenceCall,
@@ -23,7 +23,7 @@ function call(overrides: Partial<GroomerInferenceCall> = {}): GroomerInferenceCa
   return {
     stage: "planning",
     requestedModel: "gpt-4o-mini",
-    servedModel: "gpt-4o-mini-2024-07-18",
+    reportedModel: "gpt-4o-mini-2024-07-18",
     transportAttempts: 1,
     schemaDowngraded: false,
     usage: { inputTokens: 100, outputTokens: 20, cachedInputTokens: null, reasoningTokens: null },
@@ -73,16 +73,16 @@ describe("extractInferenceUsage", () => {
   });
 });
 
-describe("extractServedModel", () => {
+describe("extractReportedModel", () => {
   it("returns the trimmed model the backend reported serving", () => {
-    expect(extractServedModel({ model: "  llama-3-q8  " })).toBe("llama-3-q8");
+    expect(extractReportedModel({ model: "  llama-3-q8  " })).toBe("llama-3-q8");
   });
 
   it("returns null when no deployment is named", () => {
-    expect(extractServedModel({})).toBeNull();
-    expect(extractServedModel({ model: "" })).toBeNull();
-    expect(extractServedModel({ model: 42 })).toBeNull();
-    expect(extractServedModel(undefined)).toBeNull();
+    expect(extractReportedModel({})).toBeNull();
+    expect(extractReportedModel({ model: "" })).toBeNull();
+    expect(extractReportedModel({ model: 42 })).toBeNull();
+    expect(extractReportedModel(undefined)).toBeNull();
   });
 });
 
@@ -110,14 +110,14 @@ describe("createInferenceLedger", () => {
     ledger.record(
       call({
         requestedModel: " model\u0000 name ",
-        servedModel: "served\u0001",
+        reportedModel: "served\u0001",
         transportAttempts: -3,
         elapsedMs: Number.NaN,
       }),
     );
     const recorded = ledger.snapshot().calls[0];
     expect(recorded.requestedModel).toBe("model name");
-    expect(recorded.servedModel).toBe("served");
+    expect(recorded.reportedModel).toBe("served");
     expect(recorded.transportAttempts).toBe(0);
     expect(recorded.elapsedMs).toBe(0);
   });

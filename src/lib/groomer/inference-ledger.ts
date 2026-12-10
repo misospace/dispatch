@@ -9,7 +9,10 @@
  * so usage can be attributed to a stage and a model instead of a run total:
  *
  *  - the requested model alias per stage (the effective binding) and the
- *    model the backend reported serving (the verified deployment),
+ *    identity the provider reported on the response — metadata, not a
+ *    verified deployment: a gateway such as LiteLLM can echo the requested
+ *    alias or name a different one, so the two are recorded separately and
+ *    never conflated,
  *  - logical calls vs transport attempts,
  *  - provider-reported token counts when the response carries them, and
  *    never a fabricated number when it does not (`usage: null` is "missing",
@@ -55,8 +58,11 @@ export interface GroomerInferenceCall {
   stage: GroomerInferenceStage;
   /** The model alias the stage asked for (its effective binding). */
   requestedModel: string;
-  /** The model the backend reported serving, when the response named one. */
-  servedModel: string | null;
+  /**
+   * The model identity the provider reported on the response — response
+   * metadata, not a verified deployment: a gateway can echo the requested alias.
+   */
+  reportedModel: string | null;
   /** HTTP requests behind this logical call: retries and the schema fallback included. */
   transportAttempts: number;
   /** True when a `json_schema` rejection downgraded the call to `json_object`. */
@@ -136,8 +142,11 @@ export function extractInferenceUsage(data: unknown): GroomerInferenceTokens | n
   };
 }
 
-/** The model the backend reports serving (litellm echoes it on the completion). */
-export function extractServedModel(data: unknown): string | null {
+/**
+ * The model identity a provider reports on a chat completion — response
+ * metadata, not a verified deployment: a gateway can echo the requested alias.
+ */
+export function extractReportedModel(data: unknown): string | null {
   if (!isObj(data)) return null;
   const model = data.model;
   return typeof model === "string" && model.trim() ? model.trim() : null;
@@ -177,7 +186,7 @@ function normalizeCall(call: GroomerInferenceCall): GroomerInferenceCall | null 
   return {
     stage: call.stage,
     requestedModel,
-    servedModel: modelString(call.servedModel),
+    reportedModel: modelString(call.reportedModel),
     transportAttempts: boundedCount(call.transportAttempts),
     schemaDowngraded: call.schemaDowngraded === true,
     usage: normalizeUsage(call.usage),

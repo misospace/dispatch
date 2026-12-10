@@ -688,7 +688,7 @@ describe("buildGroomingRunView inference attribution (dispatch#1790)", () => {
         {
           stage: "exploration",
           requestedModel: "explore-model",
-          servedModel: "explore-model-served",
+          reportedModel: "explore-model-served",
           transportAttempts: 1,
           schemaDowngraded: false,
           usage: { inputTokens: 500, outputTokens: 40, cachedInputTokens: null, reasoningTokens: null },
@@ -698,7 +698,7 @@ describe("buildGroomingRunView inference attribution (dispatch#1790)", () => {
         {
           stage: "exploration",
           requestedModel: "explore-model",
-          servedModel: null,
+          reportedModel: null,
           transportAttempts: 1,
           schemaDowngraded: false,
           usage: null,
@@ -708,7 +708,7 @@ describe("buildGroomingRunView inference attribution (dispatch#1790)", () => {
         {
           stage: "planning",
           requestedModel: "plan-model",
-          servedModel: "plan-model-served",
+          reportedModel: "plan-model-served",
           transportAttempts: 2,
           schemaDowngraded: true,
           usage: { inputTokens: 900, outputTokens: 120, cachedInputTokens: 256, reasoningTokens: 64 },
@@ -718,7 +718,7 @@ describe("buildGroomingRunView inference attribution (dispatch#1790)", () => {
         {
           stage: "repair",
           requestedModel: "plan-model",
-          servedModel: "plan-model-served",
+          reportedModel: "plan-model-served",
           transportAttempts: 1,
           schemaDowngraded: false,
           usage: { inputTokens: 1000, outputTokens: 200, cachedInputTokens: null, reasoningTokens: null },
@@ -741,9 +741,11 @@ describe("buildGroomingRunView inference attribution (dispatch#1790)", () => {
     const exploration = inference?.stages.exploration;
     expect(exploration?.logicalCalls).toBe(2);
     expect(exploration?.transportAttempts).toBe(2);
-    expect(exploration?.requestedModel).toBe("explore-model");
-    // The first served model the backend named; the second round named none.
-    expect(exploration?.servedModel).toBe("explore-model-served");
+    expect(exploration?.requestedModels).toEqual(["explore-model"]);
+    // The first round named an identity, the second named none: one distinct
+    // reported identity, and the status says so instead of a bare model name.
+    expect(exploration?.reportedModels).toEqual(["explore-model-served"]);
+    expect(exploration?.reportedModelStatus).toBe("single");
     // Sums cover the calls that reported; the call without usage adds nothing
     // and is counted as missing, not zero.
     expect(exploration?.inputTokens).toBe(500);
@@ -772,7 +774,7 @@ describe("buildGroomingRunView inference attribution (dispatch#1790)", () => {
           {
             stage: "planning",
             requestedModel: "m",
-            servedModel: null,
+            reportedModel: null,
             transportAttempts: 1,
             schemaDowngraded: false,
             usage: { inputTokens: 0, outputTokens: 0, cachedInputTokens: null, reasoningTokens: null },
@@ -791,7 +793,7 @@ describe("buildGroomingRunView inference attribution (dispatch#1790)", () => {
           {
             stage: "planning",
             requestedModel: "m",
-            servedModel: null,
+            reportedModel: null,
             transportAttempts: 1,
             schemaDowngraded: false,
             usage: null,
@@ -803,6 +805,49 @@ describe("buildGroomingRunView inference attribution (dispatch#1790)", () => {
     });
     expect(missing.inference?.stages.planning?.inputTokens).toBeNull();
     expect(missing.inference?.stages.planning?.callsWithoutUsage).toBe(1);
+  });
+
+  it("names the reported identity as unknown when no call reported one", () => {
+    const view = buildGroomingRunView({
+      inferenceUsage: inferenceRecord({
+        calls: [
+          { stage: "exploration", requestedModel: "m", reportedModel: null, transportAttempts: 1, schemaDowngraded: false, usage: null, elapsedMs: 10, outcome: "refused" },
+          { stage: "exploration", requestedModel: "m", reportedModel: "   ", transportAttempts: 1, schemaDowngraded: false, usage: null, elapsedMs: 10, outcome: "ok" },
+        ],
+      }),
+    });
+    expect(view.inference?.stages.exploration?.reportedModels).toEqual([]);
+    expect(view.inference?.stages.exploration?.reportedModelStatus).toBe("unknown");
+  });
+
+  it("reports mixed reported identities instead of attributing stage totals to the first one", () => {
+    const view = buildGroomingRunView({
+      inferenceUsage: inferenceRecord({
+        calls: [
+          { stage: "exploration", requestedModel: "alias-a", reportedModel: "alias-a", transportAttempts: 1, schemaDowngraded: false, usage: { inputTokens: 100, outputTokens: 5, cachedInputTokens: null, reasoningTokens: null }, elapsedMs: 10, outcome: "ok" },
+          { stage: "exploration", requestedModel: "alias-a", reportedModel: "other-deployment", transportAttempts: 1, schemaDowngraded: false, usage: { inputTokens: 200, outputTokens: 10, cachedInputTokens: null, reasoningTokens: null }, elapsedMs: 10, outcome: "ok" },
+        ],
+      }),
+    });
+    const stage = view.inference?.stages.exploration;
+    // Both identities are listed, in first-seen order, and the totals cover
+    // both calls rather than the model the first response named.
+    expect(stage?.reportedModels).toEqual(["alias-a", "other-deployment"]);
+    expect(stage?.reportedModelStatus).toBe("mixed");
+    expect(stage?.requestedModels).toEqual(["alias-a"]);
+    expect(stage?.inputTokens).toBe(300);
+  });
+
+  it("lists every requested alias when a stage changed binding mid-run", () => {
+    const view = buildGroomingRunView({
+      inferenceUsage: inferenceRecord({
+        calls: [
+          { stage: "planning", requestedModel: "plan-model", reportedModel: null, transportAttempts: 1, schemaDowngraded: false, usage: null, elapsedMs: 10, outcome: "ok" },
+          { stage: "planning", requestedModel: "fallback-model", reportedModel: null, transportAttempts: 1, schemaDowngraded: false, usage: null, elapsedMs: 10, outcome: "ok" },
+        ],
+      }),
+    });
+    expect(view.inference?.stages.planning?.requestedModels).toEqual(["plan-model", "fallback-model"]);
   });
 
   it("projects a deterministically skipped run with bindings and no stage entries", () => {
