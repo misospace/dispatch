@@ -5,6 +5,7 @@ on:
     paths:
       - charts/dispatch/**
       - scripts/check-helm-probes.py
+      - scripts/check-helm-securitycontext.py
       - .github/workflows/helm-lint.yaml
 
 jobs:
@@ -34,6 +35,9 @@ jobs:
         run: |
           python3 -m pip install --disable-pip-version-check PyYAML==6.0.2
           python3 scripts/check-helm-probes.py /tmp/dispatch-rendered.yaml
+
+      - name: Check rendered securityContext (defaults)
+        run: python3 scripts/check-helm-securitycontext.py /tmp/dispatch-rendered.yaml
 
       - name: Template chart (custom values)
         run: |
@@ -66,3 +70,36 @@ jobs:
                     key: uri
           EOF
           helm template dispatch charts/dispatch --values /tmp/test-values.yaml
+
+      # Same override-fixture pattern as check-helm-securitycontext.py expects:
+      # the rendered contexts must equal chart defaults deep-merged with these
+      # values, for the Deployment AND the migrate hook Job.
+      - name: Template chart (securityContext overrides)
+        run: |
+          cat > /tmp/sc-overrides.yaml <<'EOF'
+          controllers:
+            main:
+              pod:
+                securityContext:
+                  runAsUser: 65534
+                  runAsGroup: 65534
+                  fsGroup: 65534
+              containers:
+                main:
+                  securityContext:
+                    capabilities:
+                      drop: ["ALL", "NET_RAW"]
+          migrations:
+            podSecurityContext:
+              runAsUser: 65534
+              runAsGroup: 65534
+              fsGroup: 65534
+            securityContext:
+              capabilities:
+                add: ["NET_RAW"]
+          EOF
+          helm template dispatch charts/dispatch --values /tmp/sc-overrides.yaml > /tmp/dispatch-sc-overrides.yaml
+
+      - name: Check rendered securityContext (overrides)
+        run: |
+          python3 scripts/check-helm-securitycontext.py /tmp/dispatch-sc-overrides.yaml /tmp/sc-overrides.yaml
