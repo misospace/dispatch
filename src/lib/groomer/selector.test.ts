@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
 import { selectGroomingCandidate } from "./selector";
 import { computeGroomingIssueFingerprint } from "./freshness";
+import { resetLaneConfig, setLaneConfig } from "@/lib/lane-config";
 
 const mockToken = "test-agent-token";
 process.env.DISPATCH_AGENT_TOKEN = mockToken;
@@ -634,10 +635,22 @@ describe("selectGroomingCandidate", () => {
 
     beforeEach(() => {
       mocks.groomingRunFindMany.mockResolvedValue([]);
+      // The exemption requires a configured, claimable lane, so the fixture's
+      // "local" lane must exist; the others cover the fail-closed shapes.
+      setLaneConfig({
+        lanes: [
+          { id: "local", title: "Local", claimable: true, role: "default" },
+          { id: "frontier", title: "Frontier", claimable: true, role: "escalation" },
+          { id: "backlog", title: "Backlog", claimable: false },
+          { id: "review-hold", title: "Review Hold", claimable: false },
+        ],
+        laneAliases: { normal: "local", parked: "backlog" },
+      });
     });
 
     afterEach(() => {
       delete process.env.DISPATCH_QUEUE_ADMISSION_MODE;
+      resetLaneConfig();
     });
 
     it("leaves a prepared ready issue alone in every admission mode, for being unclaimed is not a gap", async () => {
@@ -661,6 +674,9 @@ describe("selectGroomingCandidate", () => {
       mocks.issueFindMany.mockResolvedValue([
         { ...unclaimed, id: "i1", number: 1 },
         { ...unclaimed, id: "i2", number: 2, groomedRunId: "run-2" },
+        // Claimed and fresh: nothing about it needs proving, so with the gate
+        // off its run row is not part of the batch.
+        { ...unclaimed, id: "i3", number: 3, labels: [...labels, "agent/bob"], groomedRunId: "run-3" },
       ]);
       mocks.groomingRunFindMany.mockResolvedValue([readyRun(), readyRun({ id: "run-2" })]);
       expect(await selectGroomingCandidate(hosted)).toBeNull();
@@ -757,6 +773,43 @@ describe("selectGroomingCandidate", () => {
       ]);
       mocks.groomingRunFindMany.mockResolvedValue([readyRun()]);
       expect(await selectGroomingCandidate(hosted)).toMatchObject({ number: 1, selectionReason: "classification" });
+    });
+
+    it("still grooms an unclaimed issue on a retired, unknown or non-claimable lane", async () => {
+      // Admission returns `admitted` for an implementation-ready plan whatever
+      // the lane, and the fingerprint ignores currentLane — so without the
+      // configured-claimable-lane condition these unroutable rows would be
+      // exempted and never groomed back onto a real lane.
+      process.env.DISPATCH_QUEUE_ADMISSION_MODE = "off";
+      const unroutable = [
+        ["retired unmapped lane id", "legacy"],
+        ["unknown lane id", "quantum"],
+        ["configured non-claimable lane", "review-hold"],
+        ["alias to the backlog lane", "parked"],
+      ] as const;
+      for (const [label, lane] of unroutable) {
+        mocks.issueFindMany.mockResolvedValue([{ ...unclaimed, id: "i1", number: 1, currentLane: lane }]);
+        mocks.groomingRunFindMany.mockResolvedValue([readyRun()]);
+        expect(await selectGroomingCandidate(hosted), label).toMatchObject({ number: 1, selectionReason: "classification" });
+      }
+      // An unroutable lane can never win the exemption, so no run lookup either.
+      expect(mocks.groomingRunFindMany).not.toHaveBeenCalled();
+    });
+
+    it("exempts an unclaimed issue whose lane is a valid alias of a claimable lane", async () => {
+      mocks.issueFindMany.mockResolvedValue([
+        { ...unclaimed, id: "i1", number: 1, currentLane: "normal" },
+      ]);
+      mocks.groomingRunFindMany.mockResolvedValue([readyRun()]);
+      expect(await selectGroomingCandidate(hosted)).toBeNull();
+    });
+
+    it("keeps a targeted run eligible for a prepared issue on a retired lane", async () => {
+      mocks.issueFindMany.mockResolvedValue([
+        { ...unclaimed, id: "i1", number: 1, currentLane: "legacy" },
+      ]);
+      mocks.groomingRunFindMany.mockResolvedValue([readyRun()]);
+      expect(await selectGroomingCandidate({ issueNumber: 1 })).toMatchObject({ number: 1, selectionReason: "targeted" });
     });
   });
 

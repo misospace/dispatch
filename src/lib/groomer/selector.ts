@@ -1,5 +1,5 @@
 import { prisma } from "@/lib/prisma";
-import { isBacklogLane, getBacklogLane } from "@/lib/lane-config";
+import { isBacklogLane, getBacklogLane, isClaimableLane, resolveLaneId } from "@/lib/lane-config";
 import {
   applyExcludedLabelExclusion,
   applyRenovateIssueExclusion,
@@ -192,13 +192,22 @@ export async function selectGroomingCandidate(
 
     const isReady = issue.labels.includes("status/ready");
     const unclaimed = !hasAgent;
+    // Admission only checks the lane for an escalation-only plan, so an
+    // implementation-ready plan (or an override) can admit an issue sitting on
+    // a retired, unknown or non-claimable lane — including through an alias.
+    // Such an issue is unroutable, so it never qualifies for the exemption and
+    // keeps its claim trigger; grooming is what moves it back onto a real lane.
+    const laneClaimable =
+      issue.currentLane != null && isClaimableLane(resolveLaneId(issue.currentLane) ?? "");
     // The only case that needs a run lookup before the issue can be left alone:
-    // unclaimed, nothing else missing, and a baseline the pass has not marked.
+    // unclaimed, nothing else missing, on a configured claimable lane, and a
+    // baseline the pass has not marked.
     const claimProbe =
       unclaimed &&
       !triageGap &&
       groomable &&
       isReady &&
+      laneClaimable &&
       issue.groomedIssueFingerprint != null &&
       issue.groomingStaleAt == null;
 
@@ -221,12 +230,14 @@ export async function selectGroomingCandidate(
 
   // One batched primary-key lookup shared by both admission reads (#1065's
   // withheld path and #1771's claim exemption), skipped when neither needs it.
-  const admissionRuns =
-    admissionMode === "off" && !scanned.some((c) => c.claimProbe)
-      ? null
-      : await loadAdmissionRuns(
-          scanned.map((c) => c.issue).filter((issue) => issue.groomedIssueFingerprint && issue.groomingStaleAt == null),
-        );
+  // With the gate off only the claim probes read at all: an already-claimed or
+  // non-ready row has no exemption to prove, so its run row is not loaded.
+  const needsAdmissionRun = (c: (typeof scanned)[number]) =>
+    (c.claimProbe || (admissionMode !== "off" && c.groomable && c.isReady)) &&
+    c.issue.groomedIssueFingerprint != null &&
+    c.issue.groomingStaleAt == null;
+  const probed = scanned.filter(needsAdmissionRun);
+  const admissionRuns = probed.length > 0 ? await loadAdmissionRuns(probed.map((c) => c.issue)) : null;
 
   const candidates = scanned
     .filter((c) => !isRenovateIssue(c.issue))
@@ -238,7 +249,7 @@ export async function selectGroomingCandidate(
       // readers, and `admitted` does not depend on the mode argument, so an `off`
       // gate is evaluated rather than skipped. It cannot stand in for evidence.
       const admissionDecision =
-        admissionRuns && c.groomable && c.isReady && issue.groomedIssueFingerprint && issue.groomingStaleAt == null
+        admissionRuns && needsAdmissionRun(c)
           ? evaluateQueueAdmission(issue, {
               mode: admissionMode === "off" ? "audit" : admissionMode,
               run: issue.groomedRunId ? admissionRuns.get(issue.groomedRunId) : null,
@@ -258,8 +269,15 @@ export async function selectGroomingCandidate(
       // is admission's rule (#1062 readiness, #1063 application, #1064 freshness)
       // over the baseline and the run behind it. Unproven stays groomable on
       // purpose: no baseline, an edit, an unpinned, dry-run, partial or failed
-      // run, unreadiness, an evidence or lane mismatch, a worker-owned status.
-      const groomingIsCurrent = c.claimProbe && admissionDecision !== null && admissionDecision.admitted;
+      // run, unreadiness, an evidence or lane mismatch, a worker-owned status, a
+      // lane that is retired, unconfigured or non-claimable (checked in
+      // claimProbe). A bare `admitted` is not the proof: it also answers
+      // non-ready effective statuses (`not_gated`).
+      const groomingIsCurrent =
+        c.claimProbe &&
+        admissionDecision !== null &&
+        admissionDecision.admitted &&
+        admissionDecision.basis !== "not_gated";
       const claimGap = c.unclaimed && !groomingIsCurrent;
       const needsClassification = c.triageGap || claimGap;
 
@@ -279,10 +297,11 @@ export async function selectGroomingCandidate(
       if (!c.hasLane && !c.isBacklog) score += 25;
       if (c.freshnessUnknown && score === 0) score = FRESHNESS_UNKNOWN_SCORE;
 
-      // The reason names the strongest real trigger, and a claim-only gap is the
-      // weakest one (#1771). An unclaimed stale or withheld issue still reports
-      // "stale" or "admission_withheld", so `candidateSource` says why the row was
-      // picked and not only that nobody holds it.
+      // The reason names the strongest real trigger, and a bare claim gap is
+      // named only when nothing stronger is present (#1771). An unclaimed stale
+      // or withheld issue still reports "stale" or "admission_withheld", so
+      // `candidateSource` says why the row was picked and not only that nobody
+      // holds it.
       const selectionReason: GroomingSelectionReason =
         options.issueNumber !== undefined
           ? "targeted"

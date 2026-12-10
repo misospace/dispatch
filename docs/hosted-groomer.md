@@ -487,16 +487,19 @@ Freshness unknown: issues groomed before this existed, or through `POST /api/iss
 
 A missing `agent/*` label is not a reason to groom (#1771). A claim is not triage: plan validation rejects `agent/*` in `labelsToAdd` and in `labelsToRemove`, and the freshness fingerprint excludes claim labels. So no groom can repair a missing claim, and an issue that only lacks a claim would come back for a model call on every cooldown, forever. A worker claim or an operator assignment is the only writer of an `agent/*` label, and neither is grooming.
 
-Dispatch grooms such an issue only while it cannot prove that the issue's own grooming result is current. It reads the freshness baseline and the `GroomingRun` behind it, and applies the same rule as [worker admission](#worker-admission). It grooms the issue when any of these is true:
+Dispatch grooms such an issue only while it cannot prove that the issue's own grooming result is current. It reads the freshness baseline and the `GroomingRun` behind it, and applies the same rule as [worker admission](#worker-admission) — plus one condition admission itself does not check: the issue's stored lane must resolve (aliases included) to a configured, claimable lane, because admission only validates the lane for an escalation-only plan and a retired or non-claimable lane makes the row unroutable. It grooms the issue when any of these is true:
 
 - the issue has no baseline, or the freshness pass marked the result stale;
 - the cached issue no longer matches the baseline fingerprint, so an edit the freshness pass has not recorded yet still costs a groom;
 - a baseline that rests on repository evidence is not pinned to a verified SHA;
 - the run behind the baseline is missing, or was a dry run, or did not reach `stage: "applied"` with `status: "completed"`;
 - the plan has no readiness decision, is not `ready`, or is bound to another evidence digest;
-- the plan admitted the issue for escalation only, and the issue is not on the escalation lane.
+- the plan admitted the issue for escalation only, and the issue is not on the escalation lane;
+- the stored lane is retired, unconfigured, or non-claimable (also through an alias to the backlog lane) — re-grooming is the only writer that can move the issue back onto a lane a worker can claim.
 
-The configured admission mode is not evidence here. `off` and `audit` withhold nothing, so neither can make a result current, and an unclaimed issue is exempted the same way in every mode. The exemption also does not depend on `admissionRegroom`: the selector reads the baseline columns always, and reads the `GroomingRun` rows in one batched primary-key lookup only when a candidate needs them. When the currentness cannot be proved, the issue keeps its old place in the queue. The claim gap scores below every other gap, so real work wins the tick.
+An admission decision that never gated the issue (`not_gated`) is not proof either; only a gated decision that admits counts.
+
+The configured admission mode is not evidence here. `off` and `audit` withhold nothing, so neither can make a result current, and an unclaimed issue is exempted the same way in every mode. The exemption also does not depend on `admissionRegroom`: the selector reads the baseline columns always, and reads the `GroomingRun` rows in one batched primary-key lookup only when a candidate needs them. When the currentness cannot be proved, the issue keeps its old place in the queue, and a claim-only gap never names the pick: `selectionReason` reports the strongest trigger by precedence (triage gap, staleness, withheld admission) before a bare missing claim, so a run record says what the groomer can actually repair.
 
 ### Blocked verdict reconsideration (#1459)
 
