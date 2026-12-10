@@ -316,10 +316,8 @@ async function executeGroomerRun(
           }
         : null,
       planning: { timeoutMs: config.timeoutMs, maxContextBytes: config.maxContextBytes },
-      // The configured cap only until the stage is reached: the effective cap
-      // (min of this and the run's remaining time) is recorded by the model
-      // stage, so a truncated or skipped repair turn is never read as having
-      // had the full timeout.
+      // Seeded null so a truncated or skipped repair turn is never read as
+      // having had the full timeout.
       repair: { timeoutMs: config.timeoutMs, effectiveTimeoutMs: null },
     },
   });
