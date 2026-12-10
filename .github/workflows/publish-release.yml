@@ -88,7 +88,9 @@ jobs:
             exit 1
           fi
           # Fail before cutting the tag, not after: Publish Chart runs off the
-          # release event and enforces the same parity gate.
+          # release event and enforces the same parity gate. Uses the
+          # runner-preinstalled mikefarah yq — do NOT pip-install the python
+          # jq-wrapper yq: its flags differ and it shadows the good one on PATH.
           CHART_VERSION=$(yq -r .version charts/dispatch/Chart.yaml)
           CHART_APPVERSION=$(yq -r .appVersion charts/dispatch/Chart.yaml)
           if [ "$CHART_VERSION" != "$VERSION" ] || [ "$CHART_APPVERSION" != "$VERSION" ]; then
