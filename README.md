@@ -750,3 +750,5 @@ docker run -p 3000:3000 \
 ## License
 
 [AGPL-3.0-only](LICENSE). See [licensing and corresponding source](docs/licensing.md).
+
+Each release publishes its source archive and a provenance file with the image and chart digests. See [release artifacts and acceptance](docs/operations.md).

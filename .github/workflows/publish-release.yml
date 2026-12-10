@@ -124,6 +124,9 @@ jobs:
             gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$MERGE_SHA" >/dev/null
           fi
 
+      # Assets are not attached here: publish-source.yml keys off the published
+      # release, so this manual path gets the source archive and the provenance
+      # file the same way a release-please release does.
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
