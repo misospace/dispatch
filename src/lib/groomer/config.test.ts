@@ -24,6 +24,8 @@ const MANAGED_ENV_KEYS = [
   "DISPATCH_GROOMER_TOKEN",
   "DISPATCH_GROOMER_TRUSTED_LOGINS",
   "DISPATCH_GROOMER_EXTERNAL_REPLIES",
+  "DISPATCH_GROOMER_EXPLORE_MODEL",
+  "DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS",
 ];
 
 function clearManagedEnv() {
@@ -450,5 +452,67 @@ describe("groomer config: DISPATCH_LLM_BASE_URL validation (#1741)", () => {
     const config = getHostedGroomerConfig();
     expect(config.enabled).toBe(false);
     expect(config.llmBaseUrl).toBeNull();
+  });
+});
+
+describe("groomer stage model bindings (#1789)", () => {
+  beforeEach(() => {
+    for (const key of MANAGED_ENV_KEYS) delete process.env[key];
+    process.env.DISPATCH_HOSTED_GROOMER_ENABLED = "true";
+    process.env.DISPATCH_LLM_BASE_URL = "https://llm.example.com";
+    process.env.DISPATCH_LLM_API_KEY = "test-key";
+    process.env.DISPATCH_GROOMER_MODEL = "planner-model";
+  });
+
+  afterAll(() => {
+    for (const key of MANAGED_ENV_KEYS) delete process.env[key];
+  });
+
+  it("binds both stages to DISPATCH_GROOMER_MODEL when the override is unset", () => {
+    const config = getHostedGroomerConfig();
+    expect(config.model).toBe("planner-model");
+    expect(config.exploreModel).toBe("planner-model");
+  });
+
+  it("treats an empty or whitespace override as unset", () => {
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL = "";
+    expect(getHostedGroomerConfig().exploreModel).toBe("planner-model");
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL = "   ";
+    expect(getHostedGroomerConfig().exploreModel).toBe("planner-model");
+  });
+
+  it("binds the exploration stage to the override and keeps the plan model", () => {
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL = "  explore-model  ";
+    const config = getHostedGroomerConfig();
+    expect(config.exploreModel).toBe("explore-model");
+    expect(config.model).toBe("planner-model");
+  });
+
+  it("derives the exploration budget from the exploration stage's window", () => {
+    process.env.DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS = "262144";
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS = "8192";
+    const config = getHostedGroomerConfig();
+    expect(config.exploration.source).toBe("explore-derived");
+    expect(config.exploration.maxTotalBytes).toBe(Math.floor(8192 * 0.35 * 3.5));
+  });
+
+  it("keeps the legacy derivation when the exploration window is unset", () => {
+    process.env.DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS = "131072";
+    expect(getHostedGroomerConfig().exploration.source).toBe("derived");
+  });
+
+  it("fails clearly on a malformed exploration window at config load", () => {
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS = "not-a-number";
+    expect(() => getHostedGroomerConfig()).toThrow(
+      /DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS must be a whole number of tokens/,
+    );
+  });
+
+  it("a disabled groomer stays disabled and ignores a malformed exploration window", () => {
+    delete process.env.DISPATCH_HOSTED_GROOMER_ENABLED;
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS = "not-a-number";
+    const config = getHostedGroomerConfig();
+    expect(config.enabled).toBe(false);
+    expect(config.exploreModel).toBe("gpt-4o-mini");
   });
 });

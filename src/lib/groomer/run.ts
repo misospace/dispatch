@@ -290,6 +290,14 @@ async function executeGroomerRun(
   // cold context on a fresh backend. Derived from the run row, so a run keeps
   // one id for its whole life and two runs never share a pin.
   const sessionId = groomerSessionId(groomingRun.id);
+  // #1789: when the exploration stage is bound to a different model than the
+  // plan stage, the two are distinct model histories and must not share one
+  // LiteLLM pin — a shared id would route both stages to one deployment's
+  // pin. The same model (the default) keeps today's single pin unchanged.
+  const exploreSessionId =
+    config.exploreModel === config.model
+      ? sessionId
+      : groomerSessionId(`${groomingRun.id}-explore`);
 
   // #1362: `upsertLease` RENEWS an existing (agent, issue) row instead of
   // creating one, and a plain renewal keeps that row's own claim token — the
@@ -708,7 +716,9 @@ async function executeGroomerRun(
       ? await deps.exploreRepository({
           baseUrl: config.llmBaseUrl!,
           apiKey: config.apiKey!,
-          model: config.model,
+          // #1789: the exploration stage's own model binding; the plan stage
+          // below keeps `config.model`.
+          model: config.exploreModel,
           repoFullName: candidate.repoFullName,
           prompt: context,
           timeoutMs: config.exploration.timeoutMs,
@@ -718,7 +728,7 @@ async function executeGroomerRun(
           maxFileBytes: config.exploration.maxFileBytes,
           maxDirEntries: config.maxDirEntries,
           pinnedRef: evidence.headSha ?? undefined,
-          sessionId,
+          sessionId: exploreSessionId,
         })
       : null;
 
@@ -749,6 +759,9 @@ async function executeGroomerRun(
           relatedWorkRefs: exploration.relatedWorkRefs,
           evidence: summarizeEvidenceForPersistence(evidence),
           exploration: {
+            // The effective exploration-stage model binding (#1789); the plan
+            // stage's model stays the run row's `model` column.
+            model: config.exploreModel,
             budget: config.exploration,
             files: exploration.files,
             ask: exploration.ask,

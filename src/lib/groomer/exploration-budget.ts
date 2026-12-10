@@ -6,12 +6,15 @@
  * not for a multi-turn tool loop, so the loop routinely exhausted its budget
  * partway through an investigation and stopped early.
  *
- * Three ways to size it, most specific first:
+ * Ways to size it, most specific first:
  *   1. the individual env overrides,
- *   2. `DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS` — derive from the model's real
+ *   2. `DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS` — the exploration
+ *      stage's own model window (#1789), which wins over the plan model's so
+ *      a smaller exploration model never inherits an oversized budget,
+ *   3. `DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS` — derive from the model's real
  *      context window, which is the honest answer for a self-hosted model whose
  *      window does not match what a named mode assumes,
- *   3. `DISPATCH_GROOMER_CONTEXT_MODE` — small | medium | large.
+ *   4. `DISPATCH_GROOMER_CONTEXT_MODE` — small | medium | large.
  */
 
 export type ContextMode = "small" | "medium" | "large";
@@ -23,8 +26,8 @@ export interface ExplorationBudget {
   maxFileBytes: number;
   /** Wall-clock cap on the whole loop. */
   timeoutMs: number;
-  /** Which of the three sizing paths produced this budget. */
-  source: "env" | "derived" | ContextMode;
+  /** Which sizing path produced this budget. */
+  source: "env" | "explore-derived" | "derived" | ContextMode;
 }
 
 /** Bytes per token. Deliberately conservative so a derived budget under-fills
@@ -57,6 +60,27 @@ function parseIntEnv(raw: string | undefined, min = 1): number | null {
   if (!raw) return null;
   const n = parseInt(raw, 10);
   return Number.isFinite(n) && n >= min ? n : null;
+}
+
+/**
+ * The exploration stage's own model window (#1789). Unset or empty means
+ * "no override" and falls through to the legacy vars; an explicitly set but
+ * malformed value is bad configuration, and sizing the loop for the wrong
+ * window silently is not acceptable, so it fails at config load naming the
+ * var (the legacy `DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS` keeps its lenient
+ * parse: legacy configurations must reproduce today's semantics).
+ */
+function parseExploreContextTokens(raw: string | undefined): number | null {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return null;
+  if (!/^[0-9]+$/.test(trimmed)) {
+    throw new Error("DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS must be a whole number of tokens");
+  }
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n) || n < 1) {
+    throw new Error("DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS must be a whole number of tokens");
+  }
+  return n;
 }
 
 /**
@@ -95,10 +119,18 @@ export function resolveExplorationBudget(
   env: Record<string, string | undefined> = process.env,
 ): ExplorationBudget {
   const mode = parseMode(env.DISPATCH_GROOMER_CONTEXT_MODE) ?? DEFAULT_CONTEXT_MODE;
-  const contextTokens = parseIntEnv(env.DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS, 1024);
+  // #1789: the exploration stage's own window wins over the plan model's, so
+  // a smaller exploration model derives a smaller budget instead of
+  // inheriting the plan model's oversized cap.
+  const exploreTokens = parseExploreContextTokens(env.DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS);
+  const contextTokens = exploreTokens ?? parseIntEnv(env.DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS, 1024);
 
   const base = contextTokens ? deriveFromContextTokens(contextTokens) : MODES[mode];
-  const source: ExplorationBudget["source"] = contextTokens ? "derived" : mode;
+  const source: ExplorationBudget["source"] = exploreTokens
+    ? "explore-derived"
+    : contextTokens
+      ? "derived"
+      : mode;
 
   const totalOverride = parseIntEnv(env.DISPATCH_GROOMER_EXPLORE_MAX_BYTES, 1024);
   const fileOverride = parseIntEnv(env.DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES, 512);

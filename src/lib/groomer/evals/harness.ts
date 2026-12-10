@@ -71,6 +71,7 @@ const RUN_CONFIG: HostedGroomerConfig = {
   llmBaseUrl: "https://llm.corpus.invalid",
   apiKey: "corpus-offline",
   model: "corpus-candidate",
+  exploreModel: "corpus-candidate",
   responseFormat: true,
   timeoutMs: 1000,
   maxContextBytes: 8192,
