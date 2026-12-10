@@ -9,6 +9,14 @@ import type { PinnedRead } from "./close-grounding";
 import type { InvestigationGapFacts } from "./investigation-gap";
 import { sanitizeModelJson, sanitizeModelText } from "./sanitize";
 import { litellmSessionHeaders } from "./session-affinity";
+import {
+  extractInferenceUsage,
+  extractServedModel,
+  reportInferenceCall,
+  type GroomerInferenceCall,
+  type GroomerInferenceOutcome,
+  type GroomerInferenceTokens,
+} from "./inference-ledger";
 
 export interface ExploreOptions {
   baseUrl: string;
@@ -36,6 +44,12 @@ export interface ExploreOptions {
    * run session. See `session-affinity.ts`.
    */
   sessionId?: string;
+  /**
+   * Receives one record per exploration round (#1790), stamped with the
+   * "exploration" stage: transport attempts, provider-reported usage, elapsed
+   * ms and the round's outcome. Best-effort; never affects the loop.
+   */
+  report?: (call: GroomerInferenceCall) => void;
 }
 
 export interface ExploreToolRecord {
@@ -347,223 +361,254 @@ export async function exploreRepository(
         });
       }
 
-      const response = await deps.fetchImpl(`${options.baseUrl}/chat/completions`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${options.apiKey}`,
-          "Content-Type": "application/json",
-          ...litellmSessionHeaders(options.sessionId),
-        },
-        body: JSON.stringify({
-          model: options.model,
-          messages,
-          tools: buildGroomerToolDefinitions(),
-          tool_choice: "auto",
-          temperature: 0.1,
-        }),
-        signal: controller.signal,
-      });
-
-      if (!response.ok) {
-        gaps.unavailable = true;
-        const text = await response.text();
-        warnings.push(
-          `repository exploration unavailable (${response.status}); grooming without it: ${sanitizeModelText(text.slice(0, 200))}`,
-        );
-        break;
-      }
-
-      const data = await response.json();
-      const message = data.choices?.[0]?.message;
-      const toolCalls = message?.tool_calls;
-
-      if (!Array.isArray(toolCalls) || toolCalls.length === 0) {
-        // The model answered in prose instead of calling a tool. Nothing more
-        // to gather; keep whatever it already looked at.
-        break;
-      }
-
-      messages.push({ role: "assistant", content: message.content ?? null, tool_calls: toolCalls });
-
-      let submitted: { files: string[]; ask: string | null; notes: string } | null = null;
-
-      for (const toolCall of toolCalls) {
-        const name = toolCall?.function?.name ?? "";
-        const args = parseArguments(toolCall?.function?.arguments);
-
-        if (name === "submit_findings") {
-          const files = (Array.isArray(args.files) ? args.files : [])
-            .filter((f): f is string => typeof f === "string" && f.trim().length > 0)
-            .slice(0, MAX_FILES)
-            .map((f) => clampText(f.trim(), MAX_PATH_CHARS));
-          submitted = {
-            files,
-            ask: typeof args.ask === "string" && args.ask.trim() ? clampText(args.ask.trim()) : null,
-            notes: typeof args.notes === "string" ? clampText(args.notes.trim()) : "",
-          };
-          sources.push(...files);
-          records.push({ name, arguments: args, ok: true, bytes: 0, preview: "", truncated: false });
-          messages.push({
-            role: "tool",
-            tool_call_id: toolCall.id,
-            name,
-            content: "Findings recorded.",
-          });
-          continue;
-        }
-
-        const remaining = options.maxTotalBytes - bytes;
-        if (remaining <= 0) {
-          gaps.budgetExhausted = true;
-          warnings.push("repository exploration hit its byte budget");
-          messages.push({
-            role: "tool",
-            tool_call_id: toolCall.id,
-            name,
-            content: "Context budget exhausted. Call submit_findings with what you have.",
-          });
-          continue;
-        }
-
-        const result = await executeGroomerTool(
-          { name, arguments: args },
-          {
-            repoFullName: options.repoFullName,
-            maxSearchResults: options.maxSearchResults,
-            maxFileBytes: options.maxFileBytes,
-            // The budget this run has left. A tool answer is charged against
-            // it in full — framing included — so no answer can push the run
-            // past its total byte budget (dispatch#1451).
-            maxTotalBytesRemaining: remaining,
-            maxDirEntries: options.maxDirEntries,
-            pinnedRef: options.pinnedRef,
+      // Inference ledger (#1790): one record per round, reported from the
+      // finally so every exit — a non-ok response, a prose answer, a timeout,
+      // a submitted return or a thrown tool — still carries the round's
+      // attempts, usage and outcome. Pessimistic default: the round counts as
+      // failed until a usable completion body proves otherwise.
+      const roundStartedAt = Date.now();
+      let outcome: GroomerInferenceOutcome = "failed";
+      let servedModel: string | null = null;
+      let usage: GroomerInferenceTokens | null = null;
+      try {
+        const response = await deps.fetchImpl(`${options.baseUrl}/chat/completions`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${options.apiKey}`,
+            "Content-Type": "application/json",
+            ...litellmSessionHeaders(options.sessionId),
           },
-          deps.tools,
-        );
-
-        // A tool answer that reports `chargedBytes` charges that instead
-        // (dispatch#1451): an empty search keeps `bytes: 0` as the freshness
-        // negative-evidence sentinel while its rendered answer still spends
-        // the run's budget.
-        bytes += result.chargedBytes ?? result.bytes;
-        sources.push(...result.sources);
-        if (name === "read_file" && result.ok) readSources.push(...result.sources);
-        if (name === "read_file" && result.ok && result.file) readContents.push(result.file);
-        if (result.warnings?.length) warnings.push(...result.warnings);
-        if (result.relatedWork?.length) relatedWork.push(...result.relatedWork);
-        if (name === "search_related_work" && result.ok) {
-          const query = typeof args.query === "string" ? args.query.trim() : "";
-          if (query) relatedWorkQueries.push(query);
-        }
-        const truncated = result.truncated === true;
-        records.push({
-          name,
-          arguments: args,
-          ok: result.ok,
-          bytes: result.bytes,
-          preview: result.content.slice(0, 500),
-          truncated,
+          body: JSON.stringify({
+            model: options.model,
+            messages,
+            tools: buildGroomerToolDefinitions(),
+            tool_choice: "auto",
+            temperature: 0.1,
+          }),
+          signal: controller.signal,
         });
-        if (!result.ok) {
-          // Tool names come from the model (an unknown-tool failure names
-          // whatever the model asked for), and these facts persist into the
-          // plan's readiness reasons and the issue row's groom reason field
-          // (needsInfoReason or, since #1557, notReadyReason) — channels the
-          // model-answer sanitizer never sees. Strip control characters and
-          // clamp at intake (#1130 discipline, dispatch#1452).
-          //
-          // A name that sanitizes to nothing still names a real failure: the
-          // call failed. Keep the fact under a fixed, model-uncontrolled
-          // token so the failure cannot be lost — the fact, not the name, is
-          // what the verdict is resolved against (dispatch#1452).
-          gaps.toolFailures.push(gapFactToken(name) || UNKNOWN_TOOL_FAILURE);
-        } else if (name === "read_file" || name === "list_directory") {
-          // The normalized path when available, recorded argument
-          // otherwise (a pinned-ref read records its pinned arguments).
-          const path = result.file?.path ?? (typeof args.path === "string" ? args.path : null);
-          const gapPath = gapFactToken(path ?? "") || ROOT_TRUNCATED_READ;
-          // The real path behind the fact, used to judge continuity (and to
-          // retire the fact) per path rather than per token: gapFactToken
-          // clamps at 80 chars, so distinct long paths can share a token and
-          // must not lend each other shown lines or retire each other's
-          // facts (dispatch#1451 review). Sanitized but not clamped, so a
-          // path that names nothing falls to the same fixed token as its
-          // fact (a root listing), while two long paths stay distinct here
-          // even when their facts clamp together. Two spellings of one path
-          // ("src/x" vs "src/x/") owe the fact separately and can only
-          // settle it in their own spelling — fail-closed, and no wider
-          // than the token itself, which never matched across spellings.
-          const factKey = (path ? sanitizeModelText(path).trim() : "") || gapPath;
-          // Track what the run has shown of this path — truncated reads
-          // included (dispatch#1451) — so a later continuation's continuity
-          // is judged against the lines actually shown so far.
-          if (result.shownRange) {
-            const prior = shownThrough.get(factKey) ?? 0;
-            if (result.shownRange.start <= prior + 1) {
-              shownThrough.set(factKey, Math.max(prior, result.shownRange.end));
-            }
+
+        if (!response.ok) {
+          gaps.unavailable = true;
+          const text = await response.text();
+          warnings.push(
+            `repository exploration unavailable (${response.status}); grooming without it: ${sanitizeModelText(text.slice(0, 200))}`,
+          );
+          break;
+        }
+
+        const data = await response.json();
+        servedModel = extractServedModel(data);
+        usage = extractInferenceUsage(data);
+        outcome = "ok";
+        const message = data.choices?.[0]?.message;
+        const toolCalls = message?.tool_calls;
+
+        if (!Array.isArray(toolCalls) || toolCalls.length === 0) {
+          // The model answered in prose instead of calling a tool. Nothing more
+          // to gather; keep whatever it already looked at.
+          break;
+        }
+
+        messages.push({ role: "assistant", content: message.content ?? null, tool_calls: toolCalls });
+
+        let submitted: { files: string[]; ask: string | null; notes: string } | null = null;
+
+        for (const toolCall of toolCalls) {
+          const name = toolCall?.function?.name ?? "";
+          const args = parseArguments(toolCall?.function?.arguments);
+
+          if (name === "submit_findings") {
+            const files = (Array.isArray(args.files) ? args.files : [])
+              .filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+              .slice(0, MAX_FILES)
+              .map((f) => clampText(f.trim(), MAX_PATH_CHARS));
+            submitted = {
+              files,
+              ask: typeof args.ask === "string" && args.ask.trim() ? clampText(args.ask.trim()) : null,
+              notes: typeof args.notes === "string" ? clampText(args.notes.trim()) : "",
+            };
+            sources.push(...files);
+            records.push({ name, arguments: args, ok: true, bytes: 0, preview: "", truncated: false });
+            messages.push({
+              role: "tool",
+              tool_call_id: toolCall.id,
+              name,
+              content: "Findings recorded.",
+            });
+            continue;
           }
-          if (truncated) {
-            // A root listing has no path to name: keep the fact under a fixed
-            // token rather than losing it (dispatch#1452).
-            gaps.truncatedReads.push(gapPath);
-            const owners = truncatedFactPaths.get(gapPath) ?? new Set<string>();
-            owners.add(factKey);
-            truncatedFactPaths.set(gapPath, owners);
-          } else if (result.established === true) {
-            // A completed read retires the path's earlier truncation fact
-            // (dispatch#1451): a continuation that reaches EOF — or a whole
-            // file, or a listing that showed every entry — means the run did
-            // establish what that file holds. Leaving the stale fact in place
-            // would keep classifying a completed investigation incomplete.
-            // Only an answer that actually showed the path's content claims
-            // this (dispatch#1451 review): a past-the-end coordinate, an
-            // unreadable/empty file, a budget-exhausted notice or an empty
-            // listing shows nothing and establishes nothing, so it must
-            // never retire an earlier truncation fact.
+
+          const remaining = options.maxTotalBytes - bytes;
+          if (remaining <= 0) {
+            gaps.budgetExhausted = true;
+            warnings.push("repository exploration hit its byte budget");
+            messages.push({
+              role: "tool",
+              tool_call_id: toolCall.id,
+              name,
+              content: "Context budget exhausted. Call submit_findings with what you have.",
+            });
+            continue;
+          }
+
+          const result = await executeGroomerTool(
+            { name, arguments: args },
+            {
+              repoFullName: options.repoFullName,
+              maxSearchResults: options.maxSearchResults,
+              maxFileBytes: options.maxFileBytes,
+              // The budget this run has left. A tool answer is charged against
+              // it in full — framing included — so no answer can push the run
+              // past its total byte budget (dispatch#1451).
+              maxTotalBytesRemaining: remaining,
+              maxDirEntries: options.maxDirEntries,
+              pinnedRef: options.pinnedRef,
+            },
+            deps.tools,
+          );
+
+          // A tool answer that reports `chargedBytes` charges that instead
+          // (dispatch#1451): an empty search keeps `bytes: 0` as the freshness
+          // negative-evidence sentinel while its rendered answer still spends
+          // the run's budget.
+          bytes += result.chargedBytes ?? result.bytes;
+          sources.push(...result.sources);
+          if (name === "read_file" && result.ok) readSources.push(...result.sources);
+          if (name === "read_file" && result.ok && result.file) readContents.push(result.file);
+          if (result.warnings?.length) warnings.push(...result.warnings);
+          if (result.relatedWork?.length) relatedWork.push(...result.relatedWork);
+          if (name === "search_related_work" && result.ok) {
+            const query = typeof args.query === "string" ? args.query.trim() : "";
+            if (query) relatedWorkQueries.push(query);
+          }
+          const truncated = result.truncated === true;
+          records.push({
+            name,
+            arguments: args,
+            ok: result.ok,
+            bytes: result.bytes,
+            preview: result.content.slice(0, 500),
+            truncated,
+          });
+          if (!result.ok) {
+            // Tool names come from the model (an unknown-tool failure names
+            // whatever the model asked for), and these facts persist into the
+            // plan's readiness reasons and the issue row's groom reason field
+            // (needsInfoReason or, since #1557, notReadyReason) — channels the
+            // model-answer sanitizer never sees. Strip control characters and
+            // clamp at intake (#1130 discipline, dispatch#1452).
             //
-            // A read_file continuation retires the fact only when it
-            // continued from what was already shown (dispatch#1451): a read
-            // that skips unseen lines shows a tail, not the whole file, so
-            // the fact stands. A listing carries no line coordinates and
-            // retires as before.
-            if (
-              !result.shownRange ||
-              (result.shownRange.eof === true &&
-                (shownThrough.get(factKey) ?? 0) + 1 >= result.shownRange.start)
-            ) {
-              // Retire per real path (dispatch#1451 review): the token may
-              // stand for several distinct long paths that clamped to the
-              // same 80 chars; it disappears only when this read settles the
-              // last path still owing it.
-              const owners = truncatedFactPaths.get(gapPath);
-              owners?.delete(factKey);
-              if (!owners || owners.size === 0) {
-                if (owners) truncatedFactPaths.delete(gapPath);
-                gaps.truncatedReads = gaps.truncatedReads.filter((p) => p !== gapPath);
+            // A name that sanitizes to nothing still names a real failure: the
+            // call failed. Keep the fact under a fixed, model-uncontrolled
+            // token so the failure cannot be lost — the fact, not the name, is
+            // what the verdict is resolved against (dispatch#1452).
+            gaps.toolFailures.push(gapFactToken(name) || UNKNOWN_TOOL_FAILURE);
+          } else if (name === "read_file" || name === "list_directory") {
+            // The normalized path when available, recorded argument
+            // otherwise (a pinned-ref read records its pinned arguments).
+            const path = result.file?.path ?? (typeof args.path === "string" ? args.path : null);
+            const gapPath = gapFactToken(path ?? "") || ROOT_TRUNCATED_READ;
+            // The real path behind the fact, used to judge continuity (and to
+            // retire the fact) per path rather than per token: gapFactToken
+            // clamps at 80 chars, so distinct long paths can share a token and
+            // must not lend each other shown lines or retire each other's
+            // facts (dispatch#1451 review). Sanitized but not clamped, so a
+            // path that names nothing falls to the same fixed token as its
+            // fact (a root listing), while two long paths stay distinct here
+            // even when their facts clamp together. Two spellings of one path
+            // ("src/x" vs "src/x/") owe the fact separately and can only
+            // settle it in their own spelling — fail-closed, and no wider
+            // than the token itself, which never matched across spellings.
+            const factKey = (path ? sanitizeModelText(path).trim() : "") || gapPath;
+            // Track what the run has shown of this path — truncated reads
+            // included (dispatch#1451) — so a later continuation's continuity
+            // is judged against the lines actually shown so far.
+            if (result.shownRange) {
+              const prior = shownThrough.get(factKey) ?? 0;
+              if (result.shownRange.start <= prior + 1) {
+                shownThrough.set(factKey, Math.max(prior, result.shownRange.end));
+              }
+            }
+            if (truncated) {
+              // A root listing has no path to name: keep the fact under a fixed
+              // token rather than losing it (dispatch#1452).
+              gaps.truncatedReads.push(gapPath);
+              const owners = truncatedFactPaths.get(gapPath) ?? new Set<string>();
+              owners.add(factKey);
+              truncatedFactPaths.set(gapPath, owners);
+            } else if (result.established === true) {
+              // A completed read retires the path's earlier truncation fact
+              // (dispatch#1451): a continuation that reaches EOF — or a whole
+              // file, or a listing that showed every entry — means the run did
+              // establish what that file holds. Leaving the stale fact in place
+              // would keep classifying a completed investigation incomplete.
+              // Only an answer that actually showed the path's content claims
+              // this (dispatch#1451 review): a past-the-end coordinate, an
+              // unreadable/empty file, a budget-exhausted notice or an empty
+              // listing shows nothing and establishes nothing, so it must
+              // never retire an earlier truncation fact.
+              //
+              // A read_file continuation retires the fact only when it
+              // continued from what was already shown (dispatch#1451): a read
+              // that skips unseen lines shows a tail, not the whole file, so
+              // the fact stands. A listing carries no line coordinates and
+              // retires as before.
+              if (
+                !result.shownRange ||
+                (result.shownRange.eof === true &&
+                  (shownThrough.get(factKey) ?? 0) + 1 >= result.shownRange.start)
+              ) {
+                // Retire per real path (dispatch#1451 review): the token may
+                // stand for several distinct long paths that clamped to the
+                // same 80 chars; it disappears only when this read settles the
+                // last path still owing it.
+                const owners = truncatedFactPaths.get(gapPath);
+                owners?.delete(factKey);
+                if (!owners || owners.size === 0) {
+                  if (owners) truncatedFactPaths.delete(gapPath);
+                  gaps.truncatedReads = gaps.truncatedReads.filter((p) => p !== gapPath);
+                }
               }
             }
           }
+          messages.push({ role: "tool", tool_call_id: toolCall.id, name, content: result.content });
         }
-        messages.push({ role: "tool", tool_call_id: toolCall.id, name, content: result.content });
-      }
 
-      if (submitted) {
-        return {
-          findings: renderFindings(submitted.files, submitted.ask, submitted.notes, records, gaps),
-          files: submitted.files,
-          ask: submitted.ask,
-          sources: [...new Set(sources)],
-          readSources: [...new Set(readSources)],
-          readContents,
-          toolCalls: records,
-          bytes,
-          warnings,
-          relatedWorkQueries: [...new Set(relatedWorkQueries)],
-          relatedWorkRefs: relatedWorkRefsOf(relatedWork),
-          relatedWork,
-          gaps,
-        };
+        if (submitted) {
+          return {
+            findings: renderFindings(submitted.files, submitted.ask, submitted.notes, records, gaps),
+            files: submitted.files,
+            ask: submitted.ask,
+            sources: [...new Set(sources)],
+            readSources: [...new Set(readSources)],
+            readContents,
+            toolCalls: records,
+            bytes,
+            warnings,
+            relatedWorkQueries: [...new Set(relatedWorkQueries)],
+            relatedWorkRefs: relatedWorkRefsOf(relatedWork),
+            relatedWork,
+            gaps,
+          };
+        }
+      } catch (err) {
+        // A timed-out fetch aborts the round; any other throw (a tool, a
+        // parse) propagates to the loop's own handler with the round's
+        // record already delivered.
+        if (err instanceof Error && err.name === "AbortError") outcome = "timeout";
+        throw err;
+      } finally {
+        reportInferenceCall(options.report, {
+          stage: "exploration",
+          requestedModel: options.model,
+          servedModel,
+          transportAttempts: 1,
+          schemaDowngraded: false,
+          usage,
+          elapsedMs: Date.now() - roundStartedAt,
+          outcome,
+        });
       }
     }
 

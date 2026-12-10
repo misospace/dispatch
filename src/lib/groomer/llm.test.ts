@@ -729,3 +729,194 @@ describe("callGroomerLLM session affinity (dispatch#1677)", () => {
     expect(sessionIdsOf(fetchMock)).toEqual([undefined]);
   });
 });
+
+describe("callGroomerLLM inference ledger (dispatch#1790)", () => {
+  const baseOptions = {
+    baseUrl: "https://llm.example.com",
+    apiKey: "sk-test",
+    model: "gpt-4o-mini",
+    prompt: "test",
+    timeoutMs: 10000,
+  };
+
+  function completion(data: Record<string, unknown>) {
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        model: data.model ?? "gpt-4o-mini-2024-07-18",
+        choices: [{ message: { content: JSON.stringify({ ok: true }) } }],
+        ...(data.usage !== undefined ? { usage: data.usage } : {}),
+      }),
+      text: async () => "",
+    };
+  }
+
+  it("reports one record per logical call with usage, served model and stage", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      completion({
+        model: "llama-3-3b-q8",
+        usage: {
+          prompt_tokens: 900,
+          completion_tokens: 120,
+          prompt_tokens_details: { cached_tokens: 256 },
+          completion_tokens_details: { reasoning_tokens: 64 },
+        },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const reports: unknown[] = [];
+    await callGroomerLLM({ ...baseOptions, stage: "planning", report: (call) => reports.push(call) });
+    vi.unstubAllGlobals();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(reports).toHaveLength(1);
+    expect(reports[0]).toMatchObject({
+      stage: "planning",
+      requestedModel: "gpt-4o-mini",
+      servedModel: "llama-3-3b-q8",
+      transportAttempts: 1,
+      schemaDowngraded: false,
+      outcome: "ok",
+      usage: { inputTokens: 900, outputTokens: 120, cachedInputTokens: 256, reasoningTokens: 64 },
+    });
+    expect(typeof (reports[0] as { elapsedMs: number }).elapsedMs).toBe("number");
+  });
+
+  it("defaults the reported stage to planning and works without a report", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(completion({})));
+    const reports: Array<{ stage: string }> = [];
+    await callGroomerLLM({ ...baseOptions, report: (call) => reports.push(call) });
+    expect(reports[0].stage).toBe("planning");
+    vi.unstubAllGlobals();
+
+    // No report attached: the call behaves exactly as before.
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(completion({})));
+    await expect(callGroomerLLM(baseOptions)).resolves.toEqual({ ok: true });
+    vi.unstubAllGlobals();
+  });
+
+  it("records missing usage as null, distinct from a reported zero", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(completion({ usage: { prompt_tokens: 0, completion_tokens: 0 } })),
+    );
+    const reports: Array<{ usage: { inputTokens: number | null } | null }> = [];
+    await callGroomerLLM({ ...baseOptions, report: (call) => reports.push(call) });
+    expect(reports[0].usage?.inputTokens).toBe(0);
+    vi.unstubAllGlobals();
+
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(completion({})));
+    const missing: Array<{ usage: unknown }> = [];
+    await callGroomerLLM({ ...baseOptions, report: (call) => missing.push(call) });
+    expect(missing[0].usage).toBeNull();
+    vi.unstubAllGlobals();
+  });
+
+  it("flags the schema downgrade and counts both transport attempts", async () => {
+    const jsonSchemaRejected = { ok: false, status: 400, text: async () => "response_format unsupported" };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(jsonSchemaRejected).mockResolvedValueOnce(completion({})));
+    const reports: Array<{ schemaDowngraded: boolean; transportAttempts: number; outcome: string }> = [];
+    await callGroomerLLM({ ...baseOptions, report: (call) => reports.push(call) });
+    vi.unstubAllGlobals();
+
+    expect(reports).toHaveLength(1);
+    expect(reports[0]).toMatchObject({ schemaDowngraded: true, transportAttempts: 2, outcome: "ok" });
+  });
+
+  it("counts a transient retry among the transport attempts", async () => {
+    vi.useFakeTimers();
+    const cause = Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" });
+    const socketDrop = Object.assign(new TypeError("fetch failed"), { cause });
+    const fetchMock = vi.fn().mockRejectedValueOnce(socketDrop).mockResolvedValueOnce(completion({}));
+    vi.stubGlobal("fetch", fetchMock);
+    const reports: Array<{ transportAttempts: number; outcome: string }> = [];
+
+    const promise = callGroomerLLM({ ...baseOptions, report: (call) => reports.push(call) });
+    await vi.advanceTimersByTimeAsync(5000);
+    await promise;
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(reports[0]).toMatchObject({ transportAttempts: 2, outcome: "ok" });
+  });
+
+  it("reports a timeout as the timeout outcome", async () => {
+    vi.useFakeTimers();
+    const abortError = () => Object.assign(new Error("This operation was aborted"), { name: "AbortError" });
+    const fetchMock = vi.fn().mockImplementation((_url: string, init: RequestInit) => {
+      return new Promise((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () => reject(abortError()));
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const reports: Array<{ outcome: string; transportAttempts: number }> = [];
+
+    const promise = callGroomerLLM({ ...baseOptions, timeoutMs: 1000, report: (call) => reports.push(call) });
+    promise.catch(() => {});
+    await vi.advanceTimersByTimeAsync(2000);
+    await expect(promise).rejects.toThrow(/aborted after 1000ms timeout/);
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+
+    expect(reports).toHaveLength(1);
+    expect(reports[0].outcome).toBe("timeout");
+  });
+
+  it("reports an API error, a refused answer and a parse failure distinctly", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({ ok: false, status: 404, text: async () => "not found" }),
+    );
+    const apiReports: Array<{ outcome: string }> = [];
+    await expect(
+      callGroomerLLM({ ...baseOptions, responseFormat: false, report: (call) => apiReports.push(call) }),
+    ).rejects.toThrow(/404/);
+    expect(apiReports[0].outcome).toBe("failed");
+    vi.unstubAllGlobals();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({ choices: [{ message: { content: null } }] }),
+      }),
+    );
+    const refusedReports: Array<{ outcome: string }> = [];
+    await expect(
+      callGroomerLLM({ ...baseOptions, report: (call) => refusedReports.push(call) }),
+    ).rejects.toThrow(/no message content/);
+    expect(refusedReports[0].outcome).toBe("refused");
+    vi.unstubAllGlobals();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({ choices: [{ message: { content: "I cannot do that." } }] }),
+      }),
+    );
+    const parseReports: Array<{ outcome: string }> = [];
+    await expect(
+      callGroomerLLM({ ...baseOptions, report: (call) => parseReports.push(call) }),
+    ).rejects.toThrow(GroomerOutputParseError);
+    expect(parseReports[0].outcome).toBe("parse_failed");
+    vi.unstubAllGlobals();
+  });
+
+  it("still reports the call when the report itself throws", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(completion({})));
+    await expect(
+      callGroomerLLM({
+        ...baseOptions,
+        report: () => {
+          throw new Error("ledger down");
+        },
+      }),
+    ).resolves.toEqual({ ok: true });
+    vi.unstubAllGlobals();
+  });
+});

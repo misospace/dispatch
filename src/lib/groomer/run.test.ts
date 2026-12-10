@@ -3,8 +3,10 @@ import type { GroomingCandidate } from "./selector";
 import type { GroomingPlanDraft, ReleaseSignal } from "./plan";
 import { clearedReleaseSignalProjection } from "./plan";
 import type { HostedGroomerConfig } from "./config";
-import type { ExploreResult } from "./explore";
+import type { ExploreResult, ExploreOptions } from "./explore";
 import type { GroomingEvidenceSnapshot } from "./evidence-snapshot";
+import type { CallLlmOptions } from "./llm";
+import type { GroomerInferenceCall } from "./inference-ledger";
 
 const mockToken = "test-agent-token";
 process.env.DISPATCH_AGENT_TOKEN = mockToken;
@@ -5392,6 +5394,132 @@ Investigate session handling in auth module.`;
             errorMessage: expect.stringContaining('unknown lane id "backlog"'),
           }),
         }),
+      );
+    });
+  });
+
+  describe("inference ledger attribution (dispatch#1790)", () => {
+    function inferenceCall(overrides: Partial<GroomerInferenceCall> = {}): GroomerInferenceCall {
+      return {
+        stage: "planning",
+        requestedModel: "gpt-4o-mini",
+        servedModel: "gpt-4o-mini-served",
+        transportAttempts: 1,
+        schemaDowngraded: false,
+        usage: { inputTokens: 100, outputTokens: 10, cachedInputTokens: null, reasoningTokens: null },
+        elapsedMs: 1200,
+        outcome: "ok",
+        ...overrides,
+      };
+    }
+
+    function finalRunData(): Record<string, unknown> {
+      const call = mocks.prisma.groomingRun.update.mock.calls.findLast((c) => "completedAt" in (c[0]?.data ?? {}));
+      return (call?.[0]?.data ?? {}) as Record<string, unknown>;
+    }
+
+    it("records the plan call under the planning stage on the terminal receipt", async () => {
+      mocks.callGroomerLLM.mockImplementation(async (options: CallLlmOptions) => {
+        options.report?.(inferenceCall({ stage: options.stage ?? "planning" }));
+        return mockOutput;
+      });
+
+      await runHostedGroomer();
+
+      const inference = finalRunData().inferenceUsage as Record<string, unknown>;
+      expect(inference).toBeDefined();
+      expect(inference.bindings).toEqual({
+        exploration: "gpt-4o-mini",
+        planning: "gpt-4o-mini",
+        repair: "gpt-4o-mini",
+      });
+      // The tool loop is off in the default config: exploration has no budget.
+      expect(inference.budgets).toEqual({
+        exploration: null,
+        planning: { timeoutMs: 60000, maxContextBytes: 8192 },
+        repair: { timeoutMs: 60000 },
+      });
+      const calls = inference.calls as Array<Record<string, unknown>>;
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toMatchObject({ stage: "planning", requestedModel: "gpt-4o-mini", outcome: "ok" });
+    });
+
+    it("records exploration rounds under the exploration stage and lands them on the explored receipt", async () => {
+      mocks.getHostedGroomerConfig.mockReturnValue({ ...mockConfig, toolLoopEnabled: true });
+      mocks.exploreRepository.mockImplementation(async (options: ExploreOptions) => {
+        options.report?.(inferenceCall({ stage: "exploration" }));
+        return mockExploration;
+      });
+      mocks.callGroomerLLM.mockImplementation(async (options: CallLlmOptions) => {
+        options.report?.(inferenceCall());
+        return mockOutput;
+      });
+
+      await runHostedGroomer();
+
+      const exploredCall = mocks.prisma.groomingRun.update.mock.calls.find((c) => c[0]?.data?.stage === "explored");
+      const exploredInference = exploredCall?.[0]?.data?.inferenceUsage as { calls: Array<{ stage: string }> } | undefined;
+      // The exploration usage survives on the explored stage even before the
+      // plan stage runs.
+      expect(exploredInference?.calls.map((c) => c.stage)).toEqual(["exploration"]);
+
+      const finalInference = finalRunData().inferenceUsage as { calls: Array<{ stage: string }> };
+      expect(finalInference.calls.map((c) => c.stage)).toEqual(["exploration", "planning"]);
+    });
+
+    it("attributes the repair turn to the repair stage", async () => {
+      const raw = planDraft({ verdict: { evidenceRefs: ["repo:src/invented.ts"] } });
+      mocks.callGroomerLLM.mockImplementation(async (options: CallLlmOptions) => {
+        options.report?.(inferenceCall({ stage: options.stage ?? "planning" }));
+        return raw;
+      });
+
+      await expect(runHostedGroomer()).rejects.toThrow(/unknown evidence reference/);
+
+      const finalInference = finalRunData().inferenceUsage as { calls: Array<{ stage: string }> };
+      expect(finalInference.calls.map((c) => c.stage)).toEqual(["planning", "repair"]);
+    });
+
+    it("keeps a deterministically skipped run's receipt free of fabricated usage", async () => {
+      mocks.findActiveLeasesForIssue.mockResolvedValue([{ agentName: "other-agent" }]);
+
+      await runHostedGroomer();
+
+      const deferred = mocks.prisma.groomingRun.update.mock.calls.find((c) => c[0]?.data?.status === "deferred");
+      const inference = deferred?.[0]?.data?.inferenceUsage as
+        | { calls: unknown[]; bindings: Record<string, string>; budgets: Record<string, unknown> }
+        | undefined;
+      expect(inference?.calls).toEqual([]);
+      expect(inference?.bindings.planning).toBe("gpt-4o-mini");
+      expect(inference?.budgets.planning).toEqual({ timeoutMs: 60000, maxContextBytes: 8192 });
+      expect(mocks.callGroomerLLM).not.toHaveBeenCalled();
+    });
+
+    it("records the #1789 exploration binding when the config carries one", async () => {
+      mocks.getHostedGroomerConfig.mockReturnValue({ ...mockConfig, exploreModel: "explore-small" } as HostedGroomerConfig);
+      mocks.callGroomerLLM.mockImplementation(async (options: CallLlmOptions) => {
+        options.report?.(inferenceCall());
+        return mockOutput;
+      });
+
+      await runHostedGroomer();
+
+      const inference = finalRunData().inferenceUsage as { bindings: Record<string, string> };
+      expect(inference.bindings.exploration).toBe("explore-small");
+      expect(inference.bindings.planning).toBe("gpt-4o-mini");
+      expect(inference.bindings.repair).toBe("gpt-4o-mini");
+    });
+
+    it("hands the ledger report to the exploration loop and the plan call", async () => {
+      mocks.getHostedGroomerConfig.mockReturnValue({ ...mockConfig, toolLoopEnabled: true });
+      mocks.exploreRepository.mockResolvedValue(mockExploration);
+      mocks.callGroomerLLM.mockResolvedValue(mockOutput);
+
+      await runHostedGroomer();
+
+      expect(mocks.exploreRepository).toHaveBeenCalledWith(expect.objectContaining({ report: expect.any(Function) }));
+      expect(mocks.callGroomerLLM).toHaveBeenCalledWith(
+        expect.objectContaining({ stage: "planning", report: expect.any(Function) }),
       );
     });
   });

@@ -1321,3 +1321,117 @@ describe("exploreRepository session affinity (dispatch#1677)", () => {
     expect(headersOf(spy)[0]).not.toHaveProperty(LITELLM_SESSION_HEADER);
   });
 });
+
+describe("exploreRepository inference ledger (dispatch#1790)", () => {
+  /** A fetch that returns the given completions, each optionally carrying usage and a served model. */
+  function completionFetch(...completions: Array<Record<string, unknown>>): typeof fetch {
+    let i = 0;
+    return vi.fn().mockImplementation(async () => {
+      const completion = completions[Math.min(i, completions.length - 1)];
+      i++;
+      return {
+        ok: completion.ok !== false,
+        status: (completion.status as number) ?? 200,
+        json: async () => ({
+          model: completion.model ?? "local-pool-served",
+          choices: [{ message: completion.message ?? { content: "done", tool_calls: [] } }],
+          ...(completion.usage !== undefined ? { usage: completion.usage } : {}),
+        }),
+        text: async () => "",
+      };
+    }) as unknown as typeof fetch;
+  }
+
+  it("reports one record per round, stamped exploration, with usage and the served model", async () => {
+    const fetchImpl = completionFetch(
+      {
+        message: { content: null, tool_calls: [toolCall("1", "submit_findings", { files: ["a.ts"], ask: "why", notes: "" })] },
+        usage: { prompt_tokens: 500, completion_tokens: 40 },
+        model: "local-pool-served",
+      },
+    );
+    const deps = makeDeps({}, fetchImpl);
+    const reports: Array<Record<string, unknown>> = [];
+
+    const result = await exploreRepository({ ...options, report: (call) => reports.push(call as never) }, deps);
+
+    expect(result.files).toEqual(["a.ts"]);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(reports).toHaveLength(1);
+    expect(reports[0]).toMatchObject({
+      stage: "exploration",
+      requestedModel: "local-pool",
+      servedModel: "local-pool-served",
+      transportAttempts: 1,
+      schemaDowngraded: false,
+      outcome: "ok",
+      usage: { inputTokens: 500, outputTokens: 40, cachedInputTokens: null, reasoningTokens: null },
+    });
+  });
+
+  it("reports every round of a multi-round investigation", async () => {
+    const fetchImpl = completionFetch(
+      { message: { content: null, tool_calls: [toolCall("1", "read_file", { path: "a.ts" })] } },
+      { message: { content: null, tool_calls: [toolCall("2", "submit_findings", { files: ["a.ts"], ask: "why", notes: "" })] } },
+    );
+    const deps = makeDeps({ readFile: vi.fn().mockResolvedValue("x") }, fetchImpl);
+    const reports: Array<Record<string, unknown>> = [];
+
+    await exploreRepository({ ...options, report: (call) => reports.push(call as never) }, deps);
+
+    expect(reports).toHaveLength(2);
+    expect(reports.every((report) => report.stage === "exploration" && report.outcome === "ok")).toBe(true);
+  });
+
+  it("records a round without usage as missing usage, not zero", async () => {
+    const fetchImpl = completionFetch({ message: { content: "prose answer", tool_calls: undefined } });
+    const deps = makeDeps({}, fetchImpl);
+    const reports: Array<{ usage: unknown; outcome: string }> = [];
+
+    await exploreRepository({ ...options, report: (call) => reports.push(call as never) }, deps);
+
+    // A prose answer ends the loop; the round still completed.
+    expect(reports).toHaveLength(1);
+    expect(reports[0].outcome).toBe("ok");
+    expect(reports[0].usage).toBeNull();
+  });
+
+  it("reports a non-ok round as failed and keeps the outage gap behavior", async () => {
+    const fetchImpl = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 503,
+      json: async () => ({}),
+      text: async () => "upstream down",
+    }) as unknown as typeof fetch;
+    const deps = makeDeps({}, fetchImpl);
+    const reports: Array<{ outcome: string }> = [];
+
+    const result = await exploreRepository({ ...options, report: (call) => reports.push(call as never) }, deps);
+
+    expect(result.gaps.unavailable).toBe(true);
+    expect(reports).toHaveLength(1);
+    expect(reports[0].outcome).toBe("failed");
+  });
+
+  it("reports an aborted round as timeout while the loop degrades as before", async () => {
+    const abort = new Error("aborted");
+    abort.name = "AbortError";
+    const fetchImpl = vi.fn().mockRejectedValue(abort) as unknown as typeof fetch;
+    const deps = makeDeps({}, fetchImpl);
+    const reports: Array<{ outcome: string }> = [];
+
+    const result = await exploreRepository({ ...options, report: (call) => reports.push(call as never) }, deps);
+
+    expect(result.gaps.aborted).toBe(true);
+    expect(reports).toHaveLength(1);
+    expect(reports[0].outcome).toBe("timeout");
+  });
+
+  it("runs unchanged when no report is attached", async () => {
+    const fetchImpl = completionFetch({
+      message: { content: null, tool_calls: [toolCall("1", "submit_findings", { files: ["a.ts"], ask: "why", notes: "" })] },
+    });
+    const result = await exploreRepository(options, makeDeps({}, fetchImpl));
+    expect(result.files).toEqual(["a.ts"]);
+  });
+});

@@ -124,6 +124,58 @@ Two paths must keep carrying the id, and tests cover both:
 One-shot calls stay unpinned on purpose: any caller outside these two paths
 sends no session id and keeps LiteLLM's normal per-request routing.
 
+## Inference usage attribution (#1790)
+
+A run's model spend is attributed to the stage and the model that produced it,
+not just to the run. Every `GroomingRun` row can carry an `inferenceUsage`
+record: the effective model binding of each stage (exploration, planning,
+repair), the budgets each stage runs under, and one bounded record per logical
+model call.
+
+Each call record carries:
+
+- the model alias the stage asked for, and the model the backend reported
+  serving when the response names one — the requested alias and the verified
+  deployment stay distinguishable;
+- logical calls versus transport attempts: one logical call can span transient
+  retries and the `json_schema` → `json_object` fallback, and the record counts
+  the HTTP requests behind it and flags the downgrade;
+- the provider-reported token counts (input, output, cached input, reasoning)
+  when the response carries them. A response with no usage reports `null`,
+  which is not the same as a reported zero, and a reported zero stays zero;
+- elapsed milliseconds and the call's outcome: `ok`, `failed`, `timeout`,
+  `refused` (a 2xx with no usable content), or `parse_failed` (an answer that
+  was not JSON, which triggers the repair turn).
+
+The stages map onto the run's own paths: every exploration round of the tool
+loop is one call (`src/lib/groomer/explore.ts`), the plan call and its
+retries/fallback are one call (`src/lib/groomer/llm.ts`), and the repair turn
+of the model stage is its own call, attributed to `repair`
+(`src/lib/groomer/model-stage.ts`).
+
+Partial and failed runs keep their receipt: the record persists with every run
+write — the explored and planned stage updates and every terminal write — so a
+run that died after exploration still carries the exploration rounds. A run
+that skipped inference altogether (a lease-contention defer, an in-flight
+refusal, an unreadable issue) records its bindings and budgets with an empty
+call list; the ledger never fabricates usage for a call that did not happen.
+
+The record is bounded telemetry: a fixed stage and outcome vocabulary,
+sanitized model strings, and a hard cap on recorded calls (later calls set
+`callsTruncated` instead of growing the row). It never carries prompts,
+credentials or repository content.
+
+When #1789's opt-in exploration model binding lands, exploration asks under
+its own model: the per-call records always carry the model each stage actually
+requested, and the binding record follows the configuration the run resolved.
+
+The read side projects the record into the run's operator view
+(`buildGroomingRunView`): per-stage logical calls, transport attempts, token
+sums over the calls that reported them (with the count of calls that reported
+none), elapsed time, outcome counts and the schema-downgrade count. Rows that
+predate the contract carry no record, and the view reads `null` for them;
+existing history consumers keep working unchanged.
+
 ## Endpoint
 
 ```http
@@ -357,6 +409,7 @@ Each run's row also carries an operator view (#1067) that answers the debugging 
 - **Pipeline and freshness** — the run's status and stage (evidence collection, plan validation, precondition validation, mutation application are all distinguishable via the `stage` progression), plus the apply-time precondition result: each check (issue, comments, head) with pass/changed/unverifiable status and what changed, so a stale-aborted run shows exactly why it was refused.
 - **Idempotent application** — the `applicationKey` and `applyOutcome`, with a replay visibly marked and described as "nothing was written", distinct from a fresh application, along with how many applications were recorded for the key and the latest application timestamp (populated on both the list and detail views).
 - **High-impact decisions** — the close recommendation's reason, rationale and cited evidence refs; a ready promotion with its admission (implementation or escalation) and the evidence refs that authorized it; and a decomposition with its reason, cited evidence refs and links to the child issues created or reused. Each decision also carries the plan verdict's confidence (`high`/`medium`/`low`, or `unknown` when a legacy run's output predates the verdict contract), since the close, promotion and decomposition policies are confidence-gated.
+- **Inference usage** (#1790) — per-stage logical calls, transport attempts, reported token sums (with the count of calls that reported none, so missing usage never reads as zero), elapsed time, outcome counts and the schema-downgrade count, plus the run's effective stage bindings. Rows that predate the contract project `null` and stay readable.
 
 The primary operator view never carries comment bodies, proposed bodies, raw model output or file contents. Those raw debugging fields — including the full `validatedOutput` plan (proposed bodies, comment drafts, briefs), the `mutationPlan` and the applied mutations — remain available on the detail API (`GET /api/groomer/runs/[id]`), which returns the full row; the list API strips them and attaches the operator view, so the verdict cell renders from the view's plan summary alone.
 

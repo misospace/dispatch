@@ -99,6 +99,41 @@ export interface GroomingRunApplicationView {
   lastApplicationAt: string | null;
 }
 
+/**
+ * Per-stage inference usage rollup (#1790), projected from the run's
+ * `inferenceUsage` record. Token sums cover the calls that reported the
+ * number; `null` means no call reported it, which is not the same as zero —
+ * `callsWithoutUsage` counts the calls whose response carried no usage at
+ * all. A stage appears only when it recorded at least one call, so a run that
+ * skipped inference (or predates the contract's writer) carries no stage
+ * entry rather than a fabricated zero.
+ */
+export interface GroomingRunInferenceStageView {
+  requestedModel: string | null;
+  /** The first served model the backend named for the stage, when it named one. */
+  servedModel: string | null;
+  logicalCalls: number;
+  transportAttempts: number;
+  elapsedMs: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cachedInputTokens: number | null;
+  reasoningTokens: number | null;
+  outcomes: { ok: number; failed: number; timeout: number; refused: number; parseFailed: number };
+  schemaDowngradedCalls: number;
+  callsWithUsage: number;
+  callsWithoutUsage: number;
+}
+
+export interface GroomingRunInferenceView {
+  /** The effective model binding each stage asked under for this run. */
+  bindings: Record<string, string | null>;
+  budgets: Record<string, Record<string, unknown> | null>;
+  stages: Record<string, GroomingRunInferenceStageView>;
+  /** True when the ledger's call cap stopped recording; totals then under-count. */
+  callsTruncated: boolean;
+}
+
 export interface GroomingRunDecisionView {
   close: {
     reason: string;
@@ -131,6 +166,8 @@ export interface GroomingRunView {
   precondition: GroomingRunPreconditionView;
   application: GroomingRunApplicationView;
   decision: GroomingRunDecisionView;
+  /** Per-stage inference usage attribution (#1790); null when the run carries no record. */
+  inference: GroomingRunInferenceView | null;
 }
 
 const MAX_CHECKS = 20;
@@ -340,6 +377,98 @@ function applicationView(
   };
 }
 
+const INFERENCE_STAGE_KEYS = ["exploration", "planning", "repair"] as const;
+
+const INFERENCE_OUTCOME_KEYS: Record<string, keyof GroomingRunInferenceStageView["outcomes"]> = {
+  ok: "ok",
+  failed: "failed",
+  timeout: "timeout",
+  refused: "refused",
+  parse_failed: "parseFailed",
+};
+
+/**
+ * Sum of one reported token field across the stage's calls. `null` when no
+ * call reported the number — a reported zero sums to zero and stays distinct
+ * from missing.
+ */
+function sumInferenceToken(calls: Obj[], field: string): number | null {
+  let sum: number | null = null;
+  for (const call of calls) {
+    const usage = isObj(call.usage) ? call.usage : null;
+    if (usage === null) continue;
+    const value = usage[field];
+    if (typeof value === "number" && Number.isFinite(value)) sum = (sum ?? 0) + value;
+  }
+  return sum;
+}
+
+function inferenceStageView(calls: Obj[]): GroomingRunInferenceStageView {
+  const outcomes: GroomingRunInferenceStageView["outcomes"] = { ok: 0, failed: 0, timeout: 0, refused: 0, parseFailed: 0 };
+  let transportAttempts = 0;
+  let elapsedMs = 0;
+  let schemaDowngradedCalls = 0;
+  let callsWithUsage = 0;
+  let callsWithoutUsage = 0;
+  let requestedModel: string | null = null;
+  let servedModel: string | null = null;
+  for (const call of calls) {
+    const outcomeKey = typeof call.outcome === "string" ? INFERENCE_OUTCOME_KEYS[call.outcome] : undefined;
+    if (outcomeKey !== undefined) outcomes[outcomeKey] += 1;
+    if (typeof call.transportAttempts === "number" && Number.isFinite(call.transportAttempts)) {
+      transportAttempts += call.transportAttempts;
+    }
+    if (typeof call.elapsedMs === "number" && Number.isFinite(call.elapsedMs)) elapsedMs += call.elapsedMs;
+    if (call.schemaDowngraded === true) schemaDowngradedCalls += 1;
+    if (isObj(call.usage)) callsWithUsage += 1;
+    else callsWithoutUsage += 1;
+    if (requestedModel === null) requestedModel = str(call.requestedModel);
+    if (servedModel === null) servedModel = str(call.servedModel);
+  }
+  return {
+    requestedModel,
+    servedModel,
+    logicalCalls: calls.length,
+    transportAttempts,
+    elapsedMs,
+    inputTokens: sumInferenceToken(calls, "inputTokens"),
+    outputTokens: sumInferenceToken(calls, "outputTokens"),
+    cachedInputTokens: sumInferenceToken(calls, "cachedInputTokens"),
+    reasoningTokens: sumInferenceToken(calls, "reasoningTokens"),
+    outcomes,
+    schemaDowngradedCalls,
+    callsWithUsage,
+    callsWithoutUsage,
+  };
+}
+
+/**
+ * The `inferenceUsage` column as an operator projection. Null when the run
+ * carries no record (a row predating #1790, or one that never wrote the
+ * column): legacy rows stay readable, and a recorded run with no inference
+ * call still projects — with bindings and budgets and no stage entries, so
+ * the skip itself is visible without a fabricated zero. Malformed fields
+ * degrade like every other field of this view.
+ */
+function inferenceView(inferenceUsage: unknown): GroomingRunInferenceView | null {
+  if (!isObj(inferenceUsage)) return null;
+  const calls = Array.isArray(inferenceUsage.calls) ? inferenceUsage.calls.filter(isObj) : [];
+  const bindingsRaw = isObj(inferenceUsage.bindings) ? inferenceUsage.bindings : {};
+  const bindings: Record<string, string | null> = {};
+  for (const stage of INFERENCE_STAGE_KEYS) bindings[stage] = str(bindingsRaw[stage]);
+  const budgetsRaw = isObj(inferenceUsage.budgets) ? inferenceUsage.budgets : {};
+  const budgets: Record<string, Record<string, unknown> | null> = {};
+  for (const stage of INFERENCE_STAGE_KEYS) {
+    budgets[stage] = isObj(budgetsRaw[stage]) ? budgetsRaw[stage] : null;
+  }
+  const stages: Record<string, GroomingRunInferenceStageView> = {};
+  for (const stage of INFERENCE_STAGE_KEYS) {
+    const stageCalls = calls.filter((call) => call.stage === stage);
+    if (stageCalls.length > 0) stages[stage] = inferenceStageView(stageCalls);
+  }
+  return { bindings, budgets, stages, callsTruncated: inferenceUsage.callsTruncated === true };
+}
+
 function closeDecision(mutationPlan: Obj | null, validatedOutput: unknown): GroomingRunDecisionView["close"] {
   const planClose =
     mutationPlan !== null && isObj(mutationPlan.closeRecommendation) ? mutationPlan.closeRecommendation : null;
@@ -440,6 +569,7 @@ export function buildGroomingRunView(run: unknown): GroomingRunView {
       readyPromotion: readyPromotionDecision(validatedOutput),
       decomposition: decompositionDecision(mutationPlan, validatedOutput, appliedMutations),
     },
+    inference: inferenceView(row.inferenceUsage),
   };
 }
 
@@ -461,6 +591,7 @@ export function serializeGroomingRunSummary(row: unknown): Obj {
     mutationPlan: _plan,
     appliedMutations: _applied,
     applications: _applications,
+    inferenceUsage: _inference,
     ...rest
   } = base as Obj & {
     rawOutput?: unknown;
@@ -470,6 +601,7 @@ export function serializeGroomingRunSummary(row: unknown): Obj {
     mutationPlan?: unknown;
     appliedMutations?: unknown;
     applications?: unknown;
+    inferenceUsage?: unknown;
   };
   return { ...rest, view: buildGroomingRunView(row) };
 }
