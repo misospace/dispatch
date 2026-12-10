@@ -1,5 +1,18 @@
-import { resolveExplorationBudget, type ExplorationBudget } from "./exploration-budget";
+import {
+  parseContextTokens,
+  parseExploreContextTokens,
+  resolveExplorationBudget,
+  type ExplorationBudget,
+} from "./exploration-budget";
 import { resolveGroomerMode, type GroomerMode } from "./observe";
+import {
+  EXPLORE_CONTEXT_SHARE,
+  MAX_FINDINGS_BYTES,
+  PLAN_CONTEXT_SHARE,
+  PLAN_FINDINGS_SHARE,
+  resolveStageWindow,
+  type StageWindow,
+} from "./stage-window";
 
 export interface HostedGroomerConfig {
   enabled: boolean;
@@ -36,6 +49,16 @@ export interface HostedGroomerConfig {
   maxSearchResults: number;
   maxDirEntries: number;
   exploration: ExplorationBudget;
+  /**
+   * The plan stage's declared context window (#1789). Undeclared means the
+   * legacy budgets apply and no request is measured against a window.
+   */
+  planWindow: StageWindow;
+  /**
+   * The exploration stage's declared context window (#1789). Undeclared means
+   * the legacy budgets apply and no request is measured against a window.
+   */
+  exploreWindow: StageWindow;
   /** Optional for legacy harness configs; getHostedGroomerConfig always populates it. */
   trustedLogins?: string[];
   /** Optional for legacy harness configs; getHostedGroomerConfig always populates it. */
@@ -139,7 +162,21 @@ export function getHostedGroomerConfig(): HostedGroomerConfig {
       maxRounds: 0,
       maxSearchResults: 0,
       maxDirEntries: 0,
-      exploration: { maxTotalBytes: 0, maxFileBytes: 0, timeoutMs: 0, source: "small" },
+      exploration: { maxTotalBytes: 0, maxFileBytes: 0, timeoutMs: 0, source: "small", windowTokens: null },
+      planWindow: resolveStageWindow({
+        tokens: null,
+        declaredBy: null,
+        legacyContextBytes: 8192,
+        legacyFindingsBytes: MAX_FINDINGS_BYTES,
+        contextShare: PLAN_CONTEXT_SHARE,
+        findingsShare: PLAN_FINDINGS_SHARE,
+      }),
+      exploreWindow: resolveStageWindow({
+        tokens: null,
+        declaredBy: null,
+        legacyContextBytes: 8192,
+        contextShare: EXPLORE_CONTEXT_SHARE,
+      }),
       maxContextFiles: 5,
       maxSearches: 3,
       maxFileBytes: 4096,
@@ -219,5 +256,24 @@ export function getHostedGroomerConfig(): HostedGroomerConfig {
     ? parseInt(process.env.DISPATCH_GROOMER_TIMEOUT_MS, 10)
     : computeDefaultTimeoutMs(config.maxContextBytes);
 
-  return config;
+  // #1789: each stage's own declared window. The plan stage's declaration is
+  // parsed leniently (legacy semantics: an unusable value leaves the window
+  // undeclared), the exploration stage's strictly (a malformed value fails
+  // the config load). An undeclared window keeps the legacy budgets.
+  const planWindow = resolveStageWindow({
+    tokens: parseContextTokens(process.env.DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS),
+    declaredBy: "DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS",
+    legacyContextBytes: config.maxContextBytes,
+    legacyFindingsBytes: MAX_FINDINGS_BYTES,
+    contextShare: PLAN_CONTEXT_SHARE,
+    findingsShare: PLAN_FINDINGS_SHARE,
+  });
+  const exploreWindow = resolveStageWindow({
+    tokens: parseExploreContextTokens(process.env.DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS),
+    declaredBy: "DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS",
+    legacyContextBytes: config.maxContextBytes,
+    contextShare: EXPLORE_CONTEXT_SHARE,
+  });
+
+  return { ...config, planWindow, exploreWindow };
 }

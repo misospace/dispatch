@@ -157,6 +157,47 @@ describe("resolveExplorationBudget", () => {
       expect(b.maxTotalBytes).toBe(40_960);
     });
   });
+
+  describe("the exploration window is the ceiling of the tool output (#1789)", () => {
+    it("rejects an explicit byte budget above the declared exploration window", () => {
+      let message = "";
+      try {
+        resolveExplorationBudget({
+          DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS: "8192",
+          DISPATCH_GROOMER_EXPLORE_MAX_BYTES: "98304",
+        });
+      } catch (error) {
+        message = (error as Error).message;
+      }
+      expect(message).toMatch(/DISPATCH_GROOMER_EXPLORE_MAX_BYTES/);
+      expect(message).toMatch(/DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS/);
+      // Both byte values: the requested cap and the derived ceiling.
+      expect(message).toContain("98304");
+      expect(message).toContain(String(Math.floor(8_192 * 0.35 * 3.5)));
+    });
+
+    it("honours an explicit byte budget within the declared exploration window", () => {
+      const b = resolveExplorationBudget({
+        DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS: "131072",
+        DISPATCH_GROOMER_EXPLORE_MAX_BYTES: "24576",
+      });
+      expect(b.maxTotalBytes).toBe(24_576);
+      expect(b.source).toBe("env");
+      expect(b.windowTokens).toBe(131_072);
+    });
+
+    it("keeps the legacy explicit cap when no exploration window is declared", () => {
+      // Without a declared exploration window there is no ceiling to contradict:
+      // the explicit cap still wins over the plan-model-derived budget.
+      const b = resolveExplorationBudget({
+        DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS: "262144",
+        DISPATCH_GROOMER_EXPLORE_MAX_BYTES: "98304",
+      });
+      expect(b.maxTotalBytes).toBe(98_304);
+      expect(b.source).toBe("env");
+      expect(b.windowTokens).toBeNull();
+    });
+  });
 });
 
 describe("deriveFromContextTokens", () => {

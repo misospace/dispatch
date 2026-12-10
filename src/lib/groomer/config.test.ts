@@ -1,5 +1,6 @@
 import { describe, expect, it, beforeEach, afterAll, vi } from "vitest";
 import { getHostedGroomerConfig } from "./config";
+import { MAX_FINDINGS_BYTES } from "./stage-window";
 
 // The env keys this suite mutates. Cleared BEFORE each test and AFTER the
 // last one: this file runs in the shared `jsdom-shared` (vmThreads, non-
@@ -26,6 +27,7 @@ const MANAGED_ENV_KEYS = [
   "DISPATCH_GROOMER_EXTERNAL_REPLIES",
   "DISPATCH_GROOMER_EXPLORE_MODEL",
   "DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS",
+  "DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS",
 ];
 
 function clearManagedEnv() {
@@ -514,5 +516,51 @@ describe("groomer stage model bindings (#1789)", () => {
     const config = getHostedGroomerConfig();
     expect(config.enabled).toBe(false);
     expect(config.exploreModel).toBe("gpt-4o-mini");
+  });
+
+  it("exposes each stage's declared window", () => {
+    process.env.DISPATCH_GROOMER_MAX_CONTEXT_BYTES = "65536";
+    process.env.DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS = "32768";
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS = "8192";
+    const config = getHostedGroomerConfig();
+
+    // The plan stage's window caps the legacy context budget.
+    expect(config.planWindow.source).toBe("declared");
+    expect(config.planWindow.tokens).toBe(32768);
+    expect(config.planWindow.declaredBy).toBe("DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS");
+    expect(config.planWindow.maxContextBytes).toBe(
+      Math.floor(Math.floor(32768 * 3.5) * 0.35),
+    );
+    expect(config.planWindow.maxFindingsBytes).toBe(MAX_FINDINGS_BYTES);
+
+    // The exploration stage's window is its own, and it carries no findings.
+    expect(config.exploreWindow.source).toBe("declared");
+    expect(config.exploreWindow.tokens).toBe(8192);
+    expect(config.exploreWindow.declaredBy).toBe("DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS");
+    expect(config.exploreWindow.maxContextBytes).toBe(
+      Math.floor(Math.floor(8192 * 3.5) * 0.25),
+    );
+    expect(config.exploreWindow.maxFindingsBytes).toBeNull();
+  });
+
+  it("keeps the legacy budgets when no window is declared", () => {
+    process.env.DISPATCH_GROOMER_MAX_CONTEXT_BYTES = "65536";
+    const config = getHostedGroomerConfig();
+
+    expect(config.planWindow.source).toBe("undeclared");
+    expect(config.planWindow.tokens).toBeNull();
+    expect(config.planWindow.maxContextBytes).toBe(config.maxContextBytes);
+    expect(config.planWindow.maxFindingsBytes).toBe(MAX_FINDINGS_BYTES);
+    expect(config.exploreWindow.source).toBe("undeclared");
+    expect(config.exploreWindow.tokens).toBeNull();
+    expect(config.exploreWindow.maxContextBytes).toBe(config.maxContextBytes);
+    expect(config.exploreWindow.maxFindingsBytes).toBeNull();
+  });
+
+  it("leaves the plan window undeclared on a malformed token count", () => {
+    process.env.DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS = "not-a-number";
+    const config = getHostedGroomerConfig();
+    expect(config.planWindow.tokens).toBeNull();
+    expect(config.planWindow.source).toBe("undeclared");
   });
 });

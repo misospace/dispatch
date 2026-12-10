@@ -3,6 +3,14 @@ import { callGroomerLLM, buildGroomerResponseSchema, GroomerOutputParseError, MA
 import { LITELLM_SESSION_HEADER } from "./session-affinity";
 import { PLAN_LABELS } from "./plan";
 import { buildEvidenceCatalog } from "./plan-evidence";
+import {
+  BYTES_PER_TOKEN,
+  MAX_FINDINGS_BYTES,
+  PLAN_CONTEXT_SHARE,
+  PLAN_FINDINGS_SHARE,
+  resolveStageWindow,
+  type StageWindow,
+} from "./stage-window";
 import { getLaneIds } from "@/lib/lane-config";
 
 const catalog = buildEvidenceCatalog({
@@ -727,5 +735,112 @@ describe("callGroomerLLM session affinity (dispatch#1677)", () => {
     vi.unstubAllGlobals();
 
     expect(sessionIdsOf(fetchMock)).toEqual([undefined]);
+  });
+});
+
+describe("callGroomerLLM stage window (dispatch#1789)", () => {
+  const baseOptions = {
+    baseUrl: "https://llm.example.com/v1",
+    apiKey: "sk-test",
+    model: "local-pool",
+    prompt: "Issue #1789: the plan stage's request has to fit its window",
+    timeoutMs: 60_000,
+  };
+
+  function okResponse() {
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{ message: { content: JSON.stringify({ labelsToAdd: [], labelsToRemove: [], lane: { id: "local", confidence: "high", reason: "r" } }) } }],
+      }),
+      text: async () => "",
+    };
+  }
+
+  function planWindow(tokens: number): StageWindow {
+    return resolveStageWindow({
+      tokens,
+      declaredBy: "DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS",
+      legacyContextBytes: 8192,
+      legacyFindingsBytes: MAX_FINDINGS_BYTES,
+      contextShare: PLAN_CONTEXT_SHARE,
+      findingsShare: PLAN_FINDINGS_SHARE,
+    });
+  }
+
+  /** The smallest declared window whose request capacity still covers `bytes`. */
+  function smallestWindowFitting(bytes: number): StageWindow {
+    let tokens = Math.max(1024, Math.ceil(bytes / BYTES_PER_TOKEN));
+    for (;;) {
+      const window = planWindow(tokens);
+      if (window.maxRequestBytes >= bytes) return window;
+      tokens += 1;
+    }
+  }
+
+  function requestBytesOf(body: { messages: Array<{ content: string }>; response_format?: unknown }): number {
+    const messageBytes = body.messages.reduce(
+      (total, message) => total + Buffer.byteLength(message.content, "utf8"),
+      0,
+    );
+    const formatBytes =
+      body.response_format === undefined ? 0 : Buffer.byteLength(JSON.stringify(body.response_format), "utf8");
+    return messageBytes + formatBytes;
+  }
+
+  it("fails closed when the complete request does not fit the declared window", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(okResponse());
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(callGroomerLLM({ ...baseOptions, stageWindow: planWindow(1024) })).rejects.toThrow(
+      /DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS/,
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+
+  it("counts the repair echo against the window", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(okResponse());
+    vi.stubGlobal("fetch", fetchMock);
+
+    // Size the window against the request that does fit: the repair turn
+    // adds the echoed answer, so the same window has to refuse it.
+    await callGroomerLLM(baseOptions);
+    const firstBody = JSON.parse(fetchMock.mock.calls[0][1].body as string);
+    const window = smallestWindowFitting(requestBytesOf(firstBody));
+    fetchMock.mockClear();
+
+    await expect(callGroomerLLM({ ...baseOptions, stageWindow: window })).resolves.toBeDefined();
+    await expect(
+      callGroomerLLM({
+        ...baseOptions,
+        stageWindow: window,
+        repair: { previousResponse: "y".repeat(MAX_REPAIR_ECHO_BYTES), errors: ["e"] },
+      }),
+    ).rejects.toThrow(/DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS/);
+    // The repair turn was refused before it was sent.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    vi.unstubAllGlobals();
+  });
+
+  it("does not constrain the request when no window is declared", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(okResponse());
+    vi.stubGlobal("fetch", fetchMock);
+
+    await callGroomerLLM(baseOptions);
+    await callGroomerLLM({
+      ...baseOptions,
+      stageWindow: resolveStageWindow({
+        tokens: null,
+        declaredBy: null,
+        legacyContextBytes: 8192,
+        legacyFindingsBytes: MAX_FINDINGS_BYTES,
+        contextShare: PLAN_CONTEXT_SHARE,
+        findingsShare: PLAN_FINDINGS_SHARE,
+      }),
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    vi.unstubAllGlobals();
   });
 });

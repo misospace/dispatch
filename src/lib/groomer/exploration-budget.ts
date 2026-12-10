@@ -15,7 +15,13 @@
  *      context window, which is the honest answer for a self-hosted model whose
  *      window does not match what a named mode assumes,
  *   4. `DISPATCH_GROOMER_CONTEXT_MODE` — small | medium | large.
+ *
+ * With a declared exploration window the derived budget is the ceiling of the
+ * tool output, so an explicit `DISPATCH_GROOMER_EXPLORE_MAX_BYTES` above it is
+ * a contradiction and is refused rather than silently winning.
  */
+
+import { BYTES_PER_TOKEN } from "./stage-window";
 
 export type ContextMode = "small" | "medium" | "large";
 
@@ -28,18 +34,17 @@ export interface ExplorationBudget {
   timeoutMs: number;
   /** Which sizing path produced this budget. */
   source: "env" | "explore-derived" | "derived" | ContextMode;
+  /** The exploration stage's declared window in tokens; null when it declared none. */
+  windowTokens: number | null;
 }
 
-/** Bytes per token. Deliberately conservative so a derived budget under-fills
- *  the window rather than overflowing it. */
-const BYTES_PER_TOKEN = 3.5;
 /** Share of the window exploration may occupy. The rest is the system prompt,
  *  the issue context, the findings block and the model's own output. */
 const WINDOW_SHARE = 0.35;
 
 const LARGE_PRESET_BYTES = 98_304;
 
-const MODES: Record<ContextMode, Omit<ExplorationBudget, "source">> = {
+const MODES: Record<ContextMode, Omit<ExplorationBudget, "source" | "windowTokens">> = {
   small: { maxTotalBytes: 8_192, maxFileBytes: 4_096, timeoutMs: 90_000 },
   medium: { maxTotalBytes: 24_576, maxFileBytes: 8_192, timeoutMs: 150_000 },
   large: {
@@ -63,6 +68,15 @@ function parseIntEnv(raw: string | undefined, min = 1): number | null {
 }
 
 /**
+ * The legacy plan model's context window, parsed leniently: a value that is
+ * not a usable token count leaves the window undeclared instead of failing
+ * the configuration, so today's deployments keep working unchanged.
+ */
+export function parseContextTokens(raw: string | undefined): number | null {
+  return parseIntEnv(raw, 1024);
+}
+
+/**
  * The exploration stage's own model window (#1789). Unset or empty means
  * "no override" and falls through to the legacy vars; an explicitly set but
  * malformed value is bad configuration, and sizing the loop for the wrong
@@ -70,7 +84,7 @@ function parseIntEnv(raw: string | undefined, min = 1): number | null {
  * var (the legacy `DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS` keeps its lenient
  * parse: legacy configurations must reproduce today's semantics).
  */
-function parseExploreContextTokens(raw: string | undefined): number | null {
+export function parseExploreContextTokens(raw: string | undefined): number | null {
   const trimmed = (raw ?? "").trim();
   if (!trimmed) return null;
   if (!/^[0-9]+$/.test(trimmed)) {
@@ -97,7 +111,7 @@ function parseExploreContextTokens(raw: string | undefined): number | null {
  * bounded instead by the derived timeout and by
  * `DISPATCH_GROOMER_MAX_ROUNDS`.
  */
-export function deriveFromContextTokens(tokens: number): Omit<ExplorationBudget, "source"> {
+export function deriveFromContextTokens(tokens: number): Omit<ExplorationBudget, "source" | "windowTokens"> {
   // The window's own byte capacity, and the slice of it exploration owns.
   const windowBytes = Math.floor(tokens * BYTES_PER_TOKEN);
   const shareBytes = Math.floor(tokens * WINDOW_SHARE * BYTES_PER_TOKEN);
@@ -123,7 +137,7 @@ export function resolveExplorationBudget(
   // a smaller exploration model derives a smaller budget instead of
   // inheriting the plan model's oversized cap.
   const exploreTokens = parseExploreContextTokens(env.DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS);
-  const contextTokens = exploreTokens ?? parseIntEnv(env.DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS, 1024);
+  const contextTokens = exploreTokens ?? parseContextTokens(env.DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS);
 
   const base = contextTokens ? deriveFromContextTokens(contextTokens) : MODES[mode];
   const source: ExplorationBudget["source"] = exploreTokens
@@ -137,6 +151,18 @@ export function resolveExplorationBudget(
   const timeoutOverride = parseIntEnv(env.DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS, 1_000);
   const anyOverride = totalOverride !== null || fileOverride !== null || timeoutOverride !== null;
 
+  // #1789: with a declared exploration window the derived budget is the
+  // ceiling of the tool output. An explicit byte budget above it contradicts
+  // the window the operator declared, and picking either one silently would
+  // size the loop for a context the model does not have — so it is refused.
+  if (exploreTokens !== null && totalOverride !== null && totalOverride > base.maxTotalBytes) {
+    throw new Error(
+      `DISPATCH_GROOMER_EXPLORE_MAX_BYTES (${totalOverride} bytes) contradicts ` +
+        `DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS (${exploreTokens} tokens, ` +
+        `${base.maxTotalBytes} exploration bytes): lower the byte budget or raise the declared window.`,
+    );
+  }
+
   const maxTotalBytes = totalOverride ?? base.maxTotalBytes;
   return {
     maxTotalBytes,
@@ -144,5 +170,6 @@ export function resolveExplorationBudget(
     maxFileBytes: Math.min(fileOverride ?? base.maxFileBytes, maxTotalBytes),
     timeoutMs: timeoutOverride ?? base.timeoutMs,
     source: anyOverride ? "env" : source,
+    windowTokens: exploreTokens,
   };
 }

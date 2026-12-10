@@ -6,6 +6,9 @@ import { buildGroomingPlanResponseSchema } from "./plan-schema";
 import { renderEvidenceCatalog, type EvidenceCatalog } from "./plan-evidence";
 import { sanitizeForStorage, sanitizeModelText } from "./sanitize";
 import { litellmSessionHeaders } from "./session-affinity";
+import { MAX_FINDINGS_BYTES, stageWindowOverflowError, type StageWindow } from "./stage-window";
+
+export { MAX_FINDINGS_BYTES };
 
 export interface CallLlmOptions {
   baseUrl: string;
@@ -46,6 +49,13 @@ export interface CallLlmOptions {
    * `session-affinity.ts`.
    */
   sessionId?: string;
+  /**
+   * The stage's declared context window (#1789). When the stage declared one,
+   * the COMPLETE request — messages, response schema and the model's own
+   * output reserve — has to fit inside it, or the call is refused before any
+   * network call. Absent or undeclared means the legacy path: no measurement.
+   */
+  stageWindow?: StageWindow | null;
 }
 
 /**
@@ -113,8 +123,6 @@ export function buildGroomerResponseSchema(catalog?: EvidenceCatalog): Record<st
  * grammar constraint is what makes a small model's output reliable, and mixing
  * it with tool calling is exactly what the separate exploration pass avoids.
  */
-export const MAX_FINDINGS_BYTES = 4096;
-
 function withFindings(options: CallLlmOptions): string {
   const findings = options.explorationFindings?.trim();
   if (!findings) return options.prompt;
@@ -177,9 +185,59 @@ function buildMessages(options: CallLlmOptions): Array<{ role: string; content: 
   return messages;
 }
 
+interface BuiltRequest {
+  messages: Array<{ role: string; content: string }>;
+  /** The response format to send, or undefined when the caller opted out. */
+  responseFormat: unknown;
+}
+
+/**
+ * The request this call sends, assembled once: the same messages and the same
+ * response schema are reused by the json_object fallback and the retries, so
+ * the measurement covers the largest form of the request this call can send.
+ */
+function buildRequest(options: CallLlmOptions): BuiltRequest {
+  const messages = buildMessages(options);
+  const responseFormat =
+    options.responseFormat === false
+      ? undefined
+      : {
+          type: "json_schema",
+          json_schema: { name: "grooming_plan", schema: buildGroomerResponseSchema(options.evidenceCatalog) },
+        };
+  return { messages, responseFormat };
+}
+
+/** The bytes the complete request occupies: every message plus the schema. */
+function requestBytesOf(request: BuiltRequest): number {
+  const messageBytes = request.messages.reduce(
+    (total, message) => total + Buffer.byteLength(message.content, "utf8"),
+    0,
+  );
+  const formatBytes =
+    request.responseFormat === undefined
+      ? 0
+      : Buffer.byteLength(JSON.stringify(request.responseFormat), "utf8");
+  return messageBytes + formatBytes;
+}
+
+/**
+ * Fail closed on a request that does not fit its stage's declared window
+ * (#1789). Nothing is trimmed to make it fit: the evidence catalog is the
+ * run's authority, so an oversized request is refused, not shrunk.
+ */
+function assertRequestFitsWindow(window: StageWindow | null | undefined, request: BuiltRequest): void {
+  if (!window || window.tokens === null) return;
+  const requestBytes = requestBytesOf(request);
+  if (requestBytes + window.outputReserveBytes > window.windowBytes) {
+    throw stageWindowOverflowError(window, requestBytes);
+  }
+}
+
 function postChatCompletion(
   url: string,
   options: CallLlmOptions,
+  request: BuiltRequest,
   responseFormat: unknown,
   signal: AbortSignal,
 ): Promise<Response> {
@@ -192,7 +250,7 @@ function postChatCompletion(
     },
     body: JSON.stringify({
       model: options.model,
-      messages: buildMessages(options),
+      messages: request.messages,
       response_format: responseFormat,
       temperature: 0.1,
     }),
@@ -252,22 +310,15 @@ function sleep(ms: number): Promise<void> {
 async function attemptChatCompletion(
   url: string,
   options: CallLlmOptions,
+  request: BuiltRequest,
   signal: AbortSignal,
 ): Promise<Response> {
   if (options.responseFormat === false) {
-    return postChatCompletion(url, options, undefined, signal);
+    return postChatCompletion(url, options, request, undefined, signal);
   }
-  let response = await postChatCompletion(
-    url,
-    options,
-    {
-      type: "json_schema",
-      json_schema: { name: "grooming_plan", schema: buildGroomerResponseSchema(options.evidenceCatalog) },
-    },
-    signal,
-  );
+  let response = await postChatCompletion(url, options, request, request.responseFormat, signal);
   if (response.status === 400) {
-    response = await postChatCompletion(url, options, { type: "json_object" }, signal);
+    response = await postChatCompletion(url, options, request, { type: "json_object" }, signal);
   }
   return response;
 }
@@ -286,12 +337,13 @@ async function attemptChatCompletion(
 async function callWithRetry(
   url: string,
   options: CallLlmOptions,
+  request: BuiltRequest,
   signal: AbortSignal,
 ): Promise<Response> {
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     let response: Response;
     try {
-      response = await attemptChatCompletion(url, options, signal);
+      response = await attemptChatCompletion(url, options, request, signal);
     } catch (err) {
       // Transport-level failure (socket drop, connection reset, ...).
       if (!isTransientFetchError(err) || attempt === MAX_ATTEMPTS) throw err;
@@ -315,6 +367,11 @@ async function callWithRetry(
  */
 export async function callGroomerLLM(options: CallLlmOptions): Promise<unknown> {
   const url = `${options.baseUrl}/chat/completions`;
+  // The request is assembled and measured once, before any network call: a
+  // request that does not fit its stage's declared window is refused here,
+  // not sent and clipped.
+  const request = buildRequest(options);
+  assertRequestFitsWindow(options.stageWindow, request);
 
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), options.timeoutMs);
@@ -326,7 +383,7 @@ export async function callGroomerLLM(options: CallLlmOptions): Promise<unknown> 
     // The call is wrapped in a bounded retry so a transient transport failure
     // (socket drop / connection reset) or a retryable 5xx from a rolling
     // litellm restart re-issues to a healthy replica instead of losing the run.
-    const response = await callWithRetry(url, options, controller.signal);
+    const response = await callWithRetry(url, options, request, controller.signal);
 
     if (!response.ok) {
       const text = await response.text();

@@ -26,6 +26,13 @@ import type { GroomingStaleReason } from "../freshness";
 import { validateGroomingPlan, type GroomingPlan, type GroomingPlanValidationResult } from "../plan";
 import type { EvidenceCatalog } from "../plan-evidence";
 import { runHostedGroomer, type GroomerDeps } from "../run";
+import {
+  EXPLORE_CONTEXT_SHARE,
+  MAX_FINDINGS_BYTES,
+  PLAN_CONTEXT_SHARE,
+  PLAN_FINDINGS_SHARE,
+  resolveStageWindow,
+} from "../stage-window";
 import type { GroomerOutput } from "../schema";
 import type { GroomingCandidate } from "../selector";
 import type { CaseCandidate, FreshnessProbe, GroomingCase } from "./types";
@@ -85,7 +92,21 @@ const RUN_CONFIG: HostedGroomerConfig = {
   maxRounds: 1,
   maxSearchResults: 1,
   maxDirEntries: 1,
-  exploration: { maxTotalBytes: 1, maxFileBytes: 1, timeoutMs: 1000, source: "medium" },
+  exploration: { maxTotalBytes: 1, maxFileBytes: 1, timeoutMs: 1000, source: "medium", windowTokens: null },
+  planWindow: resolveStageWindow({
+    tokens: null,
+    declaredBy: null,
+    legacyContextBytes: 8192,
+    legacyFindingsBytes: MAX_FINDINGS_BYTES,
+    contextShare: PLAN_CONTEXT_SHARE,
+    findingsShare: PLAN_FINDINGS_SHARE,
+  }),
+  exploreWindow: resolveStageWindow({
+    tokens: null,
+    declaredBy: null,
+    legacyContextBytes: 8192,
+    contextShare: EXPLORE_CONTEXT_SHARE,
+  }),
 };
 
 const OBSERVED_AT = "2026-09-26T00:00:00.000Z";
