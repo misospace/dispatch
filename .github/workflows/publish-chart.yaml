@@ -1,10 +1,12 @@
 ---
-# Packages and pushes the Helm chart for a published release.
+# Packages and pushes the Helm chart for a published release. This is the
+# chart's only publisher.
 #
 # Split out of publish-release.yml when release-please took over cutting the
-# tag and release. release-please stamps charts/dispatch/Chart.yaml in the
-# release PR (see extra-files in release-please-config.json), so this only
-# packages what is already committed and asserts it agrees with the tag.
+# tag and release. Both release paths now stamp charts/dispatch/Chart.yaml in
+# the release commit (extra-files in release-please-config.json, and the bump
+# step in manual-release.yml), so this only packages what is already committed
+# and asserts it agrees with the tag.
 name: Publish Chart
 
 on:
@@ -33,9 +35,10 @@ jobs:
           ref: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
           persist-credentials: false
 
-      # Replaces the "exactly package.json + package-lock.json" allow-list that
-      # publish-release.yml enforced on the release PR: the chart is only pushed
-      # when the committed Chart.yaml already matches the tag being released.
+      # Sole-publisher gate: the chart is pushed only when the release commit's
+      # Chart.yaml already matches the tag, so a drifted chart never reaches the
+      # OCI registry under a release tag. Both release paths stamp it, so a
+      # failure here means real drift, not a manual-release artifact.
       - name: Verify Chart.yaml matches the release tag
         id: chart
         env:
