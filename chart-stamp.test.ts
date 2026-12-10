@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -19,10 +19,11 @@ function readRepoFile(...segments: string[]): string {
   return readFileSync(join(process.cwd(), ...segments), "utf8");
 }
 
-function runStamp(version: string, chartPath: string, cwd?: string) {
+function runStamp(version: string, chartPath: string, cwd?: string, env?: NodeJS.ProcessEnv) {
   const result = spawnSync("bash", [SCRIPT_PATH, version, chartPath], {
     cwd,
     encoding: "utf8",
+    env,
   });
   return {
     status: result.status,
@@ -122,6 +123,71 @@ describe("stamp-chart-version.sh on a drifted chart shape", () => {
       const run = runStamp(STAMPED_VERSION, chart);
       expect(run.status).toBe(1);
       expect(run.output).toContain(`did not apply version ${STAMPED_VERSION}`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("stamp-chart-version.sh portability", () => {
+  it("leaves no stray file next to the chart", () => {
+    // The stamp must not depend on sed's in-place flag, whose GNU and BSD
+    // forms differ; a stray backup file beside the chart would ship in the
+    // release commit.
+    const { dir, chart } = tempChart(readRepoFile("charts", "dispatch", "Chart.yaml"));
+    try {
+      const run = runStamp(STAMPED_VERSION, chart);
+      expect(run.status).toBe(0);
+      expect(readdirSync(dir)).toEqual(["Chart.yaml"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the chart's permissions", () => {
+    const { dir, chart } = tempChart(readRepoFile("charts", "dispatch", "Chart.yaml"));
+    try {
+      chmodSync(chart, 0o640);
+      const run = runStamp(STAMPED_VERSION, chart);
+      expect(run.status).toBe(0);
+      expect(statSync(chart).mode & 0o777).toBe(0o640);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("stamps the chart when sed refuses a bare in-place flag", () => {
+    // BSD sed rejects an in-place flag with no backup suffix, where GNU sed
+    // accepts it, so the script must not use the flag at all.
+    const dir = mkdtempSync(join(tmpdir(), "dispatch-chart-stamp-"));
+    const shimDir = join(dir, "bin");
+    mkdirSync(shimDir, { recursive: true });
+    const shim = join(shimDir, "sed");
+    writeFileSync(
+      shim,
+      [
+        "#!/usr/bin/env bash",
+        'for arg in "$@"; do',
+        '  if [ "$arg" = "-i" ]; then',
+        '    echo "sed: -i option requires an argument" >&2',
+        "    exit 1",
+        "  fi",
+        "done",
+        `exec env PATH="${process.env.PATH ?? ""}" sed "$@"`,
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const chart = join(dir, "Chart.yaml");
+    writeFileSync(chart, readRepoFile("charts", "dispatch", "Chart.yaml"));
+    try {
+      const run = runStamp(STAMPED_VERSION, chart, undefined, {
+        ...process.env,
+        PATH: `${shimDir}:${process.env.PATH ?? ""}`,
+      });
+      expect(run.output).not.toContain("option requires an argument");
+      expect(run.status).toBe(0);
+      expect(readFileSync(chart, "utf8")).toContain(`version: ${STAMPED_VERSION}\n`);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
