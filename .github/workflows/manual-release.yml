@@ -69,16 +69,7 @@ jobs:
         run: |
           set -euo pipefail
           npm version "$VERSION" --no-git-tag-version
-          # Line-scoped stamp: release-please's type-yaml extra-files updater is
-          # js-yaml load+dump and re-serializes the whole document, as would
-          # yq -i; sed cannot normalize the folded description scalar. The
-          # column-0 anchors cannot match the indented dependency version, and
-          # the validated VERSION has no sed metachars.
-          sed -i -E "s/^version: .*/version: ${VERSION}/; s/^appVersion: .*/appVersion: ${VERSION}/" charts/dispatch/Chart.yaml
-          if ! grep -qx "version: ${VERSION}" charts/dispatch/Chart.yaml || ! grep -qx "appVersion: ${VERSION}" charts/dispatch/Chart.yaml; then
-            echo "Chart.yaml stamp did not apply version ${VERSION} at the top level"
-            exit 1
-          fi
+          bash scripts/stamp-chart-version.sh "$VERSION"
 
       - name: Commit and push release branch
         id: branch
