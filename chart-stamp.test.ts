@@ -128,6 +128,40 @@ describe("stamp-chart-version.sh on a drifted chart shape", () => {
   });
 });
 
+describe("stamp-chart-version.sh version validation", () => {
+  it("rejects a version carrying sed or grep metacharacters without touching the chart", () => {
+    const original = readRepoFile("charts", "dispatch", "Chart.yaml");
+    const { dir, chart } = tempChart(original);
+    try {
+      // The script validates the version itself, so no caller can smuggle a
+      // replacement metacharacter (&, backslash) or a path separator into the
+      // sed or grep argument.
+      const rejected = ["1.2.3&evil", "1.2.3\\1", "1.2.3/../evil", "v1.2.3", "1.2"];
+      for (const version of rejected) {
+        const run = runStamp(version, chart);
+        expect(run.status, `version ${version} must be rejected`).not.toBe(0);
+        expect(run.output).toMatch(/Invalid version|usage:/);
+      }
+      expect(readFileSync(chart, "utf8")).toBe(original);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("accepts the semver pre-release shape the release workflows accept", () => {
+    const { dir, chart } = tempChart(readRepoFile("charts", "dispatch", "Chart.yaml"));
+    try {
+      const run = runStamp("1.2.3-rc.1", chart);
+      expect(run.status).toBe(0);
+      const stamped = readFileSync(chart, "utf8");
+      expect(stamped).toContain("version: 1.2.3-rc.1\n");
+      expect(stamped).toContain("appVersion: 1.2.3-rc.1\n");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("manual-release.yml bump-step wiring", () => {
   const workflow = readRepoFile(".github", "workflows", "manual-release.yml");
 
@@ -136,6 +170,11 @@ describe("manual-release.yml bump-step wiring", () => {
     const stampIdx = workflow.indexOf('scripts/stamp-chart-version.sh "$VERSION"');
     expect(bumpIdx).toBeGreaterThan(-1);
     expect(stampIdx).toBeGreaterThan(bumpIdx);
+  });
+
+  it("still validates the version before it reaches the stamp script", () => {
+    expect(workflow).toContain('VERSION="${RAW_VERSION#v}"');
+    expect(workflow).toContain("^[0-9]+\\.[0-9]+\\.[0-9]+");
   });
 
   it("leaves no inline Chart.yaml rewrite in the workflow", () => {
