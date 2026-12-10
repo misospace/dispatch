@@ -204,6 +204,29 @@ describe("POST /api/issues/prune-closed — retention prune", () => {
     expect(mocks.deleteMany.mock.calls[2]?.[0]).toEqual({ where: { id: { in: ids.slice(1000) } } });
   });
 
+  it("runs the dependent lookups one at a time instead of fanning them out", async () => {
+    // An interactive transaction is pinned to a single connection, so running
+    // the lookups concurrently buys no parallelism — it only piles queued
+    // statements onto the transaction that already holds the candidate lock.
+    // This pins that order: a fan-out puts every lookup in flight at once.
+    let inFlight = 0;
+    let maxInFlight = 0;
+    for (const mock of dependentFindManyMocks) {
+      mock.mockImplementation(async () => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        inFlight -= 1;
+        return [];
+      });
+    }
+    mocks.queryRaw.mockResolvedValue([{ id: "issue-a" }, { id: "issue-b" }]);
+
+    const res = await POST(pruneRequest());
+    expect(res.status).toBe(200);
+    expect(maxInFlight).toBe(1);
+  });
+
   it("respects DISPATCH_CLOSED_ISSUE_RETENTION_DAYS env var", async () => {
     process.env.DISPATCH_CLOSED_ISSUE_RETENTION_DAYS = "7";
     const res = await POST(pruneRequest());
