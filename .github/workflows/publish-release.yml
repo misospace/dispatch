@@ -1,3 +1,10 @@
+---
+# Cuts the tag and GitHub release for a merged manual release PR (release-please
+# owns the automatic path). The Helm chart push belongs to publish-chart.yaml:
+# the release published here (via the app token, which does trigger workflows)
+# fires it, and it verifies the Chart.yaml stamped into the release commit
+# against the tag. Pushing the chart here too would race a second publisher on
+# the same OCI ref.
 name: Publish Release
 
 on:
@@ -26,7 +33,6 @@ jobs:
     permissions:
       contents: write
       pull-requests: read
-      packages: write
     steps:
       - name: Generate bot token
         id: app-token
@@ -52,7 +58,7 @@ jobs:
             exit 1
           fi
           FILES=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json files --jq '.files[].path' | sort)
-          EXPECTED=$'package-lock.json\npackage.json'
+          EXPECTED=$'charts/dispatch/Chart.yaml\npackage-lock.json\npackage.json'
           if [ "$FILES" != "$EXPECTED" ]; then
             echo "Release PR changed unexpected files:"
             echo "$FILES"
@@ -79,6 +85,16 @@ jobs:
           LOCK_VERSION=$(jq -r .version package-lock.json)
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]] || [ "$LOCK_VERSION" != "$VERSION" ]; then
             echo "Version files do not contain matching semver values"
+            exit 1
+          fi
+          # Fail before cutting the tag, not after: Publish Chart runs off the
+          # release event and enforces the same parity gate. Uses the
+          # runner-preinstalled mikefarah yq — do NOT pip-install the python
+          # jq-wrapper yq: its flags differ and it shadows the good one on PATH.
+          CHART_VERSION=$(yq -r .version charts/dispatch/Chart.yaml)
+          CHART_APPVERSION=$(yq -r .appVersion charts/dispatch/Chart.yaml)
+          if [ "$CHART_VERSION" != "$VERSION" ] || [ "$CHART_APPVERSION" != "$VERSION" ]; then
+            echo "Chart.yaml is $CHART_VERSION/$CHART_APPVERSION but the release version is $VERSION"
             exit 1
           fi
           if [ -z "$PR_BODY" ]; then
@@ -123,29 +139,6 @@ jobs:
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md"
           fi
 
-      - name: Setup Helm
-        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
-        with:
-          version: v4.3.2
-
-      - name: Package and push Helm chart to OCI registry
-        env:
-          # The Actions token (not the app token): GHCR package creation is
-          # scoped to the repo's own token — the app token 403s on the first
-          # push of a new package (ghcr.io/misospace/charts/dispatch).
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.release.outputs.tag }}
-        run: |
-          set -euo pipefail
-          CHART_VERSION="${VERSION#v}"
-          # Stamp Chart.yaml with the release version (runner-preinstalled
-          # mikefarah yq — do NOT pip-install the python jq-wrapper yq, its
-          # flags differ and it shadows the good one on PATH).
-          yq -i ".version = \"${CHART_VERSION}\"" charts/dispatch/Chart.yaml
-          yq -i ".appVersion = \"${CHART_VERSION}\"" charts/dispatch/Chart.yaml
-          helm repo add bjw-s-labs https://bjw-s-labs.github.io/helm-charts
-          helm dependency build charts/dispatch
-          helm package charts/dispatch --destination /tmp/charts
-          # Native OCI push (helm >= 3.8) — no chartmuseum plugin needed.
-          helm registry login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin <<< "${GH_TOKEN}"
-          helm push "/tmp/charts/dispatch-${CHART_VERSION}.tgz" oci://ghcr.io/misospace/charts
+      # The release event above triggers publish-chart.yaml, the chart's only
+      # publisher. Recover a missed chart push by re-running that workflow with
+      # the tag input, not by re-running this one.

@@ -27,10 +27,18 @@ spec:
         app.kubernetes.io/component: migrations
     spec:
       restartPolicy: Never
+      {{- with .Values.migrations.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: migrate
           image: {{ $ref }}
           imagePullPolicy: {{ $img.pullPolicy }}
+          {{- with .Values.migrations.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           command: ["./node_modules/.bin/prisma", "migrate", "deploy"]
           {{- with .Values.migrations.env }}
           env:
