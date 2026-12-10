@@ -59,4 +59,17 @@ describe("chart publisher ownership", () => {
     expect(allowList, "publish-release.yml must keep a release PR file allow-list").toBeDefined();
     expect(allowList).toContain("charts/dispatch/Chart.yaml");
   });
+
+  it("keeps the fail-closed chart parity check ahead of tag creation", () => {
+    const code = withoutComments(readWorkflow("publish-release.yml"));
+    const validationStart = code.indexOf("- name: Resolve and validate release metadata");
+    const tagStart = code.indexOf("- name: Create tag at merge commit");
+    expect(validationStart, "publish-release.yml must keep its metadata validation step").toBeGreaterThan(-1);
+    expect(tagStart, "publish-release.yml must keep its tag creation step").toBeGreaterThan(validationStart);
+    const validationStep = code.slice(validationStart, tagStart);
+    expect(validationStep).toContain("CHART_VERSION=$(yq -r .version charts/dispatch/Chart.yaml)");
+    expect(validationStep).toContain("CHART_APPVERSION=$(yq -r .appVersion charts/dispatch/Chart.yaml)");
+    expect(validationStep).toContain('[ "$CHART_VERSION" != "$VERSION" ] || [ "$CHART_APPVERSION" != "$VERSION" ]');
+    expect(validationStep).toContain("exit 1");
+  });
 });
