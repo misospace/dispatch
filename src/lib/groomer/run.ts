@@ -32,7 +32,8 @@ import {
   type GroomingEvidenceSnapshot,
 } from "./evidence-snapshot";
 import type { RepositoryContextInput, RepositoryContextConfig } from "./repository-context";
-import { createGroomingRunRecord, completeGroomingRunRecord, updateGroomingRunRecord } from "./history";
+import { createGroomingRunRecord, completeGroomingRunRecord, updateGroomingRunRecord, type UpdateGroomingRunData } from "./history";
+import { createInferenceLedger, type GroomerInferenceCall } from "./inference-ledger";
 import { explorationCallsForFreshness } from "./freshness";
 import { freshnessBaselineIssueData } from "./freshness-invalidation";
 import { groomerSessionId } from "./session-affinity";
@@ -291,6 +292,40 @@ async function executeGroomerRun(
   // one id for its whole life and two runs never share a pin.
   const sessionId = groomerSessionId(groomingRun.id);
 
+  // Inference usage attribution (#1790): what each stage of this run asked
+  // for and what it spent. The bindings record the effective per-stage model
+  // (exploration may carry its own binding once #1789 lands; this run records
+  // whatever it actually requests), the budgets record the limits each stage
+  // runs under. The ledger persists with every run write, so a failed,
+  // partial or deterministically skipped run still carries its receipt — with
+  // an empty call list and no fabricated usage when no inference ran.
+  const ledger = createInferenceLedger({
+    bindings: {
+      exploration: explorationBindingOf(config),
+      planning: config.model,
+      repair: config.model,
+    },
+    budgets: {
+      exploration: config.toolLoopEnabled
+        ? {
+            maxTotalBytes: config.exploration.maxTotalBytes,
+            maxFileBytes: config.exploration.maxFileBytes,
+            timeoutMs: config.exploration.timeoutMs,
+            maxRounds: config.maxRounds,
+            source: config.exploration.source,
+          }
+        : null,
+      planning: { timeoutMs: config.timeoutMs, maxContextBytes: config.maxContextBytes },
+      repair: { timeoutMs: config.timeoutMs },
+    },
+  });
+  const reportInference = (call: GroomerInferenceCall): void => ledger.record(call);
+  // Every terminal write carries the ledger snapshot, so the run's inference
+  // receipt lands on whatever row state it ends in — completed, deferred,
+  // failed, stale or skipped.
+  const completeRun = (data: UpdateGroomingRunData) =>
+    completeGroomingRunRecord(deps.prisma, groomingRun.id, { ...data, inferenceUsage: ledger.snapshot() });
+
   // #1362: `upsertLease` RENEWS an existing (agent, issue) row instead of
   // creating one, and a plain renewal keeps that row's own claim token — the
   // receipt belongs to whoever minted it, not to this run. Only release the
@@ -329,11 +364,11 @@ async function executeGroomerRun(
         // assessment would defer here, i.e. decline to act. Record the
         // refusal on the durable receipt and stop, still without touching
         // lease or queue state.
-        await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
+        await completeRun({
           status: "dry_run_completed", stage, observeDisposition: "would_refuse",
         });
       } else {
-        await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
+        await completeRun({
           status: "deferred", stage, errorMessage: null, retryable: true,
         });
       }
@@ -448,7 +483,7 @@ async function executeGroomerRun(
       const evidenceSummary = { evidence: summarizeEvidenceForPersistence(evidence) };
       if (dryRun) {
         if (observe) observeDisposition = "assessment_unavailable";
-        await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
+        await completeRun({
           status: "dry_run_completed",
           stage: "selected",
           contextSummary: evidenceSummary,
@@ -483,7 +518,7 @@ async function executeGroomerRun(
           touchedIssueUrls: [candidate.url],
         },
       });
-      await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
+      await completeRun({
         status: "unverifiable",
         stage: "selected",
         contextSummary: evidenceSummary,
@@ -543,7 +578,7 @@ async function executeGroomerRun(
         // model call, so record the durable would-refuse and write nothing —
         // no plan, no preview, no disposition pretending an assessment ran.
         if (observe) observeDisposition = "would_refuse";
-        await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
+        await completeRun({
           status: "dry_run_completed",
           stage: "selected",
           appliedMutations: skipped,
@@ -584,7 +619,7 @@ async function executeGroomerRun(
           success: true,
         },
       });
-      await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
+      await completeRun({
         status: "completed",
         stage: "skipped",
         appliedMutations: skipped,
@@ -719,6 +754,7 @@ async function executeGroomerRun(
           maxDirEntries: config.maxDirEntries,
           pinnedRef: evidence.headSha ?? undefined,
           sessionId,
+          report: reportInference,
         })
       : null;
 
@@ -736,6 +772,10 @@ async function executeGroomerRun(
       await updateGroomingRunRecord(deps.prisma, groomingRun.id, {
         stage: "explored",
         contextWarnings: [...contextWarnings, ...exploration.warnings],
+        // The exploration ledger snapshot lands here too, so the exploration
+        // rounds' usage survives even when the plan stage fails afterwards
+        // (#1790).
+        inferenceUsage: ledger.snapshot(),
         // The exploration findings are model-authored (ask, files, notes and the
         // recorded tool-call arguments) and are persisted here, before the plan
         // stage, so they bypass model-stage sanitization: strip NUL and the other
@@ -794,6 +834,8 @@ async function executeGroomerRun(
         explorationFindings: exploration?.findings,
         evidenceCatalog,
         sessionId,
+        stage: "planning",
+        report: reportInference,
       },
       catalog: evidenceCatalog,
       deadline: leaseExpiresAt - LEASE_APPLY_RESERVE_MS,
@@ -805,6 +847,7 @@ async function executeGroomerRun(
       await updateGroomingRunRecord(deps.prisma, groomingRun.id, {
         rawOutput,
         validationErrors: validation.errors ?? [],
+        inferenceUsage: ledger.snapshot(),
       }).catch(() => {
         /* the validation failure below is the error that matters */
       });
@@ -919,6 +962,7 @@ async function executeGroomerRun(
       stage: "planned",
       rawOutput,
       contextWarnings: [...contextWarnings, ...(exploration?.warnings ?? [])],
+      inferenceUsage: ledger.snapshot(),
       validatedOutput: plan,
       labelsToAdd: output.labelsToAdd,
       labelsToRemove: output.labelsToRemove,
@@ -1058,7 +1102,7 @@ async function executeGroomerRun(
           commentHeldOnly: commentGate?.status === "held",
         });
       }
-      await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
+      await completeRun({
         status: "dry_run_completed",
         stage: "planned",
         ...validationFields,
@@ -1108,7 +1152,7 @@ async function executeGroomerRun(
           notes: JSON.stringify({ outcome, preconditionFailures: preconditions.failures }),
         },
       });
-      await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
+      await completeRun({
         status: outcome,
         stage: "validated",
         ...validationFields,
@@ -1247,7 +1291,7 @@ async function executeGroomerRun(
           touchedIssueUrls: [candidate.url],
         },
       });
-      await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
+      await completeRun({
         status: "completed",
         stage: "skipped",
         ...validationFields,
@@ -1400,7 +1444,7 @@ async function executeGroomerRun(
           notes: JSON.stringify({ outcome: "replayed", applicationKey }),
         },
       });
-      await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
+      await completeRun({
         status: "completed",
         stage: "applied",
         ...validationFields,
@@ -1623,7 +1667,7 @@ async function executeGroomerRun(
     // Complete GroomingRun. A partial application is explicit in history
     // and retryable: every landed step is recorded, so a retry of the same
     // application replays them instead of repeating them.
-    await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
+    await completeRun({
       status: partial ? "partial" : "completed",
       stage: "applied",
       ...validationFields,
@@ -1640,7 +1684,7 @@ async function executeGroomerRun(
     const message = error instanceof Error ? error.message : "Unknown groomer error";
 
     if (stage === "lease_acquisition" && error instanceof IssueMutationBusyError) {
-      await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
+      await completeRun({
         status: "deferred", stage, errorMessage: null, retryable: true,
       });
       return null;
@@ -1648,7 +1692,7 @@ async function executeGroomerRun(
 
     // Complete GroomingRun as failed
     try {
-      await completeGroomingRunRecord(deps.prisma, groomingRun.id, {
+      await completeRun({
         status: "failed",
         stage,
         errorMessage: message,
@@ -1707,6 +1751,20 @@ async function executeGroomerRun(
     // window.
     if (lease && leaseMintedByThisRun) await deps.releaseLeaseIfUnchanged(lease);
   }
+}
+
+/**
+ * The model the exploration stage asks under for the ledger's binding record
+ * (#1790). #1789 gives exploration its own optional model binding
+ * (`DISPATCH_GROOMER_EXPLORE_MODEL`, resolved into `config.exploreModel`);
+ * until that lands, and on configs that do not carry it, exploration asks
+ * for the run's model. Read defensively so the record stays correct across
+ * that merge in either order — the per-call records always carry the model
+ * each stage actually requested.
+ */
+function explorationBindingOf(config: ReturnType<typeof getHostedGroomerConfig>): string {
+  const bound = (config as { exploreModel?: unknown }).exploreModel;
+  return typeof bound === "string" && bound.trim() ? bound : config.model;
 }
 
 function candidateSourceOf(candidate: { selectionReason?: string }): string {

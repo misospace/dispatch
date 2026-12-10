@@ -145,8 +145,16 @@ async function modelStage(input: ModelStageInput): Promise<ModelStageResult> {
   let repair: Attempt | null = null;
   if (repairTimeoutMs >= Math.min(llm.timeoutMs, MIN_REPAIR_TIMEOUT_MS)) {
     try {
+      // The repair turn is its own inference-ledger stage (#1790): it is a
+      // separate logical call, attributed to "repair" rather than the plan
+      // call's binding.
       repair = judge(
-        await callLLM({ ...llm, timeoutMs: repairTimeoutMs, repair: { previousResponse: first.response, errors: first.errors } }),
+        await callLLM({
+          ...llm,
+          timeoutMs: repairTimeoutMs,
+          stage: "repair",
+          repair: { previousResponse: first.response, errors: first.errors },
+        }),
       );
     } catch (err) {
       const response = unparsedResponse(err);
