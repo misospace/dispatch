@@ -69,6 +69,7 @@ export interface GroomerInferenceCall {
   schemaDowngraded: boolean;
   /** Null when the provider reported no usage at all. */
   usage: GroomerInferenceTokens | null;
+  /** Wall time of the model request for this call; excludes repository-tool execution. */
   elapsedMs: number;
   outcome: GroomerInferenceOutcome;
 }

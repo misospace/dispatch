@@ -370,6 +370,9 @@ export async function exploreRepository(
       let outcome: GroomerInferenceOutcome = "failed";
       let reportedModel: string | null = null;
       let usage: GroomerInferenceTokens | null = null;
+      // The model-request window, snapshotted before any tool runs so elapsedMs
+      // never charges repo-tool time to the model; null until it completes.
+      let requestElapsedMs: number | null = null;
       try {
         const response = await deps.fetchImpl(`${options.baseUrl}/chat/completions`, {
           method: "POST",
@@ -408,6 +411,7 @@ export async function exploreRepository(
         // llm.ts does for an empty plan response. Control flow is unchanged.
         const hasText = typeof message?.content === "string" && message.content.trim().length > 0;
         outcome = hasToolCalls || hasText ? "ok" : "refused";
+        requestElapsedMs = Date.now() - roundStartedAt;
 
         if (!hasToolCalls) {
           // The model answered in prose instead of calling a tool. Nothing more
@@ -611,7 +615,7 @@ export async function exploreRepository(
           transportAttempts: 1,
           schemaDowngraded: false,
           usage,
-          elapsedMs: Date.now() - roundStartedAt,
+          elapsedMs: requestElapsedMs ?? Date.now() - roundStartedAt,
           outcome,
         });
       }

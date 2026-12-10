@@ -1487,4 +1487,29 @@ describe("exploreRepository inference ledger (dispatch#1790)", () => {
 
     expect(reports[0].outcome).toBe("ok");
   });
+
+  it("does not charge tool-execution time to the model request in elapsedMs", async () => {
+    const fetchImpl = completionFetch(
+      { message: { content: null, tool_calls: [toolCall("1", "read_file", { path: "a.ts" })] } },
+      { message: { content: null, tool_calls: [toolCall("2", "submit_findings", { files: ["a.ts"], ask: "why", notes: "" })] } },
+    );
+    const deps = makeDeps(
+      {
+        readFile: vi.fn().mockImplementation(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 200));
+          return "x";
+        }),
+      },
+      fetchImpl,
+    );
+    const reports: Array<{ elapsedMs: number }> = [];
+
+    await exploreRepository({ ...options, report: (call) => reports.push(call as never) }, deps);
+
+    expect(reports).toHaveLength(2);
+    // The 200ms read delay belongs to the tool loop, not to either round's
+    // model request, which the mock fetch answers immediately.
+    expect(reports[0].elapsedMs).toBeLessThan(200);
+    expect(reports[1].elapsedMs).toBeLessThan(200);
+  });
 });
