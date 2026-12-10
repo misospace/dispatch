@@ -8,11 +8,20 @@
 # release. Both act with a GitHub App token, and an App-token release triggers
 # this workflow (a release made with the default GITHUB_TOKEN would not).
 #
-# The images and the chart are published by other workflows off the same event,
-# so their digests are observed, not assumed: this job waits for each artifact
-# to appear and fails with the missing name if it never does. A red run means
-# the release has no provenance claim, and re-running it (workflow_dispatch)
-# after the sibling workflow succeeds completes the pair.
+# The source archive is attached as soon as it is packaged, before any digest is
+# resolved, so a sibling artifact that never publishes still leaves the release
+# carrying its corresponding source. The provenance file is the part that needs
+# every digest: the images and the chart are published by other workflows off the
+# same event, so their digests are observed, not assumed, and the provenance is
+# written and attached only after all three appear. A run that cannot observe a
+# digest fails here with the missing name; the release keeps the source archive
+# but makes no provenance claim, and re-running it (workflow_dispatch) after the
+# sibling workflow succeeds completes the pair.
+#
+# An asset that is already on the release is never blindly replaced: the source
+# archive is verified byte-for-byte against what this run would publish, and an
+# existing provenance record is checked for a conflicting binding. A match is
+# kept; a conflict is a failure for a human to resolve.
 name: Publish Source
 
 on:
@@ -138,6 +147,44 @@ jobs:
             echo "sha256=$(cat "$RUNNER_TEMP/$ARCHIVE.sha256")"
           } >> "$GITHUB_OUTPUT"
 
+      # The source is conveyed before the digests are resolved. A sibling artifact
+      # that never publishes therefore still leaves the release with its source;
+      # only the provenance claim waits on the digests. An asset already on the
+      # release is verified against the bytes this run would publish, never
+      # blindly replaced.
+      - name: Attach the source archive
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          SOURCE_NAME: ${{ steps.source.outputs.name }}
+          SOURCE_SHA256: ${{ steps.source.outputs.sha256 }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          EXISTING_ID=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+            --jq ".assets[] | select(.name==\"$SOURCE_NAME\") | .id" || true)
+          EXISTING_SHA=""
+          if [ -n "$EXISTING_ID" ]; then
+            mkdir -p "$RUNNER_TEMP/existing"
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --pattern "$SOURCE_NAME" --dir "$RUNNER_TEMP/existing"
+            EXISTING_SHA=$(sha256sum "$RUNNER_TEMP/existing/$SOURCE_NAME" | awk '{print $1}')
+          fi
+          DISPOSITION=$(node scripts/release-provenance.mjs disposition \
+            --existing "$EXISTING_SHA" --computed "$SOURCE_SHA256")
+          case "$DISPOSITION" in
+            absent)
+              gh release upload "$TAG" "$RUNNER_TEMP/$SOURCE_NAME" --repo "$GITHUB_REPOSITORY"
+              echo "Attached $SOURCE_NAME."
+              ;;
+            match)
+              echo "$SOURCE_NAME is already attached with matching bytes; keeping it."
+              ;;
+            conflict)
+              echo "Conflict: the release already carries $SOURCE_NAME with bytes that differ from the tagged commit's archive. Not replacing it; resolve the tag or remove the asset, then re-run." >&2
+              exit 1
+              ;;
+          esac
+
       - name: Resolve image and chart digests
         id: digests
         env:
@@ -193,7 +240,7 @@ jobs:
               [ -n "$mcp_digest" ] || missing="${missing} ${REGISTRY_HOST}/${MCP_IMAGE_PATH}:${VERSION}"
               [ -n "$chart_digest" ] || missing="${missing} oci://${REGISTRY_HOST}/${CHART_PATH}:${VERSION}"
               echo "No digest after ${DIGEST_WAIT_SECONDS}s for:${missing}"
-              echo "Nothing partial is published. Re-run this workflow with the release tag once the workflow that publishes the missing artifact succeeds."
+              echo "The source archive is already attached; the provenance claim is withheld until every digest is observed. Re-run this workflow with the release tag once the workflow that publishes the missing artifact succeeds."
               exit 1
             fi
             sleep 30
@@ -218,69 +265,41 @@ jobs:
         run: |
           set -euo pipefail
           FILE="dispatch-provenance-${VERSION}.json"
-          jq -n \
-            --arg schema "dispatch.dev/release-provenance@v1" \
-            --arg repository "$GITHUB_REPOSITORY" \
-            --arg version "$VERSION" \
-            --arg tag "$TAG" \
-            --arg commit "$COMMIT" \
-            --arg generatedAt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --arg releaseUrl "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG}" \
-            --arg observedBy "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
-            --arg sourceName "$SOURCE_NAME" \
-            --arg sourceSha256 "$SOURCE_SHA256" \
-            --arg imageRef "${REGISTRY_HOST}/${IMAGE_PATH}:${VERSION}" \
-            --arg imageDigest "$IMAGE_DIGEST" \
-            --arg mcpRef "${REGISTRY_HOST}/${MCP_IMAGE_PATH}:${VERSION}" \
-            --arg mcpDigest "$MCP_DIGEST" \
-            --arg chartRef "oci://${REGISTRY_HOST}/${CHART_PATH}:${VERSION}" \
-            --arg chartDigest "$CHART_DIGEST" \
-            '{
-              schema: $schema,
-              repository: $repository,
-              version: $version,
-              tag: $tag,
-              commit: $commit,
-              generatedAt: $generatedAt,
-              releaseUrl: $releaseUrl,
-              observedBy: $observedBy,
-              source: {
-                name: $sourceName,
-                format: "tar.gz",
-                prefix: ("dispatch-" + $version + "/"),
-                sha256: $sourceSha256,
-                ownership: "uid 0, gid 0, numeric; entry mtimes are the tagged commit time; gzip header carries no timestamp"
-              },
-              image: { reference: $imageRef, digest: $imageDigest },
-              mcpImage: { reference: $mcpRef, digest: $mcpDigest },
-              chart: { reference: $chartRef, digest: $chartDigest }
-            }' > "$RUNNER_TEMP/$FILE"
-          # The file must be self-consistent before it is published: an empty
-          # field would be a provenance claim with a hole in it.
-          jq -e --arg sourceSha256 "$SOURCE_SHA256" '
-            .commit and .tag and .version
-            and (.source.sha256 == $sourceSha256)
-            and (.source.sha256 | test("^[0-9a-f]{64}$"))
-            and (.image.digest | test("^sha256:[0-9a-f]{64}$"))
-            and (.mcpImage.digest | test("^sha256:[0-9a-f]{64}$"))
-            and (.chart.digest | test("^sha256:[0-9a-f]{64}$"))
-          ' "$RUNNER_TEMP/$FILE" > /dev/null
+          # The record is a timestamped observation of the mutable version tags,
+          # not a verified commit-to-artifact binding; scripts/release-provenance.mjs
+          # says so in the file and refuses to emit one with a hole in it.
+          node scripts/release-provenance.mjs build --out "$RUNNER_TEMP/$FILE"
           echo "name=$FILE" >> "$GITHUB_OUTPUT"
 
-      - name: Attach the assets to the release
+      # Provenance is attached only after every digest is observed. An existing
+      # record is never silently replaced: one that binds the same release is
+      # kept, and a conflicting binding is a failure for a human to resolve.
+      - name: Attach the provenance file
         env:
           TAG: ${{ steps.release.outputs.tag }}
-          SOURCE_NAME: ${{ steps.source.outputs.name }}
           PROVENANCE_NAME: ${{ steps.provenance.outputs.name }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          # --clobber keeps a recovery re-run idempotent: the asset is replaced,
-          # never duplicated under a "(1)" name.
-          gh release upload "$TAG" \
-            "$RUNNER_TEMP/$SOURCE_NAME" \
-            "$RUNNER_TEMP/$PROVENANCE_NAME" \
-            --clobber --repo "$GITHUB_REPOSITORY"
+          EXISTING_ID=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+            --jq ".assets[] | select(.name==\"$PROVENANCE_NAME\") | .id" || true)
+          if [ -z "$EXISTING_ID" ]; then
+            gh release upload "$TAG" "$RUNNER_TEMP/$PROVENANCE_NAME" --repo "$GITHUB_REPOSITORY"
+            echo "Attached $PROVENANCE_NAME."
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/existing-prov"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$PROVENANCE_NAME" --dir "$RUNNER_TEMP/existing-prov"
+          RC=0
+          node scripts/release-provenance.mjs check-binding \
+            --existing "$RUNNER_TEMP/existing-prov/$PROVENANCE_NAME" \
+            --candidate "$RUNNER_TEMP/$PROVENANCE_NAME" || RC=$?
+          case "$RC" in
+            0) echo "$PROVENANCE_NAME is already attached with the same binding; keeping it." ;;
+            1) echo "Conflict: the release already carries $PROVENANCE_NAME binding different digests or commit than this run observed. Not replacing it; investigate the moved artifact, then re-run." >&2; exit 1 ;;
+            *) echo "The existing $PROVENANCE_NAME could not be read as a provenance record." >&2; exit 1 ;;
+          esac
 
       - name: Summarize
         env:
@@ -305,4 +324,6 @@ jobs:
             echo "| \`oci://${REGISTRY_HOST}/${CHART_PATH}:${VERSION}\` | \`${CHART_DIGEST}\` |"
             echo ""
             echo "Tagged commit: \`${COMMIT}\`"
+            echo ""
+            echo "The source archive is the commit-bound corresponding source. The image, MCP-image and chart digests are timestamped observations of the mutable version tags, not a verified build provenance; see the provenance file's \`registryObservations.note\`."
           } >> "$GITHUB_STEP_SUMMARY"
