@@ -1101,6 +1101,15 @@ model GroomingRun {
   validatedOutput  Json?
   validationErrors String[] @default([])
 
+  // Per-stage inference usage attribution (#1790): the run's effective stage
+  // model bindings, the budgets each stage runs under, and one bounded record
+  // per logical model call (exploration rounds, the plan call, the repair
+  // turn) with requested vs served model, transport attempts,
+  // provider-reported tokens (null when unreported, never fabricated),
+  // elapsed ms and outcome. Null on rows predating the contract and stays
+  // null for runs that recorded no inference; readers must tolerate both.
+  inferenceUsage Json?
+
   labelsBefore       String[] @default([])
   labelsAfter        String[] @default([])
   labelsToAdd        String[] @default([])
