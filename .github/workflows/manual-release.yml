@@ -69,10 +69,15 @@ jobs:
         run: |
           set -euo pipefail
           npm version "$VERSION" --no-git-tag-version
-          # mikefarah yq (runner-preinstalled) — do NOT pip-install the python
-          # jq-wrapper yq; its flags differ and it shadows the good one on PATH.
-          yq -i ".version = \"${VERSION}\"" charts/dispatch/Chart.yaml
-          yq -i ".appVersion = \"${VERSION}\"" charts/dispatch/Chart.yaml
+          # Line-scoped stamp, mirroring release-please's extra-files updater:
+          # yq -i re-serializes the whole file and can normalize the folded
+          # description scalar. The column-0 anchors cannot match the indented
+          # dependency version, and the validated VERSION has no sed metachars.
+          sed -i -E "s/^version: .*/version: ${VERSION}/; s/^appVersion: .*/appVersion: ${VERSION}/" charts/dispatch/Chart.yaml
+          if ! grep -qx "version: ${VERSION}" charts/dispatch/Chart.yaml || ! grep -qx "appVersion: ${VERSION}" charts/dispatch/Chart.yaml; then
+            echo "Chart.yaml stamp did not apply version ${VERSION} at the top level"
+            exit 1
+          fi
 
       - name: Commit and push release branch
         id: branch
