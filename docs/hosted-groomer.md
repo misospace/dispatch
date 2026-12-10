@@ -159,6 +159,15 @@ retries/fallback are one call (`src/lib/groomer/llm.ts`), and the repair turn
 of the model stage is its own call, attributed to `repair`
 (`src/lib/groomer/model-stage.ts`).
 
+The repair budget carries two caps: `timeoutMs` is the configured per-call cap
+the turn could get, and `effectiveTimeoutMs` is the cap it actually ran under —
+the smaller of that cap and the run's remaining time. It stays null while the
+run has not reached the repair stage (its first answer validated), and a cap
+too short to run the turn is recorded as-is — a past-deadline turn reads as
+zero — because that is when the configured cap would overstate what the turn
+got. A truncated or skipped repair turn is therefore never read as having had
+the full timeout.
+
 Partial and failed runs keep their receipt: the record persists with every run
 write — the explored and planned stage updates and every terminal write — so a
 run that died after exploration still carries the exploration rounds. A run

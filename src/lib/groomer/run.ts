@@ -316,7 +316,9 @@ async function executeGroomerRun(
           }
         : null,
       planning: { timeoutMs: config.timeoutMs, maxContextBytes: config.maxContextBytes },
-      repair: { timeoutMs: config.timeoutMs },
+      // Seeded null so a truncated or skipped repair turn is never read as
+      // having had the full timeout.
+      repair: { timeoutMs: config.timeoutMs, effectiveTimeoutMs: null },
     },
   });
   const reportInference = (call: GroomerInferenceCall): void => ledger.record(call);
@@ -840,6 +842,7 @@ async function executeGroomerRun(
       catalog: evidenceCatalog,
       deadline: leaseExpiresAt - LEASE_APPLY_RESERVE_MS,
       investigation: exploration ? exploration.gaps : null,
+      onRepairBudget: (effectiveTimeoutMs) => ledger.observeRepairBudget(effectiveTimeoutMs),
     });
     const { rawOutput, validation } = modelStage;
     contextWarnings.push(...modelStage.warnings);

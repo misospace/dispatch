@@ -5434,10 +5434,12 @@ Investigate session handling in auth module.`;
         repair: "gpt-4o-mini",
       });
       // The tool loop is off in the default config: exploration has no budget.
+      // The first answer validated, so the repair stage was never reached and
+      // its effective cap stays null rather than claiming the full timeout.
       expect(inference.budgets).toEqual({
         exploration: null,
         planning: { timeoutMs: 60000, maxContextBytes: 8192 },
-        repair: { timeoutMs: 60000 },
+        repair: { timeoutMs: 60000, effectiveTimeoutMs: null },
       });
       const calls = inference.calls as Array<Record<string, unknown>>;
       expect(calls).toHaveLength(1);
@@ -5478,6 +5480,63 @@ Investigate session handling in auth module.`;
 
       const finalInference = finalRunData().inferenceUsage as { calls: Array<{ stage: string }> };
       expect(finalInference.calls.map((c) => c.stage)).toEqual(["planning", "repair"]);
+    });
+
+    describe("the repair stage's effective budget", () => {
+      const invalidDraft = planDraft({ verdict: { evidenceRefs: ["repo:src/invented.ts"] } });
+
+      function repairBudget(): Record<string, unknown> | null {
+        const inference = finalRunData().inferenceUsage as { budgets: { repair: Record<string, unknown> | null } };
+        return inference.budgets.repair;
+      }
+
+      it("records the full configured cap when the run has time to spare", async () => {
+        mocks.callGroomerLLM.mockResolvedValue(invalidDraft);
+
+        await expect(runHostedGroomer()).rejects.toThrow(/unknown evidence reference/);
+
+        expect(repairBudget()).toEqual({ timeoutMs: 60000, effectiveTimeoutMs: 60000 });
+      });
+
+      it("records the truncated cap the repair turn actually ran under", async () => {
+        const start = Date.parse("2026-09-28T12:00:00.000Z");
+        const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+        mocks.callGroomerLLM
+          .mockImplementationOnce(async () => {
+            // The first call took 8.5 of the lease's 10 minutes; 1 is reserved for applying.
+            clock.mockReturnValue(start + 8.5 * 60_000);
+            return invalidDraft;
+          })
+          .mockResolvedValueOnce(mockOutput);
+
+        try {
+          await runHostedGroomer();
+          expect(repairBudget()).toEqual({ timeoutMs: 60000, effectiveTimeoutMs: 30_000 });
+        } finally {
+          clock.mockRestore();
+        }
+      });
+
+      it("records the short cap that caused the repair turn to be skipped", async () => {
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        const start = Date.parse("2026-09-28T12:00:00.000Z");
+        const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+        mocks.callGroomerLLM.mockImplementationOnce(async () => {
+          clock.mockReturnValue(start + 8.75 * 60_000);
+          return invalidDraft;
+        });
+
+        try {
+          await expect(runHostedGroomer()).rejects.toThrow(/unknown evidence reference/);
+          expect(mocks.callGroomerLLM).toHaveBeenCalledTimes(1);
+          // 15s remained under the apply reserve: below the 30s repair floor,
+          // so the turn was skipped — and the receipt says 15s, not 60s.
+          expect(repairBudget()).toEqual({ timeoutMs: 60000, effectiveTimeoutMs: 15_000 });
+        } finally {
+          clock.mockRestore();
+          warn.mockRestore();
+        }
+      });
     });
 
     it("keeps a deterministically skipped run's receipt free of fabricated usage", async () => {
