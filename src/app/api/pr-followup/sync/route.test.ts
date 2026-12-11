@@ -19,6 +19,9 @@ const { mocks } = vi.hoisted(() => ({
     reconcileArchivedRepoPrFixItems: vi.fn().mockResolvedValue({ checked: 0, markedStale: 0, errored: 0 }),
     reconcileForkPrFixItems: vi.fn().mockResolvedValue({ checked: 0, markedStale: 0, unverifiable: 0, errored: 0 }),
     reconcileDeletedPrFixItems: vi.fn().mockResolvedValue({ checked: 0, markedStale: 0, errored: 0 }),
+    recoverSettledAcknowledgedPrFixGenerations: vi
+      .fn()
+      .mockResolvedValue({ examined: 0, recovered: 0, errors: [] }),
   },
 }));
 
@@ -49,6 +52,7 @@ vi.mock("@/lib/pr-fix-queue", () => ({
   reconcileArchivedRepoPrFixItems: mocks.reconcileArchivedRepoPrFixItems,
   reconcileForkPrFixItems: mocks.reconcileForkPrFixItems,
   reconcileDeletedPrFixItems: mocks.reconcileDeletedPrFixItems,
+  recoverSettledAcknowledgedPrFixGenerations: mocks.recoverSettledAcknowledgedPrFixGenerations,
 }));
 
 import { POST } from "./route";
@@ -76,6 +80,7 @@ describe("POST /api/pr-followup/sync", () => {
     mocks.reconcileArchivedRepoPrFixItems.mockResolvedValue({ checked: 0, markedStale: 0, errored: 0 });
     mocks.reconcileForkPrFixItems.mockResolvedValue({ checked: 0, markedStale: 0, unverifiable: 0, errored: 0 });
     mocks.reconcileDeletedPrFixItems.mockResolvedValue({ checked: 0, markedStale: 0, errored: 0 });
+    mocks.recoverSettledAcknowledgedPrFixGenerations.mockResolvedValue({ examined: 0, recovered: 0, errors: [] });
   });
 
   it("returns 401 when no auth header is present", async () => {
@@ -157,6 +162,35 @@ describe("POST /api/pr-followup/sync", () => {
     expect(body.deletedReapChecked).toBe(0);
     expect(body.deletedReaped).toBe(0);
     expect(body.deletedReapErrored).toBe(1);
+  });
+
+  it("runs the settled-generation recovery on the no-tracked-repos path and reports its counters (#1840)", async () => {
+    // The recovery is item-driven like the deleted-PR reap: an instance that
+    // tracks no repos must still recover a settled generation held by a stale
+    // acknowledged hand-out.
+    process.env.GITHUB_TOKEN = "gh_fake_token";
+    mocks.getTrackedRepos.mockResolvedValue([]);
+    mocks.recoverSettledAcknowledgedPrFixGenerations.mockResolvedValue({ examined: 4, recovered: 1, errors: [] });
+
+    const res = await postRequest(true);
+
+    expect(res.status).toBe(200);
+    expect(mocks.recoverSettledAcknowledgedPrFixGenerations).toHaveBeenCalledTimes(1);
+    const body = await res.json();
+    expect(body.settledGenerationsExamined).toBe(4);
+    expect(body.settledGenerationsRecovered).toBe(1);
+  });
+
+  it("reports a failed settled-generation recovery without failing the sync (#1840)", async () => {
+    process.env.GITHUB_TOKEN = "gh_fake_token";
+    mocks.getTrackedRepos.mockResolvedValue([]);
+    mocks.recoverSettledAcknowledgedPrFixGenerations.mockRejectedValueOnce(new Error("db down"));
+
+    const res = await postRequest(true);
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.settledGenerationsRecovered).toBe(0);
   });
 
   it("returns 409 when another pr-followup sync holds the lock", async () => {

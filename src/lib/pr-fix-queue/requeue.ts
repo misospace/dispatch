@@ -36,8 +36,29 @@ export async function requeuePrFixItem(client: PrFixQueueClient, rawInput: Reque
     // Requeue acts on BLOCKED (a human decision), PARKED (bounded exhaustion
     // or an operational failure, #1218) and FIXED (recovery from a no-progress
     // tombstone, #940). STALE is rejected because the upstream PR is gone.
-    if (existing.status !== "BLOCKED" && existing.status !== "PARKED" && existing.status !== "FIXED") {
-      throw new Error(`Cannot requeue: item is ${existing.status}, not BLOCKED, PARKED, or FIXED`);
+    //
+    // #1840: a QUEUED row whose CURRENT generation was handed out and never
+    // settled — the stale acknowledged hand-out shape — is operator-releasable
+    // too: the release mints a FRESH generation, so the item becomes
+    // dispatchable to an eligible worker again instead of waiting on an
+    // acknowledgement that never settles. A QUEUED row that was never handed
+    // out stays refused: it needs no release, and releasing it would consume
+    // an attempt for work that was never dispatched.
+    const handedOutAtCurrentGeneration =
+      existing.status === "QUEUED" &&
+      existing.dispatchedGeneration != null &&
+      existing.dispatchedGeneration === existing.generation;
+    if (
+      existing.status !== "BLOCKED" &&
+      existing.status !== "PARKED" &&
+      existing.status !== "FIXED" &&
+      !handedOutAtCurrentGeneration
+    ) {
+      throw new Error(
+        existing.status === "QUEUED"
+          ? "Cannot requeue: item is QUEUED and was never handed out; it needs no release"
+          : `Cannot requeue: item is ${existing.status}, not BLOCKED, PARKED, or FIXED`,
+      );
     }
     const reopenedFrom = existing.status;
     // #1503: an operator requeue returns the work to the dispatchable loop,
@@ -81,47 +102,74 @@ export async function requeuePrFixItem(client: PrFixQueueClient, rawInput: Reque
         data: { claimant: requeueClaimantPatch.claimant, claimantSource: requeueClaimantPatch.source },
       });
     }
-    const updated = await tx.prFixQueueItem.update({
-      where: { id: existing.id },
-      // Requeue hands the PR back to the worker loop as a fresh attempt —
-      // bump the generation in the same update so consumers see a new work
-      // identity rather than one they may already have deduplicated (#1044).
-      // It is an operator reset, so the attempt count starts over (#1103).
-      // Baseline the attempt from the last observed head: a null baseline
-      // made the guard fall back to the mutable headSha, which the next sync
-      // overwrites with the worker's own push (#1074, #1104).
-      data: {
-        status: "QUEUED",
-        lane: requeueLane,
-        // The operator release clears the BLOCKED/PARKED classification (#1218).
-        outcome: null,
-        decisionDetail: null,
-        // #1253: the operator reset also clears the recovery bookkeeping —
-        // the stale-disposition flag, the disposition audit stamp, and the
-        // reactivation cooldown.
-        staleDisposition: false,
-        disposedAt: null,
-        disposedEvidence: null,
-        recoveryAppliedAt: null,
-        ...freshAttemptGeneration(),
-        fixAttempts: 1,
-        // Operator reset: the consecutive-stagnation budget restarts too (#1543).
-        stagnationCount: 0,
-        attemptHeadSha: existing.headSha ?? null,
-        // A fresh operator requeue must not carry post-dispatch evidence
-        // recorded for a prior attempt (#1119), nor hand-out records that
-        // would suppress the item's re-dispatch (#1133). The operator reset
-        // also clears the stale-hand-out reclaim budget (#1211) — unlike an
-        // automatic reclaim, which deliberately counts toward it.
-        postDispatchEvidenceKeys: [],
-        agentHandouts: [],
-        externalWaitBy: null, // #1430: the wait this generation recorded died with these hand-out records
-        handoutAcks: [],
-        handoutAckTimes: [],
-        handoutReceipts: [],
-        handoutReclaims: 0,
-      },
-    });
+    // Requeue hands the PR back to the worker loop as a fresh attempt —
+    // bump the generation in the same update so consumers see a new work
+    // identity rather than one they may already have deduplicated (#1044).
+    // It is an operator reset, so the attempt count starts over (#1103).
+    // Baseline the attempt from the last observed head: a null baseline
+    // made the guard fall back to the mutable headSha, which the next sync
+    // overwrites with the worker's own push (#1074, #1104).
+    const releaseData = {
+      status: "QUEUED",
+      lane: requeueLane,
+      // The operator release clears the BLOCKED/PARKED classification (#1218).
+      outcome: null,
+      decisionDetail: null,
+      // #1253: the operator reset also clears the recovery bookkeeping —
+      // the stale-disposition flag, the disposition audit stamp, and the
+      // reactivation cooldown.
+      staleDisposition: false,
+      disposedAt: null,
+      disposedEvidence: null,
+      recoveryAppliedAt: null,
+      ...freshAttemptGeneration(),
+      fixAttempts: 1,
+      // Operator reset: the consecutive-stagnation budget restarts too (#1543).
+      stagnationCount: 0,
+      attemptHeadSha: existing.headSha ?? null,
+      // A fresh operator requeue must not carry post-dispatch evidence
+      // recorded for a prior attempt (#1119), nor hand-out records that
+      // would suppress the item's re-dispatch (#1133). The operator reset
+      // also clears the stale-hand-out reclaim budget (#1211) — unlike an
+      // automatic reclaim, which deliberately counts toward it.
+      postDispatchEvidenceKeys: [],
+      agentHandouts: [],
+      externalWaitBy: null, // #1430: the wait this generation recorded died with these hand-out records
+      handoutAcks: [],
+      handoutAckTimes: [],
+      handoutReceipts: [],
+      handoutReclaims: 0,
+      // #1840: releasing a handed-out generation ends that hand-out, so the
+      // dispatch stamp must not outlive the generation it named — the fresh
+      // generation is undispatched until a worker picks it up.
+      ...(handedOutAtCurrentGeneration ? { dispatchedGeneration: null, dispatchedAt: null } : {}),
+    };
+    // #1840: the release of a QUEUED handed-out row is pinned on the
+    // generation and the dispatch stamp it read, so a concurrent reclaim,
+    // settlement or hand-out that lands in the read→write gap no-ops the
+    // release instead of clobbering the row it just moved. The other
+    // statuses keep the historical unconditional write.
+    const updated = handedOutAtCurrentGeneration
+      ? await (async () => {
+          const { count } = await tx.prFixQueueItem.updateMany({
+            where: {
+              id: existing.id,
+              generation: existing.generation,
+              status: "QUEUED",
+              dispatchedGeneration: existing.generation,
+            },
+            data: releaseData,
+          });
+          if (count !== 1) return null;
+          return tx.prFixQueueItem.findUnique({ where: { id: existing.id } });
+        })()
+      : await tx.prFixQueueItem.update({
+          where: { id: existing.id },
+          data: releaseData,
+        });
+    if (!updated) {
+      throw new Error("Cannot requeue: the item changed while the release was in flight; retry");
+    }
     await tx.prFixHistory.create({
       data: {
         itemId: updated.id,
@@ -130,7 +178,13 @@ export async function requeuePrFixItem(client: PrFixQueueClient, rawInput: Reque
         lane: updated.lane,
         note:
           (input.note ? `${input.note} (reopened from ${reopenedFrom})` : `operator requeue from ${reopenedFrom}`) +
-          (reopenedFrom === "FIXED" ? " — #940 recovery" : reopenedFrom === "PARKED" ? " — operator release of a parked item" : ""),
+          (reopenedFrom === "FIXED"
+            ? " — #940 recovery"
+            : reopenedFrom === "PARKED"
+              ? " — operator release of a parked item"
+              : reopenedFrom === "QUEUED"
+                ? " — operator release of a settled acknowledged hand-out (#1840)"
+                : ""),
       },
     });
     return updated;

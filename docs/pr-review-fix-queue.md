@@ -432,6 +432,24 @@ as the `pr-fix-sweep` job:
   dated by the dispatch stamp so already-stranded rows stay recoverable. Queue listings expose the stuck generation
   (`handoutAcks`, `dispatchedAt`, `dispatchedGeneration`) and a derived
   `idleReason`; the observability snapshot counts `overdueAcked`.
+- **Settled-generation recovery (#1840):** an acknowledgement pins a generation
+  only while its attempt runs. When the attempt ends, the acknowledgement must
+  not hold the row forever. Dispatch reads the attempt state from
+  attempt-scoped evidence only: a run row stamped with the attempt identity
+  `(item, generation)`, which is the `prFixQueueItemId` and `prFixGeneration`
+  pair that `tasks/report` writes. A finished run row means the attempt
+  settled. An unfinished run row means a writer is live. No run row means the
+  state is unknown, and an unknown writer is never reclaimed. The agent-wide
+  activity probe of #1419 is not evidence about this attempt. A worker that is
+  busy with other work must not hold a settled generation forever.
+  The recovery runs inside the pr-followup sync, the existing reconciliation
+  path. It reopens ONE fresh generation when all of these hold: the row is
+  `QUEUED`, the current generation is handed out and acknowledged, the attempt
+  is settled, the PR is still open, and new actionable evidence arrived since
+  the hand-out. The write is CAS-pinned on the generation, the status and the
+  hand-out arrays, so a concurrent settlement, hand-out, ack or reclaim no-ops
+  it. The operator release below covers the cases the automatic pass cannot
+  prove.
 - A **merged or closed** PR goes `STALE` (nothing left to fix).
 - A **hard-deleted** PR also goes `STALE` (#1641). A hard-deleted PR is in no
   PR listing, so the merged and closed reap never sees the row. Two routes run

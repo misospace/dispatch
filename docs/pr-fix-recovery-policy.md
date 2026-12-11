@@ -495,6 +495,78 @@ liveness:
   observability snapshot counts `overdueAcked` stuck generations. The
   scheduled sweep remains default-disabled.
 
+### Settled generations held by a stale acknowledged hand-out (#1840)
+
+An acknowledgement pins its generation while the attempt runs. The pin leaks
+when the attempt ends and the row stays `QUEUED` at that generation. The
+holder is skipped for re-hand (`agentAlreadyHanded`), so no worker takes the
+item again. The acknowledgement keeps the reclaim ladder away, and the
+agent-wide liveness probe of #1419 keeps it away longer: a worker that is
+busy with other work looks alive, so the settled generation waits for the
+ack-liveness window. New actionable evidence lands on the row and is never
+addressed.
+
+Dispatch classifies the attempt from attempt-scoped evidence only
+(`classifyPrFixAttemptWriter`, `src/lib/pr-fix-queue/attempt-writer.ts`):
+
+| State | Evidence | Meaning |
+|-------|----------|---------|
+| `settled` | a run row stamped with the attempt identity `(item, generation)` and a finish stamp | the attempt reported; it is not writing to the PR any more |
+| `live` | a run row stamped with the same attempt identity and no finish stamp | a writer is still executing on that attempt |
+| `unknown` | no run row for that attempt identity | the attempt state cannot be established |
+
+The run rows are the ones `tasks/report` writes (#1183): the
+`prFixQueueItemId` and `prFixGeneration` pair that the report's attempt token
+verifies. No new table and no new writer are involved. A report with outcome
+`handed-off` or `capacity-exhausted` does not stamp that pair, so those
+attempts read as `unknown` and stay protected. An unreadable ledger
+and an absent ledger both read as `unknown`, and `unknown` never authorizes a
+recovery. The agent-wide activity probe is not consulted: activity on other
+work says nothing about this attempt.
+
+The recovery (`recoverSettledAcknowledgedPrFixGenerations`,
+`src/lib/pr-fix-queue/settled-recovery.ts`) runs inside the pr-followup sync,
+the existing reconciliation path. It reopens exactly ONE fresh generation
+when every condition holds:
+
+1. the row is `QUEUED`;
+2. the current generation is handed out (`dispatchedGeneration` names it) and
+   acknowledged (an ack names that generation);
+3. the attempt is `settled`;
+4. the PR is still open (a merged or closed PR is the terminal reap's job);
+5. new actionable evidence arrived since the hand-out (the post-dispatch
+   evidence list and the durable ledger entries past the attempt's watermark
+   contain an actionable entry).
+
+The write is a compare-and-swap pinned on the generation, the status and the
+hand-out arrays, so a concurrent settlement, hand-out, ack or reclaim no-ops
+it. The fresh generation clears the acknowledgement, the hand-out records and
+the dispatch stamp, so an eligible worker can take the item again. The
+attempt counter advances by one and the consecutive-stagnation budget follows
+the head: a published attempt resets it, an attempt that published nothing
+consumes one unit of it, and an exhausted budget parks the item instead of
+re-running a worker that keeps pushing nothing (#1543).
+
+What the recovery does not do:
+
+- it does not clear an acknowledgement blindly. Only a settled attempt
+  releases the pin;
+- it does not use agent-wide activity as proof of attempt liveness;
+- it does not reclaim a live or unknown writer, so it never creates a second
+  writer on one branch;
+- it does not touch a genuine hold. `BLOCKED` and `PARKED` rows are not
+  scanned, and evidence never overrides a human decision;
+- it adds no scheduler, queue, service or model. The pass is item-driven and
+  bounded, and it runs on the existing sync cadence.
+
+The operator release covers the cases the automatic pass cannot prove. A
+`QUEUED` row whose current generation was handed out is accepted by
+`POST /api/pr-fix-queue/requeue`, and the release mints a fresh generation
+with the hand-out state and the dispatch stamp cleared. A `QUEUED` row that
+was never handed out stays refused, because it needs no release. A
+`QUEUED`-to-`QUEUED` mark is not a release: `markPrFixItem` keeps the
+generation, the acknowledgement and the dispatch stamp as they are.
+
 ### Audit trail
 
 Every transition appends an immutable `PrFixHistory` row. **Proposed** fields
@@ -511,7 +583,8 @@ next reactivation or operator requeue).
 | Control | Effect |
 |---------|--------|
 | `POST /api/pr-fix-queue/requeue` | Release `BLOCKED`, `PARKED`, or `FIXED`; fresh generation; reset attempt and reclaim budgets. |
-| Mark to `QUEUED` (maintainer tier) | Release a sticky settlement including `STALE`/`IGNORED`; fresh generation; +1 attempt. |
+| `POST /api/pr-fix-queue/requeue` for a `QUEUED` row whose current generation was handed out (#1840) | Release a generation that was handed out and never settled (the stale acknowledged hand-out shape); fresh generation; the hand-out state and the dispatch stamp are cleared. A `QUEUED` row that was never handed out stays refused, and so does a `QUEUED` row whose dispatch stamp names an older generation. |
+| Mark to `QUEUED` (maintainer tier) | Release a sticky settlement including `STALE`/`IGNORED`; fresh generation; +1 attempt. A `QUEUED` to `QUEUED` mark is NOT a release: it leaves the generation, the acknowledgement and the dispatch stamp as they are. |
 | `POST /api/pr-fix-queue/requeue` for `WAITING_EXTERNAL` (**Proposed**) | Explicitly end an external wait early; today `requeue` rejects it (`src/lib/pr-fix-queue/requeue.ts:38`). |
 | Maintainer hold (**Proposed**) | Explicit hold that evidence cannot override; cleared only by an operator. |
 | `GET /api/audit` / `PrFixHistory` | Inspect why an item is held and what evidence has arrived since. |

@@ -116,6 +116,20 @@ describe("POST /api/pr-fix-queue/requeue", () => {
     expect(body.error).toBe("pr-fix item not found");
   });
 
+  it("delegates a QUEUED item to the lib instead of refusing it up front (#1840)", async () => {
+    // #1840: the route does not pre-filter on status — the lib owns the state
+    // decision, and it accepts a QUEUED row whose current generation was
+    // handed out (the stale acknowledged hand-out shape).
+    mocks.requeuePrFixItem.mockResolvedValue({ id: "fix-1", status: "QUEUED", lane: "NORMAL", generation: 4 });
+
+    const res = await postRequest({ repo: "org/repo", pr: 42 });
+
+    expect(res.status).toBe(200);
+    expect(mocks.requeuePrFixItem).toHaveBeenCalled();
+    const body = await res.json();
+    expect(body.item).toMatchObject({ status: "QUEUED", generation: 4 });
+  });
+
   it("returns 400 when requeue is refused (e.g. upstream PR merged)", async () => {
     mocks.requeuePrFixItem.mockRejectedValue(new Error("Cannot requeue: upstream PR is merged or closed"));
 
