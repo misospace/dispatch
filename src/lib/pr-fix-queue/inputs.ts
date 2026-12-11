@@ -18,6 +18,18 @@ export interface EnqueuePrFixInput {
   repo: string;
   pr: number;
   lane?: string | null;
+  /**
+   * #1713 review: marks a supplied `lane` as PARENT-DERIVED — the caller read
+   * the linked issue's classification and mirrored it (the scan-failure
+   * recurrence does exactly this from an out-of-transaction read). Enqueue
+   * re-derives a marked ESCALATED under the Issue `FOR SHARE` lock and lowers it
+   * to the default lane when the linked issue is definitively no longer
+   * escalation-classified, so a concurrent demotion cannot strand the sibling.
+   * An UNMARKED (deliberate) ESCALATED — an operator enqueue — is never lowered.
+   * Internal signal only: `parseEnqueuePrFixInput` does not accept it from a
+   * request body, so the public enqueue API always enqueues deliberately.
+   */
+  parentDerivedLane?: boolean;
   type?: string | null;
   reason: string;
   feedback: string;
@@ -68,6 +80,14 @@ export interface EnqueuePrFixInput {
   /** Ingestion source label recorded on the ledger row for audit
    * ("webhook" | "sync" | ...). */
   evidenceSource?: string | null;
+  /**
+   * #1713: the queue-item audit note for a demotion that ran before this item
+   * existed. Written on the item's transaction (never as a separate
+   * best-effort write) so an item created by the first settled follow-up can
+   * not commit without its audit trail. Internal to the ingestion caller:
+   * `parseEnqueuePrFixInput` never copies it from a request body.
+   */
+  demotionAuditNote?: string | null;
 }
 
 export interface CreateLinkedPrFixInput {

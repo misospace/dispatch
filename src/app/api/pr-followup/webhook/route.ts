@@ -50,6 +50,7 @@ function parseWebhookEvent(githubEvent: string, body: Record<string, unknown>): 
         linkedIssue: extractLinkedIssue(pr),
         prState: pr.state,
         prMergedAt: pr.merged_at,
+        prIsDraft: pr.draft ?? null,
         headSha: pr.head?.sha ?? null,
         actorLogin: prReview.review?.user?.login ?? null,
         commitId: prReview.review?.commit_id,
@@ -77,6 +78,9 @@ function parseWebhookEvent(githubEvent: string, body: Record<string, unknown>): 
         body: comment.comment?.body ?? "",
         id: String(comment.comment?.id),
         linkedIssue: extractLinkedIssue(pr),
+        prState: pr.state,
+        prMergedAt: pr.merged_at,
+        prIsDraft: pr.draft ?? null,
         headSha: pr.head?.sha ?? null,
         actorLogin: comment.comment?.user?.login ?? null,
         // #1249: same-commit anchoring for the anti-repetition signature.
@@ -187,6 +191,7 @@ function parseWebhookEvent(githubEvent: string, body: Record<string, unknown>): 
         linkedIssue: extractLinkedIssue(pr),
         prState: pr.state,
         prMergedAt: pr.merged_at,
+        prIsDraft: pr.draft ?? null,
         headSha: pr.head?.sha ?? null,
         source: "webhook",
       });

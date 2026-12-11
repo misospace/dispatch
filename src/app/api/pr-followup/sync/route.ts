@@ -331,6 +331,11 @@ export async function POST(request: NextRequest) {
             body: comment.body,
             id: String(comment.id),
             linkedIssue,
+            // #1713: PR lifecycle facts so a follow-up comment can prove a
+            // settled design (open + non-draft) and trigger the lane demotion.
+            prState: pr.state,
+            prMergedAt: pr.merged_at,
+            prIsDraft: pr.draft,
             headSha: prHeadSha,
             actorLogin: comment.user.login,
             updatedAt: comment.updated_at,
@@ -360,6 +365,7 @@ export async function POST(request: NextRequest) {
             linkedIssue,
             prState: pr.state,
             prMergedAt: pr.merged_at,
+            prIsDraft: pr.draft,
             headSha: prHeadSha,
             actorLogin: rc.user?.login ?? null,
             // #1249: the comment's own commit anchors the version/signature so
@@ -396,6 +402,7 @@ export async function POST(request: NextRequest) {
             linkedIssue,
             prState: pr.state,
             prMergedAt: pr.merged_at,
+            prIsDraft: pr.draft,
             headSha: prHeadSha,
             actorLogin: review.user.login,
             commitId: review.commit_id,
@@ -433,6 +440,11 @@ export async function POST(request: NextRequest) {
                 conclusion: checkRun.conclusion,
                 checkName: checkRun.name,
                 linkedIssue,
+                // #1713: PR lifecycle facts so a failing check can prove a
+                // settled design and trigger the lane demotion.
+                prState: pr.state,
+                prMergedAt: pr.merged_at,
+                prIsDraft: pr.draft,
                 headSha: prHeadSha,
                 checkStatus: checkRun.status,
                 completedAt: checkRun.completed_at,
@@ -469,6 +481,7 @@ export async function POST(request: NextRequest) {
               linkedIssue,
               prState: pr.state,
               prMergedAt: pr.merged_at,
+              prIsDraft: pr.draft,
               headSha: prHeadSha,
               source: "sync",
             });
