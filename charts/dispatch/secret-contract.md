@@ -43,6 +43,8 @@ Create that Secret yourself. The chart never creates or manages it.
 | `GITHUB_REPOSITORIES` | One-time seed of tracked repos, comma or newline separated; read only while no repo is tracked, afterwards managed via the `/automation` UI or `POST /api/automation/repos` | `myorg/repo1,myorg/repo2` |
 | `DATABASE_URL` | PostgreSQL connection string (omit only if it lives in another Secret — see below) | `postgresql://user:pass@host/db` |
 | `NEXTAUTH_SECRET` | NextAuth.js JWT signing secret; required when `DISPATCH_AUTH_MODE: oidc` (the OIDC rows below) | 64-char hex from `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"` |
+| `DISPATCH_AUTH_USERNAME` | Basic-auth operator username; required when `DISPATCH_AUTH_MODE: basic` — without it every basic-auth login is rejected | `operator` |
+| `DISPATCH_AUTH_PASSWORD` | Basic-auth operator password; required when `DISPATCH_AUTH_MODE: basic` | Any strong secret |
 
 ### Optional keys
 
@@ -58,6 +60,10 @@ Create that Secret yourself. The chart never creates or manages it.
 The three LLM keys above are required when hosted grooming is enabled
 (`DISPATCH_HOSTED_GROOMER_ENABLED`): config load throws when any one of them
 is missing.
+
+`DISPATCH_OIDC_ISSUER`, `DISPATCH_OIDC_CLIENT_ID` and `DISPATCH_OIDC_CLIENT_SECRET`
+are optional only outside OIDC mode: when `DISPATCH_AUTH_MODE: oidc` all three
+are required, and startup aborts listing any that are missing.
 
 ## Database credentials in a separate Secret
 

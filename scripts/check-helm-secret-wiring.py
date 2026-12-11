@@ -12,6 +12,11 @@ literal or other-Secret value would silently win over the documented
 wiring. The match is exact and counted per workload: a substring count
 would pass when both references land in a single workload, and a prefix
 Secret name (e.g. `dispatch-db-2` for `dispatch-db`) would pass too.
+
+Workloads are selected by their chart labels, not by counting every
+Deployment/Job in the render: an unrelated future chart addition (a second
+hook Job, say) must not fail this gate, while a renamed or missing dispatch
+workload must fail it loudly.
 """
 import sys
 
@@ -30,13 +35,34 @@ secret_name, secret_key = sys.argv[2], sys.argv[3]
 with open(sys.argv[1], encoding="utf-8") as rendered_file:
     documents = [doc for doc in yaml.safe_load_all(rendered_file) if isinstance(doc, dict)]
 
-deployments = [doc for doc in documents if doc.get("kind") == "Deployment"]
-jobs = [doc for doc in documents if doc.get("kind") == "Job"]
+
+def dispatch_workloads(kind, component=None):
+    found = []
+    for doc in documents:
+        if doc.get("kind") != kind:
+            continue
+        labels = (doc.get("metadata") or {}).get("labels") or {}
+        if labels.get("app.kubernetes.io/name") != "dispatch":
+            continue
+        if labels.get("app.kubernetes.io/component") != component:
+            continue
+        found.append(doc)
+    return found
+
+
+deployments = dispatch_workloads("Deployment")
+jobs = dispatch_workloads("Job", "migrations")
 
 if len(deployments) != 1:
-    fail(f"expected exactly 1 Deployment in the render, found {len(deployments)}")
+    fail(
+        "expected exactly 1 dispatch server Deployment "
+        f"(label app.kubernetes.io/name=dispatch), found {len(deployments)}"
+    )
 if len(jobs) != 1:
-    fail(f"expected exactly 1 Job in the render, found {len(jobs)}")
+    fail(
+        "expected exactly 1 dispatch migrate Job "
+        f"(label app.kubernetes.io/name=dispatch, component=migrations), found {len(jobs)}"
+    )
 
 
 def database_url_entries(pod_spec):
