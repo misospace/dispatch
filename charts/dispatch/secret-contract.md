@@ -47,7 +47,7 @@ Create that Secret yourself. The chart never creates or manages it.
 | Key | Description |
 |-----|-------------|
 | `DISPATCH_LLM_BASE_URL` | Override LLM provider base URL |
-| `DISPATCH_LLM_API_KEY` | API key for the LLM provider |
+| `DISPATCH_LLM_API_KEY` | API key for the LLM provider (required when hosted grooming is enabled) |
 | `DISPATCH_OIDC_ISSUER` | OIDC issuer URL when `DISPATCH_AUTH_MODE: oidc` |
 | `DISPATCH_OIDC_CLIENT_ID` | OIDC client ID |
 | `DISPATCH_OIDC_CLIENT_SECRET` | OIDC client secret |
