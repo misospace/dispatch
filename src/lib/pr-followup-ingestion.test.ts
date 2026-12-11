@@ -2203,8 +2203,35 @@ describe("extractLinkedIssue commit fallback", () => {
     ).toBeNull();
   });
 
+  it("does not treat a plain markdown link to another repo as a bare reference", () => {
+    expect(
+      extractLinkedIssue({
+        title: "chore(deps): bump eslint",
+        body: "autofix ([#21358](https://github.com/eslint/eslint/pull/21358))",
+      }),
+    ).toBeNull();
+  });
+
+  it("ignores a reference inside markdown link text when a real one follows", () => {
+    expect(
+      extractLinkedIssue({
+        title: "t",
+        body: "upstream quoted [#21358](https://github.com/other/repo/pull/21358) and [see #7](https://example.com)\n\nCloses #742",
+      }),
+    ).toBe(742);
+  });
+
   it("still links a legitimate bare reference with no keyword anywhere", () => {
     expect(extractLinkedIssue({ title: "t", body: "see #42 for context" })).toBe(42);
+  });
+
+  it("keeps a bare reference next to an unrelated markdown link", () => {
+    expect(
+      extractLinkedIssue({
+        title: "t",
+        body: "Bumps [astro](https://github.com/withastro/astro) — see #42 for context",
+      }),
+    ).toBe(42);
   });
 
   it("links a bare reference at the start of the text", () => {

@@ -381,15 +381,20 @@ const CLOSING_KEYWORD = /\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?)\s+#(\d+)\b/
 // A "#" fused to a word character, dot, dash, or ampersand is an entity escape
 // ("&#8203;") or URL fragment ("CHANGELOG.md#751"), not an issue reference.
 const GUARDED_BARE_REFERENCE = /(?<![\w.\-&])#(\d+)/;
+// A markdown link is an explicit hyperlink, not a bare reference: its text can
+// quote another repo's numbers ("[#21358](https://github.com/other/repo/pull/21358)"),
+// so links are stripped before the bare-reference scan (#1844 review).
+const MARKDOWN_LINK = /\[[^\]]*\]\([^)]*\)/g;
 
 /**
  * Extract the linked issue number from a PR, in precedence: an explicit
  * closing-keyword declaration in the title/body ("Closes #42"), then a
  * guarded bare "#42" reference in the title/body, then a closing-keyword
- * declaration in the commit messages. A wrong link is worse than none:
- * quoted release notes carry entity escapes and anchor fragments that only
- * look like references, and an incidental early "#N" must not outrank a
- * later explicit declaration (#1838).
+   * declaration in the commit messages. A wrong link is worse than none:
+   * quoted release notes carry entity escapes, anchor fragments, and markdown
+   * links to another repo's numbers that only look like references, and an
+   * incidental early "#N" must not outrank a later explicit declaration
+   * (#1838, #1844 review).
  *
  * `commitMessages` is a fallback for PRs whose title and body carry no
  * reference at all. A PR opened by automation can lose the reference in its
@@ -406,7 +411,7 @@ export function extractLinkedIssue(pr: {
   body?: string | null;
   commitMessages?: readonly (string | null | undefined)[];
 }): number | null {
-  const text = [pr.title, pr.body].filter(Boolean).join("\n");
+  const text = [pr.title, pr.body].filter(Boolean).join("\n").replace(MARKDOWN_LINK, " ");
   const declared = text.match(CLOSING_KEYWORD);
   if (declared) return parseInt(declared[1], 10);
 
