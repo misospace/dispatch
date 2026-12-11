@@ -1,0 +1,298 @@
+/*
+ * Misospace UI — primitives
+ *
+ * Plain-CSS implementations of Dispatch's core UI components (button, badge,
+ * card, input, table), rendered with the tokens from design/tokens.css.
+ * Load tokens.css first.
+ *
+ * Contract:
+ *   - Every selector is an `ms-` prefixed class. No element selectors, no
+ *     global resets — these rules only apply where you put the classes.
+ *   - Variants and sizes are additional classes on the same element
+ *     (e.g. `class="ms-btn ms-btn-outline ms-btn-sm"`), mirroring how
+ *     Dispatch composes its component props.
+ *   - Focus styling uses the --ms-ring token with a --ms-background offset,
+ *     matching Dispatch's focus-visible rings.
+ *   - Hover states that soften a color (Dispatch's `/90`, `/80`, `/50`
+ *     modifiers) are expressed with color-mix.
+ *
+ * Part of misospace/ui — AGPL-3.0-only. See LICENSE and docs/integration.md.
+ */
+
+/* -------------------------------------------------------------------- */
+/* Button                                                                */
+/* -------------------------------------------------------------------- */
+
+.ms-btn {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--ms-space-2);
+  height: var(--ms-control-height);
+  padding: 0 var(--ms-space-4);
+  border: 1px solid transparent;
+  border-radius: var(--ms-radius-md);
+  background-color: var(--ms-primary);
+  color: var(--ms-primary-foreground);
+  font-family: inherit;
+  font-size: var(--ms-text-sm);
+  line-height: var(--ms-leading-sm);
+  font-weight: var(--ms-font-medium);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color 150ms ease,
+    background-color 150ms ease,
+    border-color 150ms ease;
+}
+
+.ms-btn:hover {
+  background-color: color-mix(in srgb, var(--ms-primary) 90%, transparent);
+}
+
+.ms-btn:focus-visible {
+  outline: none;
+  box-shadow:
+    0 0 0 2px var(--ms-background),
+    0 0 0 4px var(--ms-ring);
+}
+
+.ms-btn:disabled {
+  pointer-events: none;
+  opacity: 0.5;
+}
+
+.ms-btn-secondary {
+  background-color: var(--ms-secondary);
+  color: var(--ms-secondary-foreground);
+}
+
+.ms-btn-secondary:hover {
+  background-color: color-mix(in srgb, var(--ms-secondary) 80%, transparent);
+}
+
+.ms-btn-destructive {
+  background-color: var(--ms-destructive);
+  color: var(--ms-destructive-foreground);
+}
+
+.ms-btn-destructive:hover {
+  background-color: color-mix(in srgb, var(--ms-destructive) 90%, transparent);
+}
+
+.ms-btn-outline {
+  background-color: var(--ms-background);
+  border-color: var(--ms-input);
+  color: inherit;
+}
+
+.ms-btn-outline:hover {
+  background-color: var(--ms-accent);
+  color: var(--ms-accent-foreground);
+}
+
+.ms-btn-ghost {
+  background-color: transparent;
+  color: inherit;
+}
+
+.ms-btn-ghost:hover {
+  background-color: var(--ms-accent);
+  color: var(--ms-accent-foreground);
+}
+
+.ms-btn-link {
+  background-color: transparent;
+  border-color: transparent;
+  color: var(--ms-primary);
+  text-underline-offset: 4px;
+}
+
+.ms-btn-link:hover {
+  background-color: transparent;
+  text-decoration: underline;
+}
+
+/* Sizes */
+
+.ms-btn-sm {
+  height: var(--ms-control-height-sm);
+  padding: 0 var(--ms-space-3);
+}
+
+.ms-btn-lg {
+  height: var(--ms-control-height-lg);
+  padding: 0 var(--ms-space-8);
+}
+
+.ms-btn-icon {
+  width: var(--ms-control-height);
+  padding: 0;
+}
+
+/* -------------------------------------------------------------------- */
+/* Badge                                                                 */
+/* -------------------------------------------------------------------- */
+
+.ms-badge {
+  display: inline-flex;
+  align-items: center;
+  box-sizing: border-box;
+  border: 1px solid transparent;
+  border-radius: 9999px;
+  padding: var(--ms-space-0_5) var(--ms-space-2_5);
+  background-color: var(--ms-primary);
+  color: var(--ms-primary-foreground);
+  font-size: var(--ms-text-xs);
+  line-height: var(--ms-leading-xs);
+  font-weight: var(--ms-font-semibold);
+  white-space: nowrap;
+}
+
+.ms-badge-secondary {
+  background-color: var(--ms-secondary);
+  color: var(--ms-secondary-foreground);
+}
+
+.ms-badge-destructive {
+  background-color: var(--ms-destructive);
+  color: var(--ms-destructive-foreground);
+}
+
+.ms-badge-outline {
+  background-color: transparent;
+  border-color: var(--ms-border);
+  color: var(--ms-foreground);
+}
+
+/* -------------------------------------------------------------------- */
+/* Card                                                                  */
+/* -------------------------------------------------------------------- */
+
+.ms-card {
+  box-sizing: border-box;
+  border: 1px solid var(--ms-border);
+  border-radius: var(--ms-radius-lg);
+  background-color: var(--ms-card);
+  color: var(--ms-card-foreground);
+  box-shadow: var(--ms-shadow-sm);
+}
+
+.ms-card-header {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ms-space-1_5);
+  padding: var(--ms-space-4);
+}
+
+.ms-card-title {
+  margin: 0;
+  font-size: var(--ms-text-2xl);
+  line-height: var(--ms-leading-2xl);
+  font-weight: var(--ms-font-semibold);
+  letter-spacing: var(--ms-tracking-tight);
+}
+
+.ms-card-content {
+  padding: var(--ms-space-4);
+  padding-top: 0;
+}
+
+/* -------------------------------------------------------------------- */
+/* Input                                                                 */
+/* -------------------------------------------------------------------- */
+
+.ms-input {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  height: var(--ms-control-height);
+  border: 1px solid var(--ms-input);
+  border-radius: var(--ms-radius-md);
+  background-color: var(--ms-background);
+  padding: var(--ms-space-2) var(--ms-space-3);
+  color: var(--ms-foreground);
+  font-family: inherit;
+  font-size: var(--ms-text-sm);
+  line-height: var(--ms-leading-sm);
+}
+
+.ms-input::placeholder {
+  color: var(--ms-muted-foreground);
+}
+
+.ms-input:focus-visible {
+  outline: none;
+  box-shadow:
+    0 0 0 2px var(--ms-background),
+    0 0 0 4px var(--ms-ring);
+}
+
+.ms-input:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+/* -------------------------------------------------------------------- */
+/* Table                                                                 */
+/* -------------------------------------------------------------------- */
+
+/* Scroll container for wide tables; pair with <table class="ms-table">. */
+.ms-table-scroll {
+  position: relative;
+  width: 100%;
+  overflow: auto;
+}
+
+.ms-table {
+  width: 100%;
+  caption-side: bottom;
+  border-collapse: collapse;
+  font-size: var(--ms-text-sm);
+  line-height: var(--ms-leading-sm);
+}
+
+.ms-table thead tr {
+  border-bottom: 1px solid var(--ms-border);
+}
+
+.ms-table th {
+  height: var(--ms-table-header-height);
+  padding: 0 var(--ms-space-4);
+  text-align: left;
+  vertical-align: middle;
+  font-weight: var(--ms-font-medium);
+  color: var(--ms-muted-foreground);
+}
+
+.ms-table td {
+  padding: var(--ms-space-4);
+  vertical-align: middle;
+}
+
+.ms-table tbody tr {
+  border-bottom: 1px solid var(--ms-border);
+  transition: background-color 150ms ease;
+}
+
+.ms-table tbody tr:last-child {
+  border-bottom: 0;
+}
+
+.ms-table tbody tr:hover {
+  background-color: color-mix(in srgb, var(--ms-muted) 50%, transparent);
+}
+
+/* -------------------------------------------------------------------- */
+/* Motion preference                                                     */
+/* -------------------------------------------------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .ms-btn,
+  .ms-badge,
+  .ms-input,
+  .ms-table tbody tr {
+    transition: none;
+  }
+}

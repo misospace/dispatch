@@ -1010,6 +1010,100 @@ describe("extractLogExcerpt / jobIdFromCheckRunUrl", () => {
     expect(extractLogExcerpt("")).toBe("");
   });
 
+  // #1781: the excerpt is published into filed issues and agent feedback, so
+  // credentials echoed in the error region must not survive the fetch layer.
+  it("redacts credentials echoed in the error region", async () => {
+    const { extractLogExcerpt } = await import("./github");
+    const log = [
+      "2026-12-07T10:00:01.0Z ##[group]Run deploy",
+      "2026-12-07T10:00:02.0Z pushing https://x-access-token:ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8@github.com/o/r",
+      "2026-12-07T10:00:03.0Z Authorization: Bearer abcdefghij0123456789XYZ",
+      "2026-12-07T10:00:04.0Z ##[error]remote: Permission denied",
+    ].join("\n");
+    const out = extractLogExcerpt(log);
+    expect(out).toContain("##[error]remote: Permission denied");
+    expect(out).not.toContain("ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+    expect(out).not.toContain("abcdefghij0123456789XYZ");
+  });
+
+  // #1781 review: redaction must cover spans that straddle the retained window.
+  // A PEM block whose `BEGIN` is above the error window still has its in-window
+  // private-key payload masked, because redaction runs on the full log before
+  // slicing; and a token-as-user URL / quoted credential in the window masks.
+  it("redacts a PEM block whose BEGIN falls outside the retained window", async () => {
+    const { extractLogExcerpt } = await import("./github");
+    const pre = Array.from({ length: 30 }, (_, i) => `2026-12-07T10:00:00.0Z pre-step ${i} ok`);
+    const pem = [
+      "2026-12-07T10:00:01.0Z -----BEGIN RSA PRIVATE KEY-----",
+      ...Array.from({ length: 50 }, (_, i) => `2026-12-07T10:00:01.0Z c2VjcmV0UGF5bG9hZExpbmVYT1VU${i}`),
+      "2026-12-07T10:00:01.0Z -----END RSA PRIVATE KEY-----",
+    ];
+    const log = [...pre, ...pem, "2026-12-07T10:00:02.0Z ##[error]deploy failed"].join("\n");
+    const out = extractLogExcerpt(log);
+    expect(out).toContain("deploy failed");
+    expect(out).not.toContain("c2VjcmV0UGF5bG9hZ");
+    expect(out).not.toContain("-----BEGIN RSA PRIVATE KEY-----");
+  });
+
+  it("redacts token-as-user URLs and quoted credentials in the error window", async () => {
+    const { extractLogExcerpt } = await import("./github");
+    const log = [
+      "2026-12-07T10:00:01.0Z pulling https://npm_9aB8cD7eF6g5H4i3J2k1L0mN9oP8qR7sT6u@registry.example/path",
+      '2026-12-07T10:00:02.0Z config password = "my secret phrase, with bits!"',
+      "2026-12-07T10:00:03.0Z ##[error]publish failed",
+    ].join("\n");
+    const out = extractLogExcerpt(log);
+    expect(out).toContain("##[error]publish failed");
+    expect(out).not.toContain("npm_9aB8cD7eF6g5H4i3J2k1L0mN9oP8qR7sT6u");
+    expect(out).not.toContain("my secret phrase");
+  });
+
+  // #1781 re-review: quoted JSON keys, the other quote type inside a value,
+  // escaped quotes, and unterminated quotes must mask as complete spans through
+  // the excerpt funnel — ordinary JSON/config/log representations, not arbitrary
+  // secret detection.
+  it("redacts quoted credential spans through extractLogExcerpt", async () => {
+    const { extractLogExcerpt } = await import("./github");
+    const log = [
+      "2026-12-07T10:00:01.0Z ##[group]Run deploy",
+      '2026-12-07T10:00:02.0Z {"password": "my secret phrase, with bits!"}',
+      '2026-12-07T10:00:03.0Z {"password": "abcdefghijklmnop rest of synthetic secret"}',
+      "2026-12-07T10:00:04.0Z password = \"synthetic apostrophe's phrase\"",
+      "2026-12-07T10:00:05.0Z password = 'synthetic \"double\" quoted phrase'",
+      '2026-12-07T10:00:06.0Z password = "synthetic escaped\\" quote phrase"',
+      '2026-12-07T10:00:07.0Z password = "unterminated secret value here',
+      "2026-12-07T10:00:08.0Z ##[error]deploy failed",
+    ].join("\n");
+    const out = extractLogExcerpt(log);
+    expect(out).toContain("deploy failed");
+    expect(out).not.toContain("my secret phrase");
+    expect(out).not.toContain("rest of synthetic secret");
+    expect(out).not.toContain("synthetic apostrophe");
+    expect(out).not.toContain('synthetic "double"');
+    expect(out).not.toContain("quote phrase");
+    expect(out).not.toContain("unterminated secret value");
+    expect(out).toContain("[redacted]");
+  });
+
+  // #1781 review: a quoted Authorization value holding the other quote type,
+  // or missing its closing quote, must mask as a complete span through the
+  // excerpt funnel.
+  it("redacts quoted and unterminated Authorization values through extractLogExcerpt", async () => {
+    const { extractLogExcerpt } = await import("./github");
+    const log = [
+      "2026-12-07T10:00:01.0Z ##[group]Run deploy",
+      '2026-12-07T10:00:02.0Z Authorization: "tok\'en"',
+      '2026-12-07T10:00:03.0Z Authorization: \'Bearer has "double" quotes\'',
+      '2026-12-07T10:00:04.0Z Authorization: "unterminated secret tail',
+      "2026-12-07T10:00:05.0Z ##[error]deploy failed",
+    ].join("\n");
+    const out = extractLogExcerpt(log);
+    expect(out).toContain("##[error]deploy failed");
+    expect(out).not.toContain("tok'en");
+    expect(out).not.toContain('has "double" quotes');
+    expect(out).not.toContain("unterminated secret tail");
+  });
+
   // KubeTix#315: the workflow's `if: failure()` diagnostics step dumps kubectl
   // output after the real failure, and a pod's probe spec reads "#failure=6",
   // which the old case-insensitive scan treated as the last error marker. The

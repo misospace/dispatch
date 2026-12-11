@@ -1,4 +1,5 @@
 import { GITHUB_API, getHeadersAsync, fetchPaginated, fetchWithRetry } from "./github-auth";
+import { redactLogSecrets } from "./log-redact";
 
 export interface GithubWorkflow {
   id: number;
@@ -141,9 +142,11 @@ export interface GithubPackageInfo {
 export async function fetchPackages(repoFullName: string): Promise<GithubPackageInfo[]> {
   const url = `${GITHUB_API}/repos/${repoFullName}/packages?per_page=100`;
   try {
-    return fetchPaginated<GithubPackageInfo>(url);
+    return await fetchPaginated<GithubPackageInfo>(url);
   } catch (error) {
-    if (error instanceof Error && error.message.includes("404")) return [];
+    // A 404 means packages are disabled or inaccessible for this token, not "none found".
+    // Anchor to the status prefix so a stray "404" in a repo name or body text cannot match.
+    if (error instanceof Error && /^GitHub API error: 404\b/.test(error.message)) return [];
     throw error;
   }
 }
@@ -290,8 +293,13 @@ const TEST_FAILURE_RE = /(^|\s)(FAILED\s+\S|--- FAIL:|FAIL\s+\S+\s|short test su
 
 export function extractLogExcerpt(rawLog: string, maxChars = 6000): string {
   if (!rawLog.trim()) return "";
+  // Redact the FULL log before anchoring/slicing so a credential span that
+  // straddles the retained window — e.g. a PEM block whose `BEGIN` is above the
+  // window but whose private-key payload is inside it — is masked in full. The
+  // redactor is line-preserving (see `log-redact.ts`), so the raw line indices
+  // below still anchor the same way (#1781 review).
   const stripTs = (l: string) => l.replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s?/, "");
-  const lines = rawLog.split("\n").map(stripTs);
+  const lines = redactLogSecrets(rawLog).split("\n").map(stripTs);
   const errReAnyCase = /##\[error\]|::error::|\berror:|SCRIPT ERROR|AssertionError|Traceback|exit code [1-9]/i;
   const errReUpperFail = /\bFAIL(ED|URE)?\b/;
   const errRe = { test: (l: string) => errReAnyCase.test(l) || errReUpperFail.test(l) };
@@ -323,6 +331,9 @@ export function extractLogExcerpt(rawLog: string, maxChars = 6000): string {
     slice = lines.slice(Math.max(0, end - 120), end);
   }
 
+  // Redaction ran on the full log before slicing, so the maxChars cut can only
+  // fragment the fixed `[redacted]` mask text or pass through content the
+  // shape-based rules let through; it exposes nothing already masked (#1781).
   let excerpt = slice.join("\n").trim();
   if (excerpt.length > maxChars) {
     if (testAnchored) {

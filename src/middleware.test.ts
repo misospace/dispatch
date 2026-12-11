@@ -604,11 +604,13 @@ describe("security headers", () => {
     expect(res.headers.get("content-security-policy")).toContain("script-src 'self' 'nonce-");
   });
 
-  it("serves static assets (favicon, theme-init, Next chunks) without auth in oidc mode", async () => {
+  it("serves static assets (favicon, theme scripts, Next chunks) without auth in oidc mode", async () => {
     // The OIDC login page renders its icon and theme from static assets the
     // browser requests before the user is authenticated. Without an exemption
     // the middleware redirects those to /login and the page shows a broken
     // icon and no theme. Each must pass through with a 200 and no redirect.
+    // The vendored theme controller path (#1820) is exempt by exact path: a
+    // sibling file outside the allowlist must still require auth.
     process.env.DISPATCH_AUTH_MODE = "oidc";
     process.env.NEXTAUTH_SECRET = "secret";
     mocks.getToken.mockResolvedValue(null);
@@ -616,6 +618,7 @@ describe("security headers", () => {
     for (const path of [
       "/favicon.ico",
       "/theme-init.js",
+      "/vendor/misospace-ui/theme.js",
       "/_next/static/chunks/main.js",
       "/_next/image?url=%2Flogo.png",
     ]) {
@@ -625,6 +628,10 @@ describe("security headers", () => {
       expect(res.headers.get("location")).toBeNull();
       expect(res.headers.get("x-content-type-options")).toBe("nosniff");
     }
+
+    const sibling = await middleware(makeRequest("/vendor/misospace-ui/evil.js"));
+    expect(sibling.status).toBe(307);
+    expect(sibling.headers.get("location")).toContain("/login");
   });
 
   it("does not allow inline scripts in the CSP except via a per-request nonce", async () => {
@@ -638,6 +645,19 @@ describe("security headers", () => {
     // (the policy that let #841 ship with dark mode silently broken).
     expect(scriptSrc).toMatch(/^script-src 'self' 'nonce-[A-Za-z0-9+/]{16,}={0,2}'$/);
     expect(scriptSrc).not.toContain("'unsafe-inline'");
+  });
+
+  it("pins base-uri to 'self' in the served CSP", async () => {
+    // Without an explicit base-uri, <base href> injection (e.g. via a
+    // compromised or injected markup) can redirect every relative URL of the
+    // page to an attacker-controlled origin. The template carries
+    // `base-uri 'self'` (dispatch#1755); this pins it into the served policy.
+    process.env.DISPATCH_AUTH_MODE = "disabled";
+
+    const res = await middleware(makeRequest("/board"));
+
+    const csp = res.headers.get("content-security-policy") ?? "";
+    expect(csp).toContain("base-uri 'self'");
   });
 
   it("forwards the same CSP to the App Router through Next's request-header override", async () => {

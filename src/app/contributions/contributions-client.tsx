@@ -655,7 +655,7 @@ export function ContributionsClient({ config }: { config: CourierSurfaceView }) 
           </p>
         </div>
         <Button variant="outline" onClick={load} disabled={loading}>
-          <RefreshCw className={`mr-2 h-4 w-4 ${loading ? "animate-spin" : ""}`} />
+          <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
           Refresh list
         </Button>
       </div>
@@ -847,7 +847,7 @@ export function ContributionsClient({ config }: { config: CourierSurfaceView }) 
                             onClick={() => retryDelivery(row)}
                             title="Re-deliver this exact request under its recorded idempotency key — never a new identity"
                           >
-                            <RefreshCw className={`mr-1 h-3 w-3 ${retryingId === row.id ? "animate-spin" : ""}`} />
+                            <RefreshCw className={`h-3 w-3 ${retryingId === row.id ? "animate-spin" : ""}`} />
                             Retry delivery
                           </Button>
                         ) : null}
@@ -858,7 +858,7 @@ export function ContributionsClient({ config }: { config: CourierSurfaceView }) 
                             disabled={refreshingId === row.id}
                             onClick={() => refreshTracking(row.id)}
                           >
-                            <RefreshCw className={`mr-1 h-3 w-3 ${refreshingId === row.id ? "animate-spin" : ""}`} />
+                            <RefreshCw className={`h-3 w-3 ${refreshingId === row.id ? "animate-spin" : ""}`} />
                             Refresh tracking
                           </Button>
                         ) : null}

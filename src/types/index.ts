@@ -212,18 +212,28 @@ export function getPriorityFromLabels(labels: string[]): PriorityLabel | null {
   return PRIORITY_LABELS.find((l) => labels.includes(l)) ?? null;
 }
 
-export const LABEL_COLORS: Record<string, string> = {
-  "status/backlog": "6b7280",
-  "status/ready": "f59e0b",
-  "status/in-progress": "3b82f6",
-  "status/in-review": "a855f7",
-  "status/blocked": "dc2626",
-  "status/done": "22c55e",
-  "priority/p0": "ef4444",
-  "priority/p1": "f97316",
-  "priority/p2": "eab308",
-  "priority/p3": "22c55e",
+/**
+ * Status/priority badge colors (#1820) resolve to the vendored Misospace UI
+ * theme tokens (vendor/misospace-ui/design/tokens.css), which tune every value
+ * per theme for WCAG AA on the tinted badge background. This map only names
+ * the token; color VALUES must never be hardcoded here again. Pair the color
+ * with the text label — the badge renders via the `.label-tint` class.
+ */
+export const LABEL_COLOR_TOKENS: Record<string, string> = {
+  "status/backlog": "var(--ms-status-backlog)",
+  "status/ready": "var(--ms-status-ready)",
+  "status/in-progress": "var(--ms-status-in-progress)",
+  "status/in-review": "var(--ms-status-in-review)",
+  "status/blocked": "var(--ms-status-blocked)",
+  "status/done": "var(--ms-status-done)",
+  "priority/p0": "var(--ms-priority-p0)",
+  "priority/p1": "var(--ms-priority-p1)",
+  "priority/p2": "var(--ms-priority-p2)",
+  "priority/p3": "var(--ms-priority-p3)",
 };
+
+/** Neutral fallback for an unrecognized status/priority label. */
+export const LABEL_COLOR_FALLBACK_TOKEN = "var(--ms-status-backlog)";
 
 // ─── Escalated-Lane Outcome Constants ────────────────────────────────────────
 

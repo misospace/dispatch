@@ -1,0 +1,350 @@
+---
+# Attaches the corresponding source and the release provenance file to every
+# published release (dispatch#1724).
+#
+# Keyed off `release: published` because both release paths end there:
+# release-please cuts the tag and the release when the standing release PR
+# merges, and publish-release.yml does the same for an operator-driven manual
+# release. Both act with a GitHub App token, and an App-token release triggers
+# this workflow (a release made with the default GITHUB_TOKEN would not).
+#
+# The source archive is attached as soon as it is packaged, before any digest is
+# resolved, so a sibling artifact that never publishes still leaves the release
+# carrying its corresponding source. The provenance file is the part that needs
+# every digest: the images and the chart are published by other workflows off the
+# same event, so their digests are observed, not assumed, and the provenance is
+# written and attached only after all three appear. A run that cannot observe a
+# digest fails here with the missing name; the release keeps the source archive
+# but makes no provenance claim, and re-running it (workflow_dispatch) after the
+# sibling workflow succeeds completes the pair.
+#
+# An asset that is already on the release is never blindly replaced: the source
+# archive is verified byte-for-byte against what this run would publish, and an
+# existing provenance record is checked for a conflicting binding. A match is
+# kept; a conflict is a failure for a human to resolve.
+#
+# A lookup that failed cannot answer whether the asset is already attached, so
+# it is not an absence: both attach steps report the lookup error and stop
+# before uploading.
+name: Publish Source
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to re-attach source and provenance to (for example v0.5.77)'
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: publish-source-${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish-source:
+    name: Publish Source
+    runs-on: ubuntu-latest
+    permissions:
+      # contents: write uploads release assets; packages: read reads the image
+      # and chart manifests back out of GHCR. Nothing here pushes an artifact.
+      contents: write
+      packages: read
+    env:
+      REGISTRY_HOST: ghcr.io
+      TOKEN_ENDPOINT: https://ghcr.io/token
+      MANIFEST_BASE: https://ghcr.io/v2
+      # GHCR repository paths, matching the tags image.yaml and publish-chart.yaml push.
+      IMAGE_PATH: ${{ github.repository }}
+      MCP_IMAGE_PATH: ${{ github.repository }}-mcp
+      CHART_PATH: ${{ github.repository_owner }}/charts/dispatch
+      # The runner image build is the slow artifact, so the wait covers all
+      # three rather than each on its own clock.
+      DIGEST_WAIT_SECONDS: "1800"
+    steps:
+      - name: Resolve release tag
+        id: release
+        env:
+          TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TAG:-}" ]; then
+            echo "No release tag resolved from the event or the dispatch input"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Tag $TAG is not a semver release tag"
+            exit 1
+          fi
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.release.outputs.tag }}
+          persist-credentials: false
+
+      - name: Verify the tagged revision is the release
+        id: commit
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          COMMIT=$(git rev-parse HEAD)
+          # release-please and `npm version` stamp package.json in the same
+          # commit the tag points at, so a tag that drifted off the release
+          # cannot produce an archive that claims this version.
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          if [ "$PKG_VERSION" != "$VERSION" ]; then
+            echo "Tagged revision $COMMIT carries package.json $PKG_VERSION, not $VERSION"
+            exit 1
+          fi
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+
+      - name: Package the corresponding source
+        id: source
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="dispatch-source-${VERSION}.tar.gz"
+          # git archive drops working-tree state and normalizes ownership to
+          # uid/gid 0 with no user or group names, and stamps every entry with
+          # the commit time. gzip -n keeps the build timestamp out of the gzip
+          # header. Re-running this step on the same commit yields the same
+          # bytes, so the published digest stays checkable.
+          git archive --format=tar --prefix="dispatch-${VERSION}/" HEAD | gzip -cn > "$RUNNER_TEMP/$ARCHIVE"
+          # Completeness, not a plausibility guess: the archive must carry every
+          # file the commit tracks, and it must carry the license text with it.
+          # The listing goes to a file first -- grep -q straight off tar would
+          # kill tar with SIGPIPE and pipefail would read that as a failure.
+          tar -tzf "$RUNNER_TEMP/$ARCHIVE" > "$RUNNER_TEMP/$ARCHIVE.list"
+          tracked=$(git ls-tree -r --name-only HEAD | wc -l)
+          packaged=$(sed -n '/\/$/!p' "$RUNNER_TEMP/$ARCHIVE.list" | wc -l)
+          if [ "$packaged" -ne "$tracked" ]; then
+            echo "Archive carries ${packaged} files; the tagged commit tracks ${tracked}"
+            exit 1
+          fi
+          for required in LICENSE NOTICE; do
+            if ! grep -qx "dispatch-${VERSION}/${required}" "$RUNNER_TEMP/$ARCHIVE.list"; then
+              echo "Archive is missing ${required}, so it would not convey the license"
+              exit 1
+            fi
+          done
+          # Corresponding source means real bytes: an LFS-tracked file would
+          # archive as a pointer. None are tracked today; this keeps the claim
+          # honest if that ever changes.
+          if [ -n "$(git ls-files -- '*.gitattributes' | xargs -r grep -sl 'filter=lfs')" ]; then
+            echo "Git LFS is configured, so git archive would publish pointer files instead of source"
+            exit 1
+          fi
+          sha256sum "$RUNNER_TEMP/$ARCHIVE" | awk '{print $1}' > "$RUNNER_TEMP/$ARCHIVE.sha256"
+          {
+            echo "name=$ARCHIVE"
+            echo "sha256=$(cat "$RUNNER_TEMP/$ARCHIVE.sha256")"
+          } >> "$GITHUB_OUTPUT"
+
+      # The source is conveyed before the digests are resolved. A sibling artifact
+      # that never publishes therefore still leaves the release with its source;
+      # only the provenance claim waits on the digests. An asset already on the
+      # release is verified against the bytes this run would publish, never
+      # blindly replaced.
+      - name: Attach the source archive
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          SOURCE_NAME: ${{ steps.source.outputs.name }}
+          SOURCE_SHA256: ${{ steps.source.outputs.sha256 }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # A failed lookup cannot answer whether the asset is already attached,
+          # so it must not read as an absence: an upload after it would attach a
+          # needless copy. The lookup error is reported and the step stops before
+          # the upload.
+          if ! EXISTING_ID=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+            --jq ".assets[] | select(.name==\"$SOURCE_NAME\") | .id" \
+            2>"$RUNNER_TEMP/source-lookup-error.txt"); then
+            echo "Could not confirm whether $SOURCE_NAME is already attached to $TAG:" >&2
+            sed 's/^/  /' "$RUNNER_TEMP/source-lookup-error.txt" >&2
+            echo "Not uploading. Re-run this workflow once the release can be read." >&2
+            exit 1
+          fi
+          EXISTING_SHA=""
+          if [ -n "$EXISTING_ID" ]; then
+            mkdir -p "$RUNNER_TEMP/existing"
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --pattern "$SOURCE_NAME" --dir "$RUNNER_TEMP/existing"
+            EXISTING_SHA=$(sha256sum "$RUNNER_TEMP/existing/$SOURCE_NAME" | awk '{print $1}')
+          fi
+          DISPOSITION=$(node scripts/release-provenance.mjs disposition \
+            --existing "$EXISTING_SHA" --computed "$SOURCE_SHA256")
+          case "$DISPOSITION" in
+            absent)
+              gh release upload "$TAG" "$RUNNER_TEMP/$SOURCE_NAME" --repo "$GITHUB_REPOSITORY"
+              echo "Attached $SOURCE_NAME."
+              ;;
+            match)
+              echo "$SOURCE_NAME is already attached with matching bytes; keeping it."
+              ;;
+            conflict)
+              echo "Conflict: the release already carries $SOURCE_NAME with bytes that differ from the tagged commit's archive. Not replacing it; resolve the tag or remove the asset, then re-run." >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Resolve image and chart digests
+        id: digests
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Registry-API HEAD read: the digest is the manifest's own identity,
+          # so it needs no pull and works for both images and the OCI chart.
+          manifest_headers() { # manifest_headers <path> <reference> <use-credential: yes|no>
+            local path="$1" reference="$2" credential="$3" token=""
+            if [ "$credential" = "yes" ]; then
+              token=$(curl -fsS --max-time 30 -u "github-actions:${GH_TOKEN}" \
+                "${TOKEN_ENDPOINT}?service=${REGISTRY_HOST}&scope=repository:${path}:pull" | jq -er '.token') || return 1
+            else
+              # A pull scope the Actions token is not granted still has to be
+              # readable when the package itself is public, so ask anonymously
+              # before giving up on the artifact.
+              token=$(curl -fsS --max-time 30 \
+                "${TOKEN_ENDPOINT}?service=${REGISTRY_HOST}&scope=repository:${path}:pull" | jq -er '.token') || return 1
+            fi
+            curl -fsSIL --max-time 30 \
+              -H "Authorization: Bearer ${token}" \
+              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.artifact.manifest.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
+              "${MANIFEST_BASE}/${path}/manifests/${reference}"
+          }
+
+          registry_digest() { # registry_digest <path> <reference>
+            local path="$1" reference="$2" headers="" digest=""
+            headers=$(manifest_headers "$path" "$reference" yes) || headers=$(manifest_headers "$path" "$reference" no) || return 1
+            # Every consumer reads to the end: a head -n1 that closes early
+            # would trip pipefail the same way grep -q would.
+            digest=$(printf '%s\n' "$headers" | tr -d '\r' \
+              | grep -i '^docker-content-digest:' | awk '{ value = $2 } END { print value }') || return 1
+            # Only a digest that parses is a resolved digest: a truncated or
+            # unexpected header must keep the wait going, not reach the file.
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+            printf '%s' "$digest"
+          }
+
+          image_digest="" mcp_digest="" chart_digest=""
+          deadline=$(( $(date +%s) + DIGEST_WAIT_SECONDS ))
+          while :; do
+            [ -n "$image_digest" ] || image_digest=$(registry_digest "$IMAGE_PATH" "$VERSION") || image_digest=""
+            [ -n "$mcp_digest" ] || mcp_digest=$(registry_digest "$MCP_IMAGE_PATH" "$VERSION") || mcp_digest=""
+            [ -n "$chart_digest" ] || chart_digest=$(registry_digest "$CHART_PATH" "$VERSION") || chart_digest=""
+            if [ -n "$image_digest" ] && [ -n "$mcp_digest" ] && [ -n "$chart_digest" ]; then
+              break
+            fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              missing=""
+              [ -n "$image_digest" ] || missing="${missing} ${REGISTRY_HOST}/${IMAGE_PATH}:${VERSION}"
+              [ -n "$mcp_digest" ] || missing="${missing} ${REGISTRY_HOST}/${MCP_IMAGE_PATH}:${VERSION}"
+              [ -n "$chart_digest" ] || missing="${missing} oci://${REGISTRY_HOST}/${CHART_PATH}:${VERSION}"
+              echo "No digest after ${DIGEST_WAIT_SECONDS}s for:${missing}"
+              echo "The source archive is already attached; the provenance claim is withheld until every digest is observed. Re-run this workflow with the release tag once the workflow that publishes the missing artifact succeeds."
+              exit 1
+            fi
+            sleep 30
+          done
+          {
+            echo "image=$image_digest"
+            echo "mcp-image=$mcp_digest"
+            echo "chart=$chart_digest"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Write the release provenance file
+        id: provenance
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          TAG: ${{ steps.release.outputs.tag }}
+          COMMIT: ${{ steps.commit.outputs.commit }}
+          SOURCE_NAME: ${{ steps.source.outputs.name }}
+          SOURCE_SHA256: ${{ steps.source.outputs.sha256 }}
+          IMAGE_DIGEST: ${{ steps.digests.outputs.image }}
+          MCP_DIGEST: ${{ steps.digests.outputs.mcp-image }}
+          CHART_DIGEST: ${{ steps.digests.outputs.chart }}
+        run: |
+          set -euo pipefail
+          FILE="dispatch-provenance-${VERSION}.json"
+          # The record is a timestamped observation of the mutable version tags,
+          # not a verified commit-to-artifact binding; scripts/release-provenance.mjs
+          # says so in the file and refuses to emit one with a hole in it.
+          node scripts/release-provenance.mjs build --out "$RUNNER_TEMP/$FILE"
+          echo "name=$FILE" >> "$GITHUB_OUTPUT"
+
+      # Provenance is attached only after every digest is observed. An existing
+      # record is never silently replaced: one that binds the same release is
+      # kept, and a conflicting binding is a failure for a human to resolve.
+      - name: Attach the provenance file
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          PROVENANCE_NAME: ${{ steps.provenance.outputs.name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Same rule as the source archive: a failed lookup is not an absence.
+          if ! EXISTING_ID=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+            --jq ".assets[] | select(.name==\"$PROVENANCE_NAME\") | .id" \
+            2>"$RUNNER_TEMP/provenance-lookup-error.txt"); then
+            echo "Could not confirm whether $PROVENANCE_NAME is already attached to $TAG:" >&2
+            sed 's/^/  /' "$RUNNER_TEMP/provenance-lookup-error.txt" >&2
+            echo "Not uploading. Re-run this workflow once the release can be read." >&2
+            exit 1
+          fi
+          if [ -z "$EXISTING_ID" ]; then
+            gh release upload "$TAG" "$RUNNER_TEMP/$PROVENANCE_NAME" --repo "$GITHUB_REPOSITORY"
+            echo "Attached $PROVENANCE_NAME."
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/existing-prov"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$PROVENANCE_NAME" --dir "$RUNNER_TEMP/existing-prov"
+          RC=0
+          node scripts/release-provenance.mjs check-binding \
+            --existing "$RUNNER_TEMP/existing-prov/$PROVENANCE_NAME" \
+            --candidate "$RUNNER_TEMP/$PROVENANCE_NAME" || RC=$?
+          case "$RC" in
+            0) echo "$PROVENANCE_NAME is already attached with the same binding; keeping it." ;;
+            1) echo "Conflict: the release already carries $PROVENANCE_NAME binding different digests or commit than this run observed. Not replacing it; investigate the moved artifact, then re-run." >&2; exit 1 ;;
+            *) echo "The existing $PROVENANCE_NAME could not be read as a provenance record." >&2; exit 1 ;;
+          esac
+
+      - name: Summarize
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          VERSION: ${{ steps.release.outputs.version }}
+          COMMIT: ${{ steps.commit.outputs.commit }}
+          SOURCE_NAME: ${{ steps.source.outputs.name }}
+          SOURCE_SHA256: ${{ steps.source.outputs.sha256 }}
+          IMAGE_DIGEST: ${{ steps.digests.outputs.image }}
+          MCP_DIGEST: ${{ steps.digests.outputs.mcp-image }}
+          CHART_DIGEST: ${{ steps.digests.outputs.chart }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Release artifacts for ${TAG}"
+            echo ""
+            echo "| Artifact | Digest |"
+            echo "| --- | --- |"
+            echo "| \`${SOURCE_NAME}\` | \`sha256:${SOURCE_SHA256}\` |"
+            echo "| \`${REGISTRY_HOST}/${IMAGE_PATH}:${VERSION}\` | \`${IMAGE_DIGEST}\` |"
+            echo "| \`${REGISTRY_HOST}/${MCP_IMAGE_PATH}:${VERSION}\` | \`${MCP_DIGEST}\` |"
+            echo "| \`oci://${REGISTRY_HOST}/${CHART_PATH}:${VERSION}\` | \`${CHART_DIGEST}\` |"
+            echo ""
+            echo "Tagged commit: \`${COMMIT}\`"
+            echo ""
+            echo "The source archive is the commit-bound corresponding source. The image, MCP-image and chart digests are timestamped observations of the mutable version tags, not a verified build provenance; see the provenance file's \`registryObservations.note\`."
+          } >> "$GITHUB_STEP_SUMMARY"

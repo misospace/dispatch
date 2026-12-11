@@ -332,6 +332,28 @@ jobs:
           npm run db:deploy
           npx prisma db execute --file scripts/verify-add-pr-fix-semantic-conflict-migration.sql
           npx prisma db execute --file scripts/verify-pr-fix-queue-item-structure-semantic-conflict.sql
+      # The #1736 grooming-undo-snapshot migration against a COPY OF THE
+      # PRODUCTION SCHEMA, including the #1770 review migration that adds the
+      # durable invalidation column and landing receipt. Both migrations are
+      # purely additive (one new table, one new column, one new stamp column),
+      # so the exercise proves they create and extend that table on a database
+      # that already carries production-shaped Issue rows: the pre-existing rows
+      # survive untouched, the table back-fills nothing (the only writer is
+      # code landing with it), and the (applicationKey, stepName) uniqueness
+      # plus the cascading Issue FK behave for real.
+      - name: Create the production copy for the undo-snapshot migration
+        run: echo 'CREATE DATABASE dispatch_production_copy_undo;' | npx prisma db execute --stdin
+      - name: Verify the undo-snapshot migration on a copy of the production schema
+        env:
+          DATABASE_URL: "postgresql://test:test@localhost:5432/dispatch_production_copy_undo"
+        run: |
+          npx prisma migrate resolve --applied 20261204000000_add_grooming_undo_snapshot
+          npx prisma migrate resolve --applied 20261209000000_add_grooming_undo_snapshot_invalidated
+          npm run db:deploy
+          npx prisma db execute --file scripts/seed-production-copy-issues.sql
+          npx prisma db execute --file scripts/revert-add-grooming-undo-snapshot-migration.sql
+          npm run db:deploy
+          npx prisma db execute --file scripts/verify-add-grooming-undo-snapshot-migration.sql
 
   database-integration:
     name: Database integration
@@ -401,7 +423,10 @@ jobs:
       # deletion" is an ORDER BY over a nullable column plus a bulk stamp,
       # and only a real PostgreSQL proves the NULL placement — a mock
       # re-implements the sort in JavaScript and cannot see it (#1641
-      # review).
+      # review). The #1736 undo-snapshot suite joins it for the same class
+      # of reason: the FOR UPDATE pre-state read, the landing-receipt
+      # ordering, and tombstone durability are transaction-level database
+      # guarantees, and only a real PostgreSQL can prove them.
       #
       # The reap test runs in its OWN vitest invocation, FIRST, against the
       # freshly migrated database. The pass reads every ACTIVE PrFixQueueItem
@@ -421,7 +446,7 @@ jobs:
       - name: Concurrency and idempotency against a real PostgreSQL
         env:
           RUN_DB_INTEGRATION: "1"
-        run: npx vitest run src/lib/sync-lock.integration.test.ts "src/app/api/agents/[agentName]/tasks/report/route.integration.test.ts" src/lib/groomer/apply.integration.test.ts src/lib/groomer/blocked-reconciliation.integration.test.ts src/lib/groomer/stale-replay.integration.test.ts src/lib/pr-fix-external-wait.integration.test.ts src/lib/issue-mutation-guard.integration.test.ts src/lib/agent-work.integration.test.ts src/lib/pr-fix-rebase-type.integration.test.ts src/lib/lease-expiry-recovery.integration.test.ts src/lib/attempt-requeue-fence.integration.test.ts src/lib/pr-fix-handout-lane-fence.integration.test.ts src/lib/pr-fix-queue/escalation-demotion.integration.test.ts src/lib/issue-sync-delete.integration.test.ts
+        run: npx vitest run src/lib/sync-lock.integration.test.ts "src/app/api/agents/[agentName]/tasks/report/route.integration.test.ts" src/lib/groomer/apply.integration.test.ts src/lib/groomer/blocked-reconciliation.integration.test.ts src/lib/groomer/stale-replay.integration.test.ts src/lib/pr-fix-external-wait.integration.test.ts src/lib/issue-mutation-guard.integration.test.ts src/lib/agent-work.integration.test.ts src/lib/pr-fix-rebase-type.integration.test.ts src/lib/lease-expiry-recovery.integration.test.ts src/lib/attempt-requeue-fence.integration.test.ts src/lib/pr-fix-handout-lane-fence.integration.test.ts src/lib/pr-fix-queue/escalation-demotion.integration.test.ts src/lib/issue-sync-delete.integration.test.ts src/app/api/issues/prune-closed/route.integration.test.ts src/lib/groomer/undo-snapshots.integration.test.ts
 
   coverage:
     name: Coverage

@@ -1,0 +1,20 @@
+{
+  "version": "0.1.0",
+  "files": {
+    "design/primitives.css": {
+      "sha256": "c1c8db6d0201e72e9dd0c9d495c528980b7a96970a138c26458d0c9dc6ba060d",
+      "sri": "sha256-wcjbbQIB5y6d0MnUlcUomAt6lpcKE4wmRY0Mnca6Bg0=",
+      "size": 7536
+    },
+    "design/theme.js": {
+      "sha256": "067eb5289d873b6d05c228ce0d2523e54e76bfaa4a636ceb020f1db9bfb66151",
+      "sri": "sha256-Bn61KJ2HO20FwijODSUj5U52v6pKY2zrAg8dub+2YVE=",
+      "size": 5156
+    },
+    "design/tokens.css": {
+      "sha256": "da401dc40d429d119843b5bf75a16647cc579319d1efe2ba17e3605dd303225c",
+      "sri": "sha256-2kAdxA1CnRGYQ7W/daFmR8xXkxnR7+K6F+NgXdMDIlw=",
+      "size": 8517
+    }
+  }
+}
