@@ -5,8 +5,11 @@ secret-contract.md tells operators to pass DATABASE_URL as a secretKeyRef
 through `controllers.main.containers.main.env` and `migrations.env`. Run
 against a `helm template` render built with that fixture, this proves the
 server Deployment and the migrate hook Job each carry exactly one
-DATABASE_URL env entry whose valueFrom.secretKeyRef names the given Secret
-and key. The match is exact and counted per workload: a substring count
+DATABASE_URL env entry in total, and that entry's valueFrom.secretKeyRef
+names the given Secret and key. Any extra DATABASE_URL entry fails even
+when one entry matches: Kubernetes applies the last duplicate, so a
+literal or other-Secret value would silently win over the documented
+wiring. The match is exact and counted per workload: a substring count
 would pass when both references land in a single workload, and a prefix
 Secret name (e.g. `dispatch-db-2` for `dispatch-db`) would pass too.
 """
@@ -36,25 +39,32 @@ if len(jobs) != 1:
     fail(f"expected exactly 1 Job in the render, found {len(jobs)}")
 
 
-def database_url_ref_count(pod_spec):
-    count = 0
+def database_url_entries(pod_spec):
+    entries = []
     for container in pod_spec.get("containers") or []:
         for env in container.get("env") or []:
-            if env.get("name") != "DATABASE_URL":
-                continue
-            ref = (env.get("valueFrom") or {}).get("secretKeyRef") or {}
-            if ref.get("name") == secret_name and ref.get("key") == secret_key:
-                count += 1
-    return count
+            if env.get("name") == "DATABASE_URL":
+                entries.append(env)
+    return entries
+
+
+def references_secret(env):
+    ref = (env.get("valueFrom") or {}).get("secretKeyRef") or {}
+    return ref.get("name") == secret_name and ref.get("key") == secret_key
 
 
 for label, document in (("Deployment", deployments[0]), ("Job", jobs[0])):
     pod_spec = document["spec"]["template"]["spec"]
-    count = database_url_ref_count(pod_spec)
-    if count != 1:
+    entries = database_url_entries(pod_spec)
+    if len(entries) != 1:
         fail(
-            f"{label} carries {count} DATABASE_URL secretKeyRef entries for "
-            f"{secret_name}/{secret_key}; expected exactly 1"
+            f"{label} carries {len(entries)} DATABASE_URL env entries; expected "
+            "exactly 1, because Kubernetes applies the last duplicate"
+        )
+    if not references_secret(entries[0]):
+        fail(
+            f"{label} DATABASE_URL entry does not reference "
+            f"{secret_name}/{secret_key} through valueFrom.secretKeyRef"
         )
 
 print(
