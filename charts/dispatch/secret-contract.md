@@ -46,11 +46,16 @@ Create that Secret yourself. The chart never creates or manages it.
 
 | Key | Description |
 |-----|-------------|
-| `DISPATCH_LLM_BASE_URL` | Override LLM provider base URL |
-| `DISPATCH_LLM_API_KEY` | API key for the LLM provider (required when hosted grooming is enabled) |
+| `DISPATCH_LLM_BASE_URL` | OpenAI-compatible LLM base URL for the hosted groomer |
+| `DISPATCH_LLM_API_KEY` | API key for the LLM provider |
+| `DISPATCH_GROOMER_MODEL` | Model the hosted groomer sends to the completions API |
 | `DISPATCH_OIDC_ISSUER` | OIDC issuer URL when `DISPATCH_AUTH_MODE: oidc` |
 | `DISPATCH_OIDC_CLIENT_ID` | OIDC client ID |
 | `DISPATCH_OIDC_CLIENT_SECRET` | OIDC client secret |
+
+The three LLM keys above are required when hosted grooming is enabled
+(`DISPATCH_HOSTED_GROOMER_ENABLED`): config load throws when any one of them
+is missing.
 
 ## Database credentials in a separate Secret
 
