@@ -377,9 +377,19 @@ export function computeEvidenceKey(
 
 // ─── Linked Issue Extraction ────────────────────────────────────────────────
 
+const CLOSING_KEYWORD = /\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?)\s+#(\d+)\b/i;
+// A "#" fused to a word character, dot, dash, or ampersand is an entity escape
+// ("&#8203;") or URL fragment ("CHANGELOG.md#751"), not an issue reference.
+const GUARDED_BARE_REFERENCE = /(?<![\w.\-&])#(\d+)/;
+
 /**
- * Extract the linked issue number from a PR's title and body.
- * Matches the first "#NNN" reference (e.g. "#42", "Fixes #42", "Closes #42").
+ * Extract the linked issue number from a PR, in precedence: an explicit
+ * closing-keyword declaration in the title/body ("Closes #42"), then a
+ * guarded bare "#42" reference in the title/body, then a closing-keyword
+ * declaration in the commit messages. A wrong link is worse than none:
+ * quoted release notes carry entity escapes and anchor fragments that only
+ * look like references, and an incidental early "#N" must not outrank a
+ * later explicit declaration (#1838).
  *
  * `commitMessages` is a fallback for PRs whose title and body carry no
  * reference at all. A PR opened by automation can lose the reference in its
@@ -389,19 +399,19 @@ export function computeEvidenceKey(
  *
  * Commits are matched more strictly than the body: only a closing keyword
  * counts. A bare "#123" in a commit message is as likely to be a reference to
- * a prior PR as a declaration of what this one fixes, and a wrong link is
- * worse than none.
+ * a prior PR as a declaration of what this one fixes.
  */
-const CLOSING_KEYWORD = /\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?)\s+#(\d+)\b/i;
-
 export function extractLinkedIssue(pr: {
   title?: string | null;
   body?: string | null;
   commitMessages?: readonly (string | null | undefined)[];
 }): number | null {
   const text = [pr.title, pr.body].filter(Boolean).join("\n");
-  const match = text.match(/#(\d+)/);
-  if (match) return parseInt(match[1], 10);
+  const declared = text.match(CLOSING_KEYWORD);
+  if (declared) return parseInt(declared[1], 10);
+
+  const bare = text.match(GUARDED_BARE_REFERENCE);
+  if (bare) return parseInt(bare[1], 10);
 
   for (const message of pr.commitMessages ?? []) {
     const closing = (message ?? "").match(CLOSING_KEYWORD);

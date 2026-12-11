@@ -2074,6 +2074,81 @@ describe("extractLinkedIssue commit fallback", () => {
       extractLinkedIssue({ title: "t", body: "b", commitMessages: [null, undefined, ""] }),
     ).toBeNull();
   });
+
+  it("prefers a closing-keyword declaration over an earlier bare reference", () => {
+    expect(
+      extractLinkedIssue({
+        title: "t",
+        body: "see #2 for context\n\nCloses #742",
+      }),
+    ).toBe(742);
+  });
+
+  it("lets a keyword in the title win over a bare reference in the body", () => {
+    expect(
+      extractLinkedIssue({
+        title: "fix: x (Fixes #1)",
+        body: "context #9",
+      }),
+    ).toBe(1);
+  });
+
+  it("does not treat an HTML-entity-escaped reference as an issue link", () => {
+    expect(
+      extractLinkedIssue({
+        title: "chore(deps): bump eslint",
+        body: "autofix ([#&#8203;21358](https://redirect.github.com/eslint/eslint/pull/21358))",
+      }),
+    ).toBeNull();
+  });
+
+  it("does not treat a changelog anchor fragment as an issue link", () => {
+    expect(
+      extractLinkedIssue({
+        title: "chore(deps): bump astro",
+        body: "### [`v7.5.1`](https://redirect.github.com/withastro/astro/blob/HEAD/packages/astro/CHANGELOG.md#751)",
+      }),
+    ).toBeNull();
+  });
+
+  it("does not fabricate a parent from a Renovate-style release body", () => {
+    expect(
+      extractLinkedIssue({
+        title: "chore(deps): update dependency astro to v7.5.1",
+        body: [
+          "Bumps [astro](https://github.com/withastro/astro) from 7.5.0 to 7.5.1.",
+          "<details>",
+          "<summary>Release notes</summary>",
+          "<blockquote>",
+          "<h2>v7.5.1</h2>",
+          "<ul>",
+          "<li>fix: typo in CLI help ([#&#8203;21358](https://redirect.github.com/withastro/astro/pull/21358))</li>",
+          "</ul>",
+          "<h3><a href=\"https://github.com/withastro/astro/blob/HEAD/packages/astro/CHANGELOG.md#751\">7.5.1</a> (2026-11-20)</h3>",
+          "</blockquote>",
+          "</details>",
+        ].join("\n"),
+      }),
+    ).toBeNull();
+  });
+
+  it("still links a legitimate bare reference with no keyword anywhere", () => {
+    expect(extractLinkedIssue({ title: "t", body: "see #42 for context" })).toBe(42);
+  });
+
+  it("links a bare reference at the start of the text", () => {
+    expect(extractLinkedIssue({ title: "t", body: "#42 does the thing" })).toBe(42);
+  });
+
+  it("still prefers a guarded bare reference over the commit fallback", () => {
+    expect(
+      extractLinkedIssue({
+        title: "t",
+        body: "note #7",
+        commitMessages: ["Fixes #99"],
+      }),
+    ).toBe(7);
+  });
 });
 
 // ─── Durable Evidence Fields (#1249) ─────────────────────────────────────────
