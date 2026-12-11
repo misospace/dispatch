@@ -177,6 +177,11 @@ ends there: everything gathered so far is kept, and the cut-short
 investigation is recorded through the existing budget-gap facts, so the plan
 stage sees what the investigation lost.
 
+Size the exploration window for that whole request too: the exploration
+system prompt and the tool definitions take about 7.8 KB on their own, so a
+window below about 6,500 tokens fails closed at round 1 — before any
+investigation happens — for a full default issue context.
+
 The plan stage checks its complete request against the plan window. The
 request carries the system prompt, the issue context, the findings block, the
 evidence catalog and the response schema. The repair turn adds the echoed

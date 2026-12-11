@@ -779,14 +779,9 @@ describe("callGroomerLLM stage window (dispatch#1789)", () => {
     }
   }
 
-  function requestBytesOf(body: { messages: Array<{ content: string }>; response_format?: unknown }): number {
-    const messageBytes = body.messages.reduce(
-      (total, message) => total + Buffer.byteLength(message.content, "utf8"),
-      0,
-    );
-    const formatBytes =
-      body.response_format === undefined ? 0 : Buffer.byteLength(JSON.stringify(body.response_format), "utf8");
-    return messageBytes + formatBytes;
+  /** Matches the implementation's measurement: the complete serialized body. */
+  function requestBytesOf(body: unknown): number {
+    return Buffer.byteLength(JSON.stringify(body), "utf8");
   }
 
   it("fails closed when the complete request does not fit the declared window", async () => {

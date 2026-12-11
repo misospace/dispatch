@@ -229,17 +229,19 @@ function buildRequest(options: CallLlmOptions): BuiltRequest {
   return { messages, responseFormat };
 }
 
-/** The bytes the complete request occupies: every message plus the schema. */
-function requestBytesOf(request: BuiltRequest): number {
-  const messageBytes = request.messages.reduce(
-    (total, message) => total + Buffer.byteLength(message.content, "utf8"),
-    0,
-  );
-  const formatBytes =
-    request.responseFormat === undefined
-      ? 0
-      : Buffer.byteLength(JSON.stringify(request.responseFormat), "utf8");
-  return messageBytes + formatBytes;
+/**
+ * Bytes the complete request occupies on the wire: every message, the
+ * response schema and the request envelope (model, temperature) — the
+ * largest form this call can send.
+ */
+function requestBytesOf(options: CallLlmOptions, request: BuiltRequest): number {
+  const body = JSON.stringify({
+    model: options.model,
+    messages: request.messages,
+    response_format: request.responseFormat,
+    temperature: 0.1,
+  });
+  return Buffer.byteLength(body, "utf8");
 }
 
 /**
@@ -247,9 +249,13 @@ function requestBytesOf(request: BuiltRequest): number {
  * (#1789). Nothing is trimmed to make it fit: the evidence catalog is the
  * run's authority, so an oversized request is refused, not shrunk.
  */
-function assertRequestFitsWindow(window: StageWindow | null | undefined, request: BuiltRequest): void {
+function assertRequestFitsWindow(
+  window: StageWindow | null | undefined,
+  options: CallLlmOptions,
+  request: BuiltRequest,
+): void {
   if (!window || window.tokens === null) return;
-  const requestBytes = requestBytesOf(request);
+  const requestBytes = requestBytesOf(options, request);
   if (requestBytes + window.outputReserveBytes > window.windowBytes) {
     throw stageWindowOverflowError(window, requestBytes);
   }
@@ -408,7 +414,7 @@ export async function callGroomerLLM(options: CallLlmOptions): Promise<unknown> 
   // request that does not fit its stage's declared window is refused here,
   // not sent and clipped.
   const request = buildRequest(options);
-  assertRequestFitsWindow(options.stageWindow, request);
+  assertRequestFitsWindow(options.stageWindow, options, request);
 
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), options.timeoutMs);
