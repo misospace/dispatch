@@ -38,9 +38,11 @@ Create that Secret yourself. The chart never creates or manages it.
 
 | Key | Description | Example |
 |-----|-------------|---------|
-| `DISPATCH_AGENT_TOKEN` | Token used by the dispatch agent to authenticate with GitHub | `ghp_xxxxxxxxxxxx` |
+| `DISPATCH_AGENT_TOKEN` | Bearer token for the Dispatch agent API (maintainer tier) | Any strong secret |
 | `GITHUB_TOKEN` | Personal access token for GitHub API calls | `ghp_xxxxxxxxxxxx` |
+| `GITHUB_REPOSITORIES` | One-time seed of tracked repos, comma or newline separated; read only while no repo is tracked, afterwards managed via the `/automation` UI or `POST /api/automation/repos` | `myorg/repo1,myorg/repo2` |
 | `DATABASE_URL` | PostgreSQL connection string (omit only if it lives in another Secret — see below) | `postgresql://user:pass@host/db` |
+| `NEXTAUTH_SECRET` | NextAuth.js JWT signing secret; required when `DISPATCH_AUTH_MODE: oidc` (the OIDC rows below) | 64-char hex from `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"` |
 
 ### Optional keys
 
