@@ -57,7 +57,7 @@ const { mocks } = vi.hoisted(() => ({
      * Simulated applied-stage GroomingRun receipts (#1770 review): entries in
      * createdAt order; the last entry for a key is that key's latest landing.
      */
-    runReceipts: [] as Array<{ applicationKey: string; id: string }>,
+    runReceipts: [] as Array<{ applicationKey: string; id: string; undoLandedAt: Date }>,
     prisma: {
       $transaction: vi.fn(),
       $queryRaw: vi.fn(),
@@ -440,25 +440,42 @@ describe("runHostedGroomer", () => {
     mocks.prisma.groomingRun.update.mockImplementation(
       async (args: { where: { id: string }; data: Record<string, unknown> }) => {
         if ("undoLandedAt" in args.data && typeof args.data.applicationKey === "string") {
-          mocks.runReceipts.push({ applicationKey: args.data.applicationKey, id: args.where.id });
+          mocks.runReceipts.push({
+            applicationKey: args.data.applicationKey,
+            id: args.where.id,
+            undoLandedAt: args.data.undoLandedAt as Date,
+          });
         }
         return { ...mockGroomingRun, stage: "planned" };
       },
     );
-    // The receipt query (#1770 review) seeks the key's latest landing stamp
-    // excluding the current run; the mock requires the stamp filter to be
-    // present, so dropping it would fail every coalesce test. Every other
-    // findFirst (the comment-cooldown lookup, say) keeps answering null.
+    // The monotonic-stamp read (#1770 review) seeks the key's newest landing
+    // stamp inside the Issue-update transaction; the landing receipt itself is
+    // the findMany below. Every other findFirst (the comment-cooldown lookup,
+    // say) keeps answering null.
     mocks.prisma.groomingRun.findFirst.mockImplementation(
-      async (args?: { where?: { applicationKey?: string; undoLandedAt?: unknown; id?: { not?: string } } }) => {
+      async (args?: { where?: { applicationKey?: string; undoLandedAt?: unknown } }) => {
         const where = args?.where;
         if (!where?.applicationKey || !where.undoLandedAt) return null;
-        const self = where.id?.not;
-        const landed = mocks.runReceipts.filter((entry) => entry.applicationKey === where.applicationKey && entry.id !== self);
-        return landed.length > 0 ? { id: landed[landed.length - 1].id } : null;
+        const landed = mocks.runReceipts.filter((entry) => entry.applicationKey === where.applicationKey);
+        return landed.length > 0 ? { undoLandedAt: landed[landed.length - 1].undoLandedAt } : null;
       },
     );
-    mocks.prisma.groomingRun.findMany.mockResolvedValue([]);
+    // The landing receipt (#1770 review) reads the key's two newest landed
+    // runs excluding the current one, so resolveLatestLandingRunId can fail
+    // closed on a tied stamp; every other findMany keeps answering [].
+    mocks.prisma.groomingRun.findMany.mockImplementation(
+      async (args?: { where?: { applicationKey?: string; undoLandedAt?: unknown; id?: { not?: string } } }) => {
+        const where = args?.where;
+        if (!where?.applicationKey || !where.undoLandedAt) return [];
+        return mocks.runReceipts
+          .filter((entry) => entry.applicationKey === where.applicationKey && entry.id !== where.id?.not)
+          .slice()
+          .sort((a, b) => b.undoLandedAt.getTime() - a.undoLandedAt.getTime())
+          .slice(0, 2)
+          .map((entry) => ({ id: entry.id, undoLandedAt: entry.undoLandedAt }));
+      },
+    );
     mocks.prisma.issue.update.mockResolvedValue({ id: "issue-42" });
     // The Issue.releaseSignal column is simulated: an issue.update whose data
     // carries the field sets or clears it; one without leaves it untouched.

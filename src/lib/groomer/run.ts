@@ -51,8 +51,10 @@ import {
   computeApplicationKey,
   computeMutationDiff,
   makePrismaApplicationStore,
+  nextLandingStamp,
   readSteps,
   resolveCommentGate,
+  resolveLatestLandingRunId,
   undoSnapshotAfterData,
   undoSnapshotCoalesces,
   undoSnapshotCreateData,
@@ -1896,9 +1898,18 @@ export async function updateIssueWithUndoSnapshots(
     // this key" is recorded atomically with the write it certifies, so the
     // receipt advances even if the run dies or its optional snapshot
     // recording fails. The run row always exists here — this run created it.
+    // Stamps are monotonic per key: landings serialize behind the lock above
+    // but can share a wall-clock millisecond, so a stamp no newer than the
+    // key's latest advances past it instead — receipts stay strictly ordered.
+    const priorLanding = await tx.groomingRun.findFirst({
+      where: { applicationKey: input.applicationKey, undoLandedAt: { not: null } },
+      orderBy: { undoLandedAt: "desc" },
+      select: { undoLandedAt: true },
+    });
+    const undoLandedAt = nextLandingStamp(Date.now(), priorLanding?.undoLandedAt?.getTime() ?? null);
     await tx.groomingRun.update({
       where: { id: input.groomingRunId },
-      data: { applicationKey: input.applicationKey, undoLandedAt: new Date() },
+      data: { applicationKey: input.applicationKey, undoLandedAt },
     });
     await tx.issue.update({ where: { id: input.issueId }, data: input.data });
     return preState;
@@ -1912,17 +1923,21 @@ export async function updateIssueWithUndoSnapshots(
       // landing stamp committed (replays and dry runs never stamp, and a run
       // that died after committing its write still counts). Ordinary-path
       // state written inside the Issue-update transaction — checkable no
-      // matter how often this snapshot transaction fails.
-      const receipt = await tx.groomingRun.findFirst({
+      // matter how often this snapshot transaction fails. Monotonic stamps
+      // keep the newest unique, but a tied read still fails closed (#1770
+      // review): never absorb or retire the row of a run that is not
+      // provably the latest.
+      const landedReceipts = await tx.groomingRun.findMany({
         where: {
           applicationKey: input.applicationKey,
           undoLandedAt: { not: null },
           id: { not: input.groomingRunId },
         },
         orderBy: [{ undoLandedAt: "desc" }, { id: "asc" }],
-        select: { id: true },
+        select: { id: true, undoLandedAt: true },
+        take: 2,
       });
-      const latestLandingRunId = receipt?.id ?? null;
+      const latestLandingRunId = resolveLatestLandingRunId(landedReceipts);
       for (const snapshot of snapshots) {
         const where = {
           applicationKey_stepName: { applicationKey: input.applicationKey, stepName: snapshot.stepName },

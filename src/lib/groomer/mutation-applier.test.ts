@@ -26,8 +26,10 @@ import {
   computeMutationDiff,
   makePrismaApplicationStore,
   MAX_GITHUB_BODY_CHARS,
+  nextLandingStamp,
   parseManagedBody,
   renderManagedBody,
+  resolveLatestLandingRunId,
   undoSnapshotAfterData,
   undoSnapshotCoalesces,
   undoSnapshotIsConsumable,
@@ -2156,6 +2158,8 @@ describe("makePrismaApplicationStore", () => {
       expect(
         undoSnapshotCoalesces(stored({ laneAfter: "normal", groomingRunId: "run-1" }), continuous, "hosted-groomer", "run-2"),
       ).toBe(false);
+      // A tied landing stamp resolves to a null receipt (#1770 review): fail
+      // closed, never absorb a row whose run is not provably the latest.
       expect(
         undoSnapshotCoalesces(stored({ laneAfter: "normal" }), continuous, "hosted-groomer", null),
       ).toBe(false);
@@ -2170,6 +2174,8 @@ describe("makePrismaApplicationStore", () => {
       // run-1 while run-2 landed — unconsumable even though the live value
       // matches the row's after side again.
       expect(undoSnapshotIsConsumable({ invalidated: false, groomingRunId: "run-1" }, "run-2")).toBe(false);
+      // A tied landing stamp resolves to a null receipt (#1770 review): the row
+      // stays unavailable rather than risk an inverse that skips a decision.
       expect(undoSnapshotIsConsumable({ invalidated: false, groomingRunId: null }, null)).toBe(false);
     });
   });
@@ -2239,5 +2245,31 @@ describe("release signal (dispatch#1481)", () => {
     expect(key(plain)).not.toBe(key(withSignal));
     expect(key(withSignal)).toBe(key(withSignal));
     expect(key(withSignal)).not.toBe(key(changed));
+  });
+});
+
+describe("resolveLatestLandingRunId (#1770 review stamp-collision guard)", () => {
+  const landed = (id: string, atMs: number) => ({ id, undoLandedAt: new Date(atMs) });
+
+  it("returns the newest receipt and fails closed on equal-millisecond stamps", () => {
+    expect(resolveLatestLandingRunId([])).toBeNull();
+    expect(resolveLatestLandingRunId([landed("run-2", 200)])).toBe("run-2");
+    expect(resolveLatestLandingRunId([landed("run-2", 200), landed("run-1", 100)])).toBe("run-2");
+    // The collision the receipt ordering cannot resolve: two landings share a
+    // stamp, so neither is provably the latest — the receipt is null and both
+    // consumers fail closed.
+    expect(resolveLatestLandingRunId([landed("run-1", 100), landed("run-2", 100)])).toBeNull();
+    expect(resolveLatestLandingRunId([landed("run-2", 100), landed("run-1", 100), landed("run-3", 50)])).toBeNull();
+  });
+});
+
+describe("nextLandingStamp (#1770 review monotonic receipt stamps)", () => {
+  it("advances past an equal-or-newer stamp so a key's receipts never tie", () => {
+    expect(nextLandingStamp(100, null)).toEqual(new Date(100));
+    expect(nextLandingStamp(100, 50)).toEqual(new Date(100));
+    // Same millisecond as the newest stamp: advance one millisecond past it.
+    expect(nextLandingStamp(100, 100)).toEqual(new Date(101));
+    // Clock ran backwards behind the newest stamp: still strictly later.
+    expect(nextLandingStamp(100, 150)).toEqual(new Date(151));
   });
 });

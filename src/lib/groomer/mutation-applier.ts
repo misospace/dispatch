@@ -853,6 +853,36 @@ export function undoSnapshotIsConsumable(
   return latestLandingRunId !== null && stored.groomingRunId === latestLandingRunId;
 }
 
+/**
+ * The next landing stamp for an application key (#1770 review). Landings
+ * serialize behind the Issue row lock, but two can still share a wall-clock
+ * millisecond. When the key's newest stamp is not older than `nowMs`, advance
+ * one millisecond past it instead, so every landing carries a strictly later
+ * stamp and receipt ordering never faces a tie.
+ */
+export function nextLandingStamp(nowMs: number, prevLandedAtMs: number | null): Date {
+  if (prevLandedAtMs !== null && prevLandedAtMs >= nowMs) return new Date(prevLandedAtMs + 1);
+  return new Date(nowMs);
+}
+
+/**
+ * The key's latest landing receipt (#1770 review). Rows arrive ordered by
+ * landing stamp, newest first. A stamp collision leaves the landing order
+ * unrecoverable: when the two newest stamps are equal, return null so every
+ * consumer fails closed instead of coalescing into — or retiring — the row of
+ * a run that is not provably the latest.
+ */
+export function resolveLatestLandingRunId(
+  landed: ReadonlyArray<{ id: string; undoLandedAt: Date | null }>,
+): string | null {
+  const [newest, runnerUp] = landed;
+  if (!newest) return null;
+  const newestAt = newest.undoLandedAt?.getTime();
+  const runnerUpAt = runnerUp?.undoLandedAt?.getTime();
+  if (newestAt !== undefined && runnerUpAt !== undefined && newestAt === runnerUpAt) return null;
+  return newest.id;
+}
+
 export interface ApplicationStore {
   /** The record for a key, if one exists. Read-only (dry runs use it). */
   find(applicationKey: string): Promise<ApplicationRecord | null>;

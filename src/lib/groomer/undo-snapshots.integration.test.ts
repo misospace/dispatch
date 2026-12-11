@@ -15,7 +15,7 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { prisma } from "@/lib/prisma";
 import { updateIssueWithUndoSnapshots } from "./run";
-import { undoSnapshotIsConsumable } from "./mutation-applier";
+import { resolveLatestLandingRunId, undoSnapshotIsConsumable } from "./mutation-applier";
 
 const enabled = process.env.RUN_DB_INTEGRATION === "1" && Boolean(process.env.DATABASE_URL);
 const suite = enabled ? describe : describe.skip;
@@ -117,16 +117,17 @@ suite("undo snapshots against a real PostgreSQL", () => {
 
   /** The key's current landing receipt, as a consumer computes it. */
   async function landingReceiptId(applicationKey: string, excludeRunId?: string) {
-    const receipt = await prisma.groomingRun.findFirst({
+    const landed = await prisma.groomingRun.findMany({
       where: {
         applicationKey,
         undoLandedAt: { not: null },
         ...(excludeRunId ? { id: { not: excludeRunId } } : {}),
       },
       orderBy: [{ undoLandedAt: "desc" }, { id: "asc" }],
-      select: { id: true },
+      select: { id: true, undoLandedAt: true },
+      take: 2,
     });
-    return receipt?.id ?? null;
+    return resolveLatestLandingRunId(landed);
   }
 
   const base = (row: { id: string; number: number }, applicationKey: string) => ({
@@ -336,5 +337,46 @@ suite("undo snapshots against a real PostgreSQL", () => {
     expect(tombstoned[0]).toMatchObject({ invalidated: true, groomingRunId: "run-1", laneAfter: "local" });
     const final = await prisma.issue.findUnique({ where: { id: row.id }, select: { currentLane: true } });
     expect(final?.currentLane).toBe("hotpath");
+  });
+
+  it("keeps rapid same-key landings strictly ordered so the receipt never ties (#1770 review)", async () => {
+    const row = await issue(5, { currentLane: "backlog" });
+    await makeRun(row, "run-1", T0);
+    await makeRun(row, "run-2", T0);
+    await updateIssueWithUndoSnapshots(prisma, {
+      ...base(row, "key-rapid"),
+      outcome: "partial",
+      data: { currentLane: "local" },
+    });
+    // Back-to-back landings: even inside one wall-clock millisecond the
+    // monotonic stamp puts the second strictly after the first, so the
+    // receipt ordering never faces a tie.
+    await updateIssueWithUndoSnapshots(prisma, {
+      ...base(row, "key-rapid"),
+      groomingRunId: "run-2",
+      outcome: "applied",
+      data: { currentLane: "hotpath" },
+    });
+    const stamps = await prisma.groomingRun.findMany({
+      where: { applicationKey: "key-rapid" },
+      select: { id: true, undoLandedAt: true },
+      orderBy: { undoLandedAt: "asc" },
+    });
+    expect(stamps.map((s) => s.id)).toEqual(["run-1", "run-2"]);
+    expect(stamps[1].undoLandedAt!.getTime()).toBeGreaterThan(stamps[0].undoLandedAt!.getTime());
+    expect(await landingReceiptId("key-rapid")).toBe("run-2");
+  });
+
+  it("fails closed when two landed runs share a stamp (#1770 review)", async () => {
+    const row = await issue(6, { currentLane: "backlog" });
+    await makeRun(row, "run-1", T0);
+    await makeRun(row, "run-2", T0);
+    await prisma.groomingRun.updateMany({
+      where: { id: { in: ["run-1", "run-2"] } },
+      data: { applicationKey: "key-tie", undoLandedAt: new Date(T0 + 5_000) },
+    });
+    // A current run landing now excludes only itself; the two prior receipts
+    // are tied, so the landing order is unrecoverable and the receipt is null.
+    expect(await landingReceiptId("key-tie", "run-3")).toBeNull();
   });
 });
