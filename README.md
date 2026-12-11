@@ -432,7 +432,7 @@ The tests are intentionally lightweight and do not require Postgres, GitHub API 
 - issue sync response shaping and per-repo error handling
 - Kanban status grouping, including no-status issues appearing in Backlog
 - project grouping by repository boundaries
-- dark mode toggle class and localStorage behavior
+- theme boot: legacy preference migration and shared-controller behavior
 
 The `CI` workflow runs lint, typecheck, tests, and build. The image workflow builds the Docker image, publishes GHCR images on `main` and `v*` tags, and uploads advisory Trivy scan results.
 
@@ -752,3 +752,5 @@ docker run -p 3000:3000 \
 ## License
 
 [AGPL-3.0-only](LICENSE). See [licensing and corresponding source](docs/licensing.md).
+
+Each release publishes its source archive and a provenance file with the image and chart digests. See [release artifacts and acceptance](docs/operations.md).

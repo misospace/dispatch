@@ -17,6 +17,8 @@
 
 import { createHash } from "crypto";
 
+import type { Prisma } from "@prisma/client";
+
 import type { StatusLabel } from "@/types";
 import {
   childBriefKey,
@@ -702,6 +704,185 @@ export interface ChildClaimRecord {
   updatedAt?: Date | string | null;
 }
 
+/** The three mutually exclusive persisted-reason columns on `Issue`. */
+export type UndoReasonField = "needsInfoReason" | "blockedReason" | "notReadyReason";
+
+/**
+ * A landed mutation an undo snapshot covers (#1736). One `GroomingUndoSnapshot`
+ * row per name per application: `labels` (recorded by the applier at its
+ * confirmed GitHub write), `lane` and a per-column `reason:<column>` (recorded
+ * by run.ts alongside the local Issue update that actually moved them).
+ * A reason that moves between columns is two rows, so field identity is never
+ * flattened away. Only the matching before/after pair is populated.
+ */
+export type UndoStepName = "labels" | "lane" | `reason:${UndoReasonField}`;
+
+/** One typed before/after snapshot of a landed step. */
+export interface UndoSnapshotRecord {
+  stepName: UndoStepName;
+  outcome: string;
+  labelsBefore?: string[];
+  labelsAfter?: string[];
+  laneBefore?: string | null;
+  laneAfter?: string | null;
+  reasonBefore?: string | null;
+  reasonAfter?: string | null;
+}
+
+/** The row fields shared by every snapshot writer (issue, key, provenance). */
+export interface UndoSnapshotBase {
+  applicationKey: string;
+  groomingRunId: string;
+  repoFullName: string;
+  issueNumber: number;
+  issueId: string;
+  provenance: string;
+}
+
+/**
+ * The full create payload for one snapshot row. Both writers (the applier's
+ * store and run.ts's local-write transaction) map through this so the row
+ * shape never drifts between them.
+ */
+export function undoSnapshotCreateData(
+  base: UndoSnapshotBase,
+  snapshot: UndoSnapshotRecord,
+): Prisma.GroomingUndoSnapshotUncheckedCreateInput {
+  return {
+    applicationKey: base.applicationKey,
+    groomingRunId: base.groomingRunId,
+    repoFullName: base.repoFullName,
+    issueNumber: base.issueNumber,
+    issueId: base.issueId,
+    provenance: base.provenance,
+    stepName: snapshot.stepName,
+    outcome: snapshot.outcome,
+    labelsBefore: snapshot.labelsBefore ?? [],
+    labelsAfter: snapshot.labelsAfter ?? [],
+    laneBefore: snapshot.laneBefore ?? null,
+    laneAfter: snapshot.laneAfter ?? null,
+    reasonBefore: snapshot.reasonBefore ?? null,
+    reasonAfter: snapshot.reasonAfter ?? null,
+  };
+}
+
+/**
+ * The update side of a snapshot coalesce: the after column of that step and
+ * the outcome follow the latest confirmed landing; the undo target stays the
+ * *original* pre-state, so a retry of the same application key (which can land
+ * more after an earlier partial — e.g. the close step's final label set) never
+ * rewrites `before`, never leaves a stale `after` behind, and never reports a
+ * step `partial` after a later attempt of the same key landed it fully.
+ * Coalescing on the after side is only sound while the retry actually
+ * continues the stored landing (see `undoSnapshotCoalesces`); the `labels`
+ * dimension is bound by construction — the application key hashes the
+ * evidence digest, so maintainer label movement between attempts of one key
+ * produces a different key and a different row.
+ */
+export function undoSnapshotAfterData(snapshot: UndoSnapshotRecord): Prisma.GroomingUndoSnapshotUncheckedUpdateInput {
+  if (snapshot.stepName === "labels") return { outcome: snapshot.outcome, labelsAfter: snapshot.labelsAfter ?? [] };
+  if (snapshot.stepName === "lane") return { outcome: snapshot.outcome, laneAfter: snapshot.laneAfter ?? null };
+  return { outcome: snapshot.outcome, reasonAfter: snapshot.reasonAfter ?? null };
+}
+
+/** The stored-row columns the continuity check reads. */
+export interface StoredUndoSnapshotContinuation {
+  provenance: string;
+  laneAfter: string | null;
+  reasonAfter: string | null;
+  invalidated: boolean;
+  groomingRunId: string | null;
+}
+
+/**
+ * Whether a stored same-key snapshot row may absorb this lane/reason landing
+ * (#1770 review). Three conditions, all required:
+ *
+ * 1. The row is not a tombstone. A tombstone means undo for this
+ *    key+dimension was permanently invalidated; it is never re-absorbed and
+ *    the dimension is never re-recorded under the same key.
+ * 2. The row is receipt-current: its `groomingRunId` is the run that most
+ *    recently landed a step for this application key. Absence of a tombstone
+ *    cannot distinguish "continuous" from "tombstone write failed" — a
+ *    discontinuous landing whose invalidation write also failed would
+ *    otherwise leave a row whose after side still matches the live value and
+ *    whose continuity check passes again on the next attempt. The landing
+ *    receipt is a `GroomingRun` row written by the ordinary groomer path,
+ *    independent of the snapshot store, so a retained stale row stays
+ *    provably non-coalescible across retries and partial store failures.
+ * 3. Continuity: the row's after side equals the value this write actually
+ *    replaces (read under the Issue row lock) and the provenance matches.
+ *    Lane and reason columns are local-only — unlike `labels` they are
+ *    invisible to the application key's evidence digest — so an intervening
+ *    maintainer write CAN land under the same key; when it does, the stored
+ *    undo target is obsolete and the honest answer is that undo for that
+ *    dimension is unavailable, never a coalesced row that silently drops the
+ *    intervening decision.
+ */
+export function undoSnapshotCoalesces(
+  stored: StoredUndoSnapshotContinuation,
+  snapshot: UndoSnapshotRecord,
+  provenance: string,
+  latestLandingRunId: string | null,
+): boolean {
+  if (stored.invalidated) return false;
+  if (stored.provenance !== provenance) return false;
+  if (latestLandingRunId === null || stored.groomingRunId !== latestLandingRunId) return false;
+  const actualBefore = snapshot.stepName === "lane" ? snapshot.laneBefore ?? null : snapshot.reasonBefore ?? null;
+  const storedAfter = snapshot.stepName === "lane" ? stored.laneAfter ?? null : stored.reasonAfter ?? null;
+  return storedAfter === actualBefore;
+}
+
+/**
+ * The consumability contract for a stored undo snapshot (#1770 review): a
+ * future undo may consume a row only when it is not tombstoned AND its
+ * `groomingRunId` names the run that most recently landed a step for this
+ * application key. A row whose landing run is no longer the key's latest
+ * describes a pre-state an intervening write already replaced — the inverse
+ * would skip that decision — so it must be treated as unavailable, even when
+ * its after side happens to equal the live value again. A consumer must also
+ * check the row's after side against the current live value: this contract
+ * retires rows across landings, not across operator edits made after the
+ * latest landing.
+ */
+export function undoSnapshotIsConsumable(
+  stored: { invalidated: boolean; groomingRunId: string | null },
+  latestLandingRunId: string | null,
+): boolean {
+  if (stored.invalidated) return false;
+  return latestLandingRunId !== null && stored.groomingRunId === latestLandingRunId;
+}
+
+/**
+ * The next landing stamp for an application key (#1770 review). Landings
+ * serialize behind the Issue row lock, but two can still share a wall-clock
+ * millisecond. When the key's newest stamp is not older than `nowMs`, advance
+ * one millisecond past it instead, so every landing carries a strictly later
+ * stamp and receipt ordering never faces a tie.
+ */
+export function nextLandingStamp(nowMs: number, prevLandedAtMs: number | null): Date {
+  if (prevLandedAtMs !== null && prevLandedAtMs >= nowMs) return new Date(prevLandedAtMs + 1);
+  return new Date(nowMs);
+}
+
+/**
+ * The key's latest landing receipt (#1770 review). Rows arrive ordered by
+ * landing stamp, newest first. A stamp collision leaves the landing order
+ * unrecoverable: when the two newest stamps are equal, return null so every
+ * consumer fails closed instead of coalescing into — or retiring — the row of
+ * a run that is not provably the latest.
+ */
+export function resolveLatestLandingRunId(
+  landed: ReadonlyArray<{ id: string; undoLandedAt: Date | null }>,
+): string | null {
+  const [newest, runnerUp] = landed;
+  if (!newest) return null;
+  const newestAt = newest.undoLandedAt?.getTime();
+  const runnerUpAt = runnerUp?.undoLandedAt?.getTime();
+  if (newestAt !== undefined && runnerUpAt !== undefined && newestAt === runnerUpAt) return null;
+  return newest.id;
+}
+
 export interface ApplicationStore {
   /** The record for a key, if one exists. Read-only (dry runs use it). */
   find(applicationKey: string): Promise<ApplicationRecord | null>;
@@ -752,6 +933,21 @@ export interface ApplicationStore {
     note: string | null;
     followUpUrls: string[];
   }): Promise<void>;
+  /**
+   * Persist typed before/after snapshots for the landed steps of an
+   * `applied`/`partial` application (#1736). Upsert keyed by application key
+   * plus step: a re-apply refreshes the after side and outcome only, so
+   * `before` stays the original pre-state even when a retry lands more after
+   * an earlier partial. Best-effort at the call site — a failure never undoes
+   * a write that already landed. The applier records only its own `labels`
+   * write, whose key binds the evidence digest, so same-key coalescing cannot
+   * absorb a maintainer label move; the local-only `lane`/`reason` dimensions
+   * are recorded by run.ts at the Issue update that lands them, behind the
+   * continuity check in `undoSnapshotCoalesces`. This upsert never reads
+   * `invalidated`: tombstones are a lane/reason rule, and a consumer of any
+   * dimension gates on `undoSnapshotIsConsumable` regardless.
+   */
+  recordUndoSnapshots(input: UndoSnapshotBase & { snapshots: UndoSnapshotRecord[] }): Promise<void>;
 }
 
 export interface ApplierGitHub {
@@ -782,6 +978,8 @@ export interface ApplyInput {
   commentCooldownHours: number;
   /** Undefined means publish. A hold is persisted under the stable application key. */
   commentPolicy?: CommentPolicy;
+  /** Provenance discriminator written on the label snapshot row (#1736). */
+  provenance?: string;
   now?: () => Date;
 }
 
@@ -912,6 +1110,32 @@ export async function postCommentIdempotently(
       throw first;
     }
   }
+}
+
+/**
+ * The label-set before/after snapshot for a landed application (#1736): a row
+ * only when the final landed set differs from the set the run read. The applier
+ * owns this because it is the only writer that sees the label set land (its own
+ * GitHub write). The lane and reason dimensions live on the Issue row and are
+ * written by run.ts, so run.ts records them at that write (see
+ * `buildIssueUndoSnapshots`), never from a selection-time guess. `outcome` is
+ * the application outcome at record time — `partial` when a later step failed,
+ * so the row never claims a fully applied landing the application did not have.
+ */
+export function buildUndoSnapshots(
+  diff: GroomingMutationDiff,
+  landedLabels: string[],
+  outcome: ApplyOutcome,
+): UndoSnapshotRecord[] {
+  if (sameLabelSet(diff.labelsBefore, landedLabels)) return [];
+  return [
+    {
+      stepName: "labels",
+      outcome,
+      labelsBefore: [...diff.labelsBefore],
+      labelsAfter: [...landedLabels],
+    },
+  ];
 }
 
 /**
@@ -1278,6 +1502,32 @@ export async function applyGroomingMutations(
   const outcome: ApplyOutcome = failure ? (wrote ? "partial" : "failed") : wrote ? "applied" : "noop";
   await persist(failure ? (wrote ? "partial" : "failed") : "applied");
 
+  // The label-set undo snapshot (#1736), recorded only for an application whose
+  // label write actually landed (`applied` or `partial`) — never a noop, a
+  // failed write, a replay, or a dry-run/observe plan (run.ts returns before
+  // reaching this function in those modes). The lane and reason dimensions are
+  // Issue-row columns written by run.ts, which records them atomically with
+  // that write; the applier never claims them. Best-effort: a store failure is
+  // logged, never allowed to undo a landed write.
+  if (outcome === "applied" || outcome === "partial") {
+    const snapshots = buildUndoSnapshots(diff, labels, outcome);
+    if (snapshots.length > 0) {
+      try {
+        await store.recordUndoSnapshots({
+          applicationKey,
+          groomingRunId: input.groomingRunId,
+          repoFullName,
+          issueNumber,
+          issueId: input.issueId,
+          provenance: input.provenance ?? "hosted-groomer",
+          snapshots,
+        });
+      } catch (err) {
+        console.warn(`[groomer] ${repoFullName}#${issueNumber}: failed to record undo snapshots:`, err);
+      }
+    }
+  }
+
   // The real post-apply body, for the freshness baseline (run.ts): the
   // children step's section write is the last word on the body, so what it
   // left behind wins whenever it was reached (even if the step then failed at
@@ -1328,6 +1578,14 @@ export interface ApplicationStoreClient extends DecompositionStateClient {
     findUnique(args: { where: { childKey: string } }): Promise<ChildClaimRecord | null>;
     create(args: { data: Record<string, unknown> }): Promise<unknown>;
     update(args: { where: { childKey: string }; data: Record<string, unknown> }): Promise<unknown>;
+  };
+  /** GroomingUndoSnapshot rows: typed before/after of a landed step (#1736). */
+  groomingUndoSnapshot: {
+    upsert(args: {
+      where: { applicationKey_stepName: { applicationKey: string; stepName: string } };
+      create: Prisma.GroomingUndoSnapshotUncheckedCreateInput;
+      update: Prisma.GroomingUndoSnapshotUncheckedUpdateInput;
+    }): Promise<unknown>;
   };
 }
 
@@ -1417,6 +1675,20 @@ export function makePrismaApplicationStore(client: ApplicationStoreClient): Appl
     },
     async setDecompositionState(input) {
       await setDecompositionState(client, input);
+    },
+    async recordUndoSnapshots(input) {
+      // Upsert on the unique (applicationKey, stepName): a re-apply of the same
+      // key refreshes the after side and outcome, so `before` stays the
+      // original pre-state even when a retry lands more after an earlier partial.
+      for (const snapshot of input.snapshots) {
+        await client.groomingUndoSnapshot.upsert({
+          where: {
+            applicationKey_stepName: { applicationKey: input.applicationKey, stepName: snapshot.stepName },
+          },
+          create: undoSnapshotCreateData(input, snapshot),
+          update: { groomingRunId: input.groomingRunId, ...undoSnapshotAfterData(snapshot) },
+        });
+      }
     },
   };
 }

@@ -216,6 +216,81 @@ Two paths must keep carrying the id, and tests cover both:
 One-shot calls stay unpinned on purpose: any caller outside these two paths
 sends no session id and keeps LiteLLM's normal per-request routing.
 
+## Inference usage attribution (#1790)
+
+A run's model spend is attributed to the stage and the model that produced it,
+not just to the run. Every `GroomingRun` row can carry an `inferenceUsage`
+record: the effective model binding of each stage (exploration, planning,
+repair), the budgets each stage runs under, and one bounded record per logical
+model call.
+
+Each call record carries:
+
+- the model alias the stage asked for (`requestedModel`), and the identity the
+  provider reported on the response (`reportedModel`) when the response names
+  one. `reportedModel` is response metadata, not a verified deployment: a
+  gateway such as LiteLLM can echo the requested alias. The ledger stores both
+  and never merges them;
+- logical calls versus transport attempts: one logical call can span transient
+  retries and the `json_schema` → `json_object` fallback, and the record counts
+  the HTTP requests behind it and flags the downgrade;
+- the provider-reported token counts (input, output, cached input, reasoning)
+  when the response carries them. A response with no usage reports `null`,
+  which is not the same as a reported zero, and a reported zero stays zero;
+- elapsed milliseconds and the call's outcome: `ok`, `failed`, `timeout`,
+  `refused` (a 2xx with no usable completion), or `parse_failed` (an answer
+  that was not JSON, which triggers the repair turn). A usable completion is
+  text the caller can read or tool calls it can run. An empty `choices` list,
+  or a message with neither, is `refused`: an HTTP success alone is not a
+  completion, for a plan call or for an exploration round. The exploration loop
+  ends on either shape and keeps what it already gathered.
+
+The stages map onto the run's own paths: every exploration round of the tool
+loop is one call (`src/lib/groomer/explore.ts`), the plan call and its
+retries/fallback are one call (`src/lib/groomer/llm.ts`), and the repair turn
+of the model stage is its own call, attributed to `repair`
+(`src/lib/groomer/model-stage.ts`).
+
+The repair budget carries two caps: `timeoutMs` is the configured per-call cap
+the turn could get, and `effectiveTimeoutMs` is the cap it actually ran under —
+the smaller of that cap and the run's remaining time. It stays null while the
+run has not reached the repair stage (its first answer validated), and a cap
+too short to run the turn is recorded as-is — a past-deadline turn reads as
+zero — because that is when the configured cap would overstate what the turn
+got. A truncated or skipped repair turn is therefore never read as having had
+the full timeout.
+
+Partial and failed runs keep their receipt: the record persists with every run
+write — the explored and planned stage updates and every terminal write — so a
+run that died after exploration still carries the exploration rounds. A run
+that skipped inference altogether (a lease-contention defer, an in-flight
+refusal, an unreadable issue) records its bindings and budgets with an empty
+call list; the ledger never fabricates usage for a call that did not happen.
+
+The record is bounded telemetry: a fixed stage and outcome vocabulary,
+sanitized model strings, and a hard cap on recorded calls (later calls set
+`callsTruncated` instead of growing the row). It never carries prompts,
+credentials or repository content.
+
+When #1789's opt-in exploration model binding lands, exploration asks under
+its own model: the per-call records always carry the model each stage actually
+requested, and the binding record follows the configuration the run resolved.
+
+The read side projects the record into the run's operator view
+(`buildGroomingRunView`): per-stage logical calls, transport attempts, token
+sums over the calls that reported them (with the count of calls that reported
+none), elapsed time, outcome counts and the schema-downgrade count. For models
+it lists, per stage, the distinct requested aliases (`requestedModels`) and the
+distinct reported identities (`reportedModels`), plus `reportedModelStatus`:
+`unknown` when no call named one, `single` when every naming call named the
+same one, `mixed` when they disagreed. The view therefore attributes a stage's
+totals to no single reported identity: a `mixed` or `unknown` status says the
+identity behind those totals is not established. Each list is bounded to eight
+entries, and the raw `inferenceUsage.calls` record on the run detail API keeps
+the per-call pairing of requested alias, reported identity and usage. Rows that
+predate the contract carry no record, and the view reads `null` for them;
+existing history consumers keep working unchanged.
+
 ## Endpoint
 
 ```http
@@ -449,6 +524,7 @@ Each run's row also carries an operator view (#1067) that answers the debugging 
 - **Pipeline and freshness** — the run's status and stage (evidence collection, plan validation, precondition validation, mutation application are all distinguishable via the `stage` progression), plus the apply-time precondition result: each check (issue, comments, head) with pass/changed/unverifiable status and what changed, so a stale-aborted run shows exactly why it was refused.
 - **Idempotent application** — the `applicationKey` and `applyOutcome`, with a replay visibly marked and described as "nothing was written", distinct from a fresh application, along with how many applications were recorded for the key and the latest application timestamp (populated on both the list and detail views).
 - **High-impact decisions** — the close recommendation's reason, rationale and cited evidence refs; a ready promotion with its admission (implementation or escalation) and the evidence refs that authorized it; and a decomposition with its reason, cited evidence refs and links to the child issues created or reused. Each decision also carries the plan verdict's confidence (`high`/`medium`/`low`, or `unknown` when a legacy run's output predates the verdict contract), since the close, promotion and decomposition policies are confidence-gated.
+- **Inference usage** (#1790) — per-stage logical calls, transport attempts, reported token sums (with the count of calls that reported none, so missing usage never reads as zero), elapsed time, outcome counts and the schema-downgrade count, plus the run's effective stage bindings. Rows that predate the contract project `null` and stay readable.
 
 The primary operator view never carries comment bodies, proposed bodies, raw model output or file contents. Those raw debugging fields — including the full `validatedOutput` plan (proposed bodies, comment drafts, briefs), the `mutationPlan` and the applied mutations — remain available on the detail API (`GET /api/groomer/runs/[id]`), which returns the full row; the list API strips them and attaches the operator view, so the verdict cell renders from the view's plan summary alone.
 
@@ -493,11 +569,29 @@ How it runs:
 - The scheduled and manual issue syncs run a freshness pass after syncing. It never calls the model. Database checks (issue fingerprint, dependencies, tracked related issues) cost nothing extra; GitHub reads are capped per pass: one head lookup per repository branch, at most 10 commit comparisons (shared by every issue verified at the same SHA), 10 comment reads (only when the comment count grew) and 10 related-work reads. Anything the budget does not reach is checked on a later pass. Issues a worker owns (`status/in-progress`, `status/in-review`) are not evaluated.
 - `POST /api/issues/webhook` also accepts `issue_comment` `created` events and stales a result immediately for a new human comment. Without webhooks, the sync pass catches it.
 - Writes are guarded on the recorded `GroomingRun` id and on the result still being fresh, so repeated passes are idempotent and a pass racing a new groom cannot stale the newer result. Each invalidation writes a `grooming_stale` `AuditLog` row.
-- The selector offers stale issues ahead of routine backlog re-grooming but behind anything missing classification. A stale issue skips the 24h cooldown and the blocked/not-ready parking (the evidence that parked it changed), but is not re-groomed within 30 minutes of its last groom. The re-groom's `GroomingRun` records `candidateSource: "stale"` and the `staleReasons` that triggered it.
+- The selector offers stale issues ahead of routine backlog re-grooming but behind anything missing classification. A missing `agent/*` claim is not a classification gap ([see below](#an-unclaimed-issue-is-not-a-grooming-trigger), #1771). A stale issue skips the 24h cooldown and the blocked/not-ready parking (the evidence that parked it changed), but is not re-groomed within 30 minutes of its last groom. The re-groom's `GroomingRun` records `candidateSource: "stale"` and the `staleReasons` that triggered it.
 - Targeted runs (`issueNumber`) still force a re-evaluation regardless of freshness.
 - A run skipped because the issue is `status/in-progress` or `status/in-review` records no baseline and leaves any earlier one as it was.
 
 Freshness unknown: issues groomed before this existed, or through `POST /api/issues/groom` (which carries no evidence and resets any recorded baseline), have no fingerprint. The hosted groomer backfills them at the lowest priority, only when nothing else wants grooming and outside the usual 24h cooldown; deliberately blocked issues are not backfilled. External groomers polling `next-task?mode=groom` are not offered backfill work. [Worker admission](#worker-admission) decides how unknown and unverified results are treated.
+
+### An unclaimed issue is not a grooming trigger
+
+A missing `agent/*` label is not a reason to groom (#1771). A claim is not triage: plan validation rejects `agent/*` in `labelsToAdd` and in `labelsToRemove`, and the freshness fingerprint excludes claim labels. So no groom can repair a missing claim, and an issue that only lacks a claim would come back for a model call on every cooldown, forever. A worker claim or an operator assignment is the only writer of an `agent/*` label, and neither is grooming.
+
+Dispatch grooms such an issue only while it cannot prove that the issue's own grooming result is current. It reads the freshness baseline and the `GroomingRun` behind it, and applies the same rule as [worker admission](#worker-admission) — plus one condition admission itself does not check: the issue's stored lane must resolve (aliases included) to a configured, claimable lane, because admission only validates the lane for an escalation-only plan and a retired or non-claimable lane makes the row unroutable. It grooms the issue when any of these is true:
+
+- the issue has no baseline, or the freshness pass marked the result stale;
+- the cached issue no longer matches the baseline fingerprint, so an edit the freshness pass has not recorded yet still costs a groom;
+- a baseline that rests on repository evidence is not pinned to a verified SHA;
+- the run behind the baseline is missing, or was a dry run, or did not reach `stage: "applied"` with `status: "completed"`;
+- the plan has no readiness decision, is not `ready`, or is bound to another evidence digest;
+- the plan admitted the issue for escalation only, and the issue is not on the escalation lane;
+- the stored lane is retired, unconfigured, or non-claimable (also through an alias to the backlog lane) — re-grooming is the only writer that can move the issue back onto a lane a worker can claim.
+
+An admission decision that never gated the issue (`not_gated`) is not proof either; only a gated decision that admits counts.
+
+The configured admission mode is not evidence here. `off` and `audit` withhold nothing, so neither can make a result current, and an unclaimed issue is exempted the same way in every mode. The exemption also does not depend on `admissionRegroom`: the selector reads the baseline columns always, and reads the `GroomingRun` rows in one batched primary-key lookup only when a candidate needs them. When the currentness cannot be proved, the issue keeps its old place in the queue, and a claim-only gap never names the pick: `selectionReason` reports the strongest trigger by precedence (triage gap, staleness, withheld admission) before a bare missing claim, so a run record says what the groomer can actually repair.
 
 ### Blocked verdict reconsideration (#1459)
 
@@ -556,7 +650,7 @@ Cost: the queue loads a few extra `Issue` columns and does one primary-key `Groo
 
 ### Withheld work stays groomable
 
-Re-grooming is the only way withheld work gets admitted, so with admission on the hosted groomer keeps it eligible: stale results take the existing stale path; a ready issue with no baseline is backfilled ahead of routine backlog re-grooming instead of last; and a fresh result the gate withholds (partial, unpinned, not ready, missing readiness, lane mismatch) is re-selected after the normal 24h cooldown with `candidateSource: "admission_withheld"`. External groomers are not offered this work, for the same reason as backfill.
+Re-grooming is the only way withheld work gets admitted, so with admission on the hosted groomer keeps it eligible: stale results take the existing stale path; a ready issue with no baseline is backfilled ahead of routine backlog re-grooming instead of last; and a fresh result the gate withholds (partial, unpinned, not ready, missing readiness, lane mismatch) is re-selected after the normal 24h cooldown with `candidateSource: "admission_withheld"`. That reason wins over the missing-claim score, so an unclaimed withheld issue is recorded the same way as a claimed one (#1771). External groomers are not offered this work, for the same reason as backfill.
 
 ### Operator override
 

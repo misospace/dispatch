@@ -7,6 +7,15 @@ import { renderEvidenceCatalog, type EvidenceCatalog } from "./plan-evidence";
 import { sanitizeForStorage, sanitizeModelText } from "./sanitize";
 import { litellmSessionHeaders } from "./session-affinity";
 import { MAX_FINDINGS_BYTES, stageWindowOverflowError, type StageWindow } from "./stage-window";
+import {
+  extractInferenceUsage,
+  extractReportedModel,
+  reportInferenceCall,
+  type GroomerInferenceCall,
+  type GroomerInferenceOutcome,
+  type GroomerInferenceStage,
+  type GroomerInferenceTokens,
+} from "./inference-ledger";
 
 export { MAX_FINDINGS_BYTES };
 
@@ -56,6 +65,18 @@ export interface CallLlmOptions {
    * network call. Absent or undeclared means the legacy path: no measurement.
    */
   stageWindow?: StageWindow | null;
+  /**
+   * The stage this logical call belongs to in the run's inference ledger
+   * (#1790). Defaults to "planning" when a report is attached without one —
+   * the plan stage is the only non-exploration caller of this function.
+   */
+  stage?: GroomerInferenceStage;
+  /**
+   * Receives exactly one record per logical call (#1790): attempts, schema
+   * downgrade, provider-reported usage, elapsed ms and outcome. Reporting is
+   * best-effort and never affects the call's result.
+   */
+  report?: (call: GroomerInferenceCall) => void;
 }
 
 /**
@@ -303,6 +324,16 @@ function sleep(ms: number): Promise<void> {
 }
 
 /**
+ * The transport facts one logical call accumulates for the inference ledger
+ * (#1790): every HTTP request it issued (retries and the schema fallback
+ * included) and whether the json_schema → json_object downgrade fired.
+ */
+export interface AttemptTally {
+  transportAttempts: number;
+  schemaDowngraded: boolean;
+}
+
+/**
  * One logical attempt: prefer schema-constrained decoding, and if the backend
  * rejects `json_schema` (400) fall back to plain JSON mode. The fallback is a
  * deliberate downgrade, not a retry — a 400 from the fallback is a real error.
@@ -312,12 +343,17 @@ async function attemptChatCompletion(
   options: CallLlmOptions,
   request: BuiltRequest,
   signal: AbortSignal,
+  tally: AttemptTally,
 ): Promise<Response> {
   if (options.responseFormat === false) {
+    tally.transportAttempts += 1;
     return postChatCompletion(url, options, request, undefined, signal);
   }
+  tally.transportAttempts += 1;
   let response = await postChatCompletion(url, options, request, request.responseFormat, signal);
   if (response.status === 400) {
+    tally.transportAttempts += 1;
+    tally.schemaDowngraded = true;
     response = await postChatCompletion(url, options, request, { type: "json_object" }, signal);
   }
   return response;
@@ -339,11 +375,12 @@ async function callWithRetry(
   options: CallLlmOptions,
   request: BuiltRequest,
   signal: AbortSignal,
+  tally: AttemptTally,
 ): Promise<Response> {
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     let response: Response;
     try {
-      response = await attemptChatCompletion(url, options, request, signal);
+      response = await attemptChatCompletion(url, options, request, signal, tally);
     } catch (err) {
       // Transport-level failure (socket drop, connection reset, ...).
       if (!isTransientFetchError(err) || attempt === MAX_ATTEMPTS) throw err;
@@ -376,6 +413,16 @@ export async function callGroomerLLM(options: CallLlmOptions): Promise<unknown> 
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), options.timeoutMs);
 
+  // Inference-ledger attribution (#1790): one record per logical call,
+  // reported from the finally so a failure, timeout or parse error still
+  // carries its attempts, usage and outcome. Pessimistic default: the call
+  // counts as failed until a usable completion proves otherwise.
+  const startedAt = Date.now();
+  const tally: AttemptTally = { transportAttempts: 0, schemaDowngraded: false };
+  let outcome: GroomerInferenceOutcome = "failed";
+  let reportedModel: string | null = null;
+  let usage: GroomerInferenceTokens | null = null;
+
   try {
     // Prefer schema-constrained decoding. Fall back to plain JSON mode if the
     // backend rejects json_schema (400), so grooming never breaks on a serving
@@ -383,7 +430,7 @@ export async function callGroomerLLM(options: CallLlmOptions): Promise<unknown> 
     // The call is wrapped in a bounded retry so a transient transport failure
     // (socket drop / connection reset) or a retryable 5xx from a rolling
     // litellm restart re-issues to a healthy replica instead of losing the run.
-    const response = await callWithRetry(url, options, request, controller.signal);
+    const response = await callWithRetry(url, options, request, controller.signal, tally);
 
     if (!response.ok) {
       const text = await response.text();
@@ -395,8 +442,13 @@ export async function callGroomerLLM(options: CallLlmOptions): Promise<unknown> 
     }
 
     const data = await response.json();
+    reportedModel = extractReportedModel(data);
+    usage = extractInferenceUsage(data);
     const content = data.choices?.[0]?.message?.content;
     if (!content || typeof content !== "string") {
+      // A 2xx with nothing usable behind it: the model returned no answer
+      // (empty or filtered content).
+      outcome = "refused";
       throw new Error("Unexpected LLM response format: no message content");
     }
 
@@ -405,8 +457,10 @@ export async function callGroomerLLM(options: CallLlmOptions): Promise<unknown> 
     try {
       parsed = JSON.parse(trimmed);
     } catch {
+      outcome = "parse_failed";
       throw new GroomerOutputParseError(trimmed);
     }
+    outcome = "ok";
 
     return parsed;
   } catch (err) {
@@ -415,6 +469,7 @@ export async function callGroomerLLM(options: CallLlmOptions): Promise<unknown> 
     // carries no model info; without this wrapper, every timeout looks the
     // same in the GroomingRun.errorMessage column.
     if (err instanceof Error && err.name === "AbortError") {
+      outcome = "timeout";
       throw new Error(
         `Groomer LLM call to model '${options.model}' aborted after ${options.timeoutMs}ms timeout`,
       );
@@ -422,6 +477,16 @@ export async function callGroomerLLM(options: CallLlmOptions): Promise<unknown> 
     throw err;
   } finally {
     clearTimeout(timeoutId);
+    reportInferenceCall(options.report, {
+      stage: options.stage ?? "planning",
+      requestedModel: options.model,
+      reportedModel,
+      transportAttempts: tally.transportAttempts,
+      schemaDowngraded: tally.schemaDowngraded,
+      usage,
+      elapsedMs: Date.now() - startedAt,
+      outcome,
+    });
   }
 }
 

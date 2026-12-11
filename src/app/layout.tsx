@@ -49,16 +49,23 @@ export default function RootLayout({
         <link rel="apple-touch-icon" href="/images/apple-touch-icon.png" />
         <meta name="theme-color" content="#000000" />
         {/*
-          Theme initialiser, loaded from a static file rather than inline: the
-          CSP sets `script-src 'self'` with no 'unsafe-inline' (tightened in
-          #829), so an inline script here is blocked and dark mode never
-          applies (dispatch#841). A classic <head> script is render-blocking,
-          so it still runs before first paint. See public/theme-init.js.
+          Theme boot, two same-origin classic scripts, in order, before first
+          paint (#1820):
+          1. /theme-init.js — the migration shim that carries the legacy
+             `dispatch-theme` preference into the shared key. It writes no class.
+          2. /vendor/misospace-ui/theme.js — the vendored misospace/ui
+             controller, the single writer of the `ms-dark` class.
+          Static files rather than inline because the CSP sets `script-src
+          'self'` with no 'unsafe-inline' (tightened in #829), so an inline
+          script here is blocked and dark mode never applies (dispatch#841).
           Synchronous on purpose: async/defer would let the page paint before
-          the theme is known (dispatch#841).
+          the theme is known (dispatch#841), and order matters — the shim must
+          run before the controller hydrates.
         */}
         {/* eslint-disable-next-line @next/next/no-sync-scripts -- render-blocking by design: the theme class must be applied before first paint (dispatch#841); see public/theme-init.js */}
         <script src="/theme-init.js" />
+        {/* eslint-disable-next-line @next/next/no-sync-scripts -- the vendored controller (dispatch#1820) must apply ms-dark before first paint, and must load after the migration shim */}
+        <script src="/vendor/misospace-ui/theme.js" />
       </head>
       <body className={`${inter.className} bg-background text-foreground`}>
         <div className="min-h-screen flex flex-col bg-background">

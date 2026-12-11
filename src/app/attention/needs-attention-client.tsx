@@ -59,7 +59,7 @@ function ItemRow({ item, now }: { item: NeedsAttentionItem; now: string }) {
         {item.url ? (
           <a href={item.url} target="_blank" rel="noreferrer" aria-label={`Open ${identity(item)}`}>
             <Button variant="outline" size="sm">
-              <ExternalLink className="mr-1 h-3 w-3" />
+              <ExternalLink className="h-3 w-3" />
               Open
             </Button>
           </a>
@@ -104,7 +104,7 @@ export function NeedsAttentionClient() {
       <div className="flex items-center justify-between">
         <h1 className="text-2xl font-bold">Needs Attention</h1>
         <Button variant="outline" size="sm" onClick={load} disabled={loading}>
-          <RefreshCw className={`mr-1 h-4 w-4 ${loading ? "animate-spin" : ""}`} />
+          <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
           Refresh
         </Button>
       </div>

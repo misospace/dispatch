@@ -14,9 +14,8 @@
  * for debugging. Dependency-free so client components can import it.
  */
 
+import { isObj, str, type Obj } from "@/lib/json-guards";
 import { summarizeGroomingOutput } from "./plan-summary";
-
-type Obj = Record<string, unknown>;
 
 /**
  * Bounded identity of one persisted evidence source. Repository sources
@@ -99,6 +98,61 @@ export interface GroomingRunApplicationView {
   lastApplicationAt: string | null;
 }
 
+/**
+ * What the providers reported across one stage's calls. `unknown` when no call
+ * named an identity, `single` when every naming call named the same one,
+ * `mixed` when they disagreed. A stage's totals are therefore never read as
+ * one model's spend.
+ */
+export type GroomingRunReportedModelStatus = "unknown" | "single" | "mixed";
+
+/**
+ * Per-stage inference usage rollup (#1790), projected from the run's
+ * `inferenceUsage` record. Token sums cover the calls that reported the
+ * number; `null` means no call reported it, which is not the same as zero —
+ * `callsWithoutUsage` counts the calls whose response carried no usage at
+ * all. A stage appears only when it recorded at least one call, so a run that
+ * skipped inference (or predates the contract's writer) carries no stage
+ * entry rather than a fabricated zero.
+ */
+export interface GroomingRunInferenceStageView {
+  /**
+   * Requested aliases the stage's calls carried, in first-seen order. One
+   * entry for a stage that kept its binding; several means it changed
+   * mid-stage.
+   */
+  requestedModels: string[];
+  /**
+   * Distinct identities the providers reported on the stage's responses, in
+   * first-seen order. This is response metadata, not a verified deployment: a
+   * gateway can echo the requested alias. Stage totals are reported beside
+   * `reportedModelStatus` and are never attributed to one identity; the
+   * per-call pairing stays on the raw `inferenceUsage.calls` record.
+   */
+  reportedModels: string[];
+  reportedModelStatus: GroomingRunReportedModelStatus;
+  logicalCalls: number;
+  transportAttempts: number;
+  elapsedMs: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cachedInputTokens: number | null;
+  reasoningTokens: number | null;
+  outcomes: { ok: number; failed: number; timeout: number; refused: number; parseFailed: number };
+  schemaDowngradedCalls: number;
+  callsWithUsage: number;
+  callsWithoutUsage: number;
+}
+
+export interface GroomingRunInferenceView {
+  /** The effective model binding each stage asked under for this run. */
+  bindings: Record<string, string | null>;
+  budgets: Record<string, Record<string, unknown> | null>;
+  stages: Record<string, GroomingRunInferenceStageView>;
+  /** True when the ledger's call cap stopped recording; totals then under-count. */
+  callsTruncated: boolean;
+}
+
 export interface GroomingRunDecisionView {
   close: {
     reason: string;
@@ -131,6 +185,8 @@ export interface GroomingRunView {
   precondition: GroomingRunPreconditionView;
   application: GroomingRunApplicationView;
   decision: GroomingRunDecisionView;
+  /** Per-stage inference usage attribution (#1790); null when the run carries no record. */
+  inference: GroomingRunInferenceView | null;
 }
 
 const MAX_CHECKS = 20;
@@ -139,14 +195,6 @@ const MAX_WARNINGS = 20;
 const MAX_TEXT = 400;
 const MAX_REF = 120;
 const CONFIDENCE_VALUES: ReadonlySet<string> = new Set(["high", "medium", "low"]);
-
-function isObj(value: unknown): value is Obj {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function str(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value : null;
-}
 
 /**
  * Accept a Prisma `Date` or an ISO string and normalize to a JSON-safe ISO
@@ -340,6 +388,115 @@ function applicationView(
   };
 }
 
+const INFERENCE_STAGE_KEYS = ["exploration", "planning", "repair"] as const;
+
+const INFERENCE_OUTCOME_KEYS: Record<string, keyof GroomingRunInferenceStageView["outcomes"]> = {
+  ok: "ok",
+  failed: "failed",
+  timeout: "timeout",
+  refused: "refused",
+  parse_failed: "parseFailed",
+};
+
+/**
+ * Sum of one reported token field across the stage's calls. `null` when no
+ * call reported the number — a reported zero sums to zero and stays distinct
+ * from missing.
+ */
+function sumInferenceToken(calls: Obj[], field: string): number | null {
+  let sum: number | null = null;
+  for (const call of calls) {
+    const usage = isObj(call.usage) ? call.usage : null;
+    if (usage === null) continue;
+    const value = usage[field];
+    if (typeof value === "number" && Number.isFinite(value)) sum = (sum ?? 0) + value;
+  }
+  return sum;
+}
+
+/** Bound the distinct-identity lists; the raw per-call record keeps every value. */
+const MAX_STAGE_MODELS = 8;
+
+function distinctStageModels(calls: Obj[], field: string): string[] {
+  const seen: string[] = [];
+  for (const call of calls) {
+    const model = str(call[field]);
+    if (model === null || seen.includes(model)) continue;
+    if (seen.length >= MAX_STAGE_MODELS) break;
+    seen.push(model);
+  }
+  return seen;
+}
+
+function reportedModelStatus(reportedModels: string[]): GroomingRunReportedModelStatus {
+  if (reportedModels.length === 0) return "unknown";
+  return reportedModels.length === 1 ? "single" : "mixed";
+}
+
+function inferenceStageView(calls: Obj[]): GroomingRunInferenceStageView {
+  const outcomes: GroomingRunInferenceStageView["outcomes"] = { ok: 0, failed: 0, timeout: 0, refused: 0, parseFailed: 0 };
+  let transportAttempts = 0;
+  let elapsedMs = 0;
+  let schemaDowngradedCalls = 0;
+  let callsWithUsage = 0;
+  let callsWithoutUsage = 0;
+  for (const call of calls) {
+    const outcomeKey = typeof call.outcome === "string" ? INFERENCE_OUTCOME_KEYS[call.outcome] : undefined;
+    if (outcomeKey !== undefined) outcomes[outcomeKey] += 1;
+    if (typeof call.transportAttempts === "number" && Number.isFinite(call.transportAttempts)) {
+      transportAttempts += call.transportAttempts;
+    }
+    if (typeof call.elapsedMs === "number" && Number.isFinite(call.elapsedMs)) elapsedMs += call.elapsedMs;
+    if (call.schemaDowngraded === true) schemaDowngradedCalls += 1;
+    if (isObj(call.usage)) callsWithUsage += 1;
+    else callsWithoutUsage += 1;
+  }
+  const reportedModels = distinctStageModels(calls, "reportedModel");
+  return {
+    requestedModels: distinctStageModels(calls, "requestedModel"),
+    reportedModels,
+    reportedModelStatus: reportedModelStatus(reportedModels),
+    logicalCalls: calls.length,
+    transportAttempts,
+    elapsedMs,
+    inputTokens: sumInferenceToken(calls, "inputTokens"),
+    outputTokens: sumInferenceToken(calls, "outputTokens"),
+    cachedInputTokens: sumInferenceToken(calls, "cachedInputTokens"),
+    reasoningTokens: sumInferenceToken(calls, "reasoningTokens"),
+    outcomes,
+    schemaDowngradedCalls,
+    callsWithUsage,
+    callsWithoutUsage,
+  };
+}
+
+/**
+ * The `inferenceUsage` column as an operator projection. Null when the run
+ * carries no record (a row predating #1790, or one that never wrote the
+ * column): legacy rows stay readable, and a recorded run with no inference
+ * call still projects — with bindings and budgets and no stage entries, so
+ * the skip itself is visible without a fabricated zero. Malformed fields
+ * degrade like every other field of this view.
+ */
+function inferenceView(inferenceUsage: unknown): GroomingRunInferenceView | null {
+  if (!isObj(inferenceUsage)) return null;
+  const calls = Array.isArray(inferenceUsage.calls) ? inferenceUsage.calls.filter(isObj) : [];
+  const bindingsRaw = isObj(inferenceUsage.bindings) ? inferenceUsage.bindings : {};
+  const bindings: Record<string, string | null> = {};
+  for (const stage of INFERENCE_STAGE_KEYS) bindings[stage] = str(bindingsRaw[stage]);
+  const budgetsRaw = isObj(inferenceUsage.budgets) ? inferenceUsage.budgets : {};
+  const budgets: Record<string, Record<string, unknown> | null> = {};
+  for (const stage of INFERENCE_STAGE_KEYS) {
+    budgets[stage] = isObj(budgetsRaw[stage]) ? budgetsRaw[stage] : null;
+  }
+  const stages: Record<string, GroomingRunInferenceStageView> = {};
+  for (const stage of INFERENCE_STAGE_KEYS) {
+    const stageCalls = calls.filter((call) => call.stage === stage);
+    if (stageCalls.length > 0) stages[stage] = inferenceStageView(stageCalls);
+  }
+  return { bindings, budgets, stages, callsTruncated: inferenceUsage.callsTruncated === true };
+}
+
 function closeDecision(mutationPlan: Obj | null, validatedOutput: unknown): GroomingRunDecisionView["close"] {
   const planClose =
     mutationPlan !== null && isObj(mutationPlan.closeRecommendation) ? mutationPlan.closeRecommendation : null;
@@ -440,6 +597,7 @@ export function buildGroomingRunView(run: unknown): GroomingRunView {
       readyPromotion: readyPromotionDecision(validatedOutput),
       decomposition: decompositionDecision(mutationPlan, validatedOutput, appliedMutations),
     },
+    inference: inferenceView(row.inferenceUsage),
   };
 }
 
@@ -461,6 +619,7 @@ export function serializeGroomingRunSummary(row: unknown): Obj {
     mutationPlan: _plan,
     appliedMutations: _applied,
     applications: _applications,
+    inferenceUsage: _inference,
     ...rest
   } = base as Obj & {
     rawOutput?: unknown;
@@ -470,6 +629,7 @@ export function serializeGroomingRunSummary(row: unknown): Obj {
     mutationPlan?: unknown;
     appliedMutations?: unknown;
     applications?: unknown;
+    inferenceUsage?: unknown;
   };
   return { ...rest, view: buildGroomingRunView(row) };
 }

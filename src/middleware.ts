@@ -221,14 +221,16 @@ export async function middleware(request: NextRequest) {
     return nextResponseWithSecurityHeaders(request);
   }
 
-  // Static assets (favicon, theme-init script, Next.js chunks) must load
+  // Static assets (favicon, theme scripts, Next.js chunks) must load
   // without auth so the OIDC login page can render its icon and theme.
   // Without this, the browser requests /favicon.ico and /_next/static/...
   // before the user is authenticated, gets redirected to /login, and the
-  // page shows a broken icon and no theme.
+  // page shows a broken icon and no theme. The vendored theme controller
+  // (#1820) is listed by exact path, like the shim, not by open prefix.
   if (
     request.nextUrl.pathname === "/favicon.ico" ||
     request.nextUrl.pathname === "/theme-init.js" ||
+    request.nextUrl.pathname === "/vendor/misospace-ui/theme.js" ||
     request.nextUrl.pathname.startsWith("/_next/static/") ||
     request.nextUrl.pathname.startsWith("/_next/image")
   ) {

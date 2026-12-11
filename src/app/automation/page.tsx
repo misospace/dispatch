@@ -212,11 +212,11 @@ function RepoCard({ repo, onDelete }: { repo: RepoOverview; onDelete?: () => voi
             disabled={syncing}
             className="text-xs"
           >
-            <RefreshCw className={`h-3 w-3 mr-1 ${syncing ? "animate-spin" : ""}`} /> Sync
+            <RefreshCw className={`h-3 w-3 ${syncing ? "animate-spin" : ""}`} /> Sync
           </Button>
           <Button variant="ghost" size="sm" asChild className="text-xs">
             <a href={`https://github.com/${repo.fullName}`} target="_blank" rel="noopener noreferrer">
-              <ExternalLink className="h-3 w-3 mr-1" /> GitHub
+              <ExternalLink className="h-3 w-3" /> GitHub
             </a>
           </Button>
           {onDelete && (
@@ -226,7 +226,7 @@ function RepoCard({ repo, onDelete }: { repo: RepoOverview; onDelete?: () => voi
               onClick={onDelete}
               className="text-destructive hover:text-destructive text-xs"
             >
-              <Trash2 className="h-3 w-3 mr-1" /> Remove
+              <Trash2 className="h-3 w-3" /> Remove
             </Button>
           )}
         </div>
@@ -362,7 +362,7 @@ export default function AutomationOverview() {
             <Link href="/automation/pr-fix-queue">
               PR Fix Queue
               {blockedCount !== null && blockedCount > 0 && (
-                <Badge variant="destructive" className="ml-1">{blockedCount}</Badge>
+                <Badge variant="destructive">{blockedCount}</Badge>
               )}
             </Link>
           </Button>
@@ -370,7 +370,7 @@ export default function AutomationOverview() {
             {showAddForm ? "Cancel" : "Add Repo"}
           </Button>
           <Button onClick={syncAll} disabled={syncing}>
-            <RefreshCw className={`h-4 w-4 mr-2 ${syncing ? "animate-spin" : ""}`} />
+            <RefreshCw className={`h-4 w-4 ${syncing ? "animate-spin" : ""}`} />
             {syncing ? "Syncing..." : "Sync All"}
           </Button>
         </div>

@@ -1,11 +1,42 @@
 import { NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
-import { handleApiError } from "@/lib/api-errors";
+import { errorResponse, handleApiError } from "@/lib/api-errors";
 import { prisma } from "@/lib/prisma";
 import { authorizeRequest, authErrorResponse } from "@/lib/auth";
 import { enforceRateLimit } from "@/lib/rate-limit";
 
 const RATE_LIMIT = { limit: 10, windowMs: 60_000 };
+
+// #1828: the retention setting must be a whole day count — parseInt("abc") is
+// NaN and an out-of-range value overflows Date, both surfacing as an invalid
+// cutoff instead of an actionable configuration error, so resolve it fail-closed.
+const DEFAULT_RETENTION_DAYS = 30;
+const MAX_RETENTION_DAYS = 36_500; // 100 years
+
+type RetentionResolution =
+  | { ok: true; days: number }
+  | { ok: false; message: string };
+
+function resolveRetentionDays(): RetentionResolution {
+  const raw = process.env.DISPATCH_CLOSED_ISSUE_RETENTION_DAYS;
+  // Blank falls back like unset, matching the repo's blank-means-unset convention.
+  if (raw === undefined || raw.trim() === "") {
+    return { ok: true, days: DEFAULT_RETENTION_DAYS };
+  }
+  const trimmed = raw.trim();
+  const invalid = (reason: string) => ({
+    ok: false as const,
+    message: `Invalid DISPATCH_CLOSED_ISSUE_RETENTION_DAYS "${trimmed}": ${reason}. Expected a whole number of days from 1 to ${MAX_RETENTION_DAYS}; unset defaults to ${DEFAULT_RETENTION_DAYS}.`,
+  });
+  if (!/^[0-9]+$/.test(trimmed)) {
+    return invalid("it is not a whole number");
+  }
+  const days = Number(trimmed);
+  if (!Number.isSafeInteger(days) || days < 1 || days > MAX_RETENTION_DAYS) {
+    return invalid(`it is outside the accepted range 1-${MAX_RETENTION_DAYS}`);
+  }
+  return { ok: true, days };
+}
 
 // #1775: the bulk retention delete must not cascade live state. The guarded
 // sync prune (src/lib/issue-sync.ts deleteIssue) refuses to delete an issue
@@ -29,11 +60,11 @@ const CANDIDATE_BATCH = 500;
 const PRUNE_TRANSACTION_TIMEOUT_MS = 120_000;
 
 // The live-state dependent set the sync prune refuses on (#1775): work in
-// flight or already recorded, coordination state, and policy parks. Keep in
-// sync with the deleteIssue classification in src/lib/issue-sync.ts.
-// Derived history (IssueLifecycleEvent, IssueLane) goes with the row and
-// nullable links (AuditLog, CapacityHandoff) survive the delete, so neither
-// excludes a candidate.
+// flight or already recorded, undo state, coordination state, and policy
+// parks. Keep in sync with the deleteIssue classification in
+// src/lib/issue-sync.ts. Derived history (IssueLifecycleEvent, IssueLane)
+// goes with the row and nullable links (AuditLog, CapacityHandoff) survive
+// the delete, so neither excludes a candidate.
 type DependentLookup = (
   tx: Prisma.TransactionClient,
   ids: string[],
@@ -49,6 +80,8 @@ const DEPENDENT_LOOKUPS: DependentLookup[] = [
   (tx, ids) => tx.groomingRun.findMany({ where: { issueId: { in: ids } }, distinct: ["issueId"], select: { issueId: true } })
     .then((rows) => rows.map((row) => row.issueId)),
   (tx, ids) => tx.groomingApplication.findMany({ where: { issueId: { in: ids } }, distinct: ["issueId"], select: { issueId: true } })
+    .then((rows) => rows.map((row) => row.issueId)),
+  (tx, ids) => tx.groomingUndoSnapshot.findMany({ where: { issueId: { in: ids } }, distinct: ["issueId"], select: { issueId: true } })
     .then((rows) => rows.map((row) => row.issueId)),
   (tx, ids) => tx.issueMutationGuard.findMany({ where: { issueId: { in: ids } }, distinct: ["issueId"], select: { issueId: true } })
     .then((rows) => rows.map((row) => row.issueId)),
@@ -82,7 +115,14 @@ export async function POST(request: Request) {
 
   const limited = enforceRateLimit(`prune-closed:${auth.throttleKey}`, RATE_LIMIT);
   if (limited) return limited;
-  const retentionDays = parseInt(process.env.DISPATCH_CLOSED_ISSUE_RETENTION_DAYS ?? "30", 10);
+
+  // #1828: a bad retention setting must fail before the transaction opens.
+  const retention = resolveRetentionDays();
+  if (!retention.ok) {
+    console.error(retention.message);
+    return errorResponse(retention.message, 500);
+  }
+  const retentionDays = retention.days;
   const cutoffDate = new Date();
   cutoffDate.setDate(cutoffDate.getDate() - retentionDays);
 
@@ -95,8 +135,26 @@ export async function POST(request: Request) {
           FOR UPDATE
         `;
         const candidateIds = candidates.map((candidate) => candidate.id);
+
+        // GroomingUndoSnapshot rows are undo state, not derived history:
+        // this bulk path must not cascade them away while they are live
+        // (#1736). They stop being live once they age past the same
+        // retention cutoff as their closed issue, so they are expired
+        // first, explicitly and counted (#1770 review): without it a
+        // groomed closed issue would be held forever, and with it a held
+        // issue is reclaimed once its newest snapshot ages out and the
+        // guarded sync prune (#1587) stops refusing it too. Inside the
+        // transaction so a timeout rolls the expiry back with the pass;
+        // every eligible snapshot hangs off a locked candidate, so the
+        // count cannot miss an in-flight write.
+        const expiredSnapshots = await tx.groomingUndoSnapshot.deleteMany({
+          where: {
+            createdAt: { lt: cutoffDate },
+            issue: { state: "closed", closedAt: { lt: cutoffDate } },
+          },
+        });
         if (candidateIds.length === 0) {
-          return { prunedCount: 0, excludedCount: 0 };
+          return { prunedCount: 0, excludedCount: 0, expiredUndoSnapshots: expiredSnapshots.count };
         }
 
         // Sequential, never fanned out: an interactive transaction is pinned
@@ -118,7 +176,7 @@ export async function POST(request: Request) {
           const deletion = await tx.issue.deleteMany({ where: { id: { in: batch } } });
           prunedCount += deletion.count;
         }
-        return { prunedCount, excludedCount: excluded.size };
+        return { prunedCount, excludedCount: excluded.size, expiredUndoSnapshots: expiredSnapshots.count };
       },
       {
         isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
@@ -130,6 +188,7 @@ export async function POST(request: Request) {
       success: true,
       prunedCount: result.prunedCount,
       excludedCount: result.excludedCount,
+      expiredUndoSnapshots: result.expiredUndoSnapshots,
       retentionDays,
       cutoffDate: cutoffDate.toISOString(),
     });

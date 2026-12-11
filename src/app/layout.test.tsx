@@ -248,20 +248,24 @@ describe("theme initialization under CSP (dispatch#841)", () => {
     );
   }
 
-  it("loads the theme initialiser from a self-hosted script before first paint", () => {
+  it("loads the migration shim and vendored theme controller before first paint, in order", () => {
     const html = servedHtml();
-    const scriptIdx = html.indexOf('src="/theme-init.js"');
     const bodyIdx = html.indexOf("<body");
-    // Must exist, and must sit in <head> (before <body>): a classic script
-    // there is render-blocking, so the theme class is applied before first
-    // paint. A script moved into the body (or made async/defer) fails this.
-    expect(scriptIdx).toBeGreaterThan(-1);
     expect(bodyIdx).toBeGreaterThan(-1);
-    expect(scriptIdx).toBeLessThan(bodyIdx);
-    const scriptTag = html.slice(html.lastIndexOf("<script", scriptIdx), html.indexOf(">", scriptIdx) + 1);
-    // Render-blocking: no async/defer/module, and served from 'self'.
-    expect(scriptTag).not.toMatch(/\b(async|defer|module)\b/);
-    expect(scriptTag).toContain('src="/theme-init.js"');
+    const shimIdx = html.indexOf('src="/theme-init.js"');
+    const controllerIdx = html.indexOf('src="/vendor/misospace-ui/theme.js"');
+    // Both must exist and sit in <head> (before <body>): classic scripts there
+    // are render-blocking, so the theme class is applied before first paint.
+    // Order matters: the shim must migrate before the controller hydrates.
+    expect(shimIdx).toBeGreaterThan(-1);
+    expect(controllerIdx).toBeGreaterThan(-1);
+    expect(shimIdx).toBeLessThan(controllerIdx);
+    expect(controllerIdx).toBeLessThan(bodyIdx);
+    for (const srcIdx of [shimIdx, controllerIdx]) {
+      const scriptTag = html.slice(html.lastIndexOf("<script", srcIdx), html.indexOf(">", srcIdx) + 1);
+      // Render-blocking: no async/defer/module, and served from 'self'.
+      expect(scriptTag).not.toMatch(/\b(async|defer|module)\b/);
+    }
   });
 
   it("renders no inline script that the script-src 'self' policy would block", () => {
@@ -276,12 +280,14 @@ describe("theme initialization under CSP (dispatch#841)", () => {
     expect(inlineScripts).toEqual([]);
   });
 
-  it("the self-hosted initialiser still implements theme restoration", () => {
-    // Fails if the file is emptied, renamed, or stops restoring the stored
-    // preference — i.e. if the initialiser stops doing its job.
+  it("the migration shim hands the legacy preference to the shared key and writes no class", () => {
+    // Fails if the shim stops migrating `dispatch-theme`, starts writing a
+    // theme class itself (the vendored controller is the single writer), or
+    // is emptied/renamed (dispatch#841/#1820).
     const src = readFileSync(resolve(process.cwd(), "public/theme-init.js"), "utf8");
     expect(src).toContain("dispatch-theme");
-    expect(src).toContain("prefers-color-scheme: dark");
-    expect(src).toContain('classList.add("dark")');
+    expect(src).toContain("misospace-ui-theme");
+    expect(src).toContain('removeItem("dispatch-theme")');
+    expect(src).not.toMatch(/classList/);
   });
 });
