@@ -16,6 +16,28 @@ export type PrFixQueueClient = {
     // transaction wrapper always provides it, and the fence fails CLOSED
     // when it is absent on a candidate with a linked issue.
     findFirstLocked?: (repo: string, issue: number) => Promise<{ currentLane: string | null } | null>;
+    // #1713 review: the demotion's lock-hierarchy boundary — a
+    // `SELECT ... FOR UPDATE OF "Issue"` keyed by (repo, issue number)
+    // case-insensitively, returning `{ id, currentLane }` or null for a missing
+    // row. The demotion takes this lock BEFORE any queue-row write, matching
+    // the #1503 issuance fence's Issue-before-queue order so the two can never
+    // deadlock. FOR UPDATE, not FOR SHARE: the demotion X-writes this row later
+    // in the same transaction, and an S→X upgrade while holding a queue-row
+    // lock can deadlock against a concurrent fence share lock. Optional like
+    // `findFirstLocked`: only the production transaction wrapper provides it,
+    // and the demotion fails CLOSED (defers) when it is absent.
+    lockForUpdate?: (repo: string, issue: number) => Promise<{ id: string; currentLane: string | null } | null>;
+    // #1713: write-time lane re-classification (escalation → default on design
+    // settle). Conditional (CAS) so a concurrent operator lane change wins: the
+    // caller pins the observed `currentLane` and treats `count !== 1` as a lost
+    // race. Optional like the other additive delegates — an absent surface makes
+    // the demotion a no-op rather than a blind write.
+    updateMany?: (args: any) => Promise<{ count: number }>;
+  };
+  // #1713: the lane-history audit row written alongside a demotion. Optional so
+  // legacy/test clients without the model keep the demotion a no-op.
+  issueLane?: {
+    create: (args: any) => Promise<any>;
   };
 // #1419: agent-run liveness ledger for the dead-owner recovery probes.
 // Optional so legacy/test clients without the model keep the fail-closed

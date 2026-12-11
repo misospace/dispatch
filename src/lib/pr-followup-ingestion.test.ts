@@ -1059,6 +1059,77 @@ describe("ingestCheckRunEvent", () => {
     );
   });
 
+  // #1713 review (recurrence caller wiring): the scan-failure recurrence is the
+  // one production caller that hard-supplies `lane = "ESCALATED"` from an
+  // out-of-transaction `issue.currentLane` read. It must mark that lane
+  // `parentDerivedLane` so enqueue re-derives it under the Issue lock and lowers
+  // it if a concurrent demotion already moved the issue to default. These assert
+  // the marker on the captured enqueue hand-off, not just the resulting lane.
+  it("marks a scan-failure recurrence's supplied ESCALATED lane as parent-derived (#1713)", async () => {
+    process.env.PR_FOLLOWUP_BOT_IDENTITIES = "itsmiso-ai";
+    setLaneConfig({
+      lanes: [
+        { id: "normal", title: "Normal", claimable: true, role: "default" },
+        { id: "frontier", title: "Frontier", claimable: true, role: "escalation" },
+      ],
+    });
+    evidenceEnqueueInputs.length = 0;
+    const client = makeClient({
+      body: buildFailureMarker("abc123", "Vulnerability Scan"),
+      currentLane: "frontier",
+    });
+
+    await ingestCheckRunEvent(client, {
+      repoFullName: "misospace/dispatch",
+      headRepoFullName: "misospace/dispatch",
+      prNumber: 42,
+      branch: "fix/test",
+      url: "https://github.com/misospace/dispatch/actions/runs/123",
+      title: "Fix test issue",
+      author: "itsmiso-ai",
+      checkName: "Vulnerability Scan",
+      conclusion: "failure",
+      checkRunId: "cr-scan-marker",
+      checkDetails: "found CVE-2026-1234",
+      linkedIssue: 123,
+    });
+
+    expect(evidenceEnqueueInputs).toHaveLength(1);
+    expect(evidenceEnqueueInputs[0].lane).toBe("ESCALATED");
+    expect(evidenceEnqueueInputs[0].parentDerivedLane).toBe(true);
+  });
+
+  it("does not mark a non-escalation recurrence lane as parent-derived (#1713)", async () => {
+    process.env.PR_FOLLOWUP_BOT_IDENTITIES = "itsmiso-ai";
+    setLaneConfig({
+      lanes: [
+        { id: "normal", title: "Normal", claimable: true, role: "default" },
+        { id: "frontier", title: "Frontier", claimable: true, role: "escalation" },
+      ],
+    });
+    evidenceEnqueueInputs.length = 0;
+    const client = makeClient({ body: buildFailureMarker("abc123", "Vulnerability Scan"), currentLane: "normal" });
+
+    await ingestCheckRunEvent(client, {
+      repoFullName: "misospace/dispatch",
+      headRepoFullName: "misospace/dispatch",
+      prNumber: 42,
+      branch: "fix/test",
+      url: "https://github.com/misospace/dispatch/actions/runs/123",
+      title: "Fix test issue",
+      author: "itsmiso-ai",
+      checkName: "Vulnerability Scan",
+      conclusion: "failure",
+      checkRunId: "cr-scan-nomarker",
+      checkDetails: "found CVE-2026-1234",
+      linkedIssue: 123,
+    });
+
+    expect(evidenceEnqueueInputs).toHaveLength(1);
+    expect(evidenceEnqueueInputs[0].lane).toBe("NORMAL");
+    expect(evidenceEnqueueInputs[0].parentDerivedLane).toBeFalsy();
+  });
+
   it("keeps a marked issue on a non-escalation lane in NORMAL", async () => {
     process.env.PR_FOLLOWUP_BOT_IDENTITIES = "itsmiso-ai";
     setLaneConfig({
@@ -3213,5 +3284,128 @@ describe("head-repo verification (#1637)", () => {
     expect(await ingestMergeConflict(missing, conflictOpts)).toBeNull();
     expect(missing.items).toHaveLength(0);
     expect(evidenceEnqueueInputs).toHaveLength(1); // only the matching-head enqueue
+  });
+});
+
+// ─── #1713: escalation demotion at follow-up ingestion ────────────────────────
+//
+// End-to-end wiring: a follow-up on a design-classed issue whose linked PR is
+// open + non-draft + published must (a) demote the issue lane and (b) land the
+// enqueued item on the default lane, so escalation consumers never see it. A
+// still-draft PR must NOT demote and must keep the item escalation-classified.
+describe("escalation demotion at ingestion (#1713)", () => {
+  beforeEach(() => {
+    setLaneConfig({
+      lanes: [
+        { id: "default", title: "Default", claimable: true, role: "default" },
+        { id: "frontier", title: "Frontier", claimable: true, role: "escalation" },
+        { id: "backlog", title: "Backlog", claimable: false },
+      ],
+    });
+    delete process.env.DISPATCH_PR_FIX_AGENTS;
+  });
+  afterEach(() => resetLaneConfig());
+
+  // A mutable client whose issue object is SHARED between the top-level and the
+  // transaction delegates, so a demotion's lane flip is visible to the enqueue
+  // escalation re-read that runs later in the same ingestEvent call.
+  function makeSettledClient(opts: { lane: string; labels?: string[] }) {
+    const issue = { id: "iss-1", currentLane: opts.lane, labels: opts.labels ?? [] };
+    const items: any[] = [];
+    const issueLanes: any[] = [];
+    const history: any[] = [];
+    let seq = 0;
+    const delegates = () => ({
+      issue: {
+        findFirst: async ({ where }: any) =>
+          where?.number === 5 && where?.repository ? issue : null,
+        lockForUpdate: async (_repo: string, num: number) =>
+          num === 5 ? { id: issue.id, currentLane: issue.currentLane } : null,
+        updateMany: async ({ where, data }: any) => {
+          if (where.id === issue.id && where.currentLane === issue.currentLane) {
+            issue.currentLane = data.currentLane;
+            return { count: 1 };
+          }
+          return { count: 0 };
+        },
+      },
+      issueLane: { create: async ({ data }: any) => { issueLanes.push(data); return data; } },
+      lease: { findFirst: async () => null },
+      prFixQueueItem: {
+        findUnique: async () => (items.length ? { ...items[items.length - 1] } : null),
+        findMany: async ({ where }: any) =>
+          items.filter(
+            (it: any) =>
+              (where?.issue === undefined || it.issue === where.issue) &&
+              (where?.repo === undefined || String(it.repo).toLowerCase() === String(where.repo).toLowerCase()),
+          ),
+        create: async ({ data }: any) => {
+          const it = { id: `i${++seq}`, queuedAt: new Date(), updatedAt: new Date(), ...data };
+          items.push(it);
+          return it;
+        },
+        update: async () => items[0] ?? {},
+        updateMany: async () => ({ count: 0 }),
+      },
+      prFixHistory: { create: async ({ data }: any) => { history.push(data); return data; } },
+      prFixEvidence: { findFirst: async () => null, findMany: async () => [], upsert: async ({ create }: any) => create },
+    });
+    const client = delegates() as any;
+    client.$transaction = async (fn: any) => fn(delegates());
+    return { client, issue, items, issueLanes, history };
+  }
+
+  const commentOpts = {
+    repoFullName: "Org/Repo",
+    prNumber: 42,
+    branch: "courier/issue-5",
+    url: "https://github.com/Org/Repo/pull/42",
+    title: "Fix the thing #5",
+    author: "github-actions[bot]",
+    commentBody: "Fix the lint error in src/foo.ts",
+    commentId: "c-1",
+    headRepoFullName: "Org/Repo",
+    linkedIssue: 5,
+    headSha: "abc123",
+  };
+
+  it("demotes the issue and lands the follow-up item on the default lane for an open non-draft PR", async () => {
+    const { client, issue, items, issueLanes, history } = makeSettledClient({ lane: "frontier", labels: ["owner/default-owner"] });
+    await ingestCommentEvent(client, {
+      ...commentOpts,
+      prState: "open",
+      prMergedAt: null,
+      prIsDraft: false,
+    });
+
+    expect(issue.currentLane).toBe("default");
+    expect(issueLanes).toHaveLength(1);
+    expect(items).toHaveLength(1);
+    expect(items[0].lane).toBe("NORMAL");
+    // The demotion ran before the enqueue, so the item it created carries the
+    // queue-side audit trail (#1713 review).
+    const demotionNotes = history.filter((h) => String(h.note ?? "").includes("#1713 demotion"));
+    expect(demotionNotes).toHaveLength(1);
+    expect(demotionNotes[0]).toMatchObject({ itemId: items[0].id, lane: "NORMAL" });
+    expect(String(demotionNotes[0].note)).toContain("frontier -> default");
+    // The note is carried INTO the enqueue (which writes it in that
+    // transaction), not written best-effort after it.
+    expect(String(evidenceEnqueueInputs.at(-1)?.demotionAuditNote)).toContain("#1713 demotion");
+  });
+
+  it("keeps escalation routing for an escalation issue whose PR is still a draft", async () => {
+    const { client, issue, items, issueLanes, history } = makeSettledClient({ lane: "frontier", labels: ["owner/default-owner"] });
+    await ingestCommentEvent(client, {
+      ...commentOpts,
+      prState: "open",
+      prMergedAt: null,
+      prIsDraft: true,
+    });
+
+    expect(issue.currentLane).toBe("frontier");
+    expect(issueLanes).toHaveLength(0);
+    expect(items).toHaveLength(1);
+    expect(items[0].lane).toBe("ESCALATED");
+    expect(history.filter((h) => String(h.note ?? "").includes("#1713 demotion"))).toHaveLength(0);
   });
 });

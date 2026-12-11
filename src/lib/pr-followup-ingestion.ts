@@ -8,7 +8,7 @@
  * (real-time GitHub event reception). Both paths converge on the same ingestion logic.
  */
 
-import { EnqueuePrFixInput, enqueuePrFixItem, normalizeQueueRepo, recordPrFixEvidenceBaseline, PrFixQueueClient } from "@/lib/pr-fix-queue";
+import { EnqueuePrFixInput, enqueuePrFixItem, normalizeQueueRepo, recordPrFixEvidenceBaseline, PrFixQueueClient, demoteEscalatedIssueForOpenPr, escalationDemotionAuditNote, type EscalationDemotionInput } from "@/lib/pr-fix-queue";
 import { CONFLICTING_STATUSES, FAILURE_CONCLUSIONS } from "@/lib/linked-pr-health";
 import { rebaseWorkItem } from "@/lib/pr-fix-rebase";
 import { extractFailureMarker, extractFailureWorkflow, isScanFailure } from "@/lib/ci-failure-ingestion";
@@ -796,7 +796,46 @@ async function ingestEvent(client: PrFixQueueClient, event: PrFollowupEvent): Pr
   // gate in #1622/#1634).
   if (!isHeadRepoOfBaseRepo(event.headRepoFullName, event.repoFullName)) return null;
 
+  // #1713: demote a design-classed issue to the default lane once its design
+  // phase is settled (linked PR open + non-draft + published head). Runs
+  // BEFORE the enqueue so this event's own item lands on the default lane and
+  // the enqueue's #1503 escalation re-read sees the demoted issue. Best-effort:
+  // a deferred demotion leaves the item escalation-classified and a later
+  // follow-up retries it — ingestion itself never fails on it.
+  let demotionAuditNote: string | null = null;
+  if (event.linkedIssue !== null && event.linkedIssue !== undefined) {
+    const demotionInput: EscalationDemotionInput = {
+      repoFullName: event.repoFullName,
+      prNumber: event.prNumber,
+      linkedIssue: event.linkedIssue,
+      prState: event.prState,
+      prMergedAt: event.prMergedAt,
+      prIsDraft: event.prIsDraft,
+      headSha: event.headSha,
+    };
+    try {
+      const demotion = await demoteEscalatedIssueForOpenPr(client, demotionInput);
+      // No row existed to carry the demotion note, so this event's enqueue owns
+      // that audit trail — written in the enqueue's own transaction, so the
+      // item can never commit without it.
+      if (demotion.demoted && !demotion.rowPresent) demotionAuditNote = escalationDemotionAuditNote(demotionInput);
+    } catch (error) {
+      console.warn("[pr-followup-ingestion] escalation demotion attempt failed (#1713)", {
+        repo: event.repoFullName,
+        pr: event.prNumber,
+        issue: event.linkedIssue,
+        errorType: error instanceof Error ? error.name : typeof error,
+      });
+    }
+  }
+
   let { lane, type, reason, feedback } = descriptor.workItem(event);
+  // #1713: true only when the branch below hard-supplies `lane = "ESCALATED"`
+  // from the issue's out-of-transaction `currentLane` read. Enqueue re-derives a
+  // parent-derived lane under the Issue lock and lowers it if a concurrent
+  // demotion already moved the issue back to default; an unmarked lane is never
+  // lowered. See `EnqueuePrFixInput.parentDerivedLane`.
+  let laneIsParentDerived = false;
   if (event.eventType === "check_run" && event.linkedIssue !== null && event.linkedIssue !== undefined) {
     const checkName = event.checkName ?? "unknown";
     const excerpt = event.body?.trim() ?? "";
@@ -813,6 +852,12 @@ async function ingestEvent(client: PrFixQueueClient, event: PrFollowupEvent): Pr
       const hasExplicitEscalationLane = getConfiguredLanes().some(
         (lane) => lane.claimable && lane.role === "escalation" && lane.id === escalationLane?.id,
       );
+      // #1713: only a STILL escalation-classified issue re-escalates a recurring
+      // scan failure. The demotion above ran first, so once the design is settled
+      // (open, non-draft, published PR) `currentLane` is the default lane and this
+      // branch stays inert by design — a scan failure on a PR against a demoted
+      // issue is follow-up work for the default lane, not a re-opening of the
+      // design phase. Intentional, not an oversight.
       if (
         signature &&
         isScanFailure(checkName, checkName, excerpt) &&
@@ -821,6 +866,7 @@ async function ingestEvent(client: PrFixQueueClient, event: PrFollowupEvent): Pr
       ) {
         const workflow = extractFailureWorkflow(issue.body) ?? checkName;
         lane = "ESCALATED";
+        laneIsParentDerived = true;
         feedback = `Recurrence of scan failure filed as #${event.linkedIssue} (workflow ${workflow}, signature ${signature}).\n${feedback}`;
       }
     } catch (error) {
@@ -837,6 +883,7 @@ async function ingestEvent(client: PrFixQueueClient, event: PrFollowupEvent): Pr
     repo: event.repoFullName,
     pr: event.prNumber,
     lane,
+    parentDerivedLane: laneIsParentDerived,
     type,
     reason,
     feedback,
@@ -847,6 +894,7 @@ async function ingestEvent(client: PrFixQueueClient, event: PrFollowupEvent): Pr
     title: event.title,
     headSha: event.headSha ?? null,
     author: event.author,
+    demotionAuditNote,
     ...evidence,
   });
 
@@ -872,6 +920,10 @@ export async function ingestCommentEvent(
     /** PR head repository full name (#1637); required proof for queue work. */
     headRepoFullName?: string | null;
     linkedIssue?: number | null;
+    /** #1713: PR lifecycle facts so a comment can prove a settled design. */
+    prState?: string | null;
+    prMergedAt?: string | null;
+    prIsDraft?: boolean | null;
     /** The comment author's login (drives the durable `actor=` slot). */
     actorLogin?: string | null;
     updatedAt?: string | null;
@@ -891,6 +943,9 @@ export async function ingestCommentEvent(
     id: opts.commentId,
     headRepoFullName: opts.headRepoFullName ?? null,
     linkedIssue: opts.linkedIssue,
+    prState: opts.prState,
+    prMergedAt: opts.prMergedAt,
+    prIsDraft: opts.prIsDraft,
     actorLogin: opts.actorLogin,
     updatedAt: opts.updatedAt,
     headSha: opts.headSha ?? null,
@@ -917,6 +972,7 @@ export async function ingestReviewEvent(
     headRepoFullName?: string | null;
     prState?: string | null;
     prMergedAt?: string | null;
+    prIsDraft?: boolean | null;
     linkedIssue?: number | null;
     /** The review author's login (drives the durable `actor=` slot). */
     actorLogin?: string | null;
@@ -940,6 +996,7 @@ export async function ingestReviewEvent(
     headRepoFullName: opts.headRepoFullName ?? null,
     prState: opts.prState,
     prMergedAt: opts.prMergedAt,
+    prIsDraft: opts.prIsDraft,
     linkedIssue: opts.linkedIssue,
     actorLogin: opts.actorLogin,
     commitId: opts.commitId,
@@ -975,6 +1032,7 @@ export async function ingestReviewCommentEvent(
     headRepoFullName?: string | null;
     prState?: string | null;
     prMergedAt?: string | null;
+    prIsDraft?: boolean | null;
     linkedIssue?: number | null;
     /** The review-comment author's login (drives the durable `actor=` slot). */
     actorLogin?: string | null;
@@ -1001,6 +1059,7 @@ export async function ingestReviewCommentEvent(
     headRepoFullName: opts.headRepoFullName ?? null,
     prState: opts.prState,
     prMergedAt: opts.prMergedAt,
+    prIsDraft: opts.prIsDraft,
     linkedIssue: opts.linkedIssue,
     actorLogin: opts.actorLogin,
     commitId: opts.commitId,
@@ -1035,6 +1094,10 @@ export async function ingestCheckRunEvent(
     /** PR head repository full name (#1637); required proof for queue work. */
     headRepoFullName?: string | null;
     linkedIssue?: number | null;
+    /** #1713: PR lifecycle facts so a failing check can prove a settled design. */
+    prState?: string | null;
+    prMergedAt?: string | null;
+    prIsDraft?: boolean | null;
     checkStatus?: string | null;
     completedAt?: string | null;
     headSha?: string | null;
@@ -1056,6 +1119,9 @@ export async function ingestCheckRunEvent(
     checkName: opts.checkName,
     headRepoFullName: opts.headRepoFullName ?? null,
     linkedIssue: opts.linkedIssue,
+    prState: opts.prState,
+    prMergedAt: opts.prMergedAt,
+    prIsDraft: opts.prIsDraft,
     checkStatus: opts.checkStatus,
     completedAt: opts.completedAt,
     headSha: opts.headSha ?? null,
@@ -1080,6 +1146,7 @@ export async function ingestMergeStateEvent(
     headRepoFullName?: string | null;
     prState?: string | null;
     prMergedAt?: string | null;
+    prIsDraft?: boolean | null;
     linkedIssue?: number | null;
     headSha?: string | null;
     source?: "sync" | "webhook";
@@ -1099,6 +1166,7 @@ export async function ingestMergeStateEvent(
     mergeStateStatus: opts.mergeStateStatus,
     prState: opts.prState,
     prMergedAt: opts.prMergedAt,
+    prIsDraft: opts.prIsDraft,
     linkedIssue: opts.linkedIssue,
     headSha: opts.headSha ?? null,
     source: opts.source,
@@ -1434,6 +1502,12 @@ export interface PrFollowupEvent {
   mergeStateStatus?: string;
   prState?: string | null;
   prMergedAt?: string | null;
+  /**
+   * #1713: the PR's draft flag. `false` proves the PR is out of draft (a
+   * settled design); null/undefined means unverifiable and fails the demotion
+   * check closed. Populated by the sync/webhook projections from the PR object.
+   */
+  prIsDraft?: boolean | null;
   linkedIssue?: number | null;
   /** review_comment only: the file and line the inline comment is anchored to. */
   path?: string | null;
