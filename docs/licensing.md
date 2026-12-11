@@ -12,6 +12,8 @@ No stable Prisma release omits that dependency: 7.10.1 is the newest 7.x, every 
 
 A dependency-tree relationship alone does not establish a combined work or complete redistribution compliance.
 
+The app's visual language is vendored from the Misospace design system ([misospace/ui](https://github.com/misospace/ui)), an AGPL-3.0-only repository (dispatch#1820). The checked-in copies live under `vendor/misospace-ui/` with the upstream manifest and a pinned release digest, and `NOTICE` names the component, the version, and its license. Build and CI verify the vendored bytes against that pin; see [design-system.md](design-system.md).
+
 ## What CI verifies about the shipped artifacts
 
 CI reads the artifacts back instead of trusting the build recipe (dispatch#1722). `scripts/license-verify.mjs` checks that:

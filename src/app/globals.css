@@ -1,84 +1,61 @@
 @import "tailwindcss";
 
-@theme {
-  --color-border: hsl(var(--border));
-  --color-input: hsl(var(--input));
-  --color-ring: hsl(var(--ring));
-  --color-background: hsl(var(--background));
-  --color-foreground: hsl(var(--foreground));
+/*
+ * Vendored Misospace design system v0.1.0 (misospace/ui), pinned in
+ * vendor/misospace-ui/PIN.json and integrity-gated by
+ * scripts/misospace-ui-vendor.mjs (#1820). tokens.css defines every --ms-*
+ * custom property for both themes and has no element selectors. Do not edit
+ * it in place — bump the pin. primitives.css (the ms-* component classes) is
+ * vendored but not imported: no Dispatch component uses an ms-* class yet, so
+ * shipping it would be dead CSS. Import it in the follow-up that migrates
+ * components onto those classes.
+ */
+@import "../../vendor/misospace-ui/design/tokens.css";
 
-  --color-primary: hsl(var(--primary));
-  --color-primary-foreground: hsl(var(--primary-foreground));
+/*
+ * Dark styling follows the shared controller (#1820), which toggles `ms-dark`
+ * on <html> (see vendor/misospace-ui/design/theme.js). Without this the
+ * `dark:` variants would keep reacting to the OS media query while everything
+ * else follows the toggle.
+ */
+@custom-variant dark (&:where(.ms-dark, .ms-dark *));
 
-  --color-secondary: hsl(var(--secondary));
-  --color-secondary-foreground: hsl(var(--secondary-foreground));
+/*
+ * `inline` keeps the var() indirection in the generated utilities, so values
+ * re-resolve at the element under `ms-dark` instead of being frozen at :root.
+ */
+@theme inline {
+  --color-border: var(--ms-border);
+  --color-input: var(--ms-input);
+  --color-ring: var(--ms-ring);
+  --color-background: var(--ms-background);
+  --color-foreground: var(--ms-foreground);
 
-  --color-destructive: hsl(var(--destructive));
-  --color-destructive-foreground: hsl(var(--destructive-foreground));
+  --color-primary: var(--ms-primary);
+  --color-primary-foreground: var(--ms-primary-foreground);
 
-  --color-muted: hsl(var(--muted));
-  --color-muted-foreground: hsl(var(--muted-foreground));
+  --color-secondary: var(--ms-secondary);
+  --color-secondary-foreground: var(--ms-secondary-foreground);
 
-  --color-accent: hsl(var(--accent));
-  --color-accent-foreground: hsl(var(--accent-foreground));
+  --color-destructive: var(--ms-destructive);
+  --color-destructive-foreground: var(--ms-destructive-foreground);
 
-  --color-popover: hsl(var(--popover));
-  --color-popover-foreground: hsl(var(--popover-foreground));
+  --color-muted: var(--ms-muted);
+  --color-muted-foreground: var(--ms-muted-foreground);
 
-  --color-card: hsl(var(--card));
-  --color-card-foreground: hsl(var(--card-foreground));
+  --color-accent: var(--ms-accent);
+  --color-accent-foreground: var(--ms-accent-foreground);
 
-  --radius-sm: calc(var(--radius) - 4px);
-  --radius-md: calc(var(--radius) - 2px);
-  --radius-lg: var(--radius);
-  --radius-xl: var(--radius);
-}
+  --color-popover: var(--ms-popover);
+  --color-popover-foreground: var(--ms-popover-foreground);
 
-@layer base {
-  :root {
-    --background: 0 0% 100%;
-    --foreground: 222.2 84% 4.9%;
-    --card: 0 0% 100%;
-    --card-foreground: 222.2 84% 4.9%;
-    --popover: 0 0% 100%;
-    --popover-foreground: 222.2 84% 4.9%;
-    --primary: 222.2 47.4% 11.2%;
-    --primary-foreground: 210 40% 98%;
-    --secondary: 210 40% 96.1%;
-    --secondary-foreground: 222.2 47.4% 11.2%;
-    --muted: 210 40% 96.1%;
-    --muted-foreground: 215.4 16.3% 46.9%;
-    --accent: 210 40% 96.1%;
-    --accent-foreground: 222.2 47.4% 11.2%;
-    --destructive: 0 84.2% 60.2%;
-    --destructive-foreground: 210 40% 98%;
-    --border: 214.3 31.8% 91.4%;
-    --input: 214.3 31.8% 91.4%;
-    --ring: 222.2 84% 4.9%;
-    --radius: 0.5rem;
-  }
+  --color-card: var(--ms-card);
+  --color-card-foreground: var(--ms-card-foreground);
 
-  .dark {
-    --background: 222.2 84% 4.9%;
-    --foreground: 210 40% 98%;
-    --card: 222.2 84% 4.9%;
-    --card-foreground: 210 40% 98%;
-    --popover: 222.2 84% 4.9%;
-    --popover-foreground: 210 40% 98%;
-    --primary: 210 40% 98%;
-    --primary-foreground: 210 47.4% 11.2%;
-    --secondary: 217.2 32.6% 17.5%;
-    --secondary-foreground: 210 40% 98%;
-    --muted: 217.2 32.6% 17.5%;
-    --muted-foreground: 215 20.2% 65.1%;
-    --accent: 217.2 32.6% 17.5%;
-    --accent-foreground: 210 40% 98%;
-    --destructive: 0 62.8% 30.6%;
-    --destructive-foreground: 210 40% 98%;
-    --border: 217.2 32.6% 17.5%;
-    --input: 217.2 32.6% 17.5%;
-    --ring: 212.7 26.8% 83.9%;
-  }
+  --radius-sm: var(--ms-radius-sm);
+  --radius-md: var(--ms-radius-md);
+  --radius-lg: var(--ms-radius-lg);
+  --radius-xl: var(--ms-radius);
 }
 
 @layer base {
@@ -90,34 +67,52 @@
   }
 }
 
+/*
+ * Status/priority badges (#1820): token-colored text on a ~12% tint of the
+ * same color, the treatment the shared tokens document. The component sets
+ * only the `--label-color` custom property; the values live per theme in the
+ * vendored tokens.css, never in JS. The tint stays inside @supports so a
+ * browser without color-mix keeps a transparent badge; the bundler's naive
+ * fallback (solid fill in the text color) would render the label invisible.
+ */
+.label-tint {
+  color: var(--label-color);
+}
+
+@supports (background-color: color-mix(in srgb, red 10%, transparent)) {
+  .label-tint {
+    background-color: color-mix(in srgb, var(--label-color) 12%, transparent);
+  }
+}
+
 /* Dark mode overrides for common hardcoded Tailwind colors */
-.dark .bg-white { background-color: hsl(var(--background)); }
-.dark .bg-gray-50 { background-color: hsl(var(--background)); }
-.dark .bg-gray-100 { background-color: hsl(var(--secondary)); }
-.dark .bg-gray-200 { background-color: hsl(var(--muted)); }
-.dark .bg-gray-950 { background-color: hsl(var(--background)); }
+.ms-dark .bg-white { background-color: var(--ms-background); }
+.ms-dark .bg-gray-50 { background-color: var(--ms-background); }
+.ms-dark .bg-gray-100 { background-color: var(--ms-secondary); }
+.ms-dark .bg-gray-200 { background-color: var(--ms-muted); }
+.ms-dark .bg-gray-950 { background-color: var(--ms-background); }
 
-.dark .text-gray-900 { color: hsl(var(--foreground)); }
-.dark .text-gray-800 { color: hsl(var(--foreground)); }
-.dark .text-gray-600 { color: hsl(var(--muted-foreground)); }
-.dark .text-gray-500 { color: hsl(var(--muted-foreground)); }
-.dark .text-gray-400 { color: hsl(var(--muted-foreground)); }
+.ms-dark .text-gray-900 { color: var(--ms-foreground); }
+.ms-dark .text-gray-800 { color: var(--ms-foreground); }
+.ms-dark .text-gray-600 { color: var(--ms-muted-foreground); }
+.ms-dark .text-gray-500 { color: var(--ms-muted-foreground); }
+.ms-dark .text-gray-400 { color: var(--ms-muted-foreground); }
 
-.dark .border-gray-200 { border-color: hsl(var(--border)); }
-.dark .border-gray-300 { border-color: hsl(var(--border)); }
+.ms-dark .border-gray-200 { border-color: var(--ms-border); }
+.ms-dark .border-gray-300 { border-color: var(--ms-border); }
 
-.dark .bg-muted { background-color: hsl(var(--muted)); }
-.dark .text-muted-foreground { color: hsl(var(--muted-foreground)); }
+.ms-dark .bg-muted { background-color: var(--ms-muted); }
+.ms-dark .text-muted-foreground { color: var(--ms-muted-foreground); }
 
-.dark .bg-card { background-color: hsl(var(--card)); }
-.dark .text-card-foreground { color: hsl(var(--card-foreground)); }
-.dark .bg-popover { background-color: hsl(var(--popover)); }
-.dark .text-popover-foreground { color: hsl(var(--popover-foreground)); }
-.dark .bg-primary { background-color: hsl(var(--primary)); }
-.dark .text-primary-foreground { color: hsl(var(--primary-foreground)); }
-.dark .bg-secondary { background-color: hsl(var(--secondary)); }
-.dark .text-secondary-foreground { color: hsl(var(--secondary-foreground)); }
-.dark .bg-accent { background-color: hsl(var(--accent)); }
-.dark .text-accent-foreground { color: hsl(var(--accent-foreground)); }
-.dark .bg-destructive { background-color: hsl(var(--destructive)); }
-.dark .text-destructive-foreground { color: hsl(var(--destructive-foreground)); }
+.ms-dark .bg-card { background-color: var(--ms-card); }
+.ms-dark .text-card-foreground { color: var(--ms-card-foreground); }
+.ms-dark .bg-popover { background-color: var(--ms-popover); }
+.ms-dark .text-popover-foreground { color: var(--ms-popover-foreground); }
+.ms-dark .bg-primary { background-color: var(--ms-primary); }
+.ms-dark .text-primary-foreground { color: var(--ms-primary-foreground); }
+.ms-dark .bg-secondary { background-color: var(--ms-secondary); }
+.ms-dark .text-secondary-foreground { color: var(--ms-secondary-foreground); }
+.ms-dark .bg-accent { background-color: var(--ms-accent); }
+.ms-dark .text-accent-foreground { color: var(--ms-accent-foreground); }
+.ms-dark .bg-destructive { background-color: var(--ms-destructive); }
+.ms-dark .text-destructive-foreground { color: var(--ms-destructive-foreground); }

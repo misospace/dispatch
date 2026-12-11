@@ -1,20 +1,40 @@
 /*
- * Theme initialiser, loaded render-blocking from <head> (see src/app/layout.tsx).
+ * Preference migration shim, loaded render-blocking from <head> before the
+ * vendored Misospace theme controller (see src/app/layout.tsx).
+ *
+ * It writes NO theme class. The single writer of the `ms-dark` class is the
+ * vendored controller at /vendor/misospace-ui/theme.js (misospace/ui,
+ * vendor/misospace-ui/PIN.json). This file only carries the pre-#1820 user
+ * preference forward into the shared controller's storage:
+ *
+ *   - legacy key:    "dispatch-theme"   (values "light" | "dark")
+ *   - shared key:    "misospace-ui-theme" (values "light" | "dark" | "system")
+ *
+ * Precedence: a valid value under the shared key is the user's newer choice
+ * and always wins; the legacy value is copied only when the shared key is
+ * absent or corrupt. The legacy key is then removed so exactly one setting
+ * remains. Any localStorage failure (private browsing) is swallowed: the
+ * controller then falls back to the OS setting.
  *
  * Lives in a static file served from 'self' rather than inline because the
- * CSP tightened in #829 sets `script-src 'self'` with no 'unsafe-inline',
- * nonce, or hash. An inline copy of this script is blocked by the policy and
- * the theme class is never applied (dark mode silently dies, dispatch#841).
- *
- * A classic (non-module, non-defer) script in <head> is render-blocking, so
- * it still runs before first paint — no flash of the wrong theme.
- *
- * Keep this in sync with the storage key and preference fallback used by
- * src/components/theme-toggle.tsx.
+ * CSP (#829) has no 'unsafe-inline' and an inline copy is blocked (#841).
+ * Keep the <head> load order (shim, then controller): the controller
+ * hydrates its preference the moment it loads.
  */
 (function () {
-  var theme = localStorage.getItem("dispatch-theme");
-  if (theme === "dark" || (!theme && window.matchMedia("(prefers-color-scheme: dark)").matches)) {
-    document.documentElement.classList.add("dark");
+  try {
+    var legacy = localStorage.getItem("dispatch-theme");
+    if (legacy === null) {
+      return;
+    }
+    var current = localStorage.getItem("misospace-ui-theme");
+    var currentIsValid =
+      current === "light" || current === "dark" || current === "system";
+    if (!currentIsValid && (legacy === "light" || legacy === "dark")) {
+      localStorage.setItem("misospace-ui-theme", legacy);
+    }
+    localStorage.removeItem("dispatch-theme");
+  } catch (err) {
+    /* storage unavailable: the controller applies its own safe fallback */
   }
 })();

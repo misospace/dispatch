@@ -4,7 +4,7 @@ import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
-import { Issue, LABEL_COLORS, AGENT_PREFIX, OWNER_PREFIX, GROOM_ACTION_LABELS, GroomAction, isValidGroomAction, isSupersededGroomReason, getAgentFromLabels, getOwnerFromLabels, getPriorityFromLabels } from "@/types";
+import { Issue, LABEL_COLOR_TOKENS, LABEL_COLOR_FALLBACK_TOKEN, AGENT_PREFIX, OWNER_PREFIX, GROOM_ACTION_LABELS, GroomAction, isValidGroomAction, isSupersededGroomReason, getAgentFromLabels, getOwnerFromLabels, getPriorityFromLabels } from "@/types";
 import type { LaneConfig } from "@/lib/lane-config";
 
 import { GitPullRequest, MessageSquare, ExternalLink, MoreVertical, User, Users, X, Scissors, AlertTriangle, Info, Ban } from "lucide-react";
@@ -67,9 +67,8 @@ export function IssueCard({ issue, lanes, isDragging, onIssueUpdate }: IssueCard
   const [unclaimConfirmOpen, setUnclaimConfirmOpen] = useState(false);
   const [unclaimLoading, setUnclaimLoading] = useState(false);
 
-  const statusColor = issue.labels
-    .filter((l) => l.startsWith("status/"))
-    .map((l) => LABEL_COLORS[l] || "6b7280")[0] || "6b7280";
+  const statusLabel = issue.labels.find((l) => l.startsWith("status/"));
+  const statusColor = (statusLabel && LABEL_COLOR_TOKENS[statusLabel]) || LABEL_COLOR_FALLBACK_TOKEN;
 
   const agentLabel = getAgentFromLabels(issue.labels);
   const ownerLabel = getOwnerFromLabels(issue.labels);
@@ -608,14 +607,14 @@ export function IssueCard({ issue, lanes, isDragging, onIssueUpdate }: IssueCard
                 </span>
               );
             }
-            return (
-              <span
-                className="px-1.5 py-0.5 text-xs rounded"
-                style={{ backgroundColor: `#${statusColor}20`, color: `#${statusColor}` }}
-              >
-                {statusText}
-              </span>
-            );
+              return (
+                <span
+                  className="label-tint px-1.5 py-0.5 text-xs rounded"
+                  style={{ "--label-color": statusColor } as React.CSSProperties}
+                >
+                  {statusText}
+                </span>
+              );
           })()}
           {agentLabel && (
             <span className="px-1.5 py-0.5 text-xs rounded bg-purple-100 text-purple-700">
@@ -628,7 +627,10 @@ export function IssueCard({ issue, lanes, isDragging, onIssueUpdate }: IssueCard
             </span>
           )}
           {priorityLabel && (
-            <span className="px-1.5 py-0.5 text-xs rounded bg-red-100 text-red-700">
+            <span
+              className="label-tint px-1.5 py-0.5 text-xs rounded"
+              style={{ "--label-color": LABEL_COLOR_TOKENS[priorityLabel] || LABEL_COLOR_FALLBACK_TOKEN } as React.CSSProperties}
+            >
               {priorityLabel.replace("priority/", "p")}
             </span>
           )}

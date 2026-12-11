@@ -430,7 +430,7 @@ The tests are intentionally lightweight and do not require Postgres, GitHub API 
 - issue sync response shaping and per-repo error handling
 - Kanban status grouping, including no-status issues appearing in Backlog
 - project grouping by repository boundaries
-- dark mode toggle class and localStorage behavior
+- theme boot: legacy preference migration and shared-controller behavior
 
 The `CI` workflow runs lint, typecheck, tests, and build. The image workflow builds the Docker image, publishes GHCR images on `main` and `v*` tags, and uploads advisory Trivy scan results.
 
