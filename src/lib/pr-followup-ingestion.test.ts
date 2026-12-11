@@ -2998,6 +2998,149 @@ describe("clearResolvedConflictItems ledger baseline (#1276 review)", () => {
   });
 });
 
+// ─── Review-lane restore after the rebase prerequisite clears (#1817) ────────
+//
+// A REBASE row that carries the live CONFLICTING marker is a REVIEW row
+// routed through the mechanical lane (the prerequisite flip): the conflict
+// clearing is its PREREQUISITE's success, not the review work's — the
+// remaining review fixes must become eligible again under the ORIGINAL
+// ownership/classification. A row that holds no actionable review evidence is
+// a pure rebase row: the marker is cleared and the row's status/type are left
+// alone (the next sweep settles it through the ordinary conflict-resolved
+// path).
+
+describe("review-lane restore after the rebase prerequisite clears (#1817)", () => {
+  beforeEach(() => {
+    process.env.PR_FOLLOWUP_BOT_IDENTITIES = "itsmiso-ai";
+    evidenceEnqueueInputs.length = 0;
+  });
+
+  afterEach(() => {
+    delete process.env.PR_FOLLOWUP_BOT_IDENTITIES;
+  });
+
+  const CONFLICT = {
+    repoFullName: "org/repo",
+    headRepoFullName: "org/repo",
+    prNumber: 42,
+    branch: "fix/test",
+    url: "https://github.com/org/repo/pull/42",
+    title: "Fix test",
+    author: "itsmiso-ai",
+    mergeable: "CONFLICTING",
+    headSha: "head-1",
+    source: "sync",
+  } as const;
+
+  /**
+   * A REBASE row in the prerequisite state: the live conflict marker plus a
+   * review finding in the durable ledger. The ledger's actionability is what
+   * distinguishes a review row from a pure rebase row.
+   */
+  async function prerequisiteRow(client: any, options: { actionable?: boolean } = {}) {
+    await ingestMergeConflict(client, CONFLICT);
+    const item = client.items[0];
+    item.conflictState = "CONFLICTING";
+    item.conflictHeadSha = "head-1";
+    item.conflictFlaggedAt = new Date(Date.UTC(2026, 10, 8, 13, 0, 0));
+    item.lane = "ESCALATED";
+    item.claimant = "pr-author-bot";
+    item.claimantSource = "pr-author";
+    item.reason = "Review feedback needs fixes";
+    item.feedback = ["rename the helper"];
+    item.attemptType = "REBASE";
+    item.agentHandouts = ["alpha@1"];
+    client.ledger.push({
+      itemId: item.id,
+      identity: "review:org/repo#42:r1",
+      kind: "review",
+      version: "state=changes_requested|commit=abc123",
+      sequence: 1,
+      actionable: options.actionable ?? true,
+    });
+    return item;
+  }
+
+  const CLEARED = {
+    repoFullName: CONFLICT.repoFullName,
+    prNumber: CONFLICT.prNumber,
+    mergeable: "MERGEABLE",
+    headSha: "head-2",
+  } as const;
+
+  it("re-queues a prerequisite row onto the review lane when the conflict clears", async () => {
+    const client = makeLedgerClient();
+    const item = await prerequisiteRow(client);
+
+    const cleared = await clearResolvedConflictItems(client, CLEARED);
+
+    expect(cleared).toBe(true);
+    expect(item.type, "the remaining review fixes become eligible again").toBe("REVIEW_FEEDBACK");
+    expect(item.status).toBe("QUEUED");
+    expect(item.generation, "a fresh attempt").toBe(2);
+    expect(item.attemptType ?? null, "the per-attempt lane stamp is cleared").toBeNull();
+    expect(item.agentHandouts, "the per-attempt hand-out records are cleared").toEqual([]);
+    expect(item.attemptHeadSha, "the attempt baseline is refreshed to the observed head").toBe("head-2");
+    expect(item.conflictState ?? null, "the marker is cleared in the same fenced write").toBeNull();
+    expect(item.conflictHeadSha ?? null).toBeNull();
+    expect(item.conflictFlaggedAt ?? null).toBeNull();
+    expect(item.claimant, "the original ownership is preserved").toBe("pr-author-bot");
+    expect(item.lane, "the original classification is preserved").toBe("ESCALATED");
+    expect(item.reason, "the review reason is kept").toBe("Review feedback needs fixes");
+    expect(item.feedback).toEqual(["rename the helper"]);
+  });
+
+  it("clears the marker and leaves a pure rebase row's state alone", async () => {
+    const client = makeLedgerClient();
+    await ingestMergeConflict(client, CONFLICT);
+    const item = client.items[0];
+    item.conflictState = "CONFLICTING";
+    item.conflictHeadSha = "head-1";
+    item.conflictFlaggedAt = new Date(Date.UTC(2026, 10, 8, 13, 0, 0));
+
+    const cleared = await clearResolvedConflictItems(client, CLEARED);
+
+    expect(cleared).toBe(true);
+    expect(item.type, "a pure rebase row is not re-routed").toBe("REBASE");
+    expect(item.status, "the row's status is left alone").toBe("QUEUED");
+    expect(item.generation).toBe(1);
+    expect(item.conflictState ?? null).toBeNull();
+  });
+
+  it("reopens a FIXED prerequisite row: the rebase finished, the review work did not", async () => {
+    const client = makeLedgerClient();
+    const item = await prerequisiteRow(client);
+    // The rebase executor's success report settles the row FIXED — the
+    // PREREQUISITE is done, the review work is not.
+    item.status = "FIXED";
+    item.generation = 2;
+    item.attemptType = "REBASE";
+
+    const cleared = await clearResolvedConflictItems(client, CLEARED);
+
+    expect(cleared).toBe(true);
+    expect(item.type, "the remaining review fixes become eligible again").toBe("REVIEW_FEEDBACK");
+    expect(item.status).toBe("QUEUED");
+    expect(item.generation, "a fresh attempt").toBe(3);
+    expect(item.conflictState ?? null).toBeNull();
+    expect(item.claimant, "the original ownership is preserved").toBe("pr-author-bot");
+    expect(item.feedback).toEqual(["rename the helper"]);
+  });
+
+  it("does not re-queue a row whose review evidence is cleared", async () => {
+    const client = makeLedgerClient();
+    const item = await prerequisiteRow(client, { actionable: false });
+
+    const cleared = await clearResolvedConflictItems(client, CLEARED);
+
+    expect(cleared).toBe(true);
+    expect(item.type, "the findings no longer stand — nothing to restore").toBe("REBASE");
+    expect(item.status).toBe("QUEUED");
+    expect(item.generation, "no fresh attempt is minted").toBe(1);
+    expect(item.conflictState ?? null).toBeNull();
+  });
+});
+
 describe("isHeadRepoOfBaseRepo (#1637 shared predicate)", () => {
   it("accepts an exact head/base match", () => {
     expect(isHeadRepoOfBaseRepo("org/repo", "org/repo")).toBe(true);

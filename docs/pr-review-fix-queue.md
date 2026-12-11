@@ -180,6 +180,16 @@ A PR can have review feedback and a merge conflict at the same time. The queue k
 - **Listing shape:** every queue listing row carries `mergeConflict`: null unless the marker is live, `{ observedHeadSha, flaggedAt }` when it is. This matches every other additive field on that projection (`ciParkState`, `semanticConflict`): the key is always present, so a consumer never has to branch on key presence.
 - **Standalone conflicts:** a `CONFLICTING` PR without live review feedback (no row, `FIXED`, `CI_FAILURE`, and so on) still produces or flips to a `REBASE` item. Its ownership keeps the rebase-in-any-lane rules (#1327, #1575).
 
+## Review evidence reconciliation and the rebase prerequisite (#1817)
+
+The #1689 collapse keeps a review row on the review lane while its findings stand. #1817 reconciles those findings before the queue picks a lane. It also lets the mechanical rebase lane run the conflict that blocks the review work.
+
+- **Reconciliation:** `reconcileReviewEvidence` in `pr-fix-queue/review-reconciliation.ts` reads the durable evidence ledger of the row and the live reviews of the PR. It returns `cleared`, `actionable`, or `unknown`. The verdict uses forge state only. A dismissed or approved review, a resolved thread, an outdated thread, and the own later review of a reviewer at the current head clear a finding. An author reply, the approval of another reviewer, a head move, and an unreadable forge never clear a finding. The verdict `unknown` defers, so the row keeps the #1689 behavior.
+- **Cleared evidence:** a `QUEUED` review row whose findings are all cleared does not collapse. The `CONFLICTING` observation writes the type `REBASE`, so the dedicated rebase lane takes the row and the bounded model-assisted phase applies. A held row (`BLOCKED`, `PARKED`, `WAITING_EXTERNAL`) keeps the collapse, so no human hold, no security hold, and no external prerequisite is re-routed.
+- **Prerequisite rebase:** a review row keeps its findings and its conflict, and it still needs a rebase. The enqueue writes the type `REBASE` when three facts hold: the findings stand (`actionable`), the row already burned one attempt without progress (`stagnationCount >= 1`), and the conflict is verified. The review reason and the review feedback stay on the row, and the findings stay in the durable ledger. The dedicated rebase lane then runs the conflict.
+- **No lane bounce:** while the row waits on its prerequisite, a later observation of any kind does not write the type. The row keeps the mechanical lane, the review reason, and the marker. Repeated observations never mint an attempt and never move the lane.
+- **Restore:** when the conflict clears, `clearResolvedConflictItems` re-queues a prerequisite row onto the review lane as a fresh attempt. The type returns to `REVIEW_FEEDBACK`, the generation moves, and the claimant, the lane, the reason, and the feedback stay as they were. A `FIXED` row restores too, because a rebase report completes the prerequisite and not the review work. A row that holds no actionable review evidence keeps the old behavior: the marker clears and the row settles `FIXED`.
+
 ## Endpoints
 
 ### Enqueue

@@ -8,7 +8,7 @@
  * (real-time GitHub event reception). Both paths converge on the same ingestion logic.
  */
 
-import { EnqueuePrFixInput, enqueuePrFixItem, normalizeQueueRepo, recordPrFixEvidenceBaseline, PrFixQueueClient, demoteEscalatedIssueForOpenPr, escalationDemotionAuditNote, type EscalationDemotionInput } from "@/lib/pr-fix-queue";
+import { EnqueuePrFixInput, enqueuePrFixItem, freshAttemptGeneration, holdsActionableReviewEvidence, normalizeQueueRepo, recordPrFixEvidenceBaseline, PrFixQueueClient, demoteEscalatedIssueForOpenPr, escalationDemotionAuditNote, type EscalationDemotionInput } from "@/lib/pr-fix-queue";
 import { CONFLICTING_STATUSES, FAILURE_CONCLUSIONS } from "@/lib/linked-pr-health";
 import { rebaseWorkItem } from "@/lib/pr-fix-rebase";
 import { extractFailureMarker, extractFailureWorkflow, isScanFailure } from "@/lib/ci-failure-ingestion";
@@ -1289,19 +1289,31 @@ export async function clearResolvedConflictItems(
   // columns and leaves the row (its type, status and review instruction)
   // exactly as it was.
   //
+  // #1817: a REBASE row that carries the marker is a REVIEW row routed
+  // through the mechanical lane (the prerequisite flip): the conflict
+  // clearing is its PREREQUISITE's success, not the review work's — the
+  // remaining review fixes must become eligible again under the ORIGINAL
+  // ownership/classification, so the marker clear restores the row onto the
+  // review lane as a fresh attempt. A REBASE row that holds no actionable
+  // review evidence is a pure rebase row: the marker is cleared and the row's
+  // status/type are left alone.
+  //
   // The clear runs as ONE fenced transaction, not a read → ledger → clear
   // sequence: a CONFLICTING ingestion can commit a NEWER marker (new head,
   // new stamp, actionable ledger baseline) in that gap, and an unfenced clear
   // would erase it and mark the conflict evidence cleared under a live
   // conflict — exactly the #1689 refresh/clear inversion. The marker clear is
-  // pinned on the exact marker identity this observation saw (and the review
+  // pinned on the exact marker identity this observation saw (and the row's
   // type); a re-stamp in the gap misses the pin and the whole write is given
   // up, so the next sweep re-decides from the fresh row. The cleared ledger
   // baseline rides the same transaction: a ledger failure aborts the clear
   // (the marker stays and the next sweep retries) instead of leaving a
   // cleared marker over an actionable baseline, and the item-before-ledger
   // order matches the enqueue writer's lock order.
-  if (existing.type === "REVIEW_FEEDBACK") {
+  const isReviewMarkerRow = existing.type === "REVIEW_FEEDBACK";
+  const isPrerequisiteRebaseRow =
+    existing.type === "REBASE" && existing.conflictState === "CONFLICTING";
+  if (isReviewMarkerRow || isPrerequisiteRebaseRow) {
     if (
       existing.conflictState == null &&
       existing.conflictHeadSha == null &&
@@ -1311,15 +1323,61 @@ export async function clearResolvedConflictItems(
     }
     try {
       return await client.$transaction(async (tx) => {
+        // #1817: the restore's premise — the row still holds actionable
+        // review findings — is read INSIDE the transaction, so the restore
+        // commits against the ledger rows it read. A held row (BLOCKED /
+        // PARKED / WAITING_EXTERNAL) is never re-routed: the marker clear
+        // leaves its status and type alone.
+        //
+        // A FIXED row restores too: the rebase prerequisite COMPLETES the
+        // rebase, and the row settles FIXED on that report — but the review
+        // work it carried is NOT done (the findings still stand in the
+        // ledger), so the tombstone is reopened onto the review lane. The
+        // #940 net deliberately does not reopen a FIXED row whose head moved;
+        // this reopen is explicit and bounded — the live conflict marker plus
+        // actionable review evidence are the proof that only the PREREQUISITE
+        // finished.
+        const restoreReviewLane =
+          isPrerequisiteRebaseRow &&
+          (existing.status === "QUEUED" || existing.status === "FIXED") &&
+          (await holdsActionableReviewEvidence(tx, existing.id));
         const { count } = await tx.prFixQueueItem.updateMany({
           where: {
             id: existing.id,
-            type: "REVIEW_FEEDBACK",
+            type: existing.type,
+            // The restore re-queues the row, so a concurrent settlement (the
+            // status moved off the one this observation saw) must miss the
+            // pin: a restore never resurrects a settled attempt.
+            ...(restoreReviewLane ? { status: existing.status } : {}),
             conflictState: existing.conflictState,
             conflictHeadSha: existing.conflictHeadSha,
             conflictFlaggedAt: existing.conflictFlaggedAt,
           },
-          data: { conflictState: null, conflictHeadSha: null, conflictFlaggedAt: null },
+          data: {
+            conflictState: null,
+            conflictHeadSha: null,
+            conflictFlaggedAt: null,
+            // #1817: THE RESTORE — the remaining review fixes become eligible
+            // again under the ORIGINAL ownership/classification (the claimant
+            // and the lane are untouched) as a FRESH attempt: the generation
+            // bump, the per-attempt hand-out records cleared and the attempt
+            // baseline refreshed to the observed head. The review reason and
+            // feedback are kept — the review work is not done, it only waited
+            // for its prerequisite.
+            ...(restoreReviewLane
+              ? {
+                  type: "REVIEW_FEEDBACK",
+                  status: "QUEUED",
+                  ...freshAttemptGeneration(),
+                  postDispatchEvidenceKeys: [],
+                  agentHandouts: [],
+                  handoutAcks: [],
+                  handoutAckTimes: [],
+                  handoutReceipts: [],
+                  attemptHeadSha: opts.headSha ?? existing.headSha ?? null,
+                }
+              : {}),
+          },
         });
         // Stale observation: a newer conflict stamped the marker under us (or
         // the row left the review lane). Write nothing — ledger included.
@@ -1359,8 +1417,12 @@ export async function clearResolvedConflictItems(
           data: {
             itemId: existing.id,
             action: "mark",
-            status: existing.status,
-            note: `PR is now ${opts.mergeable} — review-feedback conflict flag cleared (#1689).`,
+            status: restoreReviewLane ? "QUEUED" : existing.status,
+            note: restoreReviewLane
+              ? `PR is now ${opts.mergeable} — the review work is restored to the review lane after its rebase prerequisite cleared (#1817).`
+              : isPrerequisiteRebaseRow
+                ? `PR is now ${opts.mergeable} — the rebase prerequisite's conflict flag cleared; the row keeps its state (#1817).`
+                : `PR is now ${opts.mergeable} — review-feedback conflict flag cleared (#1689).`,
           },
         });
         return true;

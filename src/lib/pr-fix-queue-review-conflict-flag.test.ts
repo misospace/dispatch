@@ -10,7 +10,19 @@
 // `readMergeConflictFlag` and transport it as `followup-pr.mergeConflict`.
 //
 // Fake-client based, mirroring pr-fix-queue-rebase-reopen.test.ts.
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
+
+// The live review read the #1817 reconciliation performs for a REBASE
+// observation. The default answer is null (an unreadable forge), which keeps
+// every finding standing — the conservative shape.
+const githubPrsMocks = vi.hoisted(() => ({
+  fetchPullRequestReviews: vi.fn(async (): Promise<any[] | null> => null),
+}));
+
+vi.mock("./github-prs", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./github-prs")>()),
+  fetchPullRequestReviews: githubPrsMocks.fetchPullRequestReviews,
+}));
 
 import { enqueuePrFixItem, type PrFixQueueClient } from "./pr-fix-queue";
 import { clearResolvedConflictItems } from "./pr-followup-ingestion";
@@ -242,6 +254,39 @@ function conflictEnqueueInput(headSha: string) {
     evidenceHeadSha: headSha,
     headSha,
     author: "pr-author-bot",
+  };
+}
+
+/**
+ * A durable ledger row for the review row: the reconciliation reads the
+ * row's review-ish identities and their stored actionability.
+ */
+function seedReviewEvidence(
+  client: any,
+  options: { identity?: string; kind?: string; actionable?: boolean } = {},
+) {
+  const row = {
+    itemId: "item-review",
+    identity: options.identity ?? "review:acme/widgets#7:900",
+    kind: options.kind ?? "review",
+    version: "state=changes_requested|commit=aaa",
+    sequence: 1,
+    actionable: options.actionable ?? false,
+  };
+  client.ledger.push(row);
+  return row;
+}
+
+/** One live review, in the adapter's shape. */
+function liveReview(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 900,
+    user: "reviewer",
+    state: "CHANGES_REQUESTED",
+    submittedAt: "2026-10-08T10:00:00Z",
+    commitId: HEAD,
+    body: "",
+    ...overrides,
   };
 }
 
@@ -609,5 +654,350 @@ describe("review-feedback conflict flag (#1689)", () => {
 
     const withoutFlag = createFollowupPrTask(base);
     expect("mergeConflict" in withoutFlag).toBe(false);
+  });
+});
+
+// ─── Review-evidence reconciliation arms (#1817) ────────────────────────────
+
+describe("review-evidence reconciliation before rebase routing (#1817)", () => {
+  beforeEach(() => {
+    githubPrsMocks.fetchPullRequestReviews.mockReset();
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue(null);
+  });
+
+  it("routes a QUEUED review row onto the mechanical REBASE lane when its review evidence is verifiably cleared", async () => {
+    const client = makeClient();
+    seedReviewRow(client);
+    seedReviewEvidence(client, { kind: "review", actionable: false });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "the dedicated REBASE lane takes the row").toBe("REBASE");
+    expect(after.reason, "the reason follows the conflict observation").toBe(
+      "Mechanical rebase: PR CONFLICTING against base (#1327)",
+    );
+    expect(after.feedback, "the row carries the rebase work, not the settled review findings").toEqual([
+      rebaseWorkItem("CONFLICTING").feedback,
+    ]);
+    expect(after.status).toBe("QUEUED");
+    expect(after.generation, "a routing change is not a fresh attempt").toBe(1);
+    expect(after.fixAttempts).toBe(1);
+    expect(after.conflictState ?? null, "the collapse marker belongs to the collapsed review row").toBeNull();
+  });
+
+  it("keeps the #1689 collapse while the review evidence still stands", async () => {
+    const client = makeClient();
+    seedReviewRow(client);
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "outstanding review feedback keeps the row on the review lane").toBe("REVIEW_FEEDBACK");
+    expect(after.reason).toBe("Review feedback needs fixes");
+    expect(after.feedback).toEqual(["rename the helper"]);
+    expect(after.conflictState).toBe("CONFLICTING");
+    expect(after.conflictHeadSha).toBe("b".repeat(40));
+  });
+
+  it("keeps the #1689 collapse when the live review read failed (unknown verdict)", async () => {
+    const client = makeClient();
+    seedReviewRow(client);
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue(null);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "an unreadable forge never clears a finding").toBe("REVIEW_FEEDBACK");
+    expect(after.reason).toBe("Review feedback needs fixes");
+    expect(after.feedback).toEqual(["rename the helper"]);
+    expect(after.conflictState).toBe("CONFLICTING");
+  });
+
+  it("does not re-route a BLOCKED (human_decision) review row with cleared review evidence", async () => {
+    const client = makeClient();
+    seedReviewRow(client, {
+      status: "BLOCKED",
+      outcome: "human_decision",
+      decisionDetail: { question: "Which behavior is intended?" },
+      disposedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+    });
+    seedReviewEvidence(client, { kind: "review", actionable: false });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "a human hold is never re-routed by a routing input").toBe("REVIEW_FEEDBACK");
+    expect(after.status).toBe("BLOCKED");
+    expect(after.outcome).toBe("human_decision");
+    expect(after.reason).toBe("Review feedback needs fixes");
+  });
+
+  it("does not re-route a PARKED (security_failure) review row with cleared review evidence", async () => {
+    const client = makeClient();
+    seedReviewRow(client, {
+      status: "PARKED",
+      outcome: "security_failure",
+      disposedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+    });
+    seedReviewEvidence(client, { kind: "review", actionable: false });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "a security hold is never auto-cleared or re-routed").toBe("REVIEW_FEEDBACK");
+    expect(after.status).toBe("PARKED");
+    expect(after.outcome).toBe("security_failure");
+    expect(after.reason).toBe("Review feedback needs fixes");
+  });
+
+  it("is idempotent across repeated CONFLICTING observations: no status/generation change, no attempt minted, no lane oscillation", async () => {
+    const client = makeClient();
+    seedReviewRow(client);
+    seedReviewEvidence(client, { kind: "review", actionable: false });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+    const first = { ...client.items[0] };
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+    const after = client.items[0];
+
+    expect(after.type, "the lane never oscillates back to the review lane").toBe("REBASE");
+    expect(after.status).toBe("QUEUED");
+    expect(after.generation).toBe(first.generation);
+    expect(after.fixAttempts).toBe(first.fixAttempts);
+    expect(after.reason).toBe(first.reason);
+    expect(after.feedback).toEqual(first.feedback);
+  });
+
+  it("never reads the live reviews for a non-REBASE observation (the hot path pays no API call)", async () => {
+    const client = makeClient();
+    seedReviewRow(client);
+
+    await enqueuePrFixItem(client, {
+      repo: REPO,
+      pr: PR,
+      lane: "NORMAL",
+      type: "REVIEW_FEEDBACK",
+      reason: "PR review: CHANGES_REQUESTED",
+      feedback: "rename the helper again",
+      evidenceKey: "review:acme/widgets#7:901",
+      headSha: HEAD,
+      author: "pr-author-bot",
+    } as any);
+
+    expect(githubPrsMocks.fetchPullRequestReviews).not.toHaveBeenCalled();
+    expect(client.items[0].type).toBe("REVIEW_FEEDBACK");
+  });
+});
+
+// ─── Prerequisite rebase routing for a conflicted review row (#1817) ─────────
+//
+// A review row that holds STANDING findings AND a verified merge conflict is
+// stranded on the review lane: the conflict blocks the review work, so the
+// PREREQUISITE rebase must run on the dedicated mechanical lane (the pool /
+// capability / concurrency gates and the bounded model phase live there) while
+// the review findings stay durable and become eligible again once the
+// conflict clears. The flip needs PROOF that the ordinary attempt could not
+// proceed: the findings still stand AND the row already burned an attempt
+// without proven progress (#1543 stagnation).
+
+/** A REVIEW_FEEDBACK observation (the sync re-reads every review, every sweep). */
+function reviewEnqueueInput(overrides: Record<string, unknown> = {}) {
+  return {
+    repo: REPO,
+    pr: PR,
+    lane: "NORMAL",
+    type: "REVIEW_FEEDBACK",
+    reason: "PR review: CHANGES_REQUESTED",
+    feedback: "rename the helper again",
+    evidenceKey: "review:acme/widgets#7:901",
+    evidenceKind: "review" as const,
+    evidenceVersion: "state=changes_requested|commit=bbb",
+    evidenceActionable: true,
+    headSha: HEAD,
+    author: "pr-author-bot",
+    ...overrides,
+  };
+}
+
+describe("prerequisite rebase routing for a conflicted review row (#1817)", () => {
+  beforeEach(() => {
+    githubPrsMocks.fetchPullRequestReviews.mockReset();
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue(null);
+  });
+
+  it("routes a QUEUED review row with standing findings and a burned attempt onto the mechanical REBASE lane", async () => {
+    const client = makeClient();
+    seedReviewRow(client, { stagnationCount: 1 });
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "the dedicated REBASE lane takes the row").toBe("REBASE");
+    expect(after.reason, "the review work's reason is preserved — it only waits for its prerequisite").toBe(
+      "Review feedback needs fixes",
+    );
+    expect(after.feedback, "the conflict observation's instruction wall is not appended").toEqual([
+      "rename the helper",
+    ]);
+    expect(after.conflictState, "the row is still a conflicted PR").toBe("CONFLICTING");
+    expect(after.conflictHeadSha).toBe("b".repeat(40));
+    expect(after.conflictFlaggedAt).toBeInstanceOf(Date);
+    // The flip is a ROUTING input only.
+    expect(after.status).toBe("QUEUED");
+    expect(after.generation, "no fresh attempt is minted").toBe(1);
+    expect(after.fixAttempts).toBe(1);
+    expect(after.stagnationCount, "the attempt counters are untouched").toBe(1);
+    expect(after.lane).toBe("NORMAL");
+    expect(after.claimant).toBe("pr-author-bot");
+  });
+
+  it("keeps the #1689 collapse when no attempt has settled without progress yet", async () => {
+    const client = makeClient();
+    seedReviewRow(client, { stagnationCount: 0 });
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "no proven stagnation yet — the review lane keeps the row").toBe("REVIEW_FEEDBACK");
+    expect(after.reason).toBe("Review feedback needs fixes");
+    expect(after.feedback).toEqual(["rename the helper"]);
+    expect(after.conflictState).toBe("CONFLICTING");
+  });
+
+  it("does not flip a REVIEW_FEEDBACK row back onto the review lane when it is already in the prerequisite state", async () => {
+    const client = makeClient();
+    seedReviewRow(client, {
+      type: "REBASE",
+      conflictState: "CONFLICTING",
+      conflictHeadSha: "b".repeat(40),
+      conflictFlaggedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+    });
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+
+    await enqueuePrFixItem(client, reviewEnqueueInput() as any);
+
+    const after = client.items[0];
+    expect(after.type, "the row waits on its prerequisite — no lane bounce").toBe("REBASE");
+    expect(after.feedback, "the finding is still added to the row's feedback").toEqual([
+      "rename the helper",
+      "rename the helper again",
+    ]);
+    expect(after.reason, "the review work's reason survives — the row's work waits on its prerequisite").toBe(
+      "Review feedback needs fixes",
+    );
+    expect(after.status).toBe("QUEUED");
+    expect(after.generation).toBe(1);
+    expect(after.lane).toBe("NORMAL");
+    expect(
+      client.ledger.find((row: any) => row.identity === "review:acme/widgets#7:901"),
+      "the finding is still recorded in the durable ledger",
+    ).toMatchObject({ kind: "review", actionable: true });
+  });
+
+  it("keeps a prerequisite row on the mechanical lane when an unrelated observation lands on it", async () => {
+    const client = makeClient();
+    seedReviewRow(client, {
+      type: "REBASE",
+      conflictState: "CONFLICTING",
+      conflictHeadSha: "b".repeat(40),
+      conflictFlaggedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+    });
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+
+    await enqueuePrFixItem(client, {
+      repo: REPO,
+      pr: PR,
+      lane: "NORMAL",
+      type: "CI_FAILURE",
+      reason: "Failing check: ci/build (failure)",
+      feedback: "CI check \"ci/build\" failed.",
+      evidenceKey: "check_run:acme/widgets#7:ci-build",
+      evidenceKind: "check_run" as const,
+      evidenceVersion: "head=bbb|status=completed|conclusion=failure",
+      evidenceActionable: true,
+      headSha: HEAD,
+      author: "pr-author-bot",
+    } as any);
+
+    const after = client.items[0];
+    expect(after.type, "the prerequisite keeps the row on the mechanical lane").toBe("REBASE");
+    expect(after.reason, "the review work's reason survives").toBe("Review feedback needs fixes");
+    expect(after.feedback.join(" "), "the new observation's feedback is appended").toContain("CI check");
+    expect(after.conflictState, "the marker still tracks the conflict").toBe("CONFLICTING");
+  });
+
+  it("still routes a new review finding to the review lane on a PURE rebase row", async () => {
+    const client = makeClient();
+    seedReviewRow(client, {
+      type: "REBASE",
+      reason: "Mechanical rebase: PR CONFLICTING against base (#1327)",
+      feedback: ["Mechanical rebase required: this PR is CONFLICTING against its base branch (#1327)."],
+      conflictState: "CONFLICTING",
+      conflictHeadSha: "b".repeat(40),
+      conflictFlaggedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+    });
+    // No actionable review evidence in the ledger: this row never held review
+    // work, so a new finding routes to the review lane as today.
+    seedReviewEvidence(client, { kind: "review", actionable: false });
+
+    await enqueuePrFixItem(client, reviewEnqueueInput() as any);
+
+    const after = client.items[0];
+    expect(after.type, "a pure rebase row is not a prerequisite row").toBe("REVIEW_FEEDBACK");
+    expect(after.feedback).toContain("rename the helper again");
+  });
+
+  it("never re-routes a held review row (BLOCKED / PARKED)", async () => {
+    for (const held of [
+      { status: "BLOCKED", outcome: "human_decision" },
+      { status: "PARKED", outcome: "security_failure" },
+    ]) {
+      const client = makeClient();
+      seedReviewRow(client, { ...held, stagnationCount: 1, disposedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)) });
+      seedReviewEvidence(client, { kind: "review", actionable: true });
+      githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+      await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+      const after = client.items[0];
+      expect(after.type, `a ${held.status} hold is never re-routed`).toBe("REVIEW_FEEDBACK");
+      expect(after.status).toBe(held.status);
+      expect(after.outcome).toBe(held.outcome);
+      expect(after.reason, "the hold's reason is not silently replaced").toBe("Review feedback needs fixes");
+    }
+  });
+
+  it("is idempotent across repeated CONFLICTING observations on a prerequisite row", async () => {
+    const client = makeClient();
+    seedReviewRow(client, { stagnationCount: 1 });
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+    const first = { ...client.items[0] };
+    await enqueuePrFixItem(client, conflictEnqueueInput("c".repeat(40)) as any);
+    const after = client.items[0];
+
+    expect(after.type, "the lane never oscillates").toBe("REBASE");
+    expect(after.status).toBe(first.status);
+    expect(after.generation, "no attempt is minted").toBe(first.generation);
+    expect(after.fixAttempts).toBe(first.fixAttempts);
+    expect(after.stagnationCount).toBe(first.stagnationCount);
+    expect(after.lane).toBe(first.lane);
+    expect(after.reason, "the review work's reason survives the repeat").toBe(first.reason);
+    expect(after.feedback, "the conflict instruction wall is not appended on the repeat").toEqual(first.feedback);
+    expect(after.conflictHeadSha, "the marker still tracks the conflict").toBe("c".repeat(40));
   });
 });
