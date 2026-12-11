@@ -1,6 +1,7 @@
-import { describe, expect, it, vi, beforeEach } from "vitest";
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { Prisma } from "@prisma/client";
 import { TEST_AGENT_TOKEN as mockToken, makeDispatchEnvMock, authedRequest } from "@/test/route-helpers";
+import { resetRateLimits } from "@/lib/rate-limit";
 
 process.env.DISPATCH_AGENT_TOKEN = mockToken;
 
@@ -96,6 +97,7 @@ describe("POST /api/issues/prune-closed — auth", () => {
 describe("POST /api/issues/prune-closed — retention prune", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    resetRateLimits();
     mocks.transaction.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) => fn(txClient));
     mocks.queryRaw.mockResolvedValue([]);
     mocks.deleteMany.mockResolvedValue({ count: 0 });
@@ -234,5 +236,100 @@ describe("POST /api/issues/prune-closed — retention prune", () => {
     const body = await res.json();
     expect(body.retentionDays).toBe(7);
     delete process.env.DISPATCH_CLOSED_ISSUE_RETENTION_DAYS;
+  });
+});
+
+describe("POST /api/issues/prune-closed — retention setting validation", () => {
+  const originalRetention = process.env.DISPATCH_CLOSED_ISSUE_RETENTION_DAYS;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    resetRateLimits();
+    mocks.transaction.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) => fn(txClient));
+    mocks.queryRaw.mockResolvedValue([]);
+    mocks.deleteMany.mockResolvedValue({ count: 0 });
+    for (const mock of dependentFindManyMocks) mock.mockResolvedValue([]);
+  });
+
+  afterEach(() => {
+    if (originalRetention === undefined) {
+      delete process.env.DISPATCH_CLOSED_ISSUE_RETENTION_DAYS;
+    } else {
+      process.env.DISPATCH_CLOSED_ISSUE_RETENTION_DAYS = originalRetention;
+    }
+  });
+
+  async function postWithRetention(value: string) {
+    process.env.DISPATCH_CLOSED_ISSUE_RETENTION_DAYS = value;
+    return POST(pruneRequest());
+  }
+
+  it("rejects a non-numeric value with an actionable error and opens no transaction", async () => {
+    const res = await postWithRetention("abc");
+    expect(res.status).toBe(500);
+    const body = await res.json();
+    expect(body.error).toContain("DISPATCH_CLOSED_ISSUE_RETENTION_DAYS");
+    expect(mocks.transaction).not.toHaveBeenCalled();
+    expect(mocks.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("rejects zero with an actionable error and opens no transaction", async () => {
+    const res = await postWithRetention("0");
+    expect(res.status).toBe(500);
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects a negative value with an actionable error and opens no transaction", async () => {
+    const res = await postWithRetention("-5");
+    expect(res.status).toBe(500);
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects a fractional value instead of truncating it", async () => {
+    const res = await postWithRetention("7.5");
+    expect(res.status).toBe(500);
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects a value above the accepted maximum", async () => {
+    const res = await postWithRetention("36501");
+    expect(res.status).toBe(500);
+    const body = await res.json();
+    expect(body.error).toContain("36500");
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects an astronomically large value that would overflow the cutoff date", async () => {
+    const res = await postWithRetention("99999999999999999999");
+    expect(res.status).toBe(500);
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+
+  it("accepts the maximum accepted value", async () => {
+    const res = await postWithRetention("36500");
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.retentionDays).toBe(36500);
+  });
+
+  it("accepts the minimum accepted value", async () => {
+    const res = await postWithRetention("1");
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.retentionDays).toBe(1);
+  });
+
+  it("trims surrounding whitespace from a valid value", async () => {
+    const res = await postWithRetention(" 7 ");
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.retentionDays).toBe(7);
+  });
+
+  it("treats a blank value as unset and keeps the default", async () => {
+    const res = await postWithRetention("");
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.retentionDays).toBe(30);
   });
 });
