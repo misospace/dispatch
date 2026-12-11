@@ -477,11 +477,29 @@ How it runs:
 - The scheduled and manual issue syncs run a freshness pass after syncing. It never calls the model. Database checks (issue fingerprint, dependencies, tracked related issues) cost nothing extra; GitHub reads are capped per pass: one head lookup per repository branch, at most 10 commit comparisons (shared by every issue verified at the same SHA), 10 comment reads (only when the comment count grew) and 10 related-work reads. Anything the budget does not reach is checked on a later pass. Issues a worker owns (`status/in-progress`, `status/in-review`) are not evaluated.
 - `POST /api/issues/webhook` also accepts `issue_comment` `created` events and stales a result immediately for a new human comment. Without webhooks, the sync pass catches it.
 - Writes are guarded on the recorded `GroomingRun` id and on the result still being fresh, so repeated passes are idempotent and a pass racing a new groom cannot stale the newer result. Each invalidation writes a `grooming_stale` `AuditLog` row.
-- The selector offers stale issues ahead of routine backlog re-grooming but behind anything missing classification. A stale issue skips the 24h cooldown and the blocked/not-ready parking (the evidence that parked it changed), but is not re-groomed within 30 minutes of its last groom. The re-groom's `GroomingRun` records `candidateSource: "stale"` and the `staleReasons` that triggered it.
+- The selector offers stale issues ahead of routine backlog re-grooming but behind anything missing classification. A missing `agent/*` claim is not a classification gap ([see below](#an-unclaimed-issue-is-not-a-grooming-trigger), #1771). A stale issue skips the 24h cooldown and the blocked/not-ready parking (the evidence that parked it changed), but is not re-groomed within 30 minutes of its last groom. The re-groom's `GroomingRun` records `candidateSource: "stale"` and the `staleReasons` that triggered it.
 - Targeted runs (`issueNumber`) still force a re-evaluation regardless of freshness.
 - A run skipped because the issue is `status/in-progress` or `status/in-review` records no baseline and leaves any earlier one as it was.
 
 Freshness unknown: issues groomed before this existed, or through `POST /api/issues/groom` (which carries no evidence and resets any recorded baseline), have no fingerprint. The hosted groomer backfills them at the lowest priority, only when nothing else wants grooming and outside the usual 24h cooldown; deliberately blocked issues are not backfilled. External groomers polling `next-task?mode=groom` are not offered backfill work. [Worker admission](#worker-admission) decides how unknown and unverified results are treated.
+
+### An unclaimed issue is not a grooming trigger
+
+A missing `agent/*` label is not a reason to groom (#1771). A claim is not triage: plan validation rejects `agent/*` in `labelsToAdd` and in `labelsToRemove`, and the freshness fingerprint excludes claim labels. So no groom can repair a missing claim, and an issue that only lacks a claim would come back for a model call on every cooldown, forever. A worker claim or an operator assignment is the only writer of an `agent/*` label, and neither is grooming.
+
+Dispatch grooms such an issue only while it cannot prove that the issue's own grooming result is current. It reads the freshness baseline and the `GroomingRun` behind it, and applies the same rule as [worker admission](#worker-admission) — plus one condition admission itself does not check: the issue's stored lane must resolve (aliases included) to a configured, claimable lane, because admission only validates the lane for an escalation-only plan and a retired or non-claimable lane makes the row unroutable. It grooms the issue when any of these is true:
+
+- the issue has no baseline, or the freshness pass marked the result stale;
+- the cached issue no longer matches the baseline fingerprint, so an edit the freshness pass has not recorded yet still costs a groom;
+- a baseline that rests on repository evidence is not pinned to a verified SHA;
+- the run behind the baseline is missing, or was a dry run, or did not reach `stage: "applied"` with `status: "completed"`;
+- the plan has no readiness decision, is not `ready`, or is bound to another evidence digest;
+- the plan admitted the issue for escalation only, and the issue is not on the escalation lane;
+- the stored lane is retired, unconfigured, or non-claimable (also through an alias to the backlog lane) — re-grooming is the only writer that can move the issue back onto a lane a worker can claim.
+
+An admission decision that never gated the issue (`not_gated`) is not proof either; only a gated decision that admits counts.
+
+The configured admission mode is not evidence here. `off` and `audit` withhold nothing, so neither can make a result current, and an unclaimed issue is exempted the same way in every mode. The exemption also does not depend on `admissionRegroom`: the selector reads the baseline columns always, and reads the `GroomingRun` rows in one batched primary-key lookup only when a candidate needs them. When the currentness cannot be proved, the issue keeps its old place in the queue, and a claim-only gap never names the pick: `selectionReason` reports the strongest trigger by precedence (triage gap, staleness, withheld admission) before a bare missing claim, so a run record says what the groomer can actually repair.
 
 ### Blocked verdict reconsideration (#1459)
 
@@ -540,7 +558,7 @@ Cost: the queue loads a few extra `Issue` columns and does one primary-key `Groo
 
 ### Withheld work stays groomable
 
-Re-grooming is the only way withheld work gets admitted, so with admission on the hosted groomer keeps it eligible: stale results take the existing stale path; a ready issue with no baseline is backfilled ahead of routine backlog re-grooming instead of last; and a fresh result the gate withholds (partial, unpinned, not ready, missing readiness, lane mismatch) is re-selected after the normal 24h cooldown with `candidateSource: "admission_withheld"`. External groomers are not offered this work, for the same reason as backfill.
+Re-grooming is the only way withheld work gets admitted, so with admission on the hosted groomer keeps it eligible: stale results take the existing stale path; a ready issue with no baseline is backfilled ahead of routine backlog re-grooming instead of last; and a fresh result the gate withholds (partial, unpinned, not ready, missing readiness, lane mismatch) is re-selected after the normal 24h cooldown with `candidateSource: "admission_withheld"`. That reason wins over the missing-claim score, so an unclaimed withheld issue is recorded the same way as a claimed one (#1771). External groomers are not offered this work, for the same reason as backfill.
 
 ### Operator override
 
