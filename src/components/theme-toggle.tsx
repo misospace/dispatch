@@ -9,8 +9,15 @@ export function ThemeToggle() {
   const [theme, setTheme] = useState<MsResolvedTheme>("light");
 
   useEffect(() => {
-    const ms = getMsTheme();
-    if (ms) setTheme(ms.resolve());
+    // The vendored controller owns the `ms-dark` class and re-applies it when
+    // the OS theme changes under the `system` preference, so the class — not a
+    // one-shot resolve() — is what the icon must follow.
+    const root = document.documentElement;
+    const sync = () => setTheme(root.classList.contains("ms-dark") ? "dark" : "light");
+    sync();
+    const observer = new MutationObserver(sync);
+    observer.observe(root, { attributes: true, attributeFilter: ["class"] });
+    return () => observer.disconnect();
   }, []);
 
   function toggle() {

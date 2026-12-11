@@ -16,6 +16,13 @@
   ],
   "packageRules": [
     {
+      "description": "A misospace/ui bump must also re-vendor in the same PR: the sha256 is consumer-pinned and Renovate cannot derive it, so the verify gate fails closed until the digest and payload are re-anchored.",
+      "matchPackageNames": ["misospace/ui"],
+      "prBodyNotes": [
+        "This PR only bumps `version` in `vendor/misospace-ui/PIN.json`. The `sha256` there is consumer-pinned and cannot be derived automatically. Until someone reads the new digest from the release and runs `npm run vendor:misospace-ui -- update --version <X.Y.Z> --digest <64-hex>` in this PR, the `prebuild`/test verify gate fails by design — that red gate blocks the merge."
+      ]
+    },
+    {
       "matchPackageNames": ["typescript"],
       "allowedVersions": "<7.0.0"
     },

@@ -14,6 +14,12 @@
 //   node scripts/misospace-ui-vendor.mjs verify
 //       Check the checked-in tree against PIN.json + manifest.json (offline).
 //       Runs as `prebuild`, so the Next build refuses a drifted payload.
+//       Offline proof is internal agreement only — a manifest and payload
+//       edited TOGETHER pass it. `reanchor` is the network gate against that.
+//   node scripts/misospace-ui-vendor.mjs reanchor
+//       Download the pinned release, verify it against PIN.json's consumer-
+//       pinned digest, and require the checked-in tree to be byte-identical
+//       to the bytes inside the tarball. Run it when auditing a suspicious pin.
 //   node scripts/misospace-ui-vendor.mjs update --version X.Y.Z --digest <64hex>
 //       Download the release, verify, and rewrite the vendored tree. The digest
 //       must be the release's published .sha256 value, recorded deliberately in
@@ -25,8 +31,9 @@
 import { createHash } from "node:crypto";
 import {
   existsSync,
-  mkdtempSync,
   mkdirSync,
+  mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -50,6 +57,18 @@ const VERSION_RE = /^\d+\.\d+\.\d+$/;
 
 export function sha256Hex(buffer) {
   return createHash("sha256").update(buffer).digest("hex");
+}
+
+/** The one canonical download URL for a version; nothing else is ever fetched. */
+export function releaseUrlFor(version) {
+  if (typeof version !== "string" || !VERSION_RE.test(version)) {
+    throw new Error("version must be X.Y.Z");
+  }
+  const url = `${RELEASE_URL_BASE}/v${version}/misospace-ui-${version}.tar.gz`;
+  const expected =
+    `https://github.com/misospace/ui/releases/download/v${version}/misospace-ui-${version}.tar.gz`;
+  if (url !== expected) throw new Error("internal: unexpected release URL");
+  return url;
 }
 
 /**
@@ -132,10 +151,23 @@ export function parsePin(text) {
   return pin;
 }
 
+/** Relative paths of every regular file under a directory, recursively. */
+function listFilesRecursive(dir, prefix = "") {
+  const found = [];
+  for (const ent of readdirSync(dir, { withFileTypes: true })) {
+    const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
+    if (ent.isDirectory()) found.push(...listFilesRecursive(path.join(dir, ent.name), rel));
+    else found.push(rel);
+  }
+  return found;
+}
+
 /**
  * Offline gate: the checked-in tree must agree with PIN.json and manifest.json,
  * and the public/ mirror of the controller must be byte-identical to the
  * vendored original. Returns a list of check names; throws on the first failure.
+ * This proves internal agreement only — run `reanchor` to re-bind the tree to
+ * the pinned tarball digest.
  */
 export function verifyCheckedInTree(root = REPO_ROOT) {
   const pin = parsePin(readFileSync(path.join(root, PIN_FILE), "utf8"));
@@ -150,9 +182,21 @@ export function verifyCheckedInTree(root = REPO_ROOT) {
     verifyManifestEntry(readFileSync(file), entry, rel);
     checks.push(rel);
   }
-  // Nothing may ride along unverified next to the manifest-tracked files.
   for (const tracked of ["design/tokens.css", "design/primitives.css", "design/theme.js"]) {
     if (!manifest.files[tracked]) throw new Error(`manifest no longer ships ${tracked}`);
+  }
+  // Nothing may ride along unverified next to the manifest-tracked files.
+  const expected = new Set(["manifest.json", "PIN.json", ...Object.keys(manifest.files)]);
+  for (const rel of listFilesRecursive(path.join(root, VENDOR_DIR))) {
+    if (!expected.has(rel)) {
+      throw new Error(`unverified file riding along under ${VENDOR_DIR}: ${rel}`);
+    }
+  }
+  const publicName = path.basename(PUBLIC_THEME_FILE);
+  for (const rel of listFilesRecursive(path.dirname(path.join(root, PUBLIC_THEME_FILE)))) {
+    if (rel !== publicName) {
+      throw new Error(`unverified file riding along next to ${PUBLIC_THEME_FILE}: ${rel}`);
+    }
   }
   const publicCopy = readFileSync(path.join(root, PUBLIC_THEME_FILE));
   const original = readFileSync(path.join(root, VENDOR_DIR, "design/theme.js"));
@@ -161,6 +205,39 @@ export function verifyCheckedInTree(root = REPO_ROOT) {
   }
   checks.push(PUBLIC_THEME_FILE);
   return checks;
+}
+
+/**
+ * Pure re-anchor comparison: the checked-in tree must be byte-identical to a
+ * release payload the caller already verified against the consumer-pinned
+ * digest. A manifest and payload edited together still pass the offline gate;
+ * they cannot pass this, because the published bytes are the reference.
+ * `manifestText` is the manifest as shipped inside the tarball; `files` maps
+ * release-relative paths to their verified bytes.
+ */
+export function compareTreeToRelease({ manifestText, files, root = REPO_ROOT }) {
+  const checkedManifestText = readFileSync(path.join(root, MANIFEST_FILE), "utf8");
+  if (manifestText !== checkedManifestText) {
+    throw new Error(
+      "checked-in manifest.json differs from the manifest inside the pinned tarball",
+    );
+  }
+  const manifest = parseManifest(manifestText);
+  for (const [rel, entry] of Object.entries(manifest.files)) {
+    const fresh = files.get(rel);
+    if (!fresh) throw new Error(`release is missing ${rel}`);
+    verifyManifestEntry(fresh, entry, rel);
+    const checkedPath = path.join(root, VENDOR_DIR, rel);
+    if (!existsSync(checkedPath)) throw new Error(`vendored file missing: ${VENDOR_DIR}/${rel}`);
+    if (!readFileSync(checkedPath).equals(fresh)) {
+      throw new Error(`vendored ${rel} differs from the bytes inside the pinned tarball`);
+    }
+  }
+  const theme = files.get("design/theme.js");
+  if (!theme || !readFileSync(path.join(root, PUBLIC_THEME_FILE)).equals(theme)) {
+    throw new Error(`${PUBLIC_THEME_FILE} differs from the design/theme.js inside the pinned tarball`);
+  }
+  return Object.keys(manifest.files);
 }
 
 function runTar(args, cwd) {
@@ -192,10 +269,7 @@ export async function updateVendor({ version, digest, root = REPO_ROOT }) {
     throw new Error("--digest must be the 64-hex SHA-256 from the release notes");
   }
   const asset = `misospace-ui-${version}.tar.gz`;
-  const url = `${RELEASE_URL_BASE}/v${version}/${asset}`;
-  if (url !== `https://github.com/misospace/ui/releases/download/v${version}/${asset}`) {
-    throw new Error("internal: unexpected release URL");
-  }
+  const url = releaseUrlFor(version);
   const tarball = await download(url);
   verifyPinnedDigest(tarball, digest);
 
@@ -253,6 +327,49 @@ export async function updateVendor({ version, digest, root = REPO_ROOT }) {
   }
 }
 
+/**
+ * Online gate: download the pinned release, verify it against PIN.json's
+ * consumer-pinned digest, and require the checked-in tree to be byte-identical
+ * to the payload inside the tarball. Offline `verify` proves the tree agrees
+ * with itself; this proves it still matches what was published.
+ */
+export async function reanchorVendor({ root = REPO_ROOT } = {}) {
+  const pin = parsePin(readFileSync(path.join(root, PIN_FILE), "utf8"));
+  const url = releaseUrlFor(pin.version);
+  if (pin.url !== url) {
+    throw new Error(`PIN.json url ${pin.url} disagrees with the canonical release url ${url}`);
+  }
+  verifyCheckedInTree(root);
+  const tarball = await download(url);
+  verifyPinnedDigest(tarball, pin.sha256);
+
+  const tmp = mkdtempSync(path.join(tmpdir(), "msui-reanchor-"));
+  try {
+    const asset = url.slice(url.lastIndexOf("/") + 1);
+    writeFileSync(path.join(tmp, asset), tarball);
+    const listing = runTar(["-tzf", asset], tmp).trim().split("\n").filter(Boolean);
+    for (const entry of listing) assertSafeRelativePath(entry, "tar entry");
+    runTar(["-xzf", asset], tmp);
+
+    const manifestText = readFileSync(path.join(tmp, "manifest.json"), "utf8");
+    const manifest = parseManifest(manifestText);
+    if (manifest.version !== pin.version) {
+      throw new Error(
+        `release manifest version ${manifest.version} disagrees with pin ${pin.version}`,
+      );
+    }
+    const files = new Map();
+    for (const rel of Object.keys(manifest.files)) {
+      const file = path.join(tmp, rel);
+      if (!existsSync(file)) throw new Error(`release tarball is missing ${rel}`);
+      files.set(rel, readFileSync(file));
+    }
+    return compareTreeToRelease({ manifestText, files, root });
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 // CLI entry only when executed directly (tests import the pure functions).
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [mode = "verify", ...rest] = process.argv.slice(2);
@@ -260,6 +377,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     if (mode === "verify") {
       const checks = verifyCheckedInTree();
       console.log(`misospace-ui vendor ok: ${checks.length} verified artifacts match the pin`);
+    } else if (mode === "reanchor") {
+      const checked = await reanchorVendor();
+      console.log(
+        `misospace-ui re-anchor ok: ${checked.length} checked-in files are byte-identical to the pinned tarball`,
+      );
     } else if (mode === "update") {
       const args = Object.fromEntries(
         rest.reduce((acc, a, i) => (a.startsWith("--") ? acc.concat([[a.slice(2), rest[i + 1]]]) : acc), []),
@@ -267,7 +389,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       const result = await updateVendor({ version: args.version, digest: args.digest });
       console.log(`vendored misospace/ui ${result.version} (${result.files.length} files, digest ${result.digest})`);
     } else {
-      throw new Error(`unknown mode: ${mode} (expected verify|update)`);
+      throw new Error(`unknown mode: ${mode} (expected verify|reanchor|update)`);
     }
   } catch (err) {
     console.error(`misospace-ui vendor FAILED: ${err instanceof Error ? err.message : String(err)}`);

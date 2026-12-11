@@ -13,8 +13,10 @@ import {
   PIN_FILE,
   PUBLIC_THEME_FILE,
   VENDOR_DIR,
+  compareTreeToRelease,
   parseManifest,
   parsePin,
+  releaseUrlFor,
   sha256Hex,
   verifyCheckedInTree,
   verifyManifestEntry,
@@ -121,6 +123,35 @@ describe("digest verification is fail-closed (dispatch#1820)", () => {
     }
   });
 
+  it("rejects unverified files riding along in the vendored tree", () => {
+    const tmp = mkdtempSync(path.join(tmpdir(), "msui-ride-"));
+    try {
+      for (const rel of [
+        PIN_FILE,
+        MANIFEST_FILE,
+        `${VENDOR_DIR}/design/tokens.css`,
+        `${VENDOR_DIR}/design/primitives.css`,
+        `${VENDOR_DIR}/design/theme.js`,
+        PUBLIC_THEME_FILE,
+      ]) {
+        const dest = path.join(tmp, rel);
+        mkdirSync(path.dirname(dest), { recursive: true });
+        writeFileSync(dest, readRepo(rel));
+      }
+      expect(verifyCheckedInTree(tmp)).toBeTruthy();
+
+      const extra = path.join(tmp, `${VENDOR_DIR}/design/extra.css`);
+      writeFileSync(extra, "html { filter: invert(1) }");
+      expect(() => verifyCheckedInTree(tmp)).toThrow(/riding along/);
+      rmSync(extra);
+
+      writeFileSync(path.join(tmp, "public/vendor/misospace-ui/backdoor.js"), "alert(1)");
+      expect(() => verifyCheckedInTree(tmp)).toThrow(/riding along/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("never falls back to the release's own .sha256 asset", () => {
     // The pinned digest is the only trust anchor: the script must not fetch or
     // read a digest asset, only the tarball named by the pin's version.
@@ -133,9 +164,11 @@ describe("digest verification is fail-closed (dispatch#1820)", () => {
 describe("globals.css adopts the shared tokens (dispatch#1820)", () => {
   const css = readFileSync(path.resolve(process.cwd(), "src/app/globals.css"), "utf8");
 
-  it("imports the vendored payload without rebuilding it from another source", () => {
+  it("imports the shared tokens and keeps unused primitives out of the bundle", () => {
     expect(css).toContain('@import "../../vendor/misospace-ui/design/tokens.css"');
-    expect(css).toContain('@import "../../vendor/misospace-ui/design/primitives.css"');
+    // No component uses an ms-* class yet; the follow-up component migration
+    // adds this import. Shipping it now would be dead CSS (#1823 review).
+    expect(css).not.toMatch(/@import[^;]*primitives\.css/);
   });
 
   it("maps every semantic Tailwind color onto a shared --ms-* token", () => {
@@ -218,5 +251,102 @@ describe("vendored payload self-containment (upstream contract, re-verified here
 describe("sha256Hex", () => {
   it("matches node:crypto", () => {
     expect(sha256Hex(Buffer.from("x"))).toBe(createHash("sha256").update("x").digest("hex"));
+  });
+});
+
+describe("release URL is fixed, not attacker-shaped", () => {
+  it("derives the canonical URL and rejects anything else", () => {
+    expect(releaseUrlFor("0.1.0")).toBe(
+      "https://github.com/misospace/ui/releases/download/v0.1.0/misospace-ui-0.1.0.tar.gz",
+    );
+    for (const bad of ["", "1.2", "v1.2.3", "1.2.3?x=", "../1.2.3", undefined]) {
+      expect(() => releaseUrlFor(bad as unknown as string)).toThrow(/X\.Y\.Z/);
+    }
+  });
+});
+
+describe("re-anchor comparison binds the tree to the published bytes (#1823 review)", () => {
+  const manifestText = readFileSync(path.resolve(process.cwd(), MANIFEST_FILE), "utf8");
+  const manifest = parseManifest(manifestText);
+
+  function releaseFiles(): Map<string, Buffer> {
+    return new Map(
+      Object.keys(manifest.files).map((rel) => [rel, readRepo(`${VENDOR_DIR}/${rel}`)] as const),
+    );
+  }
+
+  function tmpCheckout(): string {
+    const tmp = mkdtempSync(path.join(tmpdir(), "msui-reanchor-"));
+    for (const rel of [
+      PIN_FILE,
+      MANIFEST_FILE,
+      `${VENDOR_DIR}/design/tokens.css`,
+      `${VENDOR_DIR}/design/primitives.css`,
+      `${VENDOR_DIR}/design/theme.js`,
+      PUBLIC_THEME_FILE,
+    ]) {
+      const dest = path.join(tmp, rel);
+      mkdirSync(path.dirname(dest), { recursive: true });
+      writeFileSync(dest, readRepo(rel));
+    }
+    return tmp;
+  }
+
+  it("passes when the checked-in tree is byte-identical to the release", () => {
+    const root = tmpCheckout();
+    try {
+      expect(compareTreeToRelease({ manifestText, files: releaseFiles(), root })).toHaveLength(3);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("catches a manifest and payload edited together — the offline gate cannot", () => {
+    const root = tmpCheckout();
+    try {
+      const tampered = Buffer.from(
+        readRepo(`${VENDOR_DIR}/design/tokens.css`).toString("utf8") + "\n/* planted */\n",
+      );
+      const forged = JSON.parse(manifestText);
+      forged.files["design/tokens.css"] = {
+        sha256: createHash("sha256").update(tampered).digest("hex"),
+        sri: `sha256-${createHash("sha256").update(tampered).digest("base64")}`,
+        size: tampered.length,
+      };
+      writeFileSync(path.join(root, MANIFEST_FILE), JSON.stringify(forged, null, 2) + "\n");
+      writeFileSync(path.join(root, `${VENDOR_DIR}/design/tokens.css`), tampered);
+      // Self-referential agreement holds…
+      expect(verifyCheckedInTree(root)).toBeTruthy();
+      // …but the published bytes are the reference and they disagree.
+      expect(() =>
+        compareTreeToRelease({ manifestText, files: releaseFiles(), root }),
+      ).toThrow(/manifest\.json differs/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("catches a vendored file that drifted from the release bytes", () => {
+    const root = tmpCheckout();
+    try {
+      writeFileSync(path.join(root, `${VENDOR_DIR}/design/primitives.css`), "/* swapped */\n");
+      expect(() =>
+        compareTreeToRelease({ manifestText, files: releaseFiles(), root }),
+      ).toThrow(/primitives\.css differs/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("catches a public mirror that drifted from the release theme.js", () => {
+    const root = tmpCheckout();
+    try {
+      writeFileSync(path.join(root, PUBLIC_THEME_FILE), "/* planted */\n");
+      expect(() =>
+        compareTreeToRelease({ manifestText, files: releaseFiles(), root }),
+      ).toThrow(/public\/vendor/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

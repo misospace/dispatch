@@ -16,15 +16,17 @@ with their origin recorded.
 | `vendor/misospace-ui/PIN.json` | The pin: exact version, release URL, and the SHA-256 digest of the release tarball. |
 | `vendor/misospace-ui/manifest.json` | Upstream-generated list of shipped files with each file's SHA-256, SRI string, and byte size. Do not edit it. |
 | `vendor/misospace-ui/design/tokens.css` | Every `--ms-*` custom property: colors for both themes, typography, spacing, radii, and status/priority badge colors. |
-| `vendor/misospace-ui/design/primitives.css` | The `ms-*` classes: button, badge, card, input, table. |
+| `vendor/misospace-ui/design/primitives.css` | The `ms-*` classes: button, badge, card, input, table. Vendored but not yet imported; no component uses an `ms-*` class. |
 | `vendor/misospace-ui/design/theme.js` | The shared theme controller. It is the single writer of the `ms-dark` class. |
 | `public/vendor/misospace-ui/theme.js` | Byte-identical serving mirror of the controller. The CSP forbids inline scripts, so it must load as a same-origin file. |
 
-`src/app/globals.css` imports the two CSS files into the Tailwind build. The
+`src/app/globals.css` imports `tokens.css` into the Tailwind build. The
 `@theme inline` block maps each semantic Tailwind color (`background`, `card`,
 `primary`, and the rest) and the radius scale onto `--ms-*` tokens. The old
 local palette and the legacy `.dark` rules are gone. `dark:` utility variants
-follow `.ms-dark` through `@custom-variant`.
+follow `.ms-dark` through `@custom-variant`. `primitives.css` stays vendored
+but unimported until the follow-up component migration gives it its first
+`ms-*` user; unused rules must not ship in the app bundle.
 
 Attribution: `NOTICE` names the vendored component and its license
 (AGPL-3.0-only). See [licensing.md](licensing.md).
@@ -51,12 +53,22 @@ The gate runs in three places:
 - `node scripts/misospace-ui-vendor.mjs verify` runs it by hand. It is offline
   and uses Node builtins only.
 
+`verify` proves internal agreement: the tree matches the checked-in manifest,
+the manifest matches the pin, and nothing unverified rides along. A manifest
+and payload edited together still pass it — offline, there is nothing else to
+compare against. `node scripts/misospace-ui-vendor.mjs reanchor` closes that
+gap when you spend the network: it downloads the pinned release, checks the
+tarball against `PIN.json`, and requires the checked-in tree to be
+byte-identical to the payload inside the tarball.
+
 ## How to update the pin
 
 Never track a floating tag. Bump the version in a normal PR, and move the
 version and the digest together. Renovate proposes the version bump for
 `vendor/misospace-ui/PIN.json`; the digest update stays a deliberate step in
-the same PR.
+the same PR. Renovate cannot know the new digest, so its PR states that the
+verify gate stays red until step 3 runs — a red gate on a version-only pin PR
+is the designed outcome, not a Renovate bug.
 
 1. Open the new release on GitHub and read its notes. Treat anything marked
    BREAKING as a contract change, and read `docs/integration.md` upstream for
@@ -95,8 +107,10 @@ the same PR.
   shared key always wins over a conflicting legacy value, because it is the
   user's newer choice. A corrupt shared value is repaired from a valid legacy
   value. The shim writes no class.
-- `src/components/theme-toggle.tsx` calls `window.msTheme.resolve()` and
-  `window.msTheme.toggle()`. It keeps no theme state of its own beyond the icon.
+- `src/components/theme-toggle.tsx` calls `window.msTheme.toggle()` and follows
+  the `ms-dark` class, so its icon always matches the applied theme — including
+  an OS change made while the page is open under `system`. It keeps no theme
+  state of its own beyond the icon.
 - `src/middleware.ts` serves both scripts without auth in OIDC mode, by exact
   path, so the login page themes correctly before sign-in. New vendored asset
   paths need an explicit entry there. Do not widen these entries to a prefix.
