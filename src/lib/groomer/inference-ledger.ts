@@ -27,6 +27,7 @@
  * calls — and never carries prompts, credentials or repository content.
  */
 
+import { isObj } from "@/lib/json-guards";
 import { sanitizeForStorage } from "./sanitize";
 
 export const GROOMER_INFERENCE_STAGES = ["exploration", "planning", "repair"] as const;
@@ -124,10 +125,6 @@ export const MAX_RECORDED_INFERENCE_CALLS = 64;
 
 /** Model names are short identifiers; bound them like every other string. */
 const MAX_MODEL_CHARS = 120;
-
-function isObj(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function tokenCount(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null;
