@@ -7,9 +7,10 @@
 --    (applicationKey, stepName) uniqueness the upsert keys on, the read
 --    indexes, and the Issue FK that CASCADEs (a pruned cache row must never
 --    strand an undo fact, and the sync-pipeline guard is the first line),
--- 2. the before columns are nullable with no default: a dimension whose
---    pre-state could not be captured renders as absent, never as a value the
---    migration back-filled,
+-- 2. the lane/reason before columns are nullable with no default and the
+--    label arrays are NOT NULL defaulting to empty (the exact nullness the
+--    Prisma model declares): a dimension whose pre-state could not be captured
+--    renders as absent, never as a value the migration back-filled,
 -- 3. the migration back-fills nothing: no snapshot row exists for the
 --    pre-existing issues, because no run under this code has landed yet,
 -- 4. the pre-existing production-shaped Issue rows survived untouched,
@@ -28,8 +29,9 @@ BEGIN
   END IF;
 
   -- The columns the two writers persist, with the exact nullness the undo
-  -- facts rely on: identity and outcome are required, every before/after
-  -- dimension is optional ("unavailable"), the label arrays default to empty.
+  -- facts rely on: identity and outcome are required, the lane/reason
+  -- before/after dimensions are optional ("unavailable"), the label arrays
+  -- are required and default to empty.
   -- The #1770 review migration adds the durable invalidation tombstone.
   IF (
     SELECT count(*) FROM information_schema.columns
@@ -47,7 +49,7 @@ BEGIN
   IF EXISTS (
     SELECT 1 FROM information_schema.columns
     WHERE table_schema = 'public' AND table_name = 'GroomingUndoSnapshot'
-      AND column_name IN ('applicationKey', 'issueId', 'repoFullName', 'issueNumber', 'stepName', 'outcome', 'provenance')
+      AND column_name IN ('applicationKey', 'issueId', 'repoFullName', 'issueNumber', 'stepName', 'outcome', 'provenance', 'labelsBefore', 'labelsAfter')
       AND is_nullable = 'YES'
   ) THEN
     RAISE EXCEPTION 'a required GroomingUndoSnapshot column became nullable';
@@ -96,7 +98,7 @@ BEGIN
     JOIN pg_attribute att ON att.attrelid = c.oid AND att.attnum = ANY (i.indkey)
     WHERE n.nspname = 'public' AND c.relname = 'GroomingRun'
       AND att.attname IN ('applicationKey', 'undoLandedAt')
-    GROUP BY i.oid
+    GROUP BY i.indexrelid
     HAVING count(DISTINCT att.attname) = 2
   ) THEN
     RAISE EXCEPTION 'the (applicationKey, undoLandedAt) index is missing on GroomingRun';

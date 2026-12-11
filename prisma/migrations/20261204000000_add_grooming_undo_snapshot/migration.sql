@@ -11,9 +11,12 @@
 -- that lands them, so a row never describes an intended write that did not
 -- land. Keyed by the application key plus the step name: a re-apply refreshes
 -- the after side only, so a later undo reads the original before values and a
--- retry that lands more never leaves a stale after behind. The before and
--- after columns are nullable so a dimension with an unreadable pre-state is
--- simply absent rather than recorded as a wrong value.
+-- retry that lands more never leaves a stale after behind. The lane and reason
+-- before/after columns are nullable so a dimension with an unreadable pre-state
+-- is simply absent rather than recorded as a wrong value; the label arrays are
+-- NOT NULL and default to empty, matching the Prisma model: both writers always
+-- land a concrete label set, so an empty array means "no labels", never
+-- "unknown".
 --
 -- Additive only: a new table, no existing column dropped or re-typed, so a
 -- database already at 20261129000000_add_pr_fix_review_conflict_flag applies
@@ -29,8 +32,8 @@ CREATE TABLE "GroomingUndoSnapshot" (
     "issueNumber" INTEGER NOT NULL,
     "stepName" TEXT NOT NULL,
     "outcome" TEXT NOT NULL,
-    "labelsBefore" TEXT[] DEFAULT ARRAY[]::TEXT[],
-    "labelsAfter" TEXT[] DEFAULT ARRAY[]::TEXT[],
+    "labelsBefore" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+    "labelsAfter" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
     "laneBefore" TEXT,
     "laneAfter" TEXT,
     "reasonBefore" TEXT,
