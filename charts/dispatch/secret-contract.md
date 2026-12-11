@@ -90,3 +90,10 @@ An `env` entry accepts a plain string or a `valueFrom` map, and both render
 through for the Deployment and the Job. If you keep the default
 `envFrom: dispatch` too, Kubernetes gives the plain `env` entry precedence over
 `envFrom`, so a stale `DATABASE_URL` key in `dispatch` is simply overridden.
+
+## Secret rotation
+
+Kubernetes reads `env` and `envFrom` values when the container starts. A new
+value in a Secret takes effect only after the pod restarts. Restart the server
+pod to load the rotated values. The migration Job reads the Secret again on its
+next run.

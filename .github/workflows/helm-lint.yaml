@@ -51,6 +51,11 @@ jobs:
                     DISPATCH_AUTH_MODE: oidc
                     DISPATCH_EXCLUDED_LABELS: renovate
                     DISPATCH_SCHEDULER_ENABLED: "true"
+                    DATABASE_URL:
+                      valueFrom:
+                        secretKeyRef:
+                          name: dispatch-db
+                          key: uri
           route:
             main:
               hostnames: ["dispatch.example.com"]
@@ -69,7 +74,10 @@ jobs:
                     name: dispatch-db
                     key: uri
           EOF
-          helm template dispatch charts/dispatch --values /tmp/test-values.yaml
+          helm template dispatch charts/dispatch --values /tmp/test-values.yaml > /tmp/dispatch-custom.yaml
+          # The Secret wiring documented in secret-contract.md must render in
+          # the Deployment and in the migration hook Job.
+          test "$(grep -c 'name: dispatch-db' /tmp/dispatch-custom.yaml)" -eq 2
 
       # Same override-fixture pattern as check-helm-securitycontext.py expects:
       # the rendered contexts must equal chart defaults deep-merged with these
