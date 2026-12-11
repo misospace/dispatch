@@ -563,4 +563,41 @@ describe("groomer stage model bindings (#1789)", () => {
     expect(config.planWindow.tokens).toBeNull();
     expect(config.planWindow.source).toBe("undeclared");
   });
+
+  it("keeps the plan window undeclared when only the legacy token knob is set", () => {
+    // #1789 review: DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS alone is the legacy
+    // single-model knob — it derives the exploration budget and must not
+    // resize the plan stage's context or add its request preflight.
+    process.env.DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS = "131072";
+    const config = getHostedGroomerConfig();
+    expect(config.planWindow.source).toBe("undeclared");
+    expect(config.planWindow.tokens).toBeNull();
+    expect(config.planWindow.maxContextBytes).toBe(config.maxContextBytes);
+    // The legacy derivation still applies to the exploration budget.
+    expect(config.exploration.source).toBe("derived");
+  });
+
+  it("declares the plan window once the exploration stage is explicitly bound", () => {
+    process.env.DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS = "131072";
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL = "explore-model";
+    const config = getHostedGroomerConfig();
+    expect(config.planWindow.source).toBe("declared");
+    expect(config.planWindow.tokens).toBe(131072);
+    expect(config.planWindow.declaredBy).toBe("DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS");
+  });
+
+  it("an exploration-window declaration also opens the plan-window gate", () => {
+    process.env.DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS = "131072";
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS = "8192";
+    const config = getHostedGroomerConfig();
+    expect(config.planWindow.source).toBe("declared");
+    expect(config.planWindow.tokens).toBe(131072);
+  });
+
+  it("treats a whitespace-only stage binding as unset for the plan-window gate", () => {
+    process.env.DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS = "131072";
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL = "   ";
+    const config = getHostedGroomerConfig();
+    expect(config.planWindow.source).toBe("undeclared");
+  });
 });

@@ -1179,6 +1179,30 @@ describe("runHostedGroomer", () => {
         expect(llmOptions.maxFindingsBytes).toBe(2150);
       });
 
+      it("passes the explorer's declared window to the exploration loop", async () => {
+        // #1789 review: the exploration window must reach the tool loop, or
+        // every round is sent unmeasured however small the window is.
+        const exploreWindow = resolveStageWindow({
+          tokens: 8192,
+          declaredBy: "DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS",
+          legacyContextBytes: 8192,
+          contextShare: EXPLORE_CONTEXT_SHARE,
+        });
+        mocks.getHostedGroomerConfig.mockReturnValue({
+          ...mockConfig,
+          dryRun: true,
+          toolLoopEnabled: true,
+          exploreWindow,
+        });
+        mocks.exploreRepository.mockResolvedValue(mockExploration);
+
+        await runHostedGroomer();
+
+        expect(mocks.exploreRepository).toHaveBeenCalledWith(
+          expect.objectContaining({ stageWindow: exploreWindow }),
+        );
+      });
+
       it("records the effective stage bindings on the run", async () => {
         mocks.getHostedGroomerConfig.mockReturnValue({
           ...mockConfig,

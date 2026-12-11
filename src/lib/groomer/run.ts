@@ -803,6 +803,10 @@ async function executeGroomerRun(
           maxDirEntries: config.maxDirEntries,
           pinnedRef: evidence.headSha ?? undefined,
           sessionId: exploreSessionId,
+          // #1789: the exploration stage's declared window bounds every
+          // round's complete request; undeclared means the legacy unmeasured
+          // path.
+          stageWindow: config.exploreWindow,
           report: reportInference,
         })
       : null;

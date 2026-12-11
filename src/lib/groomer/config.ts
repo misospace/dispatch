@@ -260,8 +260,20 @@ export function getHostedGroomerConfig(): HostedGroomerConfig {
   // parsed leniently (legacy semantics: an unusable value leaves the window
   // undeclared), the exploration stage's strictly (a malformed value fails
   // the config load). An undeclared window keeps the legacy budgets.
+  //
+  // #1789 review: DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS alone is the legacy
+  // single-model knob — it derives the exploration budget and nothing else.
+  // Declaring the plan window from it would resize the plan stage's context
+  // and add a request preflight for operators who never opted into the stage
+  // split. The plan window is declared only once the operator has explicitly
+  // bound the exploration stage — its model or its own window.
+  const stageBindingDeclared =
+    Boolean(process.env.DISPATCH_GROOMER_EXPLORE_MODEL?.trim()) ||
+    Boolean(process.env.DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS?.trim());
   const planWindow = resolveStageWindow({
-    tokens: parseContextTokens(process.env.DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS),
+    tokens: stageBindingDeclared
+      ? parseContextTokens(process.env.DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS)
+      : null,
     declaredBy: "DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS",
     legacyContextBytes: config.maxContextBytes,
     legacyFindingsBytes: MAX_FINDINGS_BYTES,

@@ -21,7 +21,7 @@ The feature is disabled by default.
 | `DISPATCH_LLM_API_KEY` | required when enabled | LLM provider API key. |
 | `DISPATCH_GROOMER_MODEL` | required when enabled | Model sent to the chat completions API. Must be set explicitly when the hosted groomer is enabled. Also the plan and repair stage's model (#1789). |
 | `DISPATCH_GROOMER_EXPLORE_MODEL` | unset | Optional model for the repository exploration stage only (#1789). Unset or empty means the exploration stage uses `DISPATCH_GROOMER_MODEL`; the plan and repair stages always use `DISPATCH_GROOMER_MODEL`. Both stages share the configured base URL and key. |
-| `DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS` | unset | The exploration model's real context window in tokens (#1789). When set, the exploration budget is derived from it instead of `DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS`, so a smaller exploration model never inherits an oversized budget. It is also the ceiling of the exploration tool output. A set but malformed value fails at config load. |
+| `DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS` | unset | The exploration model's real context window in tokens (#1789). When set, the exploration budget is derived from it instead of `DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS`, so a smaller exploration model never inherits an oversized budget. It is also the ceiling of the exploration tool output, and every exploration round's complete request is measured against it before it is sent. A set but malformed value fails at config load. |
 | `DISPATCH_GROOMER_TIMEOUT_MS` | Scaled | LLM request timeout. Defaults to `60s + 5s/KB of maxContextBytes`, clamped to 60s–300s. |
 | `DISPATCH_GROOMER_MAX_CONTEXT_BYTES` | `8192` | Budget for issue context sent to the model. |
 | `DISPATCH_GROOMER_DRY_RUN` | `true` | Keeps rollout safe by returning a mutation plan without writes. Legacy boolean view of `DISPATCH_GROOMER_MODE`. |
@@ -37,7 +37,7 @@ The feature is disabled by default.
 | `DISPATCH_GROOMER_MAX_SEARCH_RESULTS` | `10` | Maximum code-search results returned to the model per `search_code` call. |
 | `DISPATCH_GROOMER_MAX_DIR_ENTRIES` | `60` | Maximum directory entries returned to the model per `list_directory` call. |
 | `DISPATCH_GROOMER_CONTEXT_MODE` | `medium` | Exploration budget preset: `small`, `medium`, `large`. See below. |
-| `DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS` | unset | The plan model's real context window in tokens. When set, the exploration budget is derived from it and `DISPATCH_GROOMER_CONTEXT_MODE` is ignored. The derived budget has no fixed byte cap, and it never exceeds the share of the window reserved for exploration. The same value also bounds the plan stage's complete request. |
+| `DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS` | unset | The plan model's real context window in tokens. When set, the exploration budget is derived from it and `DISPATCH_GROOMER_CONTEXT_MODE` is ignored. The derived budget has no fixed byte cap, and it never exceeds the share of the window reserved for exploration. When the exploration stage is explicitly bound, the same value also bounds the plan stage's complete request; alone, it keeps its legacy meaning and changes nothing for the plan stage. |
 | `DISPATCH_GROOMER_EXPLORE_MAX_BYTES` | from mode | Overrides the exploration byte budget. When an exploration window is declared, a value above that window's ceiling fails at config load. |
 | `DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES` | from mode | Overrides bytes per file returned to the model. Never exceeds the total budget. |
 | `DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS` | from mode | Overrides the wall-clock cap on the exploration loop. |
@@ -155,7 +155,12 @@ disabled and ignores the overrides entirely.
 
 A stage that declares a window sizes its own inputs. Each stage reads its own
 issue context, and the plan stage checks its complete request before it sends
-it.
+it. The plan window is declared only once the operator has explicitly bound
+the exploration stage — `DISPATCH_GROOMER_EXPLORE_MODEL` or
+`DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS` is set — so
+`DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS` alone keeps its legacy single-model
+meaning: it derives the exploration budget and neither resizes the plan stage
+nor adds its preflight.
 
 The exploration window is the ceiling of the exploration tool output, as
 described above. It also sizes the exploration stage's issue context. The
@@ -163,6 +168,14 @@ exploration stage takes a quarter of its window for the issue context. The
 plan stage takes 35 percent of its window. Both budgets stay at or below
 `DISPATCH_GROOMER_MAX_CONTEXT_BYTES`. When both stages have the same budget,
 they share one context, as before.
+
+The exploration stage measures every round's complete request — the system
+prompt, the tool definitions and the accumulated assistant and tool history —
+against the exploration window, plus a reserve for the round's own answer,
+before it sends it. When a round's request does not fit, the investigation
+ends there: everything gathered so far is kept, and the cut-short
+investigation is recorded through the existing budget-gap facts, so the plan
+stage sees what the investigation lost.
 
 The plan stage checks its complete request against the plan window. The
 request carries the system prompt, the issue context, the findings block, the
@@ -175,9 +188,11 @@ error names the window, the byte counts and the shortfall. Dispatch does not
 trim the request. The evidence catalog keeps its authority, because the plan
 is validated against it.
 
-Size the plan window for the whole request, not for the issue body. The system
-prompt and the response schema take about 26 KB on their own, so a window
-below about 16,000 tokens fails closed for a full-size issue context.
+These window calculations are byte-based estimates at 3.5 bytes per token —
+deliberately conservative, but not exact tokenizer limits. Size the plan
+window for the whole request, not for the issue body. The system prompt and
+the response schema take about 26 KB on their own, so a window below about
+16,000 tokens fails closed for a full-size issue context.
 
 A stage without a declared window keeps the legacy budgets, and Dispatch does
 not measure its requests. The effective windows are recorded on every run

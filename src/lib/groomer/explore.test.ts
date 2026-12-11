@@ -4,6 +4,12 @@ import { exploreRepository, type ExploreDeps, type ExploreOptions } from "./expl
 import { resolveExplorationBudget } from "./exploration-budget";
 import { explorationCallsForFreshness, hasNegativeSearchResult } from "./freshness";
 import { LITELLM_SESSION_HEADER } from "./session-affinity";
+import {
+  EXPLORE_CONTEXT_SHARE,
+  resolveStageWindow,
+  stageWindowOverflowBytes,
+  type StageWindow,
+} from "./stage-window";
 
 const options: ExploreOptions = {
   baseUrl: "https://llm.example.com/v1",
@@ -1511,5 +1517,139 @@ describe("exploreRepository inference ledger (dispatch#1790)", () => {
     // model request, which the mock fetch answers immediately.
     expect(reports[0].elapsedMs).toBeLessThan(200);
     expect(reports[1].elapsedMs).toBeLessThan(200);
+  });
+});
+
+describe("exploreRepository stage window (dispatch#1789)", () => {
+  function exploreWindow(tokens: number | null): StageWindow {
+    return resolveStageWindow({
+      tokens,
+      declaredBy: tokens === null ? null : "DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS",
+      legacyContextBytes: 8192,
+      contextShare: EXPLORE_CONTEXT_SHARE,
+    });
+  }
+
+  /** A fetch that records each request body's byte length as it is sent. */
+  function recordingFetch(...messages: unknown[]): typeof fetch & { bodies: number[] } {
+    const bodies: number[] = [];
+    let i = 0;
+    const fetchImpl = vi.fn().mockImplementation(async (_url: string, init: RequestInit) => {
+      bodies.push(Buffer.byteLength(String(init?.body ?? ""), "utf8"));
+      const message = messages[Math.min(i, messages.length - 1)];
+      i++;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ choices: [{ message }] }),
+        text: async () => "",
+      };
+    }) as unknown as typeof fetch & { bodies: number[] };
+    fetchImpl.bodies = bodies;
+    return fetchImpl;
+  }
+
+  it("refuses the first request when the declared window cannot hold it", async () => {
+    const fetchImpl = vi.fn() as unknown as typeof fetch;
+    const reports: unknown[] = [];
+    const result = await exploreRepository(
+      {
+        ...options,
+        stageWindow: exploreWindow(1024),
+        report: (call) => reports.push(call),
+      },
+      makeDeps({}, fetchImpl),
+    );
+
+    // The system prompt, the tool definitions and the issue context alone do
+    // not fit a 1024-token window: the round is refused before it is sent,
+    // so even the first request never leaves the process.
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(result.gaps.budgetExhausted).toBe(true);
+    expect(result.warnings.join("\n")).toMatch(/declared 1024-token context window before round 1/);
+    // The cut-short is recorded through the existing gap facts, and the run
+    // keeps what it gathered (nothing, here) instead of failing.
+    expect(result.findings).toMatch(/Investigation gaps/);
+    // A refused round never issued a request: no ledger record.
+    expect(reports).toHaveLength(0);
+  });
+
+  it("stops at the round whose accumulated history no longer fits", async () => {
+    const readBody = "y".repeat(2000);
+    // Round 1 reads a file; round 2 would carry the assistant turn and the
+    // tool answer on top of the base request.
+    const measureFetch = recordingFetch(
+      { content: null, tool_calls: [toolCall("1", "read_file", { path: "src/db.ts" })] },
+      { content: "done", tool_calls: [] },
+    );
+    await exploreRepository(
+      options,
+      makeDeps({ readFile: vi.fn().mockResolvedValue(readBody) }, measureFetch),
+    );
+    const [firstRoundBytes, secondRoundBytes] = measureFetch.bodies;
+    expect(secondRoundBytes).toBeGreaterThan(firstRoundBytes);
+
+    // The smallest window that holds round 1 but not round 2.
+    let window: StageWindow | null = null;
+    for (let tokens = 1024; tokens < 200_000 && window === null; tokens += 16) {
+      const candidate = exploreWindow(tokens);
+      if (
+        stageWindowOverflowBytes(candidate, firstRoundBytes) <= 0 &&
+        stageWindowOverflowBytes(candidate, secondRoundBytes) > 0
+      ) {
+        window = candidate;
+      }
+    }
+    expect(window).not.toBeNull();
+
+    let round = 0;
+    const fetchImpl = vi.fn().mockImplementation(async () => {
+      round++;
+      const message =
+        round === 1
+          ? { content: null, tool_calls: [toolCall("1", "read_file", { path: "src/db.ts" })] }
+          : { content: "done", tool_calls: [] };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ choices: [{ message }] }),
+        text: async () => "",
+      };
+    }) as unknown as typeof fetch;
+    const reports: unknown[] = [];
+
+    const result = await exploreRepository(
+      { ...options, stageWindow: window, report: (call) => reports.push(call) },
+      makeDeps({ readFile: vi.fn().mockResolvedValue(readBody) }, fetchImpl),
+    );
+
+    // Round 1 was sent; round 2's accumulated history does not fit the window
+    // and is refused before it is sent.
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(result.gaps.budgetExhausted).toBe(true);
+    expect(result.warnings.join("\n")).toMatch(/before round 2/);
+    // Everything round 1 gathered is preserved for the plan stage.
+    expect(result.readSources).toContain("src/db.ts");
+    expect(result.toolCalls).toHaveLength(1);
+    // Only the round that was issued carries a ledger record.
+    expect(reports).toHaveLength(1);
+  });
+
+  it("sends every round unmeasured when no window is declared", async () => {
+    const fetchImpl = fetchReturning(
+      {
+        content: null,
+        tool_calls: [
+          toolCall("1", "submit_findings", { files: ["src/db.ts"], ask: "turn TLS on", notes: "n" }),
+        ],
+      },
+    );
+    const result = await exploreRepository(
+      { ...options, stageWindow: exploreWindow(null) },
+      makeDeps({}, fetchImpl),
+    );
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(result.gaps.budgetExhausted).toBe(false);
+    expect(result.findings).toMatch(/src\/db\.ts/);
   });
 });
