@@ -16,12 +16,18 @@
  * lane change does not transfer ownership.
  *
  * Provenance of the claimant (resolution order, first match wins):
- * 1. "lease"       — a live `Lease` on the linked issue names the holder.
- * 2. "agent-label" — exactly one distinct `agent/<name>` label on the issue.
- * 3. "owner-label" — exactly one distinct `owner/<name>` label on the issue.
- * 4. "pr-author"   — no linked issue: the PR author login is the fallback
- *                    owner of PR repair work.
- * 5. "operator"    — an explicit operator stamp (recovery path).
+ * 1. "lease"           — a live `Lease` on the linked issue names the holder.
+ * 2. "agent-label"     — exactly one distinct `agent/<name>` label on the issue.
+ * 3. "owner-label"     — exactly one distinct `owner/<name>` label on the issue.
+ * 4. "lifecycle-claim" — #1838 durable fallback: the issue's most recent
+ *    `claim` lifecycle event names an agent. Claim release and label cleanup
+ *    remove the transient assignment evidence above, but the lifecycle stream
+ *    (#1202) is append-only and authenticated, so PR-fix ownership survives
+ *    them. Fires ONLY on a definitive no-live-evidence result ("missing") —
+ *    conflicting evidence still parks — and honors the #1615 exclusions.
+ * 5. "pr-author"       — no linked issue: the PR author login is the fallback
+ *                        owner of PR repair work.
+ * 6. "operator"        — an explicit operator stamp (recovery path).
  * Failure states:
  * - "ambiguous" — the available sources DISAGREE (a live lease and a
  *   different agent label, two different agent labels, two different owner
@@ -65,6 +71,7 @@ export type PrFixClaimantSource =
   | "lease"
   | "agent-label"
   | "owner-label"
+  | "lifecycle-claim"
   | "pr-author"
   | "operator";
 
@@ -233,6 +240,12 @@ export function splitClaimantLabels(labels: readonly string[] | null | undefined
 export interface ClaimantFactsClient {
   issue?: { findFirst(args?: any): Promise<{ id: string; labels: string[] } | null | undefined> };
   lease?: { findFirst(args?: any): Promise<{ agentName: string } | null | undefined> };
+  // #1838: durable claim-evidence read for the lifecycle-claim fallback.
+  // Optional like the other additive delegates: an absent surface never
+  // fabricates claim history — resolution simply has no durable fallback.
+  issueLifecycleEvent?: {
+    findFirst(args?: any): Promise<{ agentName: string | null } | null | undefined>;
+  };
 }
 
 /**
@@ -274,7 +287,28 @@ export async function resolvePrFixClaimantFacts(
       });
       leaseAgent = lease?.agentName ?? null;
     }
-    return resolveClaimantFromIssueFacts({ leaseAgent, agentLabelNames, ownerLabelNames }, options);
+    const live = resolveClaimantFromIssueFacts({ leaseAgent, agentLabelNames, ownerLabelNames }, options);
+    if (live.state !== "missing") return live;
+    // #1838: the live assignment evidence (lease / labels) is transient — an
+    // ordinary claim release removes it, and #1695 invalidation clears the
+    // agent-label-derived claimant with it, stranding the row unresolved.
+    // The lifecycle stream (#1202) is an append-only, authenticated record of
+    // who claimed the issue, so consult its most recent `claim` event before
+    // declaring ownership missing. The fallback fires ONLY on a definitive
+    // no-live-evidence result: conflicting/ambiguous evidence still parks, an
+    // excluded (#1615) name never resolves, and a failed read propagates to
+    // the catch below (nothing is recorded).
+    if (!client.issueLifecycleEvent) return live;
+    const latestClaim = await client.issueLifecycleEvent.findFirst({
+      where: { issueId: row.id, kind: "claim", agentName: { not: null } },
+      orderBy: [{ occurredAt: "desc" }, { observedAt: "desc" }],
+      select: { agentName: true },
+    });
+    const claimant = latestClaim?.agentName?.trim();
+    if (claimant && !isExcludedClaimant(claimant, options)) {
+      return { state: "resolved", claimant, source: "lifecycle-claim" };
+    }
+    return live;
   } catch {
     return null;
   }
@@ -330,7 +364,7 @@ export function prFixOwnershipEvidence(row: {
   if (claimant !== null) {
     const source = row.claimantSource;
     provenance =
-      source === "lease" || source === "agent-label" || source === "owner-label" || source === "pr-author" || source === "operator"
+      source === "lease" || source === "agent-label" || source === "owner-label" || source === "lifecycle-claim" || source === "pr-author" || source === "operator"
         ? source
         // A claimant with an unknown/absent source is still a recorded
         // identity; the honest provenance is "legacy" (pre-contract write).
@@ -378,7 +412,15 @@ export function ownershipAuthorizesHandout(evidence: PrFixOwnershipEvidence): bo
  * unavailable and nothing is human-owned, which preserves the unclassified
  * dispatch behavior for deployments that have not declared the space.
  */
-const UNAUTHENTICATED_CLAIMANT_SOURCES: ReadonlySet<string> = new Set(["agent-label", "owner-label", "pr-author"]);
+const UNAUTHENTICATED_CLAIMANT_SOURCES: ReadonlySet<string> = new Set([
+  "agent-label",
+  "owner-label",
+  // #1838: a claim event's agentName is the identity the claim was MADE as —
+  // a human board claim records that human's identity, so the lifecycle
+  // fallback must stay classifiable as human-owned exactly like agent-label.
+  "lifecycle-claim",
+  "pr-author",
+]);
 
 export function claimantIsHumanOwned(
   evidence: PrFixOwnershipEvidence,

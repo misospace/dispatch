@@ -26,7 +26,9 @@ At ingestion or materialization, claimant provenance resolves in this order:
 1. `lease` — a live, unexpired `Lease` on the linked issue.
 2. `agent-label` — exactly one distinct `agent/<name>` label.
 3. `owner-label` — exactly one distinct `owner/<name>` label.
-4. `pr-author` — no linked issue; uses the PR author login.
+4. `lifecycle-claim` — #1838 durable fallback: the linked issue's most recent `claim` lifecycle event (#1202) names an agent. Live assignment evidence is transient — an ordinary claim release removes the lease and the `agent/*` label, and #1695 invalidation clears the agent-label-derived claimant with it — while the lifecycle stream is append-only and authenticated, so PR-fix ownership survives normal claim release and label cleanup. The fallback fires ONLY on a definitive no-live-evidence result: conflicting/ambiguous evidence still parks, an excluded (#1615 rebase-executor) name never resolves, and a failed read records nothing. It is consulted at every resolution point (ingestion, materialization, issuance backfill, operator requeue).
+5. `pr-author` — no linked issue; uses the PR author login.
+6. `operator` — an explicit operator stamp (recovery path).
 
 Only the recovery endpoint can stamp `operator`.
 
@@ -36,7 +38,7 @@ Failure states:
 - `missing` — no source resolved.
 - `legacy` — the row predates this contract, so `claimantSource` is NULL. Treated like missing.
 
-A recorded claimant is never overwritten or refreshed, with two #1695 exceptions: label-cache writers invalidate stale `agent-label` evidence, pinned on the exact recorded pair, and operator clear/transfer, pinned on the observed claimant and provenance pair. Invalidation runs in every mode and applies to all row statuses, including FIXED: FIXED is a recoverable tombstone (#940/#1218), and requeue re-resolves only while the claimant is NULL. The invalidation is audited in `PrFixHistory` and its note names the invalidated identity (there is no ingestion-time capture note). `operator`, `pr-author`, `lease`, and `owner-label` sources are never auto-invalidated. The operator stamp refuses a row that already carries a claimant (`409`), and a successful stamp is audited in `PrFixHistory`.
+A recorded claimant is never overwritten or refreshed, with two #1695 exceptions: label-cache writers invalidate stale `agent-label` evidence, pinned on the exact recorded pair, and operator clear/transfer, pinned on the observed claimant and provenance pair. Invalidation runs in every mode and applies to all row statuses, including FIXED: FIXED is a recoverable tombstone (#940/#1218), and requeue re-resolves only while the claimant is NULL. The invalidation is audited in `PrFixHistory` and its note names the invalidated identity (there is no ingestion-time capture note). `operator`, `pr-author`, `lease`, `owner-label`, and `lifecycle-claim` sources are never auto-invalidated — the lifecycle-claim fallback exists precisely so a label-cache pass cannot strand the row it resolved from (#1838); operator clear/transfer remains the override. The operator stamp refuses a row that already carries a claimant (`409`), and a successful stamp is audited in `PrFixHistory`.
 
 ## Enforcement at issuance (next-task)
 
@@ -44,7 +46,7 @@ The ownership gate applies to every automatic hand-out: normal, escalation, unfi
 
 Unresolved ownership never authorizes an automatic hand-out, in every rollout mode. The gate logs each refusal with the provenance.
 
-Before refusing, the gate makes one lazy re-resolution attempt from the authoritative records (Lease, labels, PR author) and backfills conditionally, only when `claimant` is NULL. That is the bulk recovery path for legacy rows. The `off` mode does not run this attempt.
+Before refusing, the gate makes one lazy re-resolution attempt from the authoritative records (Lease, labels, the durable claim-event history, PR author) and backfills conditionally, only when `claimant` is NULL. That is the bulk recovery path for legacy rows and for rows stranded by a released claim (#1838). The `off` mode does not run this attempt.
 
 Mode env `DISPATCH_PR_FIX_OWNERSHIP_MODE`:
 
@@ -126,7 +128,7 @@ A resolved claimant can still be an identity that no connector may own. Two flow
 
 A human can claim an issue on the board. The claim records an `agent/<name>` label, and the PR-fix item resolves that label as the claimant. No connector holds that identity, so every connector declines the hand-out. The item belongs to that human. It is their queue entry, not the pool's.
 
-The operator declares the PR-fix worker identity space with `DISPATCH_PR_FIX_AGENTS` (comma or whitespace separated agent names, case-insensitive). A claimant from an unauthenticated source (`agent-label`, `owner-label`, or `pr-author`) that names nobody in this space is human-owned. The hand-out gate refuses the row in every rollout mode. The row stays QUEUED, burns no attempt, and the operator queue lists it with `humanOwned: true`.
+The operator declares the PR-fix worker identity space with `DISPATCH_PR_FIX_AGENTS` (comma or whitespace separated agent names, case-insensitive). A claimant from an unauthenticated source (`agent-label`, `owner-label`, `lifecycle-claim`, or `pr-author`) that names nobody in this space is human-owned. The hand-out gate refuses the row in every rollout mode. The row stays QUEUED, burns no attempt, and the operator queue lists it with `humanOwned: true`.
 
 Fail-open rule: an unset or empty `DISPATCH_PR_FIX_AGENTS` declares no space. Classification is then unavailable, nothing is human-owned, and dispatch behaves as before #1615. An incomplete list can strand items, so declare the full connector set when you opt in.
 

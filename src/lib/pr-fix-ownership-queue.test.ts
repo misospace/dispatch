@@ -75,7 +75,12 @@ function makeQueueRow(overrides: Record<string, unknown> = {}) {
  */
 function makeClient(
   row: ReturnType<typeof makeQueueRow> | null,
-  facts: { issueRow?: { id: string; labels: string[] } | null; leaseAgent?: string | null; issueThrows?: boolean } = {},
+  facts: {
+    issueRow?: { id: string; labels: string[] } | null;
+    leaseAgent?: string | null;
+    issueThrows?: boolean;
+    claimEvents?: { agentName: string | null; occurredAt: string }[];
+  } = {},
 ) {
   const history: any[] = [];
   const client: any = {
@@ -118,6 +123,20 @@ function makeClient(
     },
     $transaction: async (fn: any) => fn(client),
   };
+  // #1838: the durable claim-evidence surface is only present when the fixture
+  // declares claim events, so the pre-#1838 paths keep exercising the
+  // surface-absent posture.
+  if (facts.claimEvents !== undefined) {
+    client.issueLifecycleEvent = {
+      findFirst: async ({ where }: any) => {
+        const named = (facts.claimEvents ?? []).filter(
+          (event) => event.agentName !== null && (where?.kind === undefined || where.kind === "claim"),
+        );
+        const sorted = [...named].sort((a, b) => (a.occurredAt < b.occurredAt ? 1 : a.occurredAt > b.occurredAt ? -1 : 0));
+        return sorted[0] ? { agentName: sorted[0].agentName } : null;
+      },
+    };
+  }
   return client as PrFixQueueClient & { row: any; history: any[] };
 }
 
@@ -658,6 +677,108 @@ describe("backfillPrFixClaimant (#1569)", () => {
     const result = await backfillPrFixClaimant(client, { id: "item-1", repo: "org/repo", issue: 7, author: "bot", claimant: null });
     expect(result).toEqual({ claimant: null, claimantSource: null });
     expect(client.row.claimant).toBeNull();
+  });
+});
+
+describe("#1838: durable ownership survives claim release", () => {
+  it("records the lifecycle claimant at ingestion when live assignment evidence is gone", async () => {
+    // The incident shape: Courier published a PR, the issue claim was
+    // released (labels gone, lease gone), and the follow-up row is ingested
+    // afterwards. The durable claim record still names the owner.
+    const client = makeClient(null, {
+      issueRow: { id: "iss-1", labels: ["status/in-review"] },
+      leaseAgent: null,
+      claimEvents: [{ agentName: "courier-x", occurredAt: "2026-01-02T00:00:00Z" }],
+    });
+    await enqueuePrFixItem(client, { ...ENQUEUE_INPUT, issue: 7 });
+    expect(client.row.claimant).toBe("courier-x");
+    expect(client.row.claimantSource).toBe("lifecycle-claim");
+  });
+
+  it("keeps live evidence ahead of the durable fallback at ingestion", async () => {
+    const client = makeClient(null, {
+      issueRow: { id: "iss-1", labels: ["agent/courier-y"] },
+      leaseAgent: null,
+      claimEvents: [{ agentName: "courier-x", occurredAt: "2026-01-02T00:00:00Z" }],
+    });
+    await enqueuePrFixItem(client, { ...ENQUEUE_INPUT, issue: 7 });
+    expect(client.row.claimant).toBe("courier-y");
+    expect(client.row.claimantSource).toBe("agent-label");
+  });
+
+  it("recovers an orphaned row from claim history on first issuance contact", async () => {
+    const row = makeQueueRow({ issue: 7, claimant: null, claimantSource: "missing" });
+    const client = makeClient(row, {
+      issueRow: { id: "iss-1", labels: [] },
+      leaseAgent: null,
+      claimEvents: [{ agentName: "courier-x", occurredAt: "2026-01-02T00:00:00Z" }],
+    });
+    const result = await backfillPrFixClaimant(client, {
+      id: "item-1", repo: "org/repo", issue: 7, author: "bot", claimant: null, claimantSource: "missing",
+    });
+    expect(result).toEqual({ claimant: "courier-x", claimantSource: "lifecycle-claim" });
+    expect(client.row.claimant).toBe("courier-x");
+    expect(client.row.claimantSource).toBe("lifecycle-claim");
+    // The recovered row authorizes the hand-out in every mode.
+    for (const mode of ["enforce", "audit", "off"] as const) {
+      expect(
+        evaluatePrFixHandoutOwnership(
+          { repo: "org/repo", pr: 42, claimant: "courier-x", claimantSource: "lifecycle-claim", lane: "NORMAL" },
+          mode,
+          new Set(),
+        ).decision,
+      ).toBe("eligible");
+    }
+  });
+
+  it("re-resolves an unresolved claimant from claim history on operator requeue", async () => {
+    const row = makeQueueRow({ status: "BLOCKED", lane: "NEEDS_HUMAN", issue: 7, claimant: null, claimantSource: "missing" });
+    const client = makeClient(row, {
+      issueRow: { id: "iss-1", labels: [] },
+      leaseAgent: null,
+      claimEvents: [{ agentName: "courier-x", occurredAt: "2026-01-02T00:00:00Z" }],
+    });
+    await requeuePrFixItem(client, { repo: "org/repo", pr: 42 });
+    expect(client.row.claimant).toBe("courier-x");
+    expect(client.row.claimantSource).toBe("lifecycle-claim");
+  });
+
+  it("never re-derives a recorded lifecycle claimant on requeue", async () => {
+    const row = makeQueueRow({
+      status: "BLOCKED", lane: "NEEDS_HUMAN", issue: 7,
+      claimant: "courier-x", claimantSource: "lifecycle-claim",
+    });
+    const client = makeClient(row, {
+      issueRow: { id: "iss-1", labels: [] },
+      leaseAgent: null,
+      claimEvents: [{ agentName: "someone-else", occurredAt: "2026-01-03T00:00:00Z" }],
+    });
+    await requeuePrFixItem(client, { repo: "org/repo", pr: 42 });
+    expect(client.row.claimant).toBe("courier-x");
+    expect(client.row.claimantSource).toBe("lifecycle-claim");
+  });
+
+  it("classifies a lifecycle-claim identity like every other label-sourced claimant (#1615 arms)", () => {
+    const workers = new Set(["courier-x"]);
+    const outside = { repo: "org/repo", pr: 1, claimant: "smurf", claimantSource: "lifecycle-claim", lane: "NORMAL" };
+    expect(evaluatePrFixHandoutOwnership(outside, "enforce", workers)).toEqual(
+      expect.objectContaining({ decision: "refuse", refusal: "human-owned" }),
+    );
+    const inside = { ...outside, claimant: "Courier-X" };
+    expect(evaluatePrFixHandoutOwnership(inside, "enforce", workers)).toEqual(
+      expect.objectContaining({ decision: "eligible", refusal: null }),
+    );
+  });
+
+  it("lists a lifecycle-claim row human-owned when the identity is outside the worker space", async () => {
+    process.env.DISPATCH_PR_FIX_AGENTS = "courier-x";
+    try {
+      const human = makeQueueRow({ claimant: "smurf", claimantSource: "lifecycle-claim" });
+      const [listed] = await listQueuedPrFixItems(withListSurface(makeClient(human)), {});
+      expect(listed.humanOwned).toBe(true);
+    } finally {
+      delete process.env.DISPATCH_PR_FIX_AGENTS;
+    }
   });
 });
 

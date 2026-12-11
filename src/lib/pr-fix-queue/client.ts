@@ -85,6 +85,14 @@ findFirst: (args: any) => Promise<any>;
   lease?: {
     findFirst: (args: any) => Promise<any>;
   };
+  // #1838: durable claim-evidence read for the ORIGINAL CLAIMANT lifecycle
+  // fallback (the issue's most recent `claim` event survives ordinary claim
+  // release and label cleanup). Optional like the other additive delegates:
+  // an absent surface resolves without the durable fallback — it never
+  // fabricates claim history.
+  issueLifecycleEvent?: {
+    findFirst: (args: any) => Promise<any>;
+  };
   // The parent-classification authority read runs as a MODELED findFirst;
   // `findFirstLocked` (below) is the fence's serialization boundary and is
   // only issued inside a transaction.

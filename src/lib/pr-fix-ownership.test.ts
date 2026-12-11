@@ -2,9 +2,9 @@
  * #1569: PR-fix ownership evidence contract.
  *
  * Unit coverage for the claimant resolution ladder (lease > agent-label >
- * owner-label > pr-author), its failure states (missing / ambiguous /
- * legacy), the versioned evidence derivation, and the fail-closed hand-out
- * predicate.
+ * owner-label > lifecycle-claim durable fallback > pr-author), its failure
+ * states (missing / ambiguous / legacy), the versioned evidence derivation,
+ * and the fail-closed hand-out predicate.
  */
 import { describe, expect, it } from "vitest";
 import {
@@ -23,14 +23,21 @@ import {
 function fakeFactsClient(opts: {
   issue?: { id: string; labels: string[] } | null;
   lease?: { agentName: string } | null;
+  claims?: { agentName: string | null; occurredAt: string }[];
   throw?: string;
-}): { client: ClaimantFactsClient; leaseWhere: { issueId: string | null; expiredAt: { gt: Date } | null } } {
+  throwLifecycle?: string;
+}): {
+  client: ClaimantFactsClient;
+  leaseWhere: { issueId: string | null; expiredAt: { gt: Date } | null };
+  lifecycle: { reads: number; lastWhere: any };
+} {
   const leaseWhere: { issueId: string | null; expiredAt: { gt: Date } | null } = { issueId: null, expiredAt: null };
+  const lifecycle = { reads: 0, lastWhere: null as any };
   if (opts.throw !== undefined) {
     const fail = () => {
       throw new Error(opts.throw);
     };
-    return { client: { issue: { findFirst: fail }, lease: { findFirst: fail } }, leaseWhere };
+    return { client: { issue: { findFirst: fail }, lease: { findFirst: fail } }, leaseWhere, lifecycle };
   }
   const client: ClaimantFactsClient = {};
   if (opts.issue !== undefined) {
@@ -45,7 +52,21 @@ function fakeFactsClient(opts: {
       },
     };
   }
-  return { client, leaseWhere };
+  if (opts.claims !== undefined || opts.throwLifecycle !== undefined) {
+    client.issueLifecycleEvent = {
+      findFirst: (query: any) => {
+        lifecycle.reads += 1;
+        lifecycle.lastWhere = query?.where ?? null;
+        if (opts.throwLifecycle !== undefined) throw new Error(opts.throwLifecycle);
+        // Mirror the resolver's query: kind "claim", agentName not null,
+        // newest occurredAt first.
+        const named = (opts.claims ?? []).filter((claim) => claim.agentName !== null);
+        const sorted = [...named].sort((a, b) => (a.occurredAt < b.occurredAt ? 1 : a.occurredAt > b.occurredAt ? -1 : 0));
+        return Promise.resolve(sorted[0] ? { agentName: sorted[0].agentName } : null);
+      },
+    };
+  }
+  return { client, leaseWhere, lifecycle };
 }
 
 describe("resolveClaimantFromIssueFacts", () => {
@@ -282,6 +303,120 @@ describe("resolvePrFixClaimantFacts", () => {
   });
 });
 
+describe("#1838: durable lifecycle-claim fallback", () => {
+  it("resolves the most recent claim event when no live assignment evidence remains", async () => {
+    const { client, lifecycle } = fakeFactsClient({
+      issue: { id: "row-1", labels: ["status/in-review"] },
+      lease: null,
+      claims: [
+        { agentName: "courier-old", occurredAt: "2026-01-01T00:00:00Z" },
+        { agentName: "courier-x", occurredAt: "2026-01-02T00:00:00Z" },
+      ],
+    });
+
+    await expect(resolvePrFixClaimantFacts(client, "org/repo", 42)).resolves.toEqual({
+      state: "resolved",
+      claimant: "courier-x",
+      source: "lifecycle-claim",
+    });
+    expect(lifecycle.lastWhere).toMatchObject({ issueId: "row-1", kind: "claim" });
+  });
+
+  it("does not consult the fallback when live evidence resolves", async () => {
+    const { client, lifecycle } = fakeFactsClient({
+      issue: { id: "row-1", labels: ["agent/courier-y"] },
+      lease: null,
+      claims: [{ agentName: "courier-x", occurredAt: "2026-01-02T00:00:00Z" }],
+    });
+
+    await expect(resolvePrFixClaimantFacts(client, "org/repo", 42)).resolves.toEqual({
+      state: "resolved",
+      claimant: "courier-y",
+      source: "agent-label",
+    });
+    expect(lifecycle.reads).toBe(0);
+  });
+
+  it("does not let the fallback out-vote conflicting live evidence", async () => {
+    const { client, lifecycle } = fakeFactsClient({
+      issue: { id: "row-1", labels: ["owner/alice", "owner/bob"] },
+      lease: null,
+      claims: [{ agentName: "courier-x", occurredAt: "2026-01-02T00:00:00Z" }],
+    });
+
+    await expect(resolvePrFixClaimantFacts(client, "org/repo", 42)).resolves.toEqual({ state: "ambiguous" });
+    expect(lifecycle.reads).toBe(0);
+  });
+
+  it("keeps an excluded rebase-executor name out of the durable fallback", async () => {
+    const { client } = fakeFactsClient({
+      issue: { id: "row-1", labels: [] },
+      lease: null,
+      claims: [{ agentName: "courier-rebase", occurredAt: "2026-01-02T00:00:00Z" }],
+    });
+
+    await expect(
+      resolvePrFixClaimantFacts(client, "org/repo", 42, new Date("2026-01-03T00:00:00Z"), {
+        excludeClaimantNames: new Set(["courier-rebase"]),
+      }),
+    ).resolves.toEqual({ state: "missing" });
+  });
+
+  it("stays missing when the issue has no claim events", async () => {
+    const { client } = fakeFactsClient({
+      issue: { id: "row-1", labels: [] },
+      lease: null,
+      claims: [],
+    });
+
+    await expect(resolvePrFixClaimantFacts(client, "org/repo", 42)).resolves.toEqual({ state: "missing" });
+  });
+
+  it("skips claim events without an agent identity", async () => {
+    const { client } = fakeFactsClient({
+      issue: { id: "row-1", labels: [] },
+      lease: null,
+      claims: [{ agentName: null, occurredAt: "2026-01-02T00:00:00Z" }],
+    });
+
+    await expect(resolvePrFixClaimantFacts(client, "org/repo", 42)).resolves.toEqual({ state: "missing" });
+  });
+
+  it("trims the claim event identity", async () => {
+    const { client } = fakeFactsClient({
+      issue: { id: "row-1", labels: [] },
+      lease: null,
+      claims: [{ agentName: "  courier-x  ", occurredAt: "2026-01-02T00:00:00Z" }],
+    });
+
+    await expect(resolvePrFixClaimantFacts(client, "org/repo", 42)).resolves.toEqual({
+      state: "resolved",
+      claimant: "courier-x",
+      source: "lifecycle-claim",
+    });
+  });
+
+  it("reports unavailable when the lifecycle read fails, recording nothing", async () => {
+    const { client } = fakeFactsClient({
+      issue: { id: "row-1", labels: [] },
+      lease: null,
+      claims: [],
+      throwLifecycle: "db down",
+    });
+
+    await expect(resolvePrFixClaimantFacts(client, "org/repo", 42)).resolves.toBeNull();
+  });
+
+  it("does not fabricate claim history when the lifecycle surface is absent", async () => {
+    const { client } = fakeFactsClient({
+      issue: { id: "row-1", labels: [] },
+      lease: null,
+    });
+
+    await expect(resolvePrFixClaimantFacts(client, "org/repo", 42)).resolves.toEqual({ state: "missing" });
+  });
+});
+
 describe("resolveIngestionClaimant", () => {
   it("delegates to the issue facts when a linked issue is present", async () => {
     const { client } = fakeFactsClient({
@@ -327,6 +462,23 @@ describe("resolveIngestionClaimant", () => {
     expect(ingestionClaimantPatch({ state: "unavailable" })).toBeNull();
     expect(claimantSourceValue({ state: "unavailable" })).toBeNull();
   });
+
+  it("applies the durable lifecycle fallback through the ingestion entry point", async () => {
+    // The linked issue's live evidence is gone (claim released), but the
+    // durable claim record names the owner — the PR author does NOT win:
+    // issue-derived evidence outranks authorship.
+    const { client } = fakeFactsClient({
+      issue: { id: "row-1", labels: [] },
+      lease: null,
+      claims: [{ agentName: "courier-x", occurredAt: "2026-01-02T00:00:00Z" }],
+    });
+
+    await expect(resolveIngestionClaimant(client, "org/repo", 7, "bot")).resolves.toEqual({
+      state: "resolved",
+      claimant: "courier-x",
+      source: "lifecycle-claim",
+    });
+  });
 });
 
 describe("ingestionClaimantPatch", () => {
@@ -371,6 +523,12 @@ describe("prFixOwnershipEvidence", () => {
     expect(
       prFixOwnershipEvidence({ lane: "NORMAL", claimant: "alpha", claimantSource: "future-source" }).provenance,
     ).toBe("legacy");
+  });
+
+  it("derives the lifecycle-claim provenance for a fallback-resolved claimant (#1838)", () => {
+    expect(
+      prFixOwnershipEvidence({ lane: "NORMAL", claimant: "courier-x", claimantSource: "lifecycle-claim" }).provenance,
+    ).toBe("lifecycle-claim");
   });
 
   it("preserves a recorded failure state when no claimant was resolved", () => {
