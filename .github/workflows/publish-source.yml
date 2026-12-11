@@ -22,6 +22,10 @@
 # archive is verified byte-for-byte against what this run would publish, and an
 # existing provenance record is checked for a conflicting binding. A match is
 # kept; a conflict is a failure for a human to resolve.
+#
+# A lookup that failed cannot answer whether the asset is already attached, so
+# it is not an absence: both attach steps report the lookup error and stop
+# before uploading.
 name: Publish Source
 
 on:
@@ -160,8 +164,18 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          EXISTING_ID=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
-            --jq ".assets[] | select(.name==\"$SOURCE_NAME\") | .id" || true)
+          # A failed lookup cannot answer whether the asset is already attached,
+          # so it must not read as an absence: an upload after it would attach a
+          # needless copy. The lookup error is reported and the step stops before
+          # the upload.
+          if ! EXISTING_ID=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+            --jq ".assets[] | select(.name==\"$SOURCE_NAME\") | .id" \
+            2>"$RUNNER_TEMP/source-lookup-error.txt"); then
+            echo "Could not confirm whether $SOURCE_NAME is already attached to $TAG:" >&2
+            sed 's/^/  /' "$RUNNER_TEMP/source-lookup-error.txt" >&2
+            echo "Not uploading. Re-run this workflow once the release can be read." >&2
+            exit 1
+          fi
           EXISTING_SHA=""
           if [ -n "$EXISTING_ID" ]; then
             mkdir -p "$RUNNER_TEMP/existing"
@@ -281,8 +295,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          EXISTING_ID=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
-            --jq ".assets[] | select(.name==\"$PROVENANCE_NAME\") | .id" || true)
+          # Same rule as the source archive: a failed lookup is not an absence.
+          if ! EXISTING_ID=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+            --jq ".assets[] | select(.name==\"$PROVENANCE_NAME\") | .id" \
+            2>"$RUNNER_TEMP/provenance-lookup-error.txt"); then
+            echo "Could not confirm whether $PROVENANCE_NAME is already attached to $TAG:" >&2
+            sed 's/^/  /' "$RUNNER_TEMP/provenance-lookup-error.txt" >&2
+            echo "Not uploading. Re-run this workflow once the release can be read." >&2
+            exit 1
+          fi
           if [ -z "$EXISTING_ID" ]; then
             gh release upload "$TAG" "$RUNNER_TEMP/$PROVENANCE_NAME" --repo "$GITHUB_REPOSITORY"
             echo "Attached $PROVENANCE_NAME."

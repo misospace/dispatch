@@ -1,9 +1,10 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
-import { readFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, chmodSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   PROVENANCE_SCHEMA,
   buildProvenanceRecord,
@@ -326,6 +327,290 @@ describe("Publish Source workflow (#1724)", () => {
       "oci://ghcr.io/misospace/charts/dispatch:<version>",
     ]) {
       expect(operations).toContain(reference);
+    }
+  });
+});
+
+// --- asset lookup fails closed (#1830) --------------------------------------
+
+// Both attach steps ask the forge whether their asset is already on the release.
+// A lookup that failed answers nothing, so it must not read as an absence: the
+// step reports the lookup error and stops before uploading. These checks run the
+// steps' own shell against a stubbed `gh`, so they cover the decision the
+// workflow makes, not only its text.
+
+const SOURCE_STEP = "Attach the source archive";
+const PROVENANCE_STEP = "Attach the provenance file";
+
+/** The shell body of a named workflow step, as the runner would execute it. */
+function stepScript(stepName: string): string {
+  const lines = publishSource.split("\n");
+  const nameIndex = lines.findIndex((line) => line.trim() === `- name: ${stepName}`);
+  if (nameIndex === -1) throw new Error(`workflow step not found: ${stepName}`);
+  const runIndex = lines.findIndex((line, index) => index > nameIndex && line.trim() === "run: |");
+  if (runIndex === -1) throw new Error(`workflow step has no run block: ${stepName}`);
+  const keyIndent = lines[runIndex].length - lines[runIndex].trimStart().length;
+  const body: string[] = [];
+  let blockIndent = -1;
+  for (let index = runIndex + 1; index < lines.length; index++) {
+    const line = lines[index];
+    if (line.trim() === "") {
+      body.push("");
+      continue;
+    }
+    const indent = line.length - line.trimStart().length;
+    if (indent <= keyIndent) break;
+    if (blockIndent === -1) blockIndent = indent;
+    body.push(line.slice(blockIndent));
+  }
+  if (blockIndent === -1) throw new Error(`workflow step has an empty run block: ${stepName}`);
+  return body.join("\n");
+}
+
+const GH_STUB_WRAPPER = ["#!/bin/sh", 'exec node "$(dirname "$0")/gh-stub.cjs" "$@"', ""].join("\n");
+
+const GH_STUB_SOURCE = `#!/usr/bin/env node
+// A stubbed gh for the Publish Source attach steps: it answers the asset
+// lookup, records uploads, and serves downloads from a fixture directory.
+const fs = require("node:fs");
+const path = require("node:path");
+
+const args = process.argv.slice(2);
+const log = (line) => fs.appendFileSync(process.env.STUB_LOG, line + "\\n");
+log(args.join(" "));
+
+if (args[0] === "api") {
+  if (process.env.STUB_API_MODE === "fail") {
+    process.stderr.write("gh: HTTP 502: Bad Gateway (stubbed lookup failure)\\n");
+    process.exit(1);
+  }
+  const filterIndex = args.indexOf("--jq");
+  const filter = filterIndex === -1 ? "" : args[filterIndex + 1] || "";
+  const selected = /select\\(\\.name=="(.*)"\\)/.exec(filter);
+  if (!selected) {
+    process.stderr.write("gh: stub cannot read the asset filter: " + filter + "\\n");
+    process.exit(3);
+  }
+  const release = JSON.parse(fs.readFileSync(process.env.STUB_RELEASE_JSON, "utf8"));
+  for (const asset of release.assets || []) {
+    if (asset.name === selected[1]) process.stdout.write(String(asset.id) + "\\n");
+  }
+  process.exit(0);
+}
+
+if (args[0] === "release" && args[1] === "upload") {
+  log("UPLOAD " + (args[3] || ""));
+  process.exit(0);
+}
+
+if (args[0] === "release" && args[1] === "download") {
+  const dir = args[args.indexOf("--dir") + 1];
+  const pattern = args[args.indexOf("--pattern") + 1];
+  const source = path.join(process.env.STUB_DOWNLOAD_DIR, pattern);
+  if (dir && pattern && fs.existsSync(source)) {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.copyFileSync(source, path.join(dir, pattern));
+    process.exit(0);
+  }
+  process.stderr.write("gh: no asset matched " + pattern + "\\n");
+  process.exit(1);
+}
+
+process.stderr.write("gh: unsupported stub call: " + args.join(" ") + "\\n");
+process.exit(1);
+`;
+
+type StepRun = {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+  uploads: string[];
+};
+
+/** Runs a workflow step's shell with a stubbed `gh` in front of the real one. */
+function runStep(
+  stepName: string,
+  options: {
+    assets?: Array<{ id: number; name: string }>;
+    apiFails?: boolean;
+    downloads?: Record<string, string>;
+    runnerFiles?: Record<string, string>;
+    env?: Record<string, string>;
+  } = {},
+): StepRun {
+  const dir = mkdtempSync(join(tmpdir(), "dispatch-publish-"));
+  try {
+    const stubDir = join(dir, "bin");
+    mkdirSync(stubDir);
+    writeFileSync(join(stubDir, "gh"), GH_STUB_WRAPPER);
+    chmodSync(join(stubDir, "gh"), 0o755);
+    writeFileSync(join(stubDir, "gh-stub.cjs"), GH_STUB_SOURCE);
+    const releaseJson = join(dir, "release.json");
+    writeFileSync(releaseJson, JSON.stringify({ assets: options.assets ?? [] }));
+    const downloadDir = join(dir, "downloads");
+    mkdirSync(downloadDir);
+    for (const [name, content] of Object.entries(options.downloads ?? {})) {
+      writeFileSync(join(downloadDir, name), content);
+    }
+    const runnerTemp = join(dir, "runner");
+    mkdirSync(runnerTemp);
+    for (const [name, content] of Object.entries(options.runnerFiles ?? {})) {
+      writeFileSync(join(runnerTemp, name), content);
+    }
+    const log = join(dir, "gh.log");
+    writeFileSync(log, "");
+    const result = spawnSync("bash", ["-c", stepScript(stepName)], {
+      cwd: process.cwd(),
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: `${stubDir}:${process.env.PATH ?? ""}`,
+        RUNNER_TEMP: runnerTemp,
+        GITHUB_REPOSITORY: "misospace/dispatch",
+        GH_TOKEN: "stub-token",
+        STUB_LOG: log,
+        STUB_API_MODE: options.apiFails ? "fail" : "ok",
+        STUB_RELEASE_JSON: releaseJson,
+        STUB_DOWNLOAD_DIR: downloadDir,
+        ...options.env,
+      },
+    });
+    const calls = readFileSync(log, "utf8").split("\n");
+    return {
+      status: result.status,
+      stdout: result.stdout,
+      stderr: result.stderr,
+      uploads: calls
+        .filter((line) => line.startsWith("UPLOAD "))
+        .map((line) => line.slice("UPLOAD ".length)),
+    };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const sha256Of = (content: string) => createHash("sha256").update(content).digest("hex");
+
+describe("Publish Source asset lookup fails closed (#1830)", () => {
+  const TAG = "v0.5.77";
+  const SOURCE_NAME = "dispatch-source-0.5.77.tar.gz";
+  const PROVENANCE_NAME = "dispatch-provenance-0.5.77.json";
+  const ARCHIVE_BYTES = "archive bytes";
+
+  it("stops the source step before uploading when the lookup fails", () => {
+    const run = runStep(SOURCE_STEP, {
+      apiFails: true,
+      env: { TAG, SOURCE_NAME, SOURCE_SHA256: sha256Of(ARCHIVE_BYTES) },
+      runnerFiles: { [SOURCE_NAME]: ARCHIVE_BYTES },
+    });
+    expect(run.status).not.toBe(0);
+    // The upload is never reached: a failed lookup is not an absence.
+    expect(run.uploads).toEqual([]);
+    // The lookup's own error is reported, not swallowed.
+    expect(run.stderr).toMatch(/Could not confirm whether/);
+    expect(run.stderr).toMatch(/502: Bad Gateway/);
+  });
+
+  it("stops the provenance step before uploading when the lookup fails", () => {
+    const run = runStep(PROVENANCE_STEP, {
+      apiFails: true,
+      env: { TAG, PROVENANCE_NAME },
+      runnerFiles: { [PROVENANCE_NAME]: JSON.stringify(buildProvenanceRecord(validInput())) },
+    });
+    expect(run.status).not.toBe(0);
+    expect(run.uploads).toEqual([]);
+    expect(run.stderr).toMatch(/Could not confirm whether/);
+    expect(run.stderr).toMatch(/502: Bad Gateway/);
+  });
+
+  it("uploads the source archive when a successful lookup finds no asset", () => {
+    const run = runStep(SOURCE_STEP, {
+      env: { TAG, SOURCE_NAME, SOURCE_SHA256: sha256Of(ARCHIVE_BYTES) },
+      runnerFiles: { [SOURCE_NAME]: ARCHIVE_BYTES },
+    });
+    expect(run.status).toBe(0);
+    expect(run.uploads).toHaveLength(1);
+    expect(run.uploads[0]).toContain(SOURCE_NAME);
+  });
+
+  it("uploads the provenance file when a successful lookup finds no asset", () => {
+    const run = runStep(PROVENANCE_STEP, {
+      env: { TAG, PROVENANCE_NAME },
+      runnerFiles: { [PROVENANCE_NAME]: JSON.stringify(buildProvenanceRecord(validInput())) },
+    });
+    expect(run.status).toBe(0);
+    expect(run.uploads).toHaveLength(1);
+    expect(run.uploads[0]).toContain(PROVENANCE_NAME);
+  });
+
+  it("keeps an existing source asset with matching bytes instead of uploading again", () => {
+    const run = runStep(SOURCE_STEP, {
+      assets: [{ id: 7, name: SOURCE_NAME }],
+      downloads: { [SOURCE_NAME]: ARCHIVE_BYTES },
+      env: { TAG, SOURCE_NAME, SOURCE_SHA256: sha256Of(ARCHIVE_BYTES) },
+      runnerFiles: { [SOURCE_NAME]: ARCHIVE_BYTES },
+    });
+    expect(run.status).toBe(0);
+    expect(run.uploads).toEqual([]);
+    expect(run.stdout).toMatch(/already attached with matching bytes/);
+  });
+
+  it("fails on a conflicting source asset instead of replacing it", () => {
+    const run = runStep(SOURCE_STEP, {
+      assets: [{ id: 7, name: SOURCE_NAME }],
+      downloads: { [SOURCE_NAME]: "different bytes" },
+      env: { TAG, SOURCE_NAME, SOURCE_SHA256: sha256Of(ARCHIVE_BYTES) },
+      runnerFiles: { [SOURCE_NAME]: ARCHIVE_BYTES },
+    });
+    expect(run.status).not.toBe(0);
+    expect(run.uploads).toEqual([]);
+    expect(run.stderr).toMatch(/Not replacing it/);
+  });
+
+  it("keeps an existing provenance record that binds the same release", () => {
+    const run = runStep(PROVENANCE_STEP, {
+      assets: [{ id: 8, name: PROVENANCE_NAME }],
+      downloads: {
+        [PROVENANCE_NAME]: JSON.stringify(
+          buildProvenanceRecord(validInput({ generatedAt: "2030-01-01T00:00:00Z", observedBy: "other" })),
+        ),
+      },
+      env: { TAG, PROVENANCE_NAME },
+      runnerFiles: { [PROVENANCE_NAME]: JSON.stringify(buildProvenanceRecord(validInput())) },
+    });
+    expect(run.status).toBe(0);
+    expect(run.uploads).toEqual([]);
+    expect(run.stdout).toMatch(/already attached with the same binding/);
+  });
+
+  it("fails on a provenance record that binds a different release", () => {
+    const run = runStep(PROVENANCE_STEP, {
+      assets: [{ id: 8, name: PROVENANCE_NAME }],
+      downloads: {
+        [PROVENANCE_NAME]: JSON.stringify(
+          buildProvenanceRecord(validInput({ chartDigest: `sha256:${HEX64("e")}` })),
+        ),
+      },
+      env: { TAG, PROVENANCE_NAME },
+      runnerFiles: { [PROVENANCE_NAME]: JSON.stringify(buildProvenanceRecord(validInput())) },
+    });
+    expect(run.status).not.toBe(0);
+    expect(run.uploads).toEqual([]);
+    expect(run.stderr).toMatch(/Not replacing it/);
+  });
+
+  it("never turns a failed lookup back into an empty result", () => {
+    // `|| true` would put a failed lookup back in the shape of a successful
+    // lookup that found nothing, which is what made the upload go ahead.
+    expect(publishSource).not.toMatch(/gh api[\s\S]{0,300}\|\| true/);
+    // Both attach steps report the lookup error and stop before the upload.
+    expect((publishSource.match(/Could not confirm whether/g) ?? []).length).toBe(2);
+    for (const step of [SOURCE_STEP, PROVENANCE_STEP]) {
+      const script = stepScript(step);
+      expect(script.indexOf("Could not confirm whether")).toBeGreaterThan(-1);
+      expect(script.indexOf("Could not confirm whether")).toBeLessThan(
+        script.indexOf("gh release upload"),
+      );
     }
   });
 });
