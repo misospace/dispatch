@@ -138,6 +138,48 @@ describe("IssueCard lane badge", () => {
   });
 });
 
+// #1820: status/priority badge colors resolve to the shared --ms-* theme
+// tokens; no hex value may cross from JS into the badge style again.
+describe("IssueCard status/priority badge tokens (dispatch#1820)", () => {
+  const tintOf = (container: HTMLElement, index = 0) =>
+    container.querySelectorAll<HTMLSpanElement>(".label-tint")[index];
+
+  it("tints the status badge with the shared status token", () => {
+    const { container } = render(React.createElement(IssueCard, { issue: makeIssue({ labels: ["status/ready"] }) }));
+    const badge = tintOf(container);
+    expect(badge).toBeTruthy();
+    expect(badge.style.getPropertyValue("--label-color")).toBe("var(--ms-status-ready)");
+    expect(badge.textContent).toBe("ready");
+  });
+
+  it("tints the priority badge with the shared priority token", () => {
+    const { container } = render(
+      React.createElement(IssueCard, { issue: makeIssue({ labels: ["status/in-progress", "priority/p1"] }) }),
+    );
+    const badges = container.querySelectorAll<HTMLSpanElement>(".label-tint");
+    expect(badges.length).toBe(2);
+    expect(badges[0].style.getPropertyValue("--label-color")).toBe("var(--ms-status-in-progress)");
+    expect(badges[1].style.getPropertyValue("--label-color")).toBe("var(--ms-priority-p1)");
+  });
+
+  it("falls back to the neutral token for an unrecognized status label", () => {
+    const { container } = render(
+      React.createElement(IssueCard, { issue: makeIssue({ labels: ["status/weird"] as string[] }) }),
+    );
+    expect(tintOf(container).style.getPropertyValue("--label-color")).toBe("var(--ms-status-backlog)");
+  });
+
+  it("renders no badge style that hardcodes a hex color", () => {
+    const { container } = render(
+      React.createElement(IssueCard, { issue: makeIssue({ labels: ["status/done", "priority/p0"] }) }),
+    );
+    for (const badge of container.querySelectorAll(".label-tint")) {
+      expect(badge.getAttribute("style")).not.toMatch(/#[0-9a-fA-F]{3,8}/);
+      expect(badge.getAttribute("style")).toContain("var(--ms-");
+    }
+  });
+});
+
 describe("IssueCard unclaim button (issue #564)", () => {
   beforeEach(() => {
     authedFetchMock.mockReset();

@@ -8,8 +8,10 @@
   },
   "scripts": {
     "dev": "next dev",
+    "prebuild": "node scripts/misospace-ui-vendor.mjs verify",
     "build": "NODE_ENV=production next build",
     "start": "next start",
+    "vendor:misospace-ui": "node scripts/misospace-ui-vendor.mjs",
     "audit": "npm audit --omit=dev --include=prod --audit-level=high --fetch-retries=5 --fetch-timeout=120000 --fetch-retry-mintimeout=20000 --fetch-retry-maxtimeout=120000",
     "lint": "NODE_ENV=development eslint . --max-warnings=0",
     "test": "NODE_ENV=development vitest run",

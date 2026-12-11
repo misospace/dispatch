@@ -673,3 +673,226 @@ describe("serializeGroomingRunSummary", () => {
     expect((serialized.view as { evidence: { available: boolean } }).evidence.available).toBe(false);
   });
 });
+
+describe("buildGroomingRunView inference attribution (dispatch#1790)", () => {
+  function inferenceRecord(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      schemaVersion: 1,
+      bindings: { exploration: "explore-model", planning: "plan-model", repair: "plan-model" },
+      budgets: {
+        exploration: { maxTotalBytes: 65536, maxFileBytes: 4096, timeoutMs: 120000, maxRounds: 12, source: "small" },
+        planning: { timeoutMs: 60000, maxContextBytes: 8192 },
+        repair: { timeoutMs: 60000 },
+      },
+      calls: [
+        {
+          stage: "exploration",
+          requestedModel: "explore-model",
+          reportedModel: "explore-model-served",
+          transportAttempts: 1,
+          schemaDowngraded: false,
+          usage: { inputTokens: 500, outputTokens: 40, cachedInputTokens: null, reasoningTokens: null },
+          elapsedMs: 2000,
+          outcome: "ok",
+        },
+        {
+          stage: "exploration",
+          requestedModel: "explore-model",
+          reportedModel: null,
+          transportAttempts: 1,
+          schemaDowngraded: false,
+          usage: null,
+          elapsedMs: 1500,
+          outcome: "ok",
+        },
+        {
+          stage: "planning",
+          requestedModel: "plan-model",
+          reportedModel: "plan-model-served",
+          transportAttempts: 2,
+          schemaDowngraded: true,
+          usage: { inputTokens: 900, outputTokens: 120, cachedInputTokens: 256, reasoningTokens: 64 },
+          elapsedMs: 5000,
+          outcome: "parse_failed",
+        },
+        {
+          stage: "repair",
+          requestedModel: "plan-model",
+          reportedModel: "plan-model-served",
+          transportAttempts: 1,
+          schemaDowngraded: false,
+          usage: { inputTokens: 1000, outputTokens: 200, cachedInputTokens: null, reasoningTokens: null },
+          elapsedMs: 4000,
+          outcome: "ok",
+        },
+      ],
+      callsTruncated: false,
+      ...overrides,
+    };
+  }
+
+  it("projects per-stage totals, models and outcomes", () => {
+    const view = buildGroomingRunView({ status: "completed", stage: "applied", inferenceUsage: inferenceRecord() });
+    const inference = view.inference;
+    expect(inference).not.toBeNull();
+    expect(inference?.bindings).toEqual({ exploration: "explore-model", planning: "plan-model", repair: "plan-model" });
+    expect(inference?.budgets.exploration).toMatchObject({ maxRounds: 12, source: "small" });
+
+    const exploration = inference?.stages.exploration;
+    expect(exploration?.logicalCalls).toBe(2);
+    expect(exploration?.transportAttempts).toBe(2);
+    expect(exploration?.requestedModels).toEqual(["explore-model"]);
+    // The first round named an identity, the second named none: one distinct
+    // reported identity, and the status says so instead of a bare model name.
+    expect(exploration?.reportedModels).toEqual(["explore-model-served"]);
+    expect(exploration?.reportedModelStatus).toBe("single");
+    // Sums cover the calls that reported; the call without usage adds nothing
+    // and is counted as missing, not zero.
+    expect(exploration?.inputTokens).toBe(500);
+    expect(exploration?.outputTokens).toBe(40);
+    expect(exploration?.callsWithUsage).toBe(1);
+    expect(exploration?.callsWithoutUsage).toBe(1);
+    expect(exploration?.elapsedMs).toBe(3500);
+    expect(exploration?.outcomes).toEqual({ ok: 2, failed: 0, timeout: 0, refused: 0, parseFailed: 0 });
+
+    const planning = inference?.stages.planning;
+    expect(planning?.transportAttempts).toBe(2);
+    expect(planning?.schemaDowngradedCalls).toBe(1);
+    expect(planning?.inputTokens).toBe(900);
+    expect(planning?.cachedInputTokens).toBe(256);
+    expect(planning?.reasoningTokens).toBe(64);
+    expect(planning?.outcomes.parseFailed).toBe(1);
+
+    expect(inference?.stages.repair?.logicalCalls).toBe(1);
+    expect(inference?.callsTruncated).toBe(false);
+  });
+
+  it("keeps a reported zero distinct from missing usage in the totals", () => {
+    const view = buildGroomingRunView({
+      inferenceUsage: inferenceRecord({
+        calls: [
+          {
+            stage: "planning",
+            requestedModel: "m",
+            reportedModel: null,
+            transportAttempts: 1,
+            schemaDowngraded: false,
+            usage: { inputTokens: 0, outputTokens: 0, cachedInputTokens: null, reasoningTokens: null },
+            elapsedMs: 10,
+            outcome: "ok",
+          },
+        ],
+      }),
+    });
+    expect(view.inference?.stages.planning?.inputTokens).toBe(0);
+    expect(view.inference?.stages.planning?.cachedInputTokens).toBeNull();
+
+    const missing = buildGroomingRunView({
+      inferenceUsage: inferenceRecord({
+        calls: [
+          {
+            stage: "planning",
+            requestedModel: "m",
+            reportedModel: null,
+            transportAttempts: 1,
+            schemaDowngraded: false,
+            usage: null,
+            elapsedMs: 10,
+            outcome: "ok",
+          },
+        ],
+      }),
+    });
+    expect(missing.inference?.stages.planning?.inputTokens).toBeNull();
+    expect(missing.inference?.stages.planning?.callsWithoutUsage).toBe(1);
+  });
+
+  it("names the reported identity as unknown when no call reported one", () => {
+    const view = buildGroomingRunView({
+      inferenceUsage: inferenceRecord({
+        calls: [
+          { stage: "exploration", requestedModel: "m", reportedModel: null, transportAttempts: 1, schemaDowngraded: false, usage: null, elapsedMs: 10, outcome: "refused" },
+          { stage: "exploration", requestedModel: "m", reportedModel: "   ", transportAttempts: 1, schemaDowngraded: false, usage: null, elapsedMs: 10, outcome: "ok" },
+        ],
+      }),
+    });
+    expect(view.inference?.stages.exploration?.reportedModels).toEqual([]);
+    expect(view.inference?.stages.exploration?.reportedModelStatus).toBe("unknown");
+  });
+
+  it("reports mixed reported identities instead of attributing stage totals to the first one", () => {
+    const view = buildGroomingRunView({
+      inferenceUsage: inferenceRecord({
+        calls: [
+          { stage: "exploration", requestedModel: "alias-a", reportedModel: "alias-a", transportAttempts: 1, schemaDowngraded: false, usage: { inputTokens: 100, outputTokens: 5, cachedInputTokens: null, reasoningTokens: null }, elapsedMs: 10, outcome: "ok" },
+          { stage: "exploration", requestedModel: "alias-a", reportedModel: "other-deployment", transportAttempts: 1, schemaDowngraded: false, usage: { inputTokens: 200, outputTokens: 10, cachedInputTokens: null, reasoningTokens: null }, elapsedMs: 10, outcome: "ok" },
+        ],
+      }),
+    });
+    const stage = view.inference?.stages.exploration;
+    // Both identities are listed, in first-seen order, and the totals cover
+    // both calls rather than the model the first response named.
+    expect(stage?.reportedModels).toEqual(["alias-a", "other-deployment"]);
+    expect(stage?.reportedModelStatus).toBe("mixed");
+    expect(stage?.requestedModels).toEqual(["alias-a"]);
+    expect(stage?.inputTokens).toBe(300);
+  });
+
+  it("lists every requested alias when a stage changed binding mid-run", () => {
+    const view = buildGroomingRunView({
+      inferenceUsage: inferenceRecord({
+        calls: [
+          { stage: "planning", requestedModel: "plan-model", reportedModel: null, transportAttempts: 1, schemaDowngraded: false, usage: null, elapsedMs: 10, outcome: "ok" },
+          { stage: "planning", requestedModel: "fallback-model", reportedModel: null, transportAttempts: 1, schemaDowngraded: false, usage: null, elapsedMs: 10, outcome: "ok" },
+        ],
+      }),
+    });
+    expect(view.inference?.stages.planning?.requestedModels).toEqual(["plan-model", "fallback-model"]);
+  });
+
+  it("projects a deterministically skipped run with bindings and no stage entries", () => {
+    const view = buildGroomingRunView({
+      status: "completed",
+      stage: "skipped",
+      inferenceUsage: inferenceRecord({ calls: [] }),
+    });
+    expect(view.inference).not.toBeNull();
+    expect(view.inference?.bindings.planning).toBe("plan-model");
+    expect(view.inference?.stages).toEqual({});
+  });
+
+  it("is null for a run that carries no record, so legacy rows stay readable", () => {
+    expect(buildGroomingRunView({ status: "completed", stage: "applied" }).inference).toBeNull();
+    expect(buildGroomingRunView({ inferenceUsage: null }).inference).toBeNull();
+    expect(buildGroomingRunView({ inferenceUsage: "corrupted" }).inference).toBeNull();
+  });
+
+  it("degrades malformed call records instead of throwing", () => {
+    const view = buildGroomingRunView({
+      inferenceUsage: inferenceRecord({
+        calls: [
+          { stage: "exploration", requestedModel: "m", outcome: "not_an_outcome", transportAttempts: "many", elapsedMs: null },
+          "not-a-call",
+        ],
+      }),
+    });
+    const exploration = view.inference?.stages.exploration;
+    expect(exploration?.logicalCalls).toBe(1);
+    expect(exploration?.transportAttempts).toBe(0);
+    expect(exploration?.elapsedMs).toBe(0);
+    expect(exploration?.outcomes).toEqual({ ok: 0, failed: 0, timeout: 0, refused: 0, parseFailed: 0 });
+  });
+});
+
+describe("serializeGroomingRunSummary inference column (dispatch#1790)", () => {
+  it("strips the raw column and carries the projected view", () => {
+    const serialized = serializeGroomingRunSummary({
+      id: "run-1",
+      status: "completed",
+      inferenceUsage: { schemaVersion: 1, bindings: { exploration: "e", planning: "p", repair: "p" }, budgets: {}, calls: [], callsTruncated: false },
+    }) as Record<string, unknown>;
+    expect(serialized.inferenceUsage).toBeUndefined();
+    const view = serialized.view as { inference: { bindings: Record<string, string | null> } | null };
+    expect(view.inference?.bindings.planning).toBe("p");
+  });
+});

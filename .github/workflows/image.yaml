@@ -53,6 +53,11 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
+          # metadata-action copies GitHub's detected license id (AGPL-3.0) into
+          # org.opencontainers.image.licenses, and build-push-action --label
+          # flags override the Dockerfile LABEL, so pin the canonical id here.
+          labels: |
+            org.opencontainers.image.licenses=AGPL-3.0-only
 
       - name: Build Docker image
         id: build
@@ -123,6 +128,35 @@ jobs:
             fi
           '
 
+      # #1722: conveyance is a property of the artifact, so read the built
+      # filesystem back. The Dockerfile copies LICENSE and NOTICE into
+      # /usr/share/doc/dispatch; this extracts that directory and gates its
+      # content plus the OCI license label. scripts/license-verify.mjs uses Node
+      # builtins only, because this job never runs npm ci.
+      - name: Verify runner image license artifacts
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          IMAGE="$(printf '%s\n' "$TAGS" | head -n1)"
+          # Same-repo PRs and main/tags push the image without loading it, and
+          # docker image inspect never pulls; fetch it when the daemon lacks it.
+          if ! docker image inspect "$IMAGE" > /dev/null 2>&1; then
+            docker pull "$IMAGE"
+          fi
+          echo "Verifying license artifacts in image: $IMAGE"
+          OCI_LICENSE="$(docker image inspect "$IMAGE" \
+            --format '{{ index .Config.Labels "org.opencontainers.image.licenses" }}')"
+          CONTAINER="$(docker create "$IMAGE")"
+          trap 'docker rm -f "$CONTAINER" > /dev/null 2>&1 || true' EXIT
+          rm -rf /tmp/license-docs
+          if ! docker cp "$CONTAINER:/usr/share/doc/dispatch" /tmp/license-docs; then
+            echo "license gate: FAIL [runner] /usr/share/doc/dispatch is absent from the image"
+            exit 1
+          fi
+          node scripts/license-verify.mjs image --label runner \
+            --doc-dir /tmp/license-docs --oci-license "$OCI_LICENSE"
+
       # Trivy is the release gate, so this action is pinned to a commit SHA on
       # purpose: a floating tag (e.g. if upstream retagged it with a compromise)
       # must not reach a release build. Renovate's github-tags datasource cannot
@@ -185,6 +219,10 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
+          # Same override as the runner job: keep the built image's OCI license
+          # label at the canonical id instead of GitHub's detected AGPL-3.0.
+          labels: |
+            org.opencontainers.image.licenses=AGPL-3.0-only
 
       - name: Build Docker image
         id: build
@@ -275,3 +313,45 @@ jobs:
               exit 1
             fi
           '
+
+      # #1722, same contract as the runner image: the MCP image is published too
+      # and must convey the license text and notice it ships under.
+      - name: Verify MCP image license artifacts
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          IMAGE="$(printf '%s\n' "$TAGS" | head -n1)"
+          # Same contract as the runner gate: fetch the built image when the
+          # local daemon lacks it, because inspect never pulls.
+          if ! docker image inspect "$IMAGE" > /dev/null 2>&1; then
+            docker pull "$IMAGE"
+          fi
+          echo "Verifying license artifacts in image: $IMAGE"
+          OCI_LICENSE="$(docker image inspect "$IMAGE" \
+            --format '{{ index .Config.Labels "org.opencontainers.image.licenses" }}')"
+          CONTAINER="$(docker create "$IMAGE")"
+          trap 'docker rm -f "$CONTAINER" > /dev/null 2>&1 || true' EXIT
+          rm -rf /tmp/license-docs
+          if ! docker cp "$CONTAINER:/usr/share/doc/dispatch" /tmp/license-docs; then
+            echo "license gate: FAIL [mcp] /usr/share/doc/dispatch is absent from the image"
+            exit 1
+          fi
+          node scripts/license-verify.mjs image --label mcp \
+            --doc-dir /tmp/license-docs --oci-license "$OCI_LICENSE"
+
+  # #1722: the chart is a published artifact as well, and the license it
+  # advertises is not a detail of the directory it lives in, so this gate runs
+  # on every build rather than only on chart-path changes like helm-lint.yaml.
+  # The script needs Node builtins only, so no dependency install is required.
+  license-chart:
+    name: Chart License Gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Verify chart license metadata
+        run: node scripts/license-verify.mjs chart

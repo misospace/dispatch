@@ -615,7 +615,7 @@ export default function GroomerHistoryPage() {
             <option value="auto">auto</option>
           </select>
           <Button variant="outline" onClick={() => { void loadRuns(); void loadObserveSummary(); void loadPendingReplies(); }} disabled={grooming}>
-            <RefreshCw className={`h-4 w-4 mr-2 ${loading || repliesLoading ? "animate-spin" : ""}`} />
+            <RefreshCw className={`h-4 w-4 ${loading || repliesLoading ? "animate-spin" : ""}`} />
             Refresh
           </Button>
         </div>
@@ -636,12 +636,12 @@ export default function GroomerHistoryPage() {
             >
               {grooming ? (
                 <>
-                  <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                  <Loader2 className="h-4 w-4 animate-spin" />
                   Grooming in progress...
                 </>
               ) : (
                 <>
-                  <Play className="h-4 w-4 mr-2" />
+                  <Play className="h-4 w-4" />
                   Groom Next
                 </>
               )}
@@ -699,7 +699,7 @@ export default function GroomerHistoryPage() {
             >
               {grooming ? (
                 <>
-                  <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                  <Loader2 className="h-4 w-4 animate-spin" />
                   Running...
                 </>
               ) : (
