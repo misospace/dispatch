@@ -3334,3 +3334,313 @@ describe("escalation demotion at ingestion (#1713)", () => {
     expect(history.filter((h) => String(h.note ?? "").includes("#1713 demotion"))).toHaveLength(0);
   });
 });
+
+// ─── Reviewer-observation intake (#1833) ────────────────────────────────────
+const R_HEAD = "a".repeat(40);
+const R_OTHER = "b".repeat(40);
+
+function rHandoffBlock(doc: Record<string, unknown>): string {
+  return `<!-- ai-pr-reviewer-handoff:v1 -->\n\`\`\`json\n${JSON.stringify(doc)}\n\`\`\``;
+}
+
+function rHandoffDoc(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    schema: "review-handoff/v1",
+    review_id: "9f3c2a1b7d04e5c6",
+    head_sha: R_HEAD,
+    verdict: "request_changes",
+    review_result: "issues",
+    required_checks: "complete",
+    items: [],
+    items_total: 0,
+    items_truncated: false,
+    unresolved_requirement_ids: [],
+    unresolved_required_checks: [],
+    unresolved_review_obligations: [],
+    derived_obligation_state: "complete",
+    ...overrides,
+  };
+}
+
+const R_FINDINGS = [
+  { id: "f".repeat(64), severity: "major", category: "bug", path: "src/a.ts", line: 3, message: "swallowed error" },
+];
+
+describe("reviewer-observation intake (#1833)", () => {
+  beforeEach(() => {
+    process.env.PR_FOLLOWUP_BOT_IDENTITIES = "itsmiso-ai";
+    process.env.PR_REVIEWER_IDENTITIES = "saffron[bot]";
+    process.env.PR_REVIEW_CHECK_NAMES = "review,ai pr review";
+    evidenceEnqueueInputs.length = 0;
+  });
+
+  afterEach(() => {
+    delete process.env.PR_FOLLOWUP_BOT_IDENTITIES;
+    delete process.env.PR_REVIEWER_IDENTITIES;
+    delete process.env.PR_REVIEW_CHECK_NAMES;
+  });
+
+  function reviewOpts(overrides: Partial<Parameters<typeof ingestReviewEvent>[1]> = {}) {
+    return {
+      repoFullName: "org/repo",
+      headRepoFullName: "org/repo",
+      prNumber: 42,
+      branch: "fix/test",
+      url: "https://github.com/org/repo/pull/42",
+      title: "Fix test",
+      author: "itsmiso-ai",
+      reviewBody: "human prose default",
+      reviewId: "r1",
+      reviewState: "CHANGES_REQUESTED",
+      actorLogin: "saffron[bot]",
+      commitId: R_HEAD,
+      submittedAt: "2026-12-01T10:00:00Z",
+      headSha: R_HEAD,
+      source: "sync" as const,
+      ...overrides,
+    };
+  }
+
+  it("holds a reviewer CHANGES_REQUESTED whose current envelope carries zero findings", async () => {
+    const client = makeClient();
+    const key = await ingestReviewEvent(client, reviewOpts({
+      reviewBody: `**Review unavailable**\n\nrequest-error; fallback model failed.\n\n${rHandoffBlock(
+        rHandoffDoc({ review_result: "partial", required_checks: "incomplete", derived_obligation_state: "unavailable" }),
+      )}`,
+    }));
+    expect(key).toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(0);
+    expect(client.items).toHaveLength(0);
+  });
+
+  it("delivers a reviewer CHANGES_REQUESTED whose envelope carries findings", async () => {
+    const client = makeClient();
+    const key = await ingestReviewEvent(client, reviewOpts({
+      reviewBody: rHandoffBlock(rHandoffDoc({ items: R_FINDINGS, items_total: 1 })),
+    }));
+    expect(key).not.toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(1);
+    const input = evidenceEnqueueInputs[0];
+    expect(input.lane).toBe("NORMAL");
+    expect(input.type).toBe("REVIEW_FEEDBACK");
+    expect(input.evidenceActionable).toBe(true);
+    expect(input.evidenceVersion).toBe(`state=changes_requested|commit=${R_HEAD}|ri=findings`);
+  });
+
+  it("delivers findings carried on a COMMENTED review (INCOMPLETE with findings)", async () => {
+    const client = makeClient();
+    const key = await ingestReviewEvent(client, reviewOpts({
+      reviewState: "COMMENTED",
+      reviewBody: `**Approval withheld by incomplete review coverage**\n\n${rHandoffBlock(
+        rHandoffDoc({ review_result: "partial", items: R_FINDINGS, items_total: 1 }),
+      )}`,
+    }));
+    expect(key).not.toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(1);
+    const input = evidenceEnqueueInputs[0];
+    expect(input.type).toBe("REVIEW_FEEDBACK");
+    expect(input.reason).toBe("PR review: findings carried without a blocking verdict");
+    expect(input.evidenceVersion).toBe(`state=commented|commit=${R_HEAD}|ri=findings`);
+  });
+
+  it("holds a COMMENTED abstention and records it (no work, no stagnation)", async () => {
+    const client = makeClient();
+    const key = await ingestReviewEvent(client, reviewOpts({
+      reviewState: "COMMENTED",
+      reviewBody: rHandoffBlock(rHandoffDoc({ review_result: "partial" })),
+    }));
+    expect(key).toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(0);
+  });
+
+  it("stale reviewer envelope does not suppress: legacy CHANGES_REQUESTED intake still fires", async () => {
+    const client = makeClient();
+    const key = await ingestReviewEvent(client, reviewOpts({
+      reviewBody: rHandoffBlock(rHandoffDoc({ head_sha: R_OTHER, items: R_FINDINGS, items_total: 1 })),
+    }));
+    expect(key).not.toBeNull();
+    expect(evidenceEnqueueInputs[0].evidenceVersion).toBe(`state=changes_requested|commit=${R_HEAD}`);
+  });
+
+  it("malformed reviewer envelope does not suppress", async () => {
+    const client = makeClient();
+    const key = await ingestReviewEvent(client, reviewOpts({
+      reviewBody: `body\n${rHandoffBlock(rHandoffDoc({ items: R_FINDINGS, items_total: 9 }))}`,
+    }));
+    expect(key).not.toBeNull();
+  });
+
+  it("a foreign publisher's look-alike zero-item envelope decides nothing", async () => {
+    const client = makeClient();
+    const key = await ingestReviewEvent(client, reviewOpts({
+      actorLogin: "passing-stranger",
+      reviewBody: rHandoffBlock(rHandoffDoc()),
+    }));
+    expect(key).not.toBeNull(); // native CHANGES_REQUESTED behavior, unchanged
+  });
+
+  it("human CHANGES_REQUESTED intake is unchanged with reviewers configured", async () => {
+    const client = makeClient();
+    const key = await ingestReviewEvent(client, reviewOpts({
+      actorLogin: "octocat",
+      reviewBody: "Please guard the null case in parseHeader.",
+    }));
+    expect(key).not.toBeNull();
+  });
+
+  it("holds a reviewer NO-VERDICT comment whose prose matches the actionable regexes", async () => {
+    const client = makeClient();
+    const body =
+      "**Review unavailable**\n\nThe collector crashed. Error: coverage collector unavailable, CI check failed to run.\n\n" +
+      rHandoffBlock(rHandoffDoc({ review_result: "partial" }));
+    const key = await ingestCommentEvent(client, {
+      repoFullName: "org/repo",
+      headRepoFullName: "org/repo",
+      prNumber: 42,
+      branch: "fix/test",
+      url: "https://github.com/org/repo/pull/42",
+      title: "Fix test",
+      author: "itsmiso-ai",
+      commentBody: body,
+      commentId: "c1",
+      actorLogin: "saffron[bot]",
+      updatedAt: "2026-12-01T10:00:00Z",
+      headSha: R_HEAD,
+      source: "sync",
+    });
+    expect(key).toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(0);
+  });
+
+  it("the same leak-shaped body from a non-reviewer keeps its legacy intake", async () => {
+    const client = makeClient();
+    const body = "Error: the endpoint returns 500, fix before merge.";
+    const key = await ingestCommentEvent(client, {
+      repoFullName: "org/repo",
+      headRepoFullName: "org/repo",
+      prNumber: 42,
+      branch: "fix/test",
+      url: "https://github.com/org/repo/pull/42",
+      title: "Fix test",
+      author: "itsmiso-ai",
+      commentBody: body,
+      commentId: "c2",
+      actorLogin: "octocat",
+      updatedAt: "2026-12-01T10:00:00Z",
+      headSha: R_HEAD,
+      source: "sync",
+    });
+    expect(key).not.toBeNull();
+  });
+
+  it("reviewer comment with a current findings envelope is delivered", async () => {
+    const client = makeClient();
+    const key = await ingestCommentEvent(client, {
+      repoFullName: "org/repo",
+      headRepoFullName: "org/repo",
+      prNumber: 42,
+      branch: "fix/test",
+      url: "https://github.com/org/repo/pull/42",
+      title: "Fix test",
+      author: "itsmiso-ai",
+      commentBody: rHandoffBlock(rHandoffDoc({ items: R_FINDINGS, items_total: 1 })),
+      commentId: "c3",
+      actorLogin: "saffron[bot]",
+      updatedAt: "2026-12-01T10:00:00Z",
+      headSha: R_HEAD,
+      source: "sync",
+    });
+    expect(key).not.toBeNull();
+  });
+
+  it("a reviewer-job check failure from provider evidence is not CI_FAILURE work", async () => {
+    const client = makeClient();
+    const key = await ingestCheckRunEvent(client, {
+      repoFullName: "org/repo",
+      headRepoFullName: "org/repo",
+      prNumber: 42,
+      branch: "fix/test",
+      url: "https://github.com/org/repo/pull/42",
+      title: "review",
+      author: "itsmiso-ai",
+      checkName: "review",
+      conclusion: "failure",
+      checkRunId: "chk-1",
+      checkDetails: "request-error from provider; fallback model failed",
+      linkedIssue: 7,
+      headSha: R_HEAD,
+      source: "sync",
+    });
+    expect(key).toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(0);
+  });
+
+  it("an evidence-free reviewer-job failure defers instead of guessing", async () => {
+    const client = makeClient();
+    const key = await ingestCheckRunEvent(client, {
+      repoFullName: "org/repo",
+      headRepoFullName: "org/repo",
+      prNumber: 42,
+      branch: "fix/test",
+      url: "https://github.com/org/repo/pull/42",
+      title: "review",
+      author: "itsmiso-ai",
+      checkName: "review",
+      conclusion: "failure",
+      checkRunId: "chk-2",
+      checkDetails: "",
+      linkedIssue: 7,
+      headSha: R_HEAD,
+      source: "sync",
+    });
+    expect(key).toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(0);
+  });
+
+  it("a PR-caused reviewer-workflow config failure stays implementation work", async () => {
+    const client = makeClient();
+    const key = await ingestCheckRunEvent(client, {
+      repoFullName: "org/repo",
+      headRepoFullName: "org/repo",
+      prNumber: 42,
+      branch: "fix/test",
+      url: "https://github.com/org/repo/pull/42",
+      title: "review",
+      author: "itsmiso-ai",
+      checkName: "review",
+      conclusion: "failure",
+      checkRunId: "chk-3",
+      checkDetails: "Invalid workflow file: .github/workflows/ai-pr-review.yaml is not parseable",
+      linkedIssue: 7,
+      headSha: R_HEAD,
+      source: "sync",
+    });
+    expect(key).not.toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(1);
+    expect(evidenceEnqueueInputs[0].type).toBe("CI_FAILURE");
+    expect(evidenceEnqueueInputs[0].evidenceVersion).toContain("|rj=pr_config");
+    expect(evidenceEnqueueInputs[0].evidenceActionable).toBe(true);
+  });
+
+  it("non-reviewer checks keep the generic CI_FAILURE gate untouched", async () => {
+    const client = makeClient();
+    const key = await ingestCheckRunEvent(client, {
+      repoFullName: "org/repo",
+      headRepoFullName: "org/repo",
+      prNumber: 42,
+      branch: "fix/test",
+      url: "https://github.com/org/repo/pull/42",
+      title: "test",
+      author: "itsmiso-ai",
+      checkName: "test",
+      conclusion: "failure",
+      checkRunId: "chk-4",
+      checkDetails: "request-error from provider; fallback model failed",
+      linkedIssue: 7,
+      headSha: R_HEAD,
+      source: "sync",
+    });
+    expect(key).not.toBeNull();
+    expect(evidenceEnqueueInputs[0].evidenceVersion).not.toContain("|rj=");
+  });
+});

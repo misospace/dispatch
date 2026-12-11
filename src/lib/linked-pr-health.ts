@@ -15,6 +15,8 @@
  * - Ignore draft, closed, and merged PRs for active follow-up.
  */
 
+import { isReviewerCheckName } from "@/lib/reviewer-observation";
+
 // ─── Types ──────────────────────────────────────────────────────────────────
 
 /**
@@ -45,6 +47,13 @@ export interface LinkedPrHealth {
   needsFollowup: boolean;
   /** Human-readable reasons why follow-up is needed (empty when needsFollowup is false) */
   followupReasons: string[];
+  /**
+   * #1833: review-domain signals that were deliberately NOT counted as
+   * follow-up (reviewer-job check failures without PR-owned evidence, a
+   * current-head reviewer envelope with zero findings). Audit surface only —
+   * they never feed `needsFollowup` and are never persisted as reasons.
+   */
+  deferredSignals: string[];
 }
 
 /**
@@ -60,6 +69,15 @@ export interface PrHealthInput {
   mergeStateStatus: string | null; // GitHub API field
   reviewDecision: string | null;   // GitHub API aggregate review decision
   checkFailures: CheckFailure[];    // Failing check runs or status contexts
+  /**
+   * #1833: the current-head machine envelope of a configured reviewer,
+   * observed while this health input was built. `actionable: false` means the
+   * authoritative envelope carries no PR-owned finding — an aggregate
+   * CHANGES_REQUESTED driven by that abstention is a review-owned hold, not
+   * implementation work. Null/absent means no authoritative observation (not
+   * configured, not current, refused envelope): behavior is unchanged.
+   */
+  reviewerObservation?: { actionable: boolean } | null;
 }
 
 // ─── Constants ──────────────────────────────────────────────────────────────
@@ -105,13 +123,33 @@ export function computeLinkedPrHealth(input: PrHealthInput): LinkedPrHealth | nu
     return null;
   }
 
-  const failingChecks: CheckFailure[] = input.checkFailures.filter(
-    (c) => FAILURE_CONCLUSIONS.has(c.conclusion.toLowerCase()),
-  );
+  // #1833: a failed check under a configured reviewer-job name never counts
+  // as implementation follow-up here. This surface has no job log to prove a
+  // PR-caused config failure, and deferring loses nothing: the follow-up
+  // ingestion path (which reads the log) is the producer for that class.
+  const deferredSignals: string[] = [];
+  const failingChecks: CheckFailure[] = [];
+  for (const failure of input.checkFailures) {
+    if (!FAILURE_CONCLUSIONS.has(failure.conclusion.toLowerCase())) continue;
+    if (isReviewerCheckName(failure.name)) {
+      deferredSignals.push(`reviewer_check_failure:${failure.name}`);
+    } else {
+      failingChecks.push(failure);
+    }
+  }
 
   const hasMergeConflict = CONFLICTING_STATUSES.has(input.mergeStateStatus?.toLowerCase() ?? "");
 
-  const hasActionableReview = ACTIONABLE_REVIEW_DECISIONS.has(input.reviewDecision ?? "");
+  // #1833: an aggregate CHANGES_REQUESTED that a current-head reviewer
+  // envelope proves to carry no PR-owned finding is withheld — missing
+  // reviewer approval is not evidence the PR needs code. Unknown provenance
+  // (no observation) keeps the aggregate signal actionable; real human
+  // requested changes are never suppressed by a reviewer envelope.
+  let hasActionableReview = ACTIONABLE_REVIEW_DECISIONS.has(input.reviewDecision ?? "");
+  if (hasActionableReview && input.reviewerObservation && !input.reviewerObservation.actionable) {
+    hasActionableReview = false;
+    deferredSignals.push("reviewer_hold_no_pr_owned_findings");
+  }
 
   // Determine follow-up reasons
   const followupReasons: string[] = [];
@@ -146,6 +184,7 @@ export function computeLinkedPrHealth(input: PrHealthInput): LinkedPrHealth | nu
     hasMergeConflict,
     needsFollowup,
     followupReasons,
+    deferredSignals,
   };
 }
 

@@ -110,6 +110,14 @@ export interface EvidenceVersionFields {
   mergeStateStatus?: string | null;
   /** merge_conflict: the mergeable field ("CONFLICTING", "MERGEABLE", ...). */
   mergeable?: string | null;
+  /**
+   * review (#1833): the shared reviewer-observation intake token
+   * (`findings`/`hold`) when a current-head machine envelope decided the
+   * observation; empty when it decided nothing.
+   */
+  reviewerIntake?: string | null;
+  /** check_run (#1833): reviewer-job failure class, empty for non-reviewer checks. */
+  reviewCheckClass?: string | null;
 }
 
 function norm(value: string | null | undefined): string {
@@ -126,7 +134,9 @@ function norm(value: string | null | undefined): string {
 export function computeEvidenceVersion(kind: PrFixEvidenceKind, fields: EvidenceVersionFields): string {
   switch (kind) {
     case "review":
-      return `state=${norm(fields.state)}|commit=${norm(fields.commitId)}`;
+      // #1833: the reviewer-intake token joins the version only when the
+      // machine surface decided, so unclassified rows keep their exact shape.
+      return `state=${norm(fields.state)}|commit=${norm(fields.commitId)}${fields.reviewerIntake ? `|ri=${norm(fields.reviewerIntake)}` : ""}`;
     case "review_comment":
       // Tri-state thread flags: `u` (unknown — the GraphQL thread read failed
       // or is unavailable) is DISTINCT from `n`, so a failed re-read after a
@@ -136,7 +146,7 @@ export function computeEvidenceVersion(kind: PrFixEvidenceKind, fields: Evidence
     case "comment":
       return `updated=${norm(fields.updatedAt)}|actor=${norm(fields.actorLogin)}`;
     case "check_run":
-      return `head=${norm(fields.headSha)}|status=${norm(fields.checkStatus)}|conclusion=${norm(fields.conclusion)}`;
+      return `head=${norm(fields.headSha)}|status=${norm(fields.checkStatus)}|conclusion=${norm(fields.conclusion)}${fields.reviewCheckClass ? `|rj=${norm(fields.reviewCheckClass)}` : ""}`;
     case "merge_state":
       return `state=${norm(fields.mergeStateStatus)}|head=${norm(fields.headSha)}`;
     case "merge_conflict":
