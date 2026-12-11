@@ -12,6 +12,8 @@ const { mocks } = vi.hoisted(() => ({
     transaction: vi.fn(),
     queryRaw: vi.fn(),
     deleteMany: vi.fn(),
+    snapshotDeleteMany: vi.fn(),
+    groomingUndoSnapshotFindMany: vi.fn(),
     agentRunFindMany: vi.fn(),
     agentWorkFindMany: vi.fn(),
     leaseFindMany: vi.fn(),
@@ -29,10 +31,12 @@ const { mocks } = vi.hoisted(() => ({
 }));
 
 // The transaction client the route's callback runs on: the raw candidate lock
-// read, the 13 live-state dependent lookups, and the batched delete.
+// read, the undo-snapshot expiry, the 14 live-state dependent lookups, and the
+// batched delete.
 const txClient = {
   $queryRaw: mocks.queryRaw,
   issue: { deleteMany: mocks.deleteMany },
+  groomingUndoSnapshot: { deleteMany: mocks.snapshotDeleteMany, findMany: mocks.groomingUndoSnapshotFindMany },
   agentRun: { findMany: mocks.agentRunFindMany },
   agentWork: { findMany: mocks.agentWorkFindMany },
   lease: { findMany: mocks.leaseFindMany },
@@ -54,6 +58,7 @@ const dependentFindManyMocks = [
   mocks.leaseFindMany,
   mocks.groomingRunFindMany,
   mocks.groomingApplicationFindMany,
+  mocks.groomingUndoSnapshotFindMany,
   mocks.issueMutationGuardFindMany,
   mocks.groomerPendingReplyFindMany,
   mocks.issueHandoffSettlementFindMany,
@@ -101,6 +106,7 @@ describe("POST /api/issues/prune-closed — retention prune", () => {
     mocks.transaction.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) => fn(txClient));
     mocks.queryRaw.mockResolvedValue([]);
     mocks.deleteMany.mockResolvedValue({ count: 0 });
+    mocks.snapshotDeleteMany.mockResolvedValue({ count: 0 });
     for (const mock of dependentFindManyMocks) mock.mockResolvedValue([]);
   });
 
@@ -118,6 +124,49 @@ describe("POST /api/issues/prune-closed — retention prune", () => {
     expect(body.excludedCount).toBe(0);
     expect(body.retentionDays).toBe(30);
     expect(mocks.deleteMany).toHaveBeenCalledWith({ where: { id: { in: ["issue-a", "issue-b"] } } });
+  });
+
+  it("expires undo snapshots older than the same cutoff, so held issues are eventually reclaimed", async () => {
+    mocks.queryRaw.mockResolvedValue([{ id: "issue-a" }]);
+    mocks.snapshotDeleteMany.mockResolvedValue({ count: 4 });
+    mocks.deleteMany.mockImplementation(async ({ where }: { where: { id: { in: string[] } } }) => ({
+      count: where.id.in.length,
+    }));
+
+    const res = await POST(pruneRequest());
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.expiredUndoSnapshots).toBe(4);
+    // Only undo state on a closed issue that is itself past the cutoff is
+    // expired: live undo state (recent snapshots, or an open issue) is never
+    // cleared. Expiry is counted, so the removal is visible, not silent —
+    // and the issue whose snapshots all aged out is reclaimed in the same
+    // pass.
+    expect(mocks.snapshotDeleteMany).toHaveBeenCalledWith({
+      where: {
+        createdAt: expect.objectContaining({ lt: expect.any(Date) }),
+        issue: { state: "closed", closedAt: expect.objectContaining({ lt: expect.any(Date) }) },
+      },
+    });
+    expect(mocks.deleteMany).toHaveBeenCalledWith({ where: { id: { in: ["issue-a"] } } });
+  });
+
+  it("excludes a candidate carrying a live undo snapshot and reports the excluded count", async () => {
+    mocks.queryRaw.mockResolvedValue([{ id: "issue-a" }, { id: "issue-b" }]);
+    mocks.groomingUndoSnapshotFindMany.mockResolvedValue([{ issueId: "issue-b" }]);
+    mocks.deleteMany.mockImplementation(async ({ where }: { where: { id: { in: string[] } } }) => ({
+      count: where.id.in.length,
+    }));
+
+    const res = await POST(pruneRequest());
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    // Undo snapshots are live undo state, not derived history: an issue that
+    // carries one is excluded from the bulk delete exactly like the other
+    // live-state dependents, and reclaimed once its snapshots expire.
+    expect(body.prunedCount).toBe(1);
+    expect(body.excludedCount).toBe(1);
+    expect(mocks.deleteMany).toHaveBeenCalledWith({ where: { id: { in: ["issue-a"] } } });
   });
 
   it("excludes candidates carrying live-state dependents and reports the excluded count", async () => {
@@ -248,6 +297,7 @@ describe("POST /api/issues/prune-closed — retention setting validation", () =>
     mocks.transaction.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) => fn(txClient));
     mocks.queryRaw.mockResolvedValue([]);
     mocks.deleteMany.mockResolvedValue({ count: 0 });
+    mocks.snapshotDeleteMany.mockResolvedValue({ count: 0 });
     for (const mock of dependentFindManyMocks) mock.mockResolvedValue([]);
   });
 

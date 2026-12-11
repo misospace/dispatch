@@ -60,11 +60,11 @@ const CANDIDATE_BATCH = 500;
 const PRUNE_TRANSACTION_TIMEOUT_MS = 120_000;
 
 // The live-state dependent set the sync prune refuses on (#1775): work in
-// flight or already recorded, coordination state, and policy parks. Keep in
-// sync with the deleteIssue classification in src/lib/issue-sync.ts.
-// Derived history (IssueLifecycleEvent, IssueLane) goes with the row and
-// nullable links (AuditLog, CapacityHandoff) survive the delete, so neither
-// excludes a candidate.
+// flight or already recorded, undo state, coordination state, and policy
+// parks. Keep in sync with the deleteIssue classification in
+// src/lib/issue-sync.ts. Derived history (IssueLifecycleEvent, IssueLane)
+// goes with the row and nullable links (AuditLog, CapacityHandoff) survive
+// the delete, so neither excludes a candidate.
 type DependentLookup = (
   tx: Prisma.TransactionClient,
   ids: string[],
@@ -80,6 +80,8 @@ const DEPENDENT_LOOKUPS: DependentLookup[] = [
   (tx, ids) => tx.groomingRun.findMany({ where: { issueId: { in: ids } }, distinct: ["issueId"], select: { issueId: true } })
     .then((rows) => rows.map((row) => row.issueId)),
   (tx, ids) => tx.groomingApplication.findMany({ where: { issueId: { in: ids } }, distinct: ["issueId"], select: { issueId: true } })
+    .then((rows) => rows.map((row) => row.issueId)),
+  (tx, ids) => tx.groomingUndoSnapshot.findMany({ where: { issueId: { in: ids } }, distinct: ["issueId"], select: { issueId: true } })
     .then((rows) => rows.map((row) => row.issueId)),
   (tx, ids) => tx.issueMutationGuard.findMany({ where: { issueId: { in: ids } }, distinct: ["issueId"], select: { issueId: true } })
     .then((rows) => rows.map((row) => row.issueId)),
@@ -133,8 +135,26 @@ export async function POST(request: Request) {
           FOR UPDATE
         `;
         const candidateIds = candidates.map((candidate) => candidate.id);
+
+        // GroomingUndoSnapshot rows are undo state, not derived history:
+        // this bulk path must not cascade them away while they are live
+        // (#1736). They stop being live once they age past the same
+        // retention cutoff as their closed issue, so they are expired
+        // first, explicitly and counted (#1770 review): without it a
+        // groomed closed issue would be held forever, and with it a held
+        // issue is reclaimed once its newest snapshot ages out and the
+        // guarded sync prune (#1587) stops refusing it too. Inside the
+        // transaction so a timeout rolls the expiry back with the pass;
+        // every eligible snapshot hangs off a locked candidate, so the
+        // count cannot miss an in-flight write.
+        const expiredSnapshots = await tx.groomingUndoSnapshot.deleteMany({
+          where: {
+            createdAt: { lt: cutoffDate },
+            issue: { state: "closed", closedAt: { lt: cutoffDate } },
+          },
+        });
         if (candidateIds.length === 0) {
-          return { prunedCount: 0, excludedCount: 0 };
+          return { prunedCount: 0, excludedCount: 0, expiredUndoSnapshots: expiredSnapshots.count };
         }
 
         // Sequential, never fanned out: an interactive transaction is pinned
@@ -156,7 +176,7 @@ export async function POST(request: Request) {
           const deletion = await tx.issue.deleteMany({ where: { id: { in: batch } } });
           prunedCount += deletion.count;
         }
-        return { prunedCount, excludedCount: excluded.size };
+        return { prunedCount, excludedCount: excluded.size, expiredUndoSnapshots: expiredSnapshots.count };
       },
       {
         isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
@@ -168,6 +188,7 @@ export async function POST(request: Request) {
       success: true,
       prunedCount: result.prunedCount,
       excludedCount: result.excludedCount,
+      expiredUndoSnapshots: result.expiredUndoSnapshots,
       retentionDays,
       cutoffDate: cutoffDate.toISOString(),
     });
