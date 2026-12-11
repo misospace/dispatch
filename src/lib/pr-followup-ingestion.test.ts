@@ -1059,6 +1059,77 @@ describe("ingestCheckRunEvent", () => {
     );
   });
 
+  // #1713 review (recurrence caller wiring): the scan-failure recurrence is the
+  // one production caller that hard-supplies `lane = "ESCALATED"` from an
+  // out-of-transaction `issue.currentLane` read. It must mark that lane
+  // `parentDerivedLane` so enqueue re-derives it under the Issue lock and lowers
+  // it if a concurrent demotion already moved the issue to default. These assert
+  // the marker on the captured enqueue hand-off, not just the resulting lane.
+  it("marks a scan-failure recurrence's supplied ESCALATED lane as parent-derived (#1713)", async () => {
+    process.env.PR_FOLLOWUP_BOT_IDENTITIES = "itsmiso-ai";
+    setLaneConfig({
+      lanes: [
+        { id: "normal", title: "Normal", claimable: true, role: "default" },
+        { id: "frontier", title: "Frontier", claimable: true, role: "escalation" },
+      ],
+    });
+    evidenceEnqueueInputs.length = 0;
+    const client = makeClient({
+      body: buildFailureMarker("abc123", "Vulnerability Scan"),
+      currentLane: "frontier",
+    });
+
+    await ingestCheckRunEvent(client, {
+      repoFullName: "misospace/dispatch",
+      headRepoFullName: "misospace/dispatch",
+      prNumber: 42,
+      branch: "fix/test",
+      url: "https://github.com/misospace/dispatch/actions/runs/123",
+      title: "Fix test issue",
+      author: "itsmiso-ai",
+      checkName: "Vulnerability Scan",
+      conclusion: "failure",
+      checkRunId: "cr-scan-marker",
+      checkDetails: "found CVE-2026-1234",
+      linkedIssue: 123,
+    });
+
+    expect(evidenceEnqueueInputs).toHaveLength(1);
+    expect(evidenceEnqueueInputs[0].lane).toBe("ESCALATED");
+    expect(evidenceEnqueueInputs[0].parentDerivedLane).toBe(true);
+  });
+
+  it("does not mark a non-escalation recurrence lane as parent-derived (#1713)", async () => {
+    process.env.PR_FOLLOWUP_BOT_IDENTITIES = "itsmiso-ai";
+    setLaneConfig({
+      lanes: [
+        { id: "normal", title: "Normal", claimable: true, role: "default" },
+        { id: "frontier", title: "Frontier", claimable: true, role: "escalation" },
+      ],
+    });
+    evidenceEnqueueInputs.length = 0;
+    const client = makeClient({ body: buildFailureMarker("abc123", "Vulnerability Scan"), currentLane: "normal" });
+
+    await ingestCheckRunEvent(client, {
+      repoFullName: "misospace/dispatch",
+      headRepoFullName: "misospace/dispatch",
+      prNumber: 42,
+      branch: "fix/test",
+      url: "https://github.com/misospace/dispatch/actions/runs/123",
+      title: "Fix test issue",
+      author: "itsmiso-ai",
+      checkName: "Vulnerability Scan",
+      conclusion: "failure",
+      checkRunId: "cr-scan-nomarker",
+      checkDetails: "found CVE-2026-1234",
+      linkedIssue: 123,
+    });
+
+    expect(evidenceEnqueueInputs).toHaveLength(1);
+    expect(evidenceEnqueueInputs[0].lane).toBe("NORMAL");
+    expect(evidenceEnqueueInputs[0].parentDerivedLane).toBeFalsy();
+  });
+
   it("keeps a marked issue on a non-escalation lane in NORMAL", async () => {
     process.env.PR_FOLLOWUP_BOT_IDENTITIES = "itsmiso-ai";
     setLaneConfig({

@@ -18,6 +18,18 @@ export interface EnqueuePrFixInput {
   repo: string;
   pr: number;
   lane?: string | null;
+  /**
+   * #1713 review: marks a supplied `lane` as PARENT-DERIVED — the caller read
+   * the linked issue's classification and mirrored it (the scan-failure
+   * recurrence does exactly this from an out-of-transaction read). Enqueue
+   * re-derives a marked ESCALATED under the Issue `FOR SHARE` lock and lowers it
+   * to the default lane when the linked issue is definitively no longer
+   * escalation-classified, so a concurrent demotion cannot strand the sibling.
+   * An UNMARKED (deliberate) ESCALATED — an operator enqueue — is never lowered.
+   * Internal signal only: `parseEnqueuePrFixInput` does not accept it from a
+   * request body, so the public enqueue API always enqueues deliberately.
+   */
+  parentDerivedLane?: boolean;
   type?: string | null;
   reason: string;
   feedback: string;

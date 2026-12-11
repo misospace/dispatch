@@ -128,24 +128,47 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
     // on the default lane. When this enqueue holds the share lock first the
     // demotion cannot enumerate-and-commit until this transaction releases it,
     // so a row committed here on the escalation lane is seen by the demotion's
-    // enumeration and transferred with the rest. The lock is taken only when the
-    // optimistic read already raised a linked non-REBASE item to ESCALATED — the
-    // only materialization that can strand — and only when the transaction
-    // exposes the locking surface; an optimistic NORMAL/default row cannot
-    // strand, and a client without the lock keeps the optimistic lane (as the
-    // next observation re-derives it).
-    if (type !== "REBASE" && escalation === "ESCALATED" && typeof tx.issue.findFirstLocked === "function") {
-      const locked = await linkedIssueEscalationClassifiedLocked(tx, input.repo, input.issue);
+    // enumeration and transferred with the rest. Beyond that optimistic raise,
+    // the lock also re-derives a lane a PARENT-DERIVED caller supplied directly:
+    // the scan-failure recurrence reads `issue.currentLane` OUTSIDE this
+    // transaction and hard-supplies `lane = "ESCALATED"` (marked
+    // `parentDerivedLane`), so a concurrent demotion can commit between that read
+    // and here and leave the supplied value stale. A deliberate (unmarked)
+    // ESCALATED — an operator enqueue, say — carries no parent derivation to
+    // re-verify and is never lowered. The lock is still skipped for a client
+    // without the locking surface (it keeps the supplied lane; the next
+    // observation re-derives it).
+    const parentDerivedLane =
+      input.parentDerivedLane === true &&
+      type !== "REBASE" &&
+      input.issue !== null &&
+      input.issue !== undefined;
+    let lockedVerdict: LinkedIssueEscalationClassification | null = null;
+    if (
+      type !== "REBASE" &&
+      (escalation === "ESCALATED" || (parentDerivedLane && lane === "ESCALATED")) &&
+      typeof tx.issue.findFirstLocked === "function"
+    ) {
+      lockedVerdict = await linkedIssueEscalationClassifiedLocked(tx, input.repo, input.issue);
       // A definitive locked read is authoritative over the optimistic value;
       // `UNKNOWN` (an errored/absent-row read) keeps it — an absent row proves
       // no demotion ran, and an errored read aborts this transaction anyway.
-      if (locked !== "UNKNOWN") escalation = locked;
+      if (lockedVerdict !== "UNKNOWN") escalation = lockedVerdict;
     }
     // A NORMAL classification may be raised to the exclusive escalation lane by
-    // the linked issue; it never lowers ESCALATED, and it never touches a
-    // NEEDS_HUMAN human hold (BLOCKED stops dispatch anyway).
+    // the linked issue. A parent-derived supplied ESCALATED is lowered to the
+    // default lane ONLY on a definitive locked NOT_ESCALATED read — the race the
+    // lock above closes: the caller read ESCALATED, then a demotion committed the
+    // issue back to default before this transaction locked it. An UNKNOWN locked
+    // read never lowers (conservative keep, matching the optimistic-UNKNOWN
+    // rule); an UNMARKED deliberate ESCALATED is never lowered; a NEEDS_HUMAN
+    // human hold is never touched (BLOCKED stops dispatch anyway).
     const authoritativeLane: PrFixLane =
-      escalation === "ESCALATED" && lane === "NORMAL" ? "ESCALATED" : lane;
+      escalation === "ESCALATED" && lane === "NORMAL"
+        ? "ESCALATED"
+        : parentDerivedLane && lockedVerdict === "NOT_ESCALATED" && lane === "ESCALATED"
+          ? "NORMAL"
+          : lane;
     const nextStatus: PrFixStatus = authoritativeLane === "NEEDS_HUMAN" ? "BLOCKED" : "QUEUED";
     const existing = await tx.prFixQueueItem.findUnique({ where: { repo_pr: { repo: input.repo, pr: input.pr } } });
     // Deliberately the FIRST-read status: the #1134 pinned loop may re-decide

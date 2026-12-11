@@ -820,6 +820,12 @@ async function ingestEvent(client: PrFixQueueClient, event: PrFollowupEvent): Pr
   }
 
   let { lane, type, reason, feedback } = descriptor.workItem(event);
+  // #1713: true only when the branch below hard-supplies `lane = "ESCALATED"`
+  // from the issue's out-of-transaction `currentLane` read. Enqueue re-derives a
+  // parent-derived lane under the Issue lock and lowers it if a concurrent
+  // demotion already moved the issue back to default; an unmarked lane is never
+  // lowered. See `EnqueuePrFixInput.parentDerivedLane`.
+  let laneIsParentDerived = false;
   if (event.eventType === "check_run" && event.linkedIssue !== null && event.linkedIssue !== undefined) {
     const checkName = event.checkName ?? "unknown";
     const excerpt = event.body?.trim() ?? "";
@@ -850,6 +856,7 @@ async function ingestEvent(client: PrFixQueueClient, event: PrFollowupEvent): Pr
       ) {
         const workflow = extractFailureWorkflow(issue.body) ?? checkName;
         lane = "ESCALATED";
+        laneIsParentDerived = true;
         feedback = `Recurrence of scan failure filed as #${event.linkedIssue} (workflow ${workflow}, signature ${signature}).\n${feedback}`;
       }
     } catch (error) {
@@ -866,6 +873,7 @@ async function ingestEvent(client: PrFixQueueClient, event: PrFollowupEvent): Pr
     repo: event.repoFullName,
     pr: event.prNumber,
     lane,
+    parentDerivedLane: laneIsParentDerived,
     type,
     reason,
     feedback,

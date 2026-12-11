@@ -7323,4 +7323,90 @@ describe("#1713 review: escalation-lane materialization serialized against the d
     });
     expect(item.lane).toBe("ESCALATED");
   });
+
+  // #1713 review (recurrence caller): the scan-failure recurrence in
+  // pr-followup-ingestion reads `issue.currentLane` OUTSIDE the queue
+  // transaction and hard-supplies `lane = "ESCALATED"`, marked
+  // `parentDerivedLane`. Those rows are parent-derived, so the enqueue must
+  // take the Issue lock on the SUPPLIED lane (not only when the optimistic read
+  // raised it) and let a definitive NOT_ESCALATED locked read lower them —
+  // otherwise a demotion that commits between the caller's read and the enqueue
+  // strands the sibling. A DELIBERATE (unmarked) ESCALATED — the public enqueue
+  // API's shape — carries no parent derivation and is never lowered. The tests
+  // below feed `enqueuePrFixItem` the recurrence caller's exact input shape
+  // (linked, non-REBASE, `lane: "ESCALATED"` + marker), which the NORMAL-input
+  // tests above never exercise.
+
+  it("lowers a parent-derived recurrence ESCALATED when the demotion committed before the optimistic read", async () => {
+    // The caller saw frontier and set lane=ESCALATED (marked parent-derived), but
+    // the demotion already committed the issue back to default before enqueue's
+    // optimistic read. The marker drives the Issue lock even though the optimistic
+    // read is already NOT_ESCALATED, and the definitive locked read lowers it.
+    // Pre-fix this took NO lock and stranded the supplied ESCALATED.
+    (client.issue as any).findFirst = async () => ({ id: "iss-700", labels: ["owner/default-owner"], currentLane: "local" });
+    (client.issue as any).findFirstLocked = async () => ({ currentLane: "local" });
+    const item = await enqueuePrFixItem(client, {
+      repo: "org/repo", pr: 906, lane: "ESCALATED", parentDerivedLane: true, type: "CI_FAILURE",
+      reason: "Failing check: scan", feedback: "Recurrence of scan failure filed as #700", evidenceKey: "check_run:906", issue: 700,
+    });
+    expect(item.lane, "a parent-derived recurrence ESCALATED must not strand after the demotion committed").toBe("NORMAL");
+  });
+
+  it("lowers a parent-derived recurrence ESCALATED when the demotion commits between the optimistic and locked reads", async () => {
+    client.issueRows.push(frontier);
+    // Optimistic read still sees frontier; by the time the transaction takes the
+    // share lock the demotion has committed the issue back to default. The locked
+    // read is authoritative and must lower the supplied ESCALATED.
+    (client.issue as any).findFirst = async () => ({ id: "iss-700", labels: ["owner/default-owner"], currentLane: "frontier" });
+    (client.issue as any).findFirstLocked = async () => ({ currentLane: "local" });
+    const item = await enqueuePrFixItem(client, {
+      repo: "org/repo", pr: 907, lane: "ESCALATED", parentDerivedLane: true, type: "CI_FAILURE",
+      reason: "Failing check: scan", feedback: "Recurrence of scan failure filed as #700", evidenceKey: "check_run:907", issue: 700,
+    });
+    expect(item.lane).toBe("NORMAL");
+  });
+
+  it("keeps a parent-derived recurrence ESCALATED while the parent is still escalation-classified", async () => {
+    client.issueRows.push(frontier);
+    const item = await enqueuePrFixItem(client, {
+      repo: "org/repo", pr: 908, lane: "ESCALATED", parentDerivedLane: true, type: "CI_FAILURE",
+      reason: "Failing check: scan", feedback: "Recurrence of scan failure filed as #700", evidenceKey: "check_run:908", issue: 700,
+    });
+    expect(item.lane).toBe("ESCALATED");
+  });
+
+  it("keeps a parent-derived recurrence ESCALATED when the locked read is UNVERIFIABLE (UNKNOWN never launders)", async () => {
+    client.issueRows.push(frontier);
+    (client.issue as any).findFirst = async () => ({ id: "iss-700", labels: ["owner/default-owner"], currentLane: "frontier" });
+    (client.issue as any).findFirstLocked = async () => {
+      throw new Error("connection reset");
+    };
+    const item = await enqueuePrFixItem(client, {
+      repo: "org/repo", pr: 909, lane: "ESCALATED", parentDerivedLane: true, type: "CI_FAILURE",
+      reason: "Failing check: scan", feedback: "Recurrence of scan failure filed as #700", evidenceKey: "check_run:909", issue: 700,
+    });
+    expect(item.lane).toBe("ESCALATED");
+  });
+
+  it("never lowers an UNLINKED deliberate ESCALATED (no parent classification to mirror)", async () => {
+    const item = await enqueuePrFixItem(client, {
+      repo: "org/repo", pr: 910, lane: "ESCALATED", type: "CI_FAILURE",
+      reason: "Failing check: scan", feedback: "f", evidenceKey: "check_run:910",
+    });
+    expect(item.lane).toBe("ESCALATED");
+  });
+
+  it("never lowers a LINKED deliberate (unmarked) ESCALATED even when the parent is default — the public API's shape", async () => {
+    // The distinction the review asked for: the SAME linked+ESCALATED+default-parent
+    // input that test 906 lowers BECAUSE it is marked parent-derived stays put when
+    // unmarked. A deliberate operator/API escalation carries no parent derivation to
+    // re-verify, so a local parent must not demote it.
+    (client.issue as any).findFirst = async () => ({ id: "iss-700", labels: ["owner/default-owner"], currentLane: "local" });
+    (client.issue as any).findFirstLocked = async () => ({ currentLane: "local" });
+    const item = await enqueuePrFixItem(client, {
+      repo: "org/repo", pr: 911, lane: "ESCALATED", type: "CI_FAILURE",
+      reason: "Operator escalation", feedback: "deliberate", evidenceKey: "op:911", issue: 700,
+    });
+    expect(item.lane).toBe("ESCALATED");
+  });
 });
