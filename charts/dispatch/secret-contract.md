@@ -1,42 +1,92 @@
 # Secret Contract
 
-The dispatch chart **does not create Secrets**. It references existing Secrets via
-`existingSecret` and `database.existingSecret`. Your platform (ExternalSecret, SOPS,
-Vault, etc.) must provision them.
+The dispatch chart **does not create Secrets**. It reads environment variables
+from Secrets you already have. Your platform (ExternalSecret, SOPS, Vault, etc.)
+must provision them.
 
-## Required Secret: `existingSecret` (default: `dispatch`)
+There is no `existingSecret` value and no `database:` block. Environment
+variables reach the workloads through two explicit value pairs:
+
+| Workload | Values | Default |
+|---|---|---|
+| Server Deployment | `controllers.main.containers.main.env` / `controllers.main.containers.main.envFrom` | `envFrom: dispatch` |
+| Migrations hook Job | `migrations.env` / `migrations.envFrom` | `envFrom: dispatch` |
+
+## Default configuration
+
+Out of the box, both the server pod and the migration Job load every key from
+one Secret named `dispatch`:
+
+```yaml
+# values.yaml (chart defaults)
+controllers:
+  main:
+    containers:
+      main:
+        envFrom:
+          - secretRef:
+              name: dispatch
+migrations:
+  envFrom:
+    - secretRef:
+        name: dispatch
+```
+
+Create that Secret yourself. The chart never creates or manages it.
+
+### Required keys in `dispatch`
 
 | Key | Description | Example |
 |-----|-------------|---------|
 | `DISPATCH_AGENT_TOKEN` | Token used by the dispatch agent to authenticate with GitHub | `ghp_xxxxxxxxxxxx` |
 | `GITHUB_TOKEN` | Personal access token for GitHub API calls | `ghp_xxxxxxxxxxxx` |
-| `DATABASE_URL` | PostgreSQL connection string (if not using `database.existingSecret`) | `postgresql://user:pass@host/db` |
+| `DATABASE_URL` | PostgreSQL connection string (omit only if it lives in another Secret — see below) | `postgresql://user:pass@host/db` |
 
-## Optional Secret keys
+### Optional keys
 
 | Key | Description |
 |-----|-------------|
-| `DISPATCH_LLM_BASE_URL` | Override LLM provider base URL (also available via `config.llmBaseUrl`) |
+| `DISPATCH_LLM_BASE_URL` | Override LLM provider base URL |
 | `DISPATCH_LLM_API_KEY` | API key for the LLM provider |
-| `DISPATCH_OIDC_ISSUER` | OIDC issuer URL when `authMode: oidc` |
+| `DISPATCH_OIDC_ISSUER` | OIDC issuer URL when `DISPATCH_AUTH_MODE: oidc` |
 | `DISPATCH_OIDC_CLIENT_ID` | OIDC client ID |
 | `DISPATCH_OIDC_CLIENT_SECRET` | OIDC client secret |
 
-## Database Secret: `database.existingSecret`
+## Database credentials in a separate Secret
 
-When set, the chart reads `DATABASE_URL` from this separate Secret using the key
-specified by `database.key` (default: `uri`). This lets you keep database credentials
-in a different Secret managed by your database operator.
+To keep `DATABASE_URL` in its own Secret (for example one managed by your
+database operator), set it as a `secretKeyRef` in **both** places. Migrations
+run only in the pre-install/pre-upgrade hook Job — the server pod always starts
+with `SKIP_DB_MIGRATIONS=true` — so each workload needs its own reference:
 
 ```yaml
 # values.yaml
-database:
-  existingSecret: dispatch-db-credentials
-  key: uri
+controllers:
+  main:
+    containers:
+      main:
+        env:
+          DATABASE_URL:
+            valueFrom:
+              secretKeyRef:
+                name: dispatch-db
+                key: uri
+migrations:
+  env:
+    DATABASE_URL:
+      valueFrom:
+        secretKeyRef:
+          name: dispatch-db
+          key: uri
 ```
 
 The referenced Secret must contain:
 
 | Key | Description |
 |-----|-------------|
-| `uri` (or custom `database.key`) | PostgreSQL connection string |
+| `uri` (or whichever `key` you pick) | PostgreSQL connection string |
+
+An `env` entry accepts a plain string or a `valueFrom` map, and both render
+through for the Deployment and the Job. If you keep the default
+`envFrom: dispatch` too, Kubernetes gives the plain `env` entry precedence over
+`envFrom`, so a stale `DATABASE_URL` key in `dispatch` is simply overridden.
