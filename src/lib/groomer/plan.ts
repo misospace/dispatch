@@ -36,6 +36,7 @@ import type {
 import { ISSUE_EVIDENCE_ID } from "./plan-evidence";
 import { evaluateCloseGrounding } from "./close-grounding";
 import type { GroomerOutput } from "./schema";
+import { isObj, type Obj } from "@/lib/json-guards";
 import {
   infoGapReadinessReason,
   resolveInfoGap,
@@ -382,12 +383,6 @@ export interface GroomingPlanValidationResult {
 }
 
 // ─── Structural parsing ───────────────────────────────────────────────────────
-
-type Obj = Record<string, unknown>;
-
-function isObj(value: unknown): value is Obj {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 /**
  * Collects errors with a field path. Every reader returns a usable default

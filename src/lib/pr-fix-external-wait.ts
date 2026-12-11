@@ -26,6 +26,7 @@
 import { fetchIssue } from "./github-issues";
 import { fetchPullRequestState } from "./github-prs";
 import { GITHUB_API, getHeadersAsync, fetchWithRetry } from "./github-auth";
+import { isObj } from "./json-guards";
 
 export const EXTERNAL_WAIT_KINDS = ["upstream_pr", "upstream_issue", "ci_check", "external_service"] as const;
 export type ExternalWaitKind = (typeof EXTERNAL_WAIT_KINDS)[number];
@@ -71,10 +72,6 @@ const MAX_REF_LENGTH = 200;
 const MAX_EVIDENCE_LENGTH = 500;
 const MAX_TRIGGER_NOTE_LENGTH = 500;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 /** Split "org/repo#123" into [org/repo, 123]; null when not that shape. */
 export function parseForgeRef(ref: string): { repoFullName: string; number: number } | null {
   const match = /^(.+)#(\d+)$/.exec(ref.trim());
@@ -118,7 +115,7 @@ function validateRefForKind(kind: ExternalWaitKind, ref: string): string | null 
  * unstructured or unverifiable wait.
  */
 export function parseExternalWaitInput(raw: unknown): ParsedExternalWait {
-  if (!isRecord(raw)) return { ok: false, reason: "externalWait must be an object" };
+  if (!isObj(raw)) return { ok: false, reason: "externalWait must be an object" };
   const kind = raw.kind;
   const ref = raw.ref;
   const evidence = raw.evidence;
@@ -137,7 +134,7 @@ export function parseExternalWaitInput(raw: unknown): ParsedExternalWait {
       return { ok: false, reason: `externalWait.${field} exceeds ${max} characters` };
     }
   }
-  if (!isRecord(trigger)) {
+  if (!isObj(trigger)) {
     return { ok: false, reason: "externalWait.trigger must be an object with a defined recovery predicate kind" };
   }
   const triggerKind = trigger.kind;

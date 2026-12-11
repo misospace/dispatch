@@ -14,9 +14,8 @@
  * for debugging. Dependency-free so client components can import it.
  */
 
+import { isObj, str, type Obj } from "@/lib/json-guards";
 import { summarizeGroomingOutput } from "./plan-summary";
-
-type Obj = Record<string, unknown>;
 
 /**
  * Bounded identity of one persisted evidence source. Repository sources
@@ -196,14 +195,6 @@ const MAX_WARNINGS = 20;
 const MAX_TEXT = 400;
 const MAX_REF = 120;
 const CONFIDENCE_VALUES: ReadonlySet<string> = new Set(["high", "medium", "low"]);
-
-function isObj(value: unknown): value is Obj {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function str(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value : null;
-}
 
 /**
  * Accept a Prisma `Date` or an ISO string and normalize to a JSON-safe ISO

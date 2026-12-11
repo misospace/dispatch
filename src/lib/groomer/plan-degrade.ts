@@ -34,19 +34,14 @@
  *   on this text.
  */
 
+import { isObj, type Obj } from "@/lib/json-guards";
 import { sanitizeForStorage } from "./sanitize";
-
-type Obj = Record<string, unknown>;
 
 /** A model-supplied ref as it appears in a context warning: storage-safe and short. */
 const MAX_WARNING_REF_CHARS = 200;
 
 function quoteRef(ref: unknown): string {
   return JSON.stringify(typeof ref === "string" ? sanitizeForStorage(ref, MAX_WARNING_REF_CHARS) : ref);
-}
-
-function isObj(value: unknown): value is Obj {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** A reference field that must be related work, rejected as unknown or as the wrong kind. */

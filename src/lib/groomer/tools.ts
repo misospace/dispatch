@@ -14,6 +14,7 @@ import {
   searchRelatedWork,
   RelatedWorkNotFoundError,
 } from "@/lib/github-related-work";
+import { isObj } from "@/lib/json-guards";
 import type { RelatedWorkObservation } from "./evidence-snapshot";
 
 /**
@@ -540,10 +541,6 @@ function buildNoRelatedWorkAnswer(query: string, cap: number): string {
   return truncate(candidates[candidates.length - 1], limit).text;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 /**
  * The fields a reduced related-work answer always keeps (dispatch#1468): the
  * structured identity and state the evidence snapshot records — kind, state,
@@ -628,7 +625,7 @@ function fitRelatedWorkEvidence(
 ): { content: string; reduced: boolean } | null {
   const full = jsonWithinCap(evidence, cap);
   if (full !== null) return { content: full, reduced: false };
-  if (!isRecord(evidence)) return null;
+  if (!isObj(evidence)) return null;
   for (const prose of ["shortened", "omitted"] as const) {
     const reduced = reduceRelatedWorkObject(evidence, prose);
     reduced.prose =
@@ -654,7 +651,7 @@ function fitRelatedWorkHits(
   const full = jsonWithinCap(hits, cap);
   if (full !== null) return { content: full, shown: hits.length, reduced: false };
   const reduced = hits.map((hit) =>
-    isRecord(hit) ? reduceRelatedWorkObject(hit, "omitted") : hit,
+    isObj(hit) ? reduceRelatedWorkObject(hit, "omitted") : hit,
   );
   const all = jsonWithinCap(reduced, cap);
   if (all !== null) return { content: all, shown: hits.length, reduced: true };

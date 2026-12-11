@@ -8,6 +8,7 @@
  * components can import it.
  */
 
+import { isObj, str, type Obj } from "@/lib/json-guards";
 import {
   INFO_GAP_RESOLUTION_VALUES,
   INCOMPLETE_INVESTIGATION_ACTIONABILITY,
@@ -33,16 +34,6 @@ export interface GroomingOutputSummary {
   evidenceDigest: string | null;
   citationCount: number;
   materialUncertaintyCount: number;
-}
-
-type Obj = Record<string, unknown>;
-
-function isObj(value: unknown): value is Obj {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function str(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value : null;
 }
 
 const GAP_CLASS_VALUES: ReadonlySet<string> = new Set<string>(INFO_GAP_RESOLUTION_VALUES);
