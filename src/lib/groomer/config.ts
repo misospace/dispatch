@@ -287,5 +287,18 @@ export function getHostedGroomerConfig(): HostedGroomerConfig {
     contextShare: EXPLORE_CONTEXT_SHARE,
   });
 
+  // #1789 review: binding a different exploration model without declaring
+  // its window would leave the exploration stage on the plan model's
+  // derived budget with unmeasured rounds — the oversized-cap inheritance
+  // for a smaller override that #1789 exists to avoid. Fail closed and
+  // name the variables.
+  if (config.exploreModel !== config.model && exploreWindow.tokens === null) {
+    throw new Error(
+      "DISPATCH_GROOMER_EXPLORE_MODEL binds a different model than DISPATCH_GROOMER_MODEL: " +
+        "set DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS to the exploration model's real " +
+        "context window so the exploration stage is sized for its own model, or bind the same model.",
+    );
+  }
+
   return { ...config, planWindow, exploreWindow };
 }

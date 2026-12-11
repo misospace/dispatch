@@ -20,7 +20,7 @@ The feature is disabled by default.
 | `DISPATCH_LLM_BASE_URL` | required when enabled | OpenAI-compatible base URL, without `/chat/completions`. Must be a credential-free http(s) URL: userinfo (`user:pass@`) or a query string fails at config load (#1741). |
 | `DISPATCH_LLM_API_KEY` | required when enabled | LLM provider API key. |
 | `DISPATCH_GROOMER_MODEL` | required when enabled | Model sent to the chat completions API. Must be set explicitly when the hosted groomer is enabled. Also the plan and repair stage's model (#1789). |
-| `DISPATCH_GROOMER_EXPLORE_MODEL` | unset | Optional model for the repository exploration stage only (#1789). Unset or empty means the exploration stage uses `DISPATCH_GROOMER_MODEL`; the plan and repair stages always use `DISPATCH_GROOMER_MODEL`. Both stages share the configured base URL and key. |
+| `DISPATCH_GROOMER_EXPLORE_MODEL` | unset | Optional model for the repository exploration stage only (#1789). Unset or empty means the exploration stage uses `DISPATCH_GROOMER_MODEL`; the plan and repair stages always use `DISPATCH_GROOMER_MODEL`. Both stages share the configured base URL and key. Binding a different model requires `DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS`; the config load fails without it. |
 | `DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS` | unset | The exploration model's real context window in tokens (#1789). When set, the exploration budget is derived from it instead of `DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS`, so a smaller exploration model never inherits an oversized budget. It is also the ceiling of the exploration tool output, and every exploration round's complete request is measured against it before it is sent. A set but malformed value fails at config load. |
 | `DISPATCH_GROOMER_TIMEOUT_MS` | Scaled | LLM request timeout. Defaults to `60s + 5s/KB of maxContextBytes`, clamped to 60s–300s. |
 | `DISPATCH_GROOMER_MAX_CONTEXT_BYTES` | `8192` | Budget for issue context sent to the model. |
@@ -134,6 +134,11 @@ exploration budget only, so a smaller exploration model derives a smaller
 budget instead of inheriting the plan model's oversized cap. A value that is
 set but not a whole number fails at config load, naming the variable, instead
 of silently sizing the loop for the wrong window.
+
+Binding a different model requires declaring that window: the config load
+fails without it, so the exploration stage can never silently run on the plan
+model's derived budget with unmeasured rounds. Binding the same model — or
+leaving the override unset — is no split and needs no window.
 
 The effective exploration binding is recorded on every run under
 `contextSummary.exploration.model`, so a run can be read back afterwards with

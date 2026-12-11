@@ -485,9 +485,34 @@ describe("groomer stage model bindings (#1789)", () => {
 
   it("binds the exploration stage to the override and keeps the plan model", () => {
     process.env.DISPATCH_GROOMER_EXPLORE_MODEL = "  explore-model  ";
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS = "8192";
     const config = getHostedGroomerConfig();
     expect(config.exploreModel).toBe("explore-model");
     expect(config.model).toBe("planner-model");
+  });
+
+  it("fails clearly when a different exploration model is bound without its window", () => {
+    // #1789 review: without the declaration the exploration stage would
+    // inherit the plan model's derived budget with unmeasured rounds.
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL = "explore-model";
+    expect(() => getHostedGroomerConfig()).toThrow(
+      /DISPATCH_GROOMER_EXPLORE_MODEL binds a different model/,
+    );
+  });
+
+  it("allows a different exploration model once its window is declared", () => {
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL = "explore-model";
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS = "8192";
+    const config = getHostedGroomerConfig();
+    expect(config.exploreModel).toBe("explore-model");
+    expect(config.exploreWindow.tokens).toBe(8192);
+  });
+
+  it("treats binding the same model as no split and needs no window", () => {
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL = "planner-model";
+    const config = getHostedGroomerConfig();
+    expect(config.exploreModel).toBe("planner-model");
+    expect(config.exploreWindow.source).toBe("undeclared");
   });
 
   it("derives the exploration budget from the exploration stage's window", () => {
@@ -580,10 +605,19 @@ describe("groomer stage model bindings (#1789)", () => {
   it("declares the plan window once the exploration stage is explicitly bound", () => {
     process.env.DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS = "131072";
     process.env.DISPATCH_GROOMER_EXPLORE_MODEL = "explore-model";
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS = "8192";
     const config = getHostedGroomerConfig();
     expect(config.planWindow.source).toBe("declared");
     expect(config.planWindow.tokens).toBe(131072);
     expect(config.planWindow.declaredBy).toBe("DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS");
+  });
+
+  it("an explicitly same-model binding also opens the plan-window gate", () => {
+    process.env.DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS = "131072";
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL = "planner-model";
+    const config = getHostedGroomerConfig();
+    expect(config.planWindow.source).toBe("declared");
+    expect(config.planWindow.tokens).toBe(131072);
   });
 
   it("an exploration-window declaration also opens the plan-window gate", () => {
