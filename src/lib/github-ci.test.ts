@@ -292,18 +292,40 @@ describe("fetchCompare (#1784)", () => {
   });
 });
 
-describe("fetchPackages (#1784)", () => {
-  // The 404→[] guard never fires: the un-awaited returned promise's rejection bypasses the synchronous catch.
-  it("rejects on a 404 response instead of mapping it to an empty list", async () => {
+describe("fetchPackages (#1784, #1810)", () => {
+  it("returns the package list on a 2xx response", async () => {
+    const packages = [
+      {
+        name: "app",
+        package_type: "container",
+        visibility: "private",
+        html_url: "https://github.com/org/repo/packages/container/app",
+        updated_at: T1,
+      },
+    ];
+    fetchMock.mockResolvedValue(jsonResponse(200, packages));
+
+    await expect(fetchPackages("org/repo")).resolves.toEqual(packages);
+  });
+
+  it("maps a 404 (packages disabled or inaccessible) to an empty list", async () => {
     fetchMock.mockResolvedValue(jsonResponse(404, { message: "Not Found" }));
 
-    await expect(fetchPackages("org/repo")).rejects.toThrow("GitHub API error: 404");
+    await expect(fetchPackages("org/repo")).resolves.toEqual([]);
   });
 
   it("rethrows non-404 failures", async () => {
     fetchMock.mockResolvedValue(jsonResponse(403, { message: "forbidden" }));
 
     await expect(fetchPackages("org/repo")).rejects.toThrow("GitHub API error: 403");
+  });
+
+  it("rethrows a non-404 failure whose message contains 404 (repo name bait)", async () => {
+    // A 200 non-array body triggers fetchPaginated's "expected array response" throw,
+    // whose message embeds the URL — and the repo name carries "404".
+    fetchMock.mockResolvedValue(jsonResponse(200, { message: "not an array" }));
+
+    await expect(fetchPackages("org/repo-404")).rejects.toThrow("expected array response");
   });
 });
 
