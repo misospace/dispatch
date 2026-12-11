@@ -4,15 +4,17 @@
 // fail-closed digest rule, and the globals.css wiring that maps the app's
 // Tailwind theme onto the shared --ms-* tokens.
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
 import {
   MANIFEST_FILE,
   PIN_FILE,
   PUBLIC_THEME_FILE,
   VENDOR_DIR,
+  assertSafeTarMemberTypes,
   compareTreeToRelease,
   parseManifest,
   parsePin,
@@ -251,6 +253,61 @@ describe("vendored payload self-containment (upstream contract, re-verified here
 describe("sha256Hex", () => {
   it("matches node:crypto", () => {
     expect(sha256Hex(Buffer.from("x"))).toBe(createHash("sha256").update("x").digest("hex"));
+  });
+});
+
+describe("tar member-type gate rejects symlinks (#1823 review)", () => {
+  function tarVerboseListing(src: string): string {
+    // The archive lives outside the packed directory: writing it inside makes
+    // tar exit 1 ("file changed as we read it"), not a real gate failure.
+    const out = mkdtempSync(path.join(tmpdir(), "msui-tarout-"));
+    try {
+      const archive = path.join(out, "probe.tar.gz");
+      const created = spawnSync("tar", ["-czf", archive, "."], { cwd: src, encoding: "utf8" });
+      expect(created.status).toBe(0);
+      const listed = spawnSync("tar", ["-tzvf", archive], { encoding: "utf8" });
+      expect(listed.status).toBe(0);
+      return listed.stdout;
+    } finally {
+      rmSync(out, { recursive: true, force: true });
+    }
+  }
+
+  it("accepts a real archive of only regular files and directories", () => {
+    const tmp = mkdtempSync(path.join(tmpdir(), "msui-tartype-"));
+    try {
+      mkdirSync(path.join(tmp, "design"), { recursive: true });
+      writeFileSync(path.join(tmp, "manifest.json"), "{}");
+      writeFileSync(path.join(tmp, "design/tokens.css"), ":root{}");
+      expect(() => assertSafeTarMemberTypes(tarVerboseListing(tmp))).not.toThrow();
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects an archive containing a symlink member, whose name alone is safe", () => {
+    const tmp = mkdtempSync(path.join(tmpdir(), "msui-tartype-"));
+    try {
+      mkdirSync(path.join(tmp, "design"), { recursive: true });
+      writeFileSync(path.join(tmp, "manifest.json"), "{}");
+      symlinkSync("/etc/passwd", path.join(tmp, "design/evil.css"));
+      expect(() => assertSafeTarMemberTypes(tarVerboseListing(tmp))).toThrow(/member type "l"/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects every non-regular, non-directory type in fabricated listings", () => {
+    const stamp = "2026-01-01 00:00";
+    expect(() =>
+      assertSafeTarMemberTypes([
+        `-rw-r--r-- user/group 0 ${stamp} design/tokens.css`,
+        `hrw-r--r-- user/group 0 ${stamp} design/link tokens.css`,
+      ].join("\n")),
+    ).toThrow(/member type "h"/);
+    expect(() =>
+      assertSafeTarMemberTypes(`-rw-r--r-- user/group 0 ${stamp} design/tokens.css\n`),
+    ).not.toThrow();
   });
 });
 

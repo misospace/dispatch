@@ -123,6 +123,20 @@ export function assertSafeRelativePath(p, label) {
   return norm;
 }
 
+/**
+ * Reject archive members that are not regular files or directories, from
+ * `tar -tv` output (first char = type). Symlink/hardlink members can pass the
+ * name check while making later paths resolve outside the temporary
+ * directory, so this runs before anything is extracted.
+ */
+export function assertSafeTarMemberTypes(verboseListing) {
+  for (const line of verboseListing.trim().split("\n").filter(Boolean)) {
+    if (line[0] !== "-" && line[0] !== "d") {
+      throw new Error(`unsafe tar member type "${line[0]}" in: ${line}`);
+    }
+  }
+}
+
 /** Parse + shape-check manifest.json; returns the files map. */
 export function parseManifest(text) {
   const manifest = JSON.parse(text);
@@ -248,6 +262,13 @@ function runTar(args, cwd) {
   return res.stdout;
 }
 
+/** Name + member-type gate for an archive, run before anything is extracted. */
+function assertSafeTarArchive(asset, cwd) {
+  const listing = runTar(["-tzf", asset], cwd).trim().split("\n").filter(Boolean);
+  for (const entry of listing) assertSafeRelativePath(entry, "tar entry");
+  assertSafeTarMemberTypes(runTar(["-tzvf", asset], cwd));
+}
+
 /** Download a URL with no fallback; returns bytes. */
 async function download(url) {
   const res = await fetch(url, { redirect: "follow" });
@@ -276,8 +297,7 @@ export async function updateVendor({ version, digest, root = REPO_ROOT }) {
   const tmp = mkdtempSync(path.join(tmpdir(), "msui-"));
   try {
     writeFileSync(path.join(tmp, asset), tarball);
-    const listing = runTar(["-tzf", asset], tmp).trim().split("\n").filter(Boolean);
-    for (const entry of listing) assertSafeRelativePath(entry, "tar entry");
+    assertSafeTarArchive(asset, tmp);
     runTar(["-xzf", asset], tmp);
 
     const manifest = parseManifest(readFileSync(path.join(tmp, "manifest.json"), "utf8"));
@@ -347,8 +367,7 @@ export async function reanchorVendor({ root = REPO_ROOT } = {}) {
   try {
     const asset = url.slice(url.lastIndexOf("/") + 1);
     writeFileSync(path.join(tmp, asset), tarball);
-    const listing = runTar(["-tzf", asset], tmp).trim().split("\n").filter(Boolean);
-    for (const entry of listing) assertSafeRelativePath(entry, "tar entry");
+    assertSafeTarArchive(asset, tmp);
     runTar(["-xzf", asset], tmp);
 
     const manifestText = readFileSync(path.join(tmp, "manifest.json"), "utf8");

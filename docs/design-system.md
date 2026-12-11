@@ -64,11 +64,11 @@ byte-identical to the payload inside the tarball.
 ## How to update the pin
 
 Never track a floating tag. Bump the version in a normal PR, and move the
-version and the digest together. Renovate proposes the version bump for
-`vendor/misospace-ui/PIN.json`; the digest update stays a deliberate step in
-the same PR. Renovate cannot know the new digest, so its PR states that the
-verify gate stays red until step 3 runs — a red gate on a version-only pin PR
-is the designed outcome, not a Renovate bug.
+version and the digest together in that same PR. Pin updates are a manual,
+deliberate step: Renovate does not propose them because it cannot derive the
+new digest, and a version-only PR would leave the pin and payload stale and
+the verify gate red until step 3 runs. Keep it manual until the digest can
+travel with the version automatically.
 
 1. Open the new release on GitHub and read its notes. Treat anything marked
    BREAKING as a contract change, and read `docs/integration.md` upstream for
