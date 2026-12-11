@@ -2,3 +2,12 @@ Dispatch
 Copyright 2026 The Dispatch contributors.
 
 Dispatch is distributed under AGPL-3.0-only. Independently licensed third-party components retain their respective terms. Historical source: https://github.com/misospace/dispatch/tree/cc59fe5a2c662d144fa28887cf49fe07da1681d7. Each release conveys its own source as the dispatch-source-<version>.tar.gz release asset, and dispatch-provenance-<version>.json records the digest of that archive together with the digests of the published images and chart.
+
+This product includes vendored design assets from the Misospace design
+system (https://github.com/misospace/ui), version 0.1.0, licensed
+AGPL-3.0-only. The vendored files live under vendor/misospace-ui/
+(byte-for-byte copies with the upstream manifest.json) and a pinned
+release digest in PIN.json; public/vendor/misospace-ui/theme.js is a
+byte-identical serving mirror of the vendored controller. Integrity is
+verified at build and in CI by scripts/misospace-ui-vendor.mjs; see
+docs/design-system.md.

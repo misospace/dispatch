@@ -3,26 +3,20 @@
 import { useEffect, useState } from "react";
 import { Moon, Sun } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { getMsTheme, type MsResolvedTheme } from "@/lib/ms-theme";
 
 export function ThemeToggle() {
-  const [theme, setTheme] = useState<"light" | "dark">("light");
+  const [theme, setTheme] = useState<MsResolvedTheme>("light");
 
   useEffect(() => {
-    const saved = localStorage.getItem("dispatch-theme") as "light" | "dark" | null;
-    if (saved === "dark" || saved === "light") {
-      setTheme(saved);
-      document.documentElement.classList.toggle("dark", saved === "dark");
-    } else if (window.matchMedia("(prefers-color-scheme: dark)").matches) {
-      setTheme("dark");
-      document.documentElement.classList.add("dark");
-    }
+    const ms = getMsTheme();
+    if (ms) setTheme(ms.resolve());
   }, []);
 
   function toggle() {
-    const next = theme === "light" ? "dark" : "light";
-    setTheme(next);
-    localStorage.setItem("dispatch-theme", next);
-    document.documentElement.classList.toggle("dark", next === "dark");
+    const ms = getMsTheme();
+    if (!ms) return;
+    setTheme(ms.toggle());
   }
 
   return (

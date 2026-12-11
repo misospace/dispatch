@@ -3,6 +3,17 @@
   "extends": [
     "local>misospace/renovate-config"
   ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Propose misospace/ui pin bumps; the pinned sha256 in the same file is updated deliberately in the same PR (docs/design-system.md).",
+      "fileMatch": ["^vendor/misospace-ui/PIN\\.json$"],
+      "matchStrings": ["\"version\": \"(?<currentValue>\\d+\\.\\d+\\.\\d+)\""],
+      "depNameTemplate": "misospace/ui",
+      "datasourceTemplate": "github-releases",
+      "packageNameTemplate": "misospace/ui"
+    }
+  ],
   "packageRules": [
     {
       "matchPackageNames": ["typescript"],
