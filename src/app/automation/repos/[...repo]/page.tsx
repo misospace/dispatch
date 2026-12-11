@@ -188,7 +188,7 @@ export default function RepoDetailPage({ params }: { params: Promise<{ repo: str
     return (
       <div className="space-y-4">
         <Button variant="ghost" asChild>
-          <Link href="/automation"><ArrowLeft className="h-4 w-4 mr-2" /> Back</Link>
+          <Link href="/automation"><ArrowLeft className="h-4 w-4" /> Back</Link>
         </Button>
         <Card>
           <CardContent className="py-8 text-center">
@@ -216,7 +216,7 @@ export default function RepoDetailPage({ params }: { params: Promise<{ repo: str
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-4">
           <Button variant="ghost" asChild>
-            <Link href="/automation"><ArrowLeft className="h-4 w-4 mr-2" /> Back</Link>
+            <Link href="/automation"><ArrowLeft className="h-4 w-4" /> Back</Link>
           </Button>
           <div>
             <h1 className="text-2xl font-bold">{repo.fullName}</h1>
@@ -234,11 +234,11 @@ export default function RepoDetailPage({ params }: { params: Promise<{ repo: str
             onClick={() => handleSync(repo.fullName)}
             disabled={syncing}
           >
-            <RefreshCw className={`h-4 w-4 mr-2 ${syncing ? "animate-spin" : ""}`} /> Sync
+            <RefreshCw className={`h-4 w-4 ${syncing ? "animate-spin" : ""}`} /> Sync
           </Button>
           <Button variant="outline" asChild>
             <a href={`https://github.com/${repo.fullName}`} target="_blank" rel="noopener noreferrer">
-              <ExternalLink className="h-4 w-4 mr-2" /> GitHub
+              <ExternalLink className="h-4 w-4" /> GitHub
             </a>
           </Button>
         </div>

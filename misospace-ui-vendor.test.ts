@@ -166,11 +166,17 @@ describe("digest verification is fail-closed (dispatch#1820)", () => {
 describe("globals.css adopts the shared tokens (dispatch#1820)", () => {
   const css = readFileSync(path.resolve(process.cwd(), "src/app/globals.css"), "utf8");
 
-  it("imports the shared tokens and keeps unused primitives out of the bundle", () => {
-    expect(css).toContain('@import "../../vendor/misospace-ui/design/tokens.css"');
-    // No component uses an ms-* class yet; the follow-up component migration
-    // adds this import. Shipping it now would be dead CSS (#1823 review).
-    expect(css).not.toMatch(/@import[^;]*primitives\.css/);
+  it("imports the shared tokens, and the primitives with their first user", () => {
+    const tokensAt = css.indexOf('@import "../../vendor/misospace-ui/design/tokens.css"');
+    const primitivesAt = css.indexOf('@import "../../vendor/misospace-ui/design/primitives.css"');
+    expect(tokensAt).toBeGreaterThanOrEqual(0);
+    // #1825 migrated src/components/ui onto the ms-* classes, so the stylesheet
+    // now ships with them. Order still matters: primitives resolve --ms-* tokens.
+    expect(primitivesAt).toBeGreaterThan(tokensAt);
+    // An unlayered import beats every Tailwind layer regardless of specificity,
+    // so a primitive would override a caller's utility (bg-green-100 on a Badge,
+    // w-8 on a table head). The import must stay pinned to the components layer.
+    expect(css.slice(primitivesAt, css.indexOf(";", primitivesAt))).toContain("layer(components)");
   });
 
   it("maps every semantic Tailwind color onto a shared --ms-* token", () => {
