@@ -5,12 +5,23 @@
  * vendor/misospace-ui/PIN.json and integrity-gated by
  * scripts/misospace-ui-vendor.mjs (#1820). tokens.css defines every --ms-*
  * custom property for both themes and has no element selectors. Do not edit
- * it in place — bump the pin. primitives.css (the ms-* component classes) is
- * vendored but not imported: no Dispatch component uses an ms-* class yet, so
- * shipping it would be dead CSS. Import it in the follow-up that migrates
- * components onto those classes.
+ * it in place — bump the pin.
  */
 @import "../../vendor/misospace-ui/design/tokens.css";
+
+/*
+ * The `ms-*` component classes (#1825). src/components/ui/ is their only
+ * consumer now, so the stylesheet ships with its first user instead of as dead
+ * CSS. Tokens must load first: the classes resolve their colors from --ms-*.
+ *
+ * `layer(components)` is load-bearing, not cosmetic. Tailwind orders the
+ * cascade theme, base, components, utilities, and an unlayered import beats
+ * every layer regardless of specificity: `.ms-badge` would override a caller's
+ * `bg-green-100`, and `.ms-table th` a caller's `w-8`. In the components layer
+ * the primitives stay the base look and a call-site utility still wins, which
+ * is what these wrappers relied on while they were built from utilities alone.
+ */
+@import "../../vendor/misospace-ui/design/primitives.css" layer(components);
 
 /*
  * Dark styling follows the shared controller (#1820), which toggles `ms-dark`

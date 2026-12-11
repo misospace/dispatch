@@ -79,7 +79,7 @@ export default function WorkflowDetailPage({ params }: { params: Promise<{ id: s
     return (
       <div className="space-y-4">
         <Button variant="ghost" asChild>
-          <Link href="/automation"><ArrowLeft className="h-4 w-4 mr-2" /> Back</Link>
+          <Link href="/automation"><ArrowLeft className="h-4 w-4" /> Back</Link>
         </Button>
         <Card>
           <CardContent className="py-8 text-center">
@@ -98,7 +98,7 @@ export default function WorkflowDetailPage({ params }: { params: Promise<{ id: s
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-4">
           <Button variant="ghost" asChild>
-            <Link href={`/automation/repos/${workflow.repo.fullName}`}><ArrowLeft className="h-4 w-4 mr-2" /> Back</Link>
+            <Link href={`/automation/repos/${workflow.repo.fullName}`}><ArrowLeft className="h-4 w-4" /> Back</Link>
           </Button>
           <div>
             <h1 className="text-2xl font-bold">{workflow.name}</h1>
@@ -118,7 +118,7 @@ export default function WorkflowDetailPage({ params }: { params: Promise<{ id: s
           }}
           disabled={!workflow.runs[0]}
         >
-          <Play className="h-4 w-4 mr-2" /> Trigger
+          <Play className="h-4 w-4" /> Trigger
         </Button>
       </div>
 
