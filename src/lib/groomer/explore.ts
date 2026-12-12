@@ -17,6 +17,7 @@ import {
   type GroomerInferenceOutcome,
   type GroomerInferenceTokens,
 } from "./inference-ledger";
+import { stageWindowOverflowBytes, type StageWindow } from "./stage-window";
 
 export interface ExploreOptions {
   baseUrl: string;
@@ -44,6 +45,16 @@ export interface ExploreOptions {
    * run session. See `session-affinity.ts`.
    */
   sessionId?: string;
+  /**
+   * The exploration stage's declared context window (#1789). When declared,
+   * every round's COMPLETE request — system prompt, tool definitions and the
+   * accumulated message history — is measured against the window (plus the
+   * output reserve) before it is sent; a request that cannot fit ends the
+   * investigation through the existing budget-gap facts, keeping everything
+   * gathered so far. Absent or undeclared means the legacy path: no
+   * measurement, every round is sent.
+   */
+  stageWindow?: StageWindow | null;
   /**
    * Receives one record per exploration round (#1790), stamped with the
    * "exploration" stage: transport attempts, provider-reported usage, elapsed
@@ -341,6 +352,9 @@ export async function exploreRepository(
     { role: "system", content: EXPLORE_SYSTEM_PROMPT },
     { role: "user", content: options.prompt },
   ];
+  // The tool definitions ride in every round's request; built once so the
+  // window measurement and the fetch see the same bytes.
+  const toolDefinitions = buildGroomerToolDefinitions();
 
   try {
     for (let turn = 0; turn < options.maxRounds; turn++) {
@@ -359,6 +373,31 @@ export async function exploreRepository(
             "Call submit_findings now with the files you have already opened, " +
             "even if you have not finished exploring.",
         });
+      }
+
+      // #1789: measure the COMPLETE request this round would send — system
+      // prompt, tool definitions and the whole accumulated history — against
+      // the stage's declared window before it is sent. A request that cannot
+      // fit ends the investigation here: what was gathered is kept and the
+      // cut-short rides the existing budget-gap facts. No ledger record for
+      // this round: it never issued a request.
+      const requestBody = JSON.stringify({
+        model: options.model,
+        messages,
+        tools: toolDefinitions,
+        tool_choice: "auto",
+        temperature: 0.1,
+      });
+      if (
+        options.stageWindow &&
+        options.stageWindow.tokens !== null &&
+        stageWindowOverflowBytes(options.stageWindow, Buffer.byteLength(requestBody, "utf8")) > 0
+      ) {
+        gaps.budgetExhausted = true;
+        warnings.push(
+          `repository exploration hit its declared ${options.stageWindow.tokens}-token context window before round ${turn + 1}`,
+        );
+        break;
       }
 
       // Inference ledger (#1790): one record per round, reported from the
@@ -381,13 +420,7 @@ export async function exploreRepository(
             "Content-Type": "application/json",
             ...litellmSessionHeaders(options.sessionId),
           },
-          body: JSON.stringify({
-            model: options.model,
-            messages,
-            tools: buildGroomerToolDefinitions(),
-            tool_choice: "auto",
-            temperature: 0.1,
-          }),
+          body: requestBody,
           signal: controller.signal,
         });
 
