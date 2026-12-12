@@ -250,6 +250,26 @@ describe("PR Fix Queue page", () => {
       expect(screen.queryByText(/Requeue needs confirmation/i)).not.toBeInTheDocument();
       expect(requeueBodies).toHaveLength(1);
     });
+
+    it("still prompts when the refusal prose is reworded but the confirmation field is named", async () => {
+      // #1849 review: the prompt keys on the `confirmWriterDead: true` token the
+      // API names in the refusal, not the refusal's English prose.
+      const rewordedRefusal =
+        "Cannot requeue: generation 7 is held by agent/alpha; send confirmWriterDead: true to release it";
+      const requeueBodies = mockFlow([{ ok: false, error: rewordedRefusal }, { ok: true }]);
+
+      render(<PrFixQueuePage />);
+      await waitFor(() => expect(screen.getByText("Fix auth")).toBeInTheDocument());
+
+      fireEvent.click(screen.getByRole("button", { name: "Requeue" }));
+
+      await waitFor(() => expect(screen.getByText(rewordedRefusal)).toBeInTheDocument());
+      expect(screen.getByText(/Requeue needs confirmation/i)).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: /confirm writer is dead/i }));
+      await waitFor(() => expect(requeueBodies).toHaveLength(2));
+      expect(requeueBodies[1].confirmWriterDead).toBe(true);
+    });
   });
 
   describe("QUEUED handed-out row Requeue affordance (#1849 review)", () => {
@@ -342,6 +362,56 @@ describe("PR Fix Queue page", () => {
 
       releaseB();
       await waitFor(() => expect(screen.queryByText("Requeueing…")).not.toBeInTheDocument());
+    });
+  });
+
+  describe("per-row writer-death confirmation state (#1849 review)", () => {
+    const rowA = {
+      id: "a", repo: "org/repo", pr: 70, status: "BLOCKED", lane: "NEEDS_HUMAN",
+      reason: "conflict a", title: "Fix A", url: null, queuedAt: "2026-01-01T00:00:00Z",
+    };
+    const rowB = { ...rowA, id: "b", pr: 71, reason: "conflict b", title: "Fix B" };
+
+    it("keeps one row's pending confirmation while another row's requeue runs", async () => {
+      const requeueBodies: Array<Record<string, unknown>> = [];
+      mockAuthedFetch.mockImplementation(async (url: string, init?: { body?: string }) => {
+        if (url.startsWith("/api/pr-fix-queue/queued")) return { ok: true, json: async () => [rowA, rowB] };
+        if (url.startsWith("/api/github/prs/")) return { ok: true, json: async () => ({ state: "open" }) };
+        const body = JSON.parse(init?.body ?? "{}");
+        requeueBodies.push(body);
+        if (body.pr === 70 && requeueBodies.length === 1) {
+          return { ok: false, json: async () => ({ error: WRITER_DEATH_REFUSAL }) };
+        }
+        if (body.pr === 71) {
+          return { ok: false, json: async () => ({ error: "Cannot requeue: upstream PR is merged or closed" }) };
+        }
+        return { ok: true, json: async () => ({ item: rowA }) };
+      });
+
+      render(<PrFixQueuePage />);
+      await waitFor(() => expect(screen.getByText("Fix A")).toBeInTheDocument());
+
+      // Row A hits the writer-death refusal and parks a pending confirmation.
+      fireEvent.click(screen.getAllByRole("button", { name: "Requeue" })[0]);
+      await waitFor(() => expect(screen.getByText(/Requeue needs confirmation/i)).toBeInTheDocument());
+
+      // Row B requeues concurrently and fails with an ordinary refusal.
+      fireEvent.click(screen.getAllByRole("button", { name: "Requeue" })[1]);
+      await waitFor(() =>
+        expect(screen.getByText(/Requeue failed: Cannot requeue: upstream PR is merged or closed/)).toBeInTheDocument(),
+      );
+
+      // Row A's pending confirmation survived row B's requeue.
+      expect(screen.getByText(/Requeue needs confirmation/i)).toBeInTheDocument();
+      expect(screen.getByText(/org\/repo#70/)).toBeInTheDocument();
+      expect(requeueBodies).toHaveLength(2);
+      expect(requeueBodies[1]).not.toHaveProperty("confirmWriterDead");
+
+      // Confirming row A still releases only row A.
+      fireEvent.click(screen.getByRole("button", { name: /confirm writer is dead/i }));
+      await waitFor(() => expect(requeueBodies).toHaveLength(3));
+      expect(requeueBodies[2].confirmWriterDead).toBe(true);
+      expect(requeueBodies[2].pr).toBe(70);
     });
   });
 });

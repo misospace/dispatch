@@ -46,9 +46,10 @@ interface PrFixItem {
   dispatchedGeneration?: number | null;
 }
 
-// #1849: the API's confirmation refusal for a handed-out generation names this
-// clause; matching it turns the refusal into a confirm-and-retry prompt.
-const CONFIRMATION_REFUSAL_CLAUSE = "requires explicit confirmation that its writer is dead";
+// #1849 review: matched on the field token the API names in its confirmation
+// refusal (`confirmWriterDead: true`, unique among the API's requeue refusals),
+// not the refusal's English prose, so a reword cannot silently drop the prompt.
+const CONFIRMATION_REFUSAL_TOKEN = "confirmWriterDead: true";
 
 // #1849 review: mirrors the API's #1840 gate — only a QUEUED row stamped at its
 // current generation can produce the writer-death refusal; the API stays the enforcement point.
@@ -102,9 +103,9 @@ export default function PrFixQueuePage() {
   // #1849 review: per-key in-flight state so concurrent requeues of different rows keep their own "Requeueing…".
   const [requeueingKeys, setRequeueingKeys] = useState<Set<string>>(new Set());
   const [requeueError, setRequeueError] = useState("");
-  // #1849: the item whose requeue the API refused with the writer-confirmation
-  // refusal, plus the refusal text shown verbatim in the confirm prompt.
-  const [requeueConfirm, setRequeueConfirm] = useState<{ item: PrFixItem; message: string } | null>(null);
+  // #1849 review: pending writer-death confirmations keyed per row (requeueKey),
+  // so one row's requeue never clears another row's pending confirmation.
+  const [requeueConfirms, setRequeueConfirms] = useState<Record<string, { item: PrFixItem; message: string }>>({});
   // #1849 review: synchronous per-key in-flight guard — a fast double activation
   // can reach the handler twice before React re-renders, and the second call must
   // not fire a second release of the same row.
@@ -131,13 +132,24 @@ export default function PrFixQueuePage() {
     fetchData();
   }, [fetchData]);
 
+  // #1849 review: drop one row's pending confirmation without touching other
+  // rows' pending confirmations.
+  const dismissRequeueConfirm = useCallback((key: string) => {
+    setRequeueConfirms((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  }, []);
+
   const postRequeue = useCallback(async (item: PrFixItem, confirmWriterDead: boolean) => {
     const key = requeueKey(item);
     if (requeueInFlight.current.has(key)) return;
     requeueInFlight.current.add(key);
     setRequeueingKeys((prev) => new Set(prev).add(key));
     setRequeueError("");
-    setRequeueConfirm(null);
+    dismissRequeueConfirm(key);
     try {
       // Fetch the current PR state so we can refuse requeue when the upstream
       // PR is already merged or closed (consistent with classify_pr_lifecycle
@@ -171,8 +183,8 @@ export default function PrFixQueuePage() {
       await fetchData();
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to requeue";
-      if (!confirmWriterDead && message.includes(CONFIRMATION_REFUSAL_CLAUSE)) {
-        setRequeueConfirm({ item, message });
+      if (!confirmWriterDead && message.includes(CONFIRMATION_REFUSAL_TOKEN)) {
+        setRequeueConfirms((prev) => ({ ...prev, [key]: { item, message } }));
       } else {
         setRequeueError(message);
       }
@@ -184,7 +196,7 @@ export default function PrFixQueuePage() {
         return next;
       });
     }
-  }, [fetchData]);
+  }, [fetchData, dismissRequeueConfirm]);
 
   const requeue = useCallback((item: PrFixItem) => postRequeue(item, false), [postRequeue]);
 
@@ -223,35 +235,35 @@ export default function PrFixQueuePage() {
           <CardContent className="py-4 text-sm text-destructive">Requeue failed: {requeueError}</CardContent>
         </Card>
       )}
-      {requeueConfirm && (
-        <Card className="border-yellow-400">
+      {Object.entries(requeueConfirms).map(([confirmKey, confirm]) => (
+        <Card key={confirmKey} className="border-yellow-400">
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
               Requeue needs confirmation
               <Badge className="bg-yellow-100 text-yellow-700">
-                {requeueConfirm.item.repo}#{requeueConfirm.item.pr}
+                {confirm.item.repo}#{confirm.item.pr}
               </Badge>
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-3">
             {/* #1849: shown verbatim so the operator confirms the exact holders the API named. */}
-            <p className="text-sm">{requeueConfirm.message}</p>
+            <p className="text-sm">{confirm.message}</p>
             <p className="text-sm text-muted-foreground">
               This generation was handed to a worker. Confirm only if that worker
               is gone — releasing now fences out any report the worker still sends
               as a stale generation.
             </p>
             <div className="flex gap-2">
-              <Button size="sm" onClick={() => postRequeue(requeueConfirm.item, true)}>
+              <Button size="sm" onClick={() => postRequeue(confirm.item, true)}>
                 Confirm writer is dead — release
               </Button>
-              <Button size="sm" variant="outline" onClick={() => setRequeueConfirm(null)}>
+              <Button size="sm" variant="outline" onClick={() => dismissRequeueConfirm(confirmKey)}>
                 Cancel
               </Button>
             </div>
           </CardContent>
         </Card>
-      )}
+      ))}
 
       <Card className={blocked.length > 0 ? "border-destructive" : ""}>
         <CardHeader>
