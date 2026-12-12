@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 import { authedFetch } from "@/lib/client-auth";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -98,6 +98,10 @@ export default function PrFixQueuePage() {
   // #1849: the item whose requeue the API refused with the writer-confirmation
   // refusal, plus the refusal text shown verbatim in the confirm prompt.
   const [requeueConfirm, setRequeueConfirm] = useState<{ item: PrFixItem; message: string } | null>(null);
+  // #1849 review: synchronous per-key in-flight guard — a fast double activation
+  // can reach the handler twice before React re-renders, and the second call must
+  // not fire a second release of the same row.
+  const requeueInFlight = useRef<Set<string>>(new Set());
 
   const fetchData = useCallback(async () => {
     try {
@@ -122,6 +126,8 @@ export default function PrFixQueuePage() {
 
   const postRequeue = useCallback(async (item: PrFixItem, confirmWriterDead: boolean) => {
     const key = `${item.repo}#${item.pr}`;
+    if (requeueInFlight.current.has(key)) return;
+    requeueInFlight.current.add(key);
     setRequeueingKey(key);
     setRequeueError("");
     setRequeueConfirm(null);
@@ -164,6 +170,7 @@ export default function PrFixQueuePage() {
         setRequeueError(message);
       }
     } finally {
+      requeueInFlight.current.delete(key);
       setRequeueingKey(null);
     }
   }, [fetchData]);

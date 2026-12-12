@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import { render, screen, waitFor, fireEvent } from "@testing-library/react";
+import { render, screen, waitFor, fireEvent, act } from "@testing-library/react";
 import PrFixQueuePage from "./page";
 
 const { mockAuthedFetch } = vi.hoisted(() => ({
@@ -158,6 +158,48 @@ describe("PR Fix Queue page", () => {
       expect(requeueBodies[0].note).toBe("requeue from queue page");
       expect(requeueBodies[1].note).toBe("writer-death confirmed release from queue page");
       await waitFor(() => expect(screen.queryByText(WRITER_DEATH_REFUSAL)).not.toBeInTheDocument());
+    });
+
+    it("drops a second confirm activation while the confirmed release is in flight", async () => {
+      const requeueBodies: Array<Record<string, unknown>> = [];
+      let releaseRetry: () => void = () => {};
+      const retryInFlight = new Promise<void>((resolve) => { releaseRetry = resolve; });
+      mockAuthedFetch.mockImplementation(async (url: string, init?: { body?: string }) => {
+        if (url.startsWith("/api/pr-fix-queue/queued")) return { ok: true, json: async () => [item] };
+        if (url.startsWith("/api/github/prs/")) return { ok: true, json: async () => ({ state: "open" }) };
+        requeueBodies.push(JSON.parse(init?.body ?? "{}"));
+        if (requeueBodies.length === 1) return { ok: false, json: async () => ({ error: WRITER_DEATH_REFUSAL }) };
+        await retryInFlight;
+        return { ok: true, json: async () => ({ item }) };
+      });
+
+      render(<PrFixQueuePage />);
+      await waitFor(() => expect(screen.getByText("Fix auth")).toBeInTheDocument());
+
+      fireEvent.click(screen.getByRole("button", { name: "Requeue" }));
+      await waitFor(() => expect(screen.getByText(WRITER_DEATH_REFUSAL)).toBeInTheDocument());
+
+      // Both activations land in the same tick, before React can unmount the
+      // prompt: the synchronous in-flight guard must drop the second call.
+      const confirmButton = screen.getByRole("button", { name: /confirm writer is dead/i });
+      act(() => {
+        fireEvent.click(confirmButton);
+        fireEvent.click(confirmButton);
+      });
+
+      await waitFor(() => expect(requeueBodies).toHaveLength(2));
+      expect(requeueBodies.filter((body) => body.confirmWriterDead === true)).toHaveLength(1);
+
+      releaseRetry();
+      const requeueButton = await waitFor(() => {
+        const button = screen.getByRole("button", { name: "Requeue" });
+        expect(button).toBeEnabled();
+        return button;
+      });
+      // The guard releases the key once the retry settles: a later requeue still works.
+      fireEvent.click(requeueButton);
+      await waitFor(() => expect(requeueBodies).toHaveLength(3));
+      expect(requeueBodies[2]).not.toHaveProperty("confirmWriterDead");
     });
 
     it("cancel dismisses the prompt without a second attempt", async () => {
