@@ -252,10 +252,12 @@ describe("PR Fix Queue page", () => {
     });
 
     it("still prompts when the refusal prose is reworded but the confirmation field is named", async () => {
-      // #1849 review: the prompt keys on the `confirmWriterDead: true` token the
+      // #1849 review: the prompt keys on the `confirmWriterDead` field name the
       // API names in the refusal, not the refusal's English prose.
+      // #1849 review round 2: the match keys on the field NAME alone, so even a
+      // reformatting of the sent value (`=true` instead of `: true`) still prompts.
       const rewordedRefusal =
-        "Cannot requeue: generation 7 is held by agent/alpha; send confirmWriterDead: true to release it";
+        "Cannot requeue: generation 7 is held by agent/alpha; send confirmWriterDead=true to release it";
       const requeueBodies = mockFlow([{ ok: false, error: rewordedRefusal }, { ok: true }]);
 
       render(<PrFixQueuePage />);

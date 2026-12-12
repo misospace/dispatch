@@ -46,10 +46,15 @@ interface PrFixItem {
   dispatchedGeneration?: number | null;
 }
 
-// #1849 review: matched on the field token the API names in its confirmation
-// refusal (`confirmWriterDead: true`, unique among the API's requeue refusals),
-// not the refusal's English prose, so a reword cannot silently drop the prompt.
-const CONFIRMATION_REFUSAL_TOKEN = "confirmWriterDead: true";
+// #1849 review: matched on the request FIELD NAME the API must name in its
+// confirmation refusal to make the refusal actionable. It is the only requeue
+// refusal mentioning it (verified against the #1842 `requeuePrFixItem` refusals)
+// and survives any prose or `: true`/`=true` formatting reword. If a future
+// server drops the field name entirely, the flow degrades to the plain refusal
+// banner showing the verbatim server message — visible to the operator, who can
+// still act through the API; the client never releases without the operator's
+// explicit confirm click.
+const CONFIRMATION_REFUSAL_TOKEN = "confirmWriterDead";
 
 // #1849 review: mirrors the API's #1840 gate — only a QUEUED row stamped at its
 // current generation can produce the writer-death refusal; the API stays the enforcement point.
