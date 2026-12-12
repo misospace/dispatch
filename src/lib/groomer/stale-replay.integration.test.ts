@@ -20,6 +20,13 @@ import { validateGroomingPlan, type GroomingPlanDraft } from "./plan";
 import { computeGroomingIssueFingerprint } from "./freshness";
 import type { GroomingEvidenceSnapshot } from "./evidence-snapshot";
 import type { HostedGroomerConfig } from "./config";
+import {
+  EXPLORE_CONTEXT_SHARE,
+  MAX_FINDINGS_BYTES,
+  PLAN_CONTEXT_SHARE,
+  PLAN_FINDINGS_SHARE,
+  resolveStageWindow,
+} from "./stage-window";
 
 const enabled = process.env.RUN_DB_INTEGRATION === "1" && Boolean(process.env.DATABASE_URL);
 const suite = enabled ? describe : describe.skip;
@@ -42,6 +49,7 @@ const config: HostedGroomerConfig = {
   llmBaseUrl: "https://llm.example.com",
   apiKey: "sk-test",
   model: "gpt-4o-mini",
+  exploreModel: "gpt-4o-mini",
   responseFormat: true,
   timeoutMs: 60000,
   maxContextBytes: 8192,
@@ -57,7 +65,21 @@ const config: HostedGroomerConfig = {
   maxRounds: 12,
   maxSearchResults: 10,
   maxDirEntries: 60,
-  exploration: { maxTotalBytes: 24576, maxFileBytes: 8192, timeoutMs: 150000, source: "medium" },
+  exploration: { maxTotalBytes: 24576, maxFileBytes: 8192, timeoutMs: 150000, source: "medium", windowTokens: null },
+  planWindow: resolveStageWindow({
+    tokens: null,
+    declaredBy: null,
+    legacyContextBytes: 8192,
+    legacyFindingsBytes: MAX_FINDINGS_BYTES,
+    contextShare: PLAN_CONTEXT_SHARE,
+    findingsShare: PLAN_FINDINGS_SHARE,
+  }),
+  exploreWindow: resolveStageWindow({
+    tokens: null,
+    declaredBy: null,
+    legacyContextBytes: 8192,
+    contextShare: EXPLORE_CONTEXT_SHARE,
+  }),
 };
 
 /** A ready verdict over one pinned repository path. */

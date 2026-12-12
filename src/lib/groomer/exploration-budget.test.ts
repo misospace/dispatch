@@ -100,6 +100,104 @@ describe("resolveExplorationBudget", () => {
     expect(b.source).toBe(DEFAULT_CONTEXT_MODE);
     expect(b.maxTotalBytes).toBe(24_576);
   });
+
+  describe("exploration-stage model window (#1789)", () => {
+    it("derives from the exploration stage's own window and records the source", () => {
+      const b = resolveExplorationBudget({
+        DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS: "8192",
+      });
+      expect(b.source).toBe("explore-derived");
+      expect(b.maxTotalBytes).toBe(Math.floor(8_192 * 0.35 * 3.5));
+      expect(b.maxTotalBytes).toBeLessThan(24_576);
+    });
+
+    it("does not inherit the plan model's oversized cap for a smaller exploration window", () => {
+      const b = resolveExplorationBudget({
+        DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS: "262144",
+        DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS: "8192",
+      });
+      expect(b.source).toBe("explore-derived");
+      expect(b.maxTotalBytes).toBe(Math.floor(8_192 * 0.35 * 3.5));
+      expect(b.maxTotalBytes).toBeLessThan(Math.floor(262_144 * 0.35 * 3.5));
+    });
+
+    it("falls back to the legacy window and mode when the override is unset or empty", () => {
+      expect(
+        resolveExplorationBudget({
+          DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS: "131072",
+          DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS: "",
+        }).source,
+      ).toBe("derived");
+      expect(
+        resolveExplorationBudget({
+          DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS: "131072",
+          DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS: "   ",
+        }).source,
+      ).toBe("derived");
+      expect(
+        resolveExplorationBudget({ DISPATCH_GROOMER_CONTEXT_MODE: "small" })
+          .source,
+      ).toBe("small");
+    });
+
+    it("fails clearly on an explicitly set but malformed window", () => {
+      for (const raw of ["not-a-number", "0", "-5", "12.5", "1e5", "8192 tokens"]) {
+        expect(() =>
+          resolveExplorationBudget({ DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS: raw }),
+        ).toThrow(/DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS/);
+      }
+    });
+
+    it("still lets the individual byte overrides win over the derived budget", () => {
+      const b = resolveExplorationBudget({
+        DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS: "262144",
+        DISPATCH_GROOMER_EXPLORE_MAX_BYTES: "40960",
+      });
+      expect(b.source).toBe("env");
+      expect(b.maxTotalBytes).toBe(40_960);
+    });
+  });
+
+  describe("the exploration window is the ceiling of the tool output (#1789)", () => {
+    it("rejects an explicit byte budget above the declared exploration window", () => {
+      let message = "";
+      try {
+        resolveExplorationBudget({
+          DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS: "8192",
+          DISPATCH_GROOMER_EXPLORE_MAX_BYTES: "98304",
+        });
+      } catch (error) {
+        message = (error as Error).message;
+      }
+      expect(message).toMatch(/DISPATCH_GROOMER_EXPLORE_MAX_BYTES/);
+      expect(message).toMatch(/DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS/);
+      // Both byte values: the requested cap and the derived ceiling.
+      expect(message).toContain("98304");
+      expect(message).toContain(String(Math.floor(8_192 * 0.35 * 3.5)));
+    });
+
+    it("honours an explicit byte budget within the declared exploration window", () => {
+      const b = resolveExplorationBudget({
+        DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS: "131072",
+        DISPATCH_GROOMER_EXPLORE_MAX_BYTES: "24576",
+      });
+      expect(b.maxTotalBytes).toBe(24_576);
+      expect(b.source).toBe("env");
+      expect(b.windowTokens).toBe(131_072);
+    });
+
+    it("keeps the legacy explicit cap when no exploration window is declared", () => {
+      // Without a declared exploration window there is no ceiling to contradict:
+      // the explicit cap still wins over the plan-model-derived budget.
+      const b = resolveExplorationBudget({
+        DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS: "262144",
+        DISPATCH_GROOMER_EXPLORE_MAX_BYTES: "98304",
+      });
+      expect(b.maxTotalBytes).toBe(98_304);
+      expect(b.source).toBe("env");
+      expect(b.windowTokens).toBeNull();
+    });
+  });
 });
 
 describe("deriveFromContextTokens", () => {
