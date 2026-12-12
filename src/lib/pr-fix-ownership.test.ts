@@ -27,13 +27,14 @@ function fakeFactsClient(opts: {
   leaseRecords?: { agentName: string | null; prUrl: string | null }[];
   /** Durable AgentWork run/report records for the PR-correlated fallback. */
   agentWorkRecords?: { agentName: string | null; prUrl: string | null }[];
-  /** AgentExecution execution observations for the PR-correlated fallback. */
+  /** AgentExecution execution observations — an inert observable: the resolver
+   *  must never consult them (#1844 re-review), so the fake carries the
+   *  surface and a regression that reads it is observable. */
   executionRecords?: { agentName: string | null; workRefUrl: string | null }[];
   /** Issue claim history — the resolver must NEVER consult it (#1844). */
   claimHistory?: { agentName: string | null }[];
   throw?: string;
   throwWorkRecords?: string;
-  throwExecutions?: string;
 }): {
   client: ClaimantFactsClient;
   leaseWhere: { issueId: string | null; expiredAt: { gt: Date } | null };
@@ -76,12 +77,16 @@ function fakeFactsClient(opts: {
       },
     };
   }
-  if (opts.executionRecords !== undefined || opts.throwExecutions !== undefined) {
-    client.agentExecution = {
+  if (opts.executionRecords !== undefined) {
+    // The resolver deliberately does NOT consume execution observations
+    // (#1844 re-review): the fake carries the surface so a regression that
+    // consults it is observable (the expectations then fail). Typed loosely
+    // because the interface deliberately does not include it — same pattern
+    // as the claim-history fake below.
+    (client as any).agentExecution = {
       findMany: (query: { where?: unknown }) => {
         executionReads.reads += 1;
         executionReads.wheres.push(query.where);
-        if (opts.throwExecutions !== undefined) throw new Error(opts.throwExecutions);
         return Promise.resolve(opts.executionRecords ?? []);
       },
     };
@@ -452,15 +457,19 @@ describe("#1838/#1844: durable PR-correlated work-record fallback", () => {
     });
   });
 
-  it("reads AgentExecution observations as the same evidence family (#1844 review)", async () => {
+  it("never resolves from an execution observation — telemetry carries no ownership authority (#1844 re-review)", async () => {
     // The production shape of the #1838 stranding: Lease.prUrl is only stamped
     // by the operator-reassign carry-over and AgentWork.prUrl is never
-    // written, so the execution observation — the record production that
-    // carries the PR tie (workRefUrl / pullRequestNumber) — is the durable
-    // evidence. The read is PR-scoped (no issue FK) and accepts either
-    // correlation: the wire contract carries the PR URL and the PR number as
-    // INDEPENDENT optional fields, so an observation that reports only the
-    // URL must be read too (#1844 review).
+    // written, so an execution observation is the only record carrying the PR
+    // tie. But the observations writer contract carries no claim receipt,
+    // fence token, or lease data, and the source contract forbids telemetry
+    // from claiming ownership — a reporter identity, including a fix-pr
+    // worker reporting its own attempt or a stale observer, is not
+    // publication authority. The row stays fail-closed missing; the explicit
+    // operator assignment is the recovery path, and observations stay
+    // operator-visible as recovery hints. A human-owned target is equally
+    // protected: no observation can resolve a claimant past the #1615
+    // classification.
     const { client, executionReads } = fakeFactsClient({
       issue: { id: "row-1", labels: [] },
       lease: null,
@@ -468,32 +477,41 @@ describe("#1838/#1844: durable PR-correlated work-record fallback", () => {
     });
 
     await expect(resolvePrFixClaimantFacts(client, "org/repo", 42, undefined, undefined, PR)).resolves.toEqual({
-      state: "resolved",
-      claimant: "courier-x",
-      source: "work-record",
+      state: "missing",
     });
-    // The number correlation is index-backed (#1844 review); the URL
-    // contains scan stays for the legacy rows that carry no number.
-    expect(executionReads.wheres).toEqual([
-      { workRefUrl: { not: null }, pullRequestNumber: PR.number },
-      {
-        workRefUrl: { not: null },
-        pullRequestNumber: null,
-        OR: [
-          { workRefUrl: { contains: `${PR.repo}/pull/${PR.number}`, mode: "insensitive" } },
-          { workRefUrl: { contains: `${PR.repo}/pulls/${PR.number}`, mode: "insensitive" } },
-        ],
-      },
-    ]);
+    // The resolver does not even read the observation surface.
+    expect(executionReads.reads).toBe(0);
   });
 
-  it("resolves from an execution observation that carries only the PR URL", async () => {
-    // No pullRequestNumber at all: the source reported the PR URL and the
-    // number independently, so the number filter alone would drop the row.
+  it("never resolves from an observation of any URL shape (#1844 re-review)", async () => {
+    // The wire contract carries the PR URL and the PR number as independent
+    // optional fields, so an observation can name the PR in either shape, on
+    // another host, or for another PR/repo; no shape promotes it.
+    const workRefUrls = [
+      prUrl,
+      "https://api.github.com/repos/org/repo/pulls/1070",
+      "https://evil.example.com/org/repo/pull/1070",
+      "https://github.com/org/repo/pull/996",
+      "https://github.com/other/repo/pull/1070",
+    ];
+    for (const workRefUrl of workRefUrls) {
+      const { client } = fakeFactsClient({
+        issue: { id: "row-1", labels: [] },
+        lease: null,
+        executionRecords: [{ agentName: "courier-x", workRefUrl }],
+      });
+
+      await expect(resolvePrFixClaimantFacts(client, "org/repo", 42, undefined, undefined, PR)).resolves.toEqual({
+        state: "missing",
+      });
+    }
+  });
+
+  it("accepts the API URL form of the PR reference on a work record", async () => {
     const { client } = fakeFactsClient({
       issue: { id: "row-1", labels: [] },
       lease: null,
-      executionRecords: [{ agentName: "courier-x", workRefUrl: prUrl }],
+      leaseRecords: [{ agentName: "courier-x", prUrl: "https://api.github.com/repos/org/repo/pulls/1070" }],
     });
 
     await expect(resolvePrFixClaimantFacts(client, "org/repo", 42, undefined, undefined, PR)).resolves.toEqual({
@@ -503,27 +521,13 @@ describe("#1838/#1844: durable PR-correlated work-record fallback", () => {
     });
   });
 
-  it("accepts the API URL form of the PR reference", async () => {
-    const { client } = fakeFactsClient({
-      issue: { id: "row-1", labels: [] },
-      lease: null,
-      executionRecords: [{ agentName: "courier-x", workRefUrl: "https://api.github.com/repos/org/repo/pulls/1070" }],
-    });
-
-    await expect(resolvePrFixClaimantFacts(client, "org/repo", 42, undefined, undefined, PR)).resolves.toEqual({
-      state: "resolved",
-      claimant: "courier-x",
-      source: "work-record",
-    });
-  });
-
-  it("ignores an execution observation whose URL is on another host (#1844 review)", async () => {
+  it("ignores a work record whose URL is on another host (#1844 re-review)", async () => {
     // The host is part of the tie: a URL that merely LOOKS like this repo's
     // PR path on a foreign host is not evidence for this repo's PR.
     const { client } = fakeFactsClient({
       issue: { id: "row-1", labels: [] },
       lease: null,
-      executionRecords: [{ agentName: "courier-x", workRefUrl: "https://evil.example.com/org/repo/pull/1070" }],
+      leaseRecords: [{ agentName: "courier-x", prUrl: "https://evil.example.com/org/repo/pull/1070" }],
     });
 
     await expect(resolvePrFixClaimantFacts(client, "org/repo", 42, undefined, undefined, PR)).resolves.toEqual({
@@ -531,31 +535,7 @@ describe("#1838/#1844: durable PR-correlated work-record fallback", () => {
     });
   });
 
-  it("ignores an execution observation tied to a different PR", async () => {
-    const { client } = fakeFactsClient({
-      issue: { id: "row-1", labels: [] },
-      lease: null,
-      executionRecords: [{ agentName: "courier-x", workRefUrl: "https://github.com/org/repo/pull/996" }],
-    });
-
-    await expect(resolvePrFixClaimantFacts(client, "org/repo", 42, undefined, undefined, PR)).resolves.toEqual({
-      state: "missing",
-    });
-  });
-
-  it("ignores an execution observation for another repository's PR", async () => {
-    const { client } = fakeFactsClient({
-      issue: { id: "row-1", labels: [] },
-      lease: null,
-      executionRecords: [{ agentName: "courier-x", workRefUrl: "https://github.com/other/repo/pull/1070" }],
-    });
-
-    await expect(resolvePrFixClaimantFacts(client, "org/repo", 42, undefined, undefined, PR)).resolves.toEqual({
-      state: "missing",
-    });
-  });
-
-  it("does not consult the execution fallback when live evidence resolves", async () => {
+  it("does not consult observations when live evidence resolves (#1844 re-review)", async () => {
     const { client, executionReads } = fakeFactsClient({
       issue: { id: "row-1", labels: ["agent/courier-y"] },
       lease: null,
@@ -570,7 +550,9 @@ describe("#1838/#1844: durable PR-correlated work-record fallback", () => {
     expect(executionReads.reads).toBe(0);
   });
 
-  it("parks as ambiguous when two distinct execution agents are tied to the same PR", async () => {
+  it("never manufactures ambiguity from two execution agents tied to the same PR (#1844 re-review)", async () => {
+    // Telemetry can neither promote a claimant nor park a row: conflicting
+    // observation reporters are not conflicting ownership evidence.
     const { client } = fakeFactsClient({
       issue: { id: "row-1", labels: [] },
       lease: null,
@@ -582,35 +564,7 @@ describe("#1838/#1844: durable PR-correlated work-record fallback", () => {
 
     await expect(
       resolvePrFixClaimantFacts(client, "org/repo", 42, undefined, undefined, PR),
-    ).resolves.toEqual({ state: "ambiguous" });
-  });
-
-  it("keeps an excluded rebase-executor name out of the execution evidence", async () => {
-    const { client } = fakeFactsClient({
-      issue: { id: "row-1", labels: [] },
-      lease: null,
-      executionRecords: [{ agentName: "courier-rebase", workRefUrl: prUrl }],
-    });
-
-    await expect(
-      resolvePrFixClaimantFacts(
-        client,
-        "org/repo",
-        42,
-        new Date("2026-01-03T00:00:00Z"),
-        { excludeClaimantNames: new Set(["courier-rebase"]) },
-        PR,
-      ),
     ).resolves.toEqual({ state: "missing" });
-  });
-
-  it("reports unavailable when the execution read fails, recording nothing", async () => {
-    const { client } = fakeFactsClient({
-      issue: { id: "row-1", labels: [] },
-      throwExecutions: "db down",
-    });
-
-    await expect(resolvePrFixClaimantFacts(client, "org/repo", 42, undefined, undefined, PR)).resolves.toBeNull();
   });
 
   it("parks as ambiguous when two distinct agents are tied to the same PR", async () => {
@@ -703,73 +657,21 @@ describe("#1838/#1844: durable PR-correlated work-record fallback", () => {
     await expect(resolvePrFixClaimantFacts(client, "org/repo", 42)).resolves.toEqual({ state: "missing" });
   });
 
-  it("resolves a pruned-issue row from its PR-scoped execution observation (#1844 review)", async () => {
-    // The execution observation carries no issue FK, so a row whose linked
-    // Issue was pruned still has durable, PR-correlated evidence.
-    const { client } = fakeFactsClient({
+  it("keeps a pruned-issue row missing — an observation cannot resurrect it (#1844 re-review)", async () => {
+    // The linked Issue row is pruned and the only surviving evidence is an
+    // execution observation: telemetry is not ownership authority, and the
+    // Lease/AgentWork work records need the linked Issue. The row stays
+    // fail-closed missing and takes the explicit operator-recovery path
+    // instead of auto-resolving.
+    const { client, executionReads } = fakeFactsClient({
       issue: null,
       executionRecords: [{ agentName: "courier-x", workRefUrl: prUrl }],
     });
 
     await expect(resolvePrFixClaimantFacts(client, "org/repo", 42, undefined, undefined, PR)).resolves.toEqual({
-      state: "resolved",
-      claimant: "courier-x",
-      source: "work-record",
+      state: "missing",
     });
-  });
-
-  it("parks a pruned-issue row as ambiguous when two execution agents are tied to the PR", async () => {
-    const { client } = fakeFactsClient({
-      issue: null,
-      executionRecords: [
-        { agentName: "courier-x", workRefUrl: prUrl },
-        { agentName: "courier-y", workRefUrl: prUrl },
-      ],
-    });
-
-    await expect(
-      resolvePrFixClaimantFacts(client, "org/repo", 42, undefined, undefined, PR),
-    ).resolves.toEqual({ state: "ambiguous" });
-  });
-
-  it("keeps an excluded name out of the pruned-issue execution fallback", async () => {
-    const { client } = fakeFactsClient({
-      issue: null,
-      executionRecords: [{ agentName: "courier-rebase", workRefUrl: prUrl }],
-    });
-
-    await expect(
-      resolvePrFixClaimantFacts(
-        client,
-        "org/repo",
-        42,
-        undefined,
-        { excludeClaimantNames: new Set(["courier-rebase"]) },
-        PR,
-      ),
-    ).resolves.toEqual({ state: "missing" });
-  });
-
-  it("ignores a pruned-issue execution observation whose URL is not this PR", async () => {
-    const { client } = fakeFactsClient({
-      issue: null,
-      executionRecords: [{ agentName: "courier-x", workRefUrl: "https://github.com/other/repo/pull/1070" }],
-    });
-
-    await expect(
-      resolvePrFixClaimantFacts(client, "org/repo", 42, undefined, undefined, PR),
-    ).resolves.toEqual({ state: "missing" });
-  });
-
-  it("reports unavailable when the pruned-issue execution read fails", async () => {
-    const { client } = fakeFactsClient({
-      issue: null,
-      throwExecutions: "db down",
-    });
-
-    await expect(
-      resolvePrFixClaimantFacts(client, "org/repo", 42, undefined, undefined, PR),
-    ).resolves.toBeNull();
+    expect(executionReads.reads).toBe(0);
   });
 });
 
@@ -841,9 +743,15 @@ describe("resolveIngestionClaimant", () => {
     });
   });
 
-  it("applies the execution-observation fallback through the ingestion entry point", async () => {
+  it("records an honest missing for an observation-only row through the ingestion entry point (#1844 re-review)", async () => {
+    // The linked issue is present, so the PR author does NOT win; the only
+    // PR-tied evidence is an execution observation, which is telemetry, not
+    // ownership authority. The ingestion patch records the honest failure
+    // state instead of a fabricated claimant — the operator assignment is the
+    // recovery path.
     const { client } = fakeFactsClient({
       issue: { id: "row-1", labels: [] },
+      lease: null,
       executionRecords: [{ agentName: "courier-x", workRefUrl: "https://github.com/org/repo/pull/7" }],
     });
 
@@ -852,11 +760,7 @@ describe("resolveIngestionClaimant", () => {
         repo: "org/repo",
         number: 7,
       }),
-    ).resolves.toEqual({
-      state: "resolved",
-      claimant: "courier-x",
-      source: "work-record",
-    });
+    ).resolves.toEqual({ state: "missing" });
   });
 });
 

@@ -22,33 +22,33 @@ import { parsePullRequestReference } from "./lifecycle-backfill";
  * 2. "agent-label"     — exactly one distinct `agent/<name>` label on the issue.
  * 3. "owner-label"     — exactly one distinct `owner/<name>` label on the issue.
  * 4. "work-record"     — #1838/#1844 durable fallback: a Lease or AgentWork
- *    work record on the linked issue whose `prUrl` is THIS PR, or an
- *    AgentExecution observation whose `workRefUrl` is THIS PR, names an
+ *    work record on the linked issue whose `prUrl` is THIS PR names an
  *    authenticated identity tied to the PR. The two kinds carry different
  *    evidence: `Lease.prUrl` is stamped only by the operator-reassign
  *    carry-over, so its identity is the agent the operator TRANSFERRED the
  *    PR work to (the current owner by an explicit operator act, not
- *    necessarily the publisher); an execution observation names the
- *    authenticated reporter whose run was reported against this PR. The
- *    record ties the identity to the PR itself, so an ordinary claim
- *    release cannot strand the row and a later unrelated claim by another
- *    agent cannot transfer it. Uncorrelated claim history (the issue's
- *    lifecycle `claim` events) is NOT ownership evidence and never resolves
- *    (#1844 review): it names who claimed the ISSUE, not who ran THIS PR.
- *    Execution observations are PR-scoped (no issue FK), so they are
- *    consulted even when the linked Issue row is pruned (#1844 review);
- *    Lease/AgentWork records still need the linked issue. Execution
- *    observations are retention-bounded (terminal rows prune per
- *    DISPATCH_AGENT_EXECUTION_RETENTION_MS); a pruned record leaves the
- *    fallback without it and the row stays recoverable by the operator. A
- *    record counts only when its URL VERIFIES as this repo's PR (host,
- *    repo and number): the URL is the tie, so a URL on another host or
- *    naming another repo's PR is not evidence (#1844 review). The wire
- *    contract accepts the PR URL and the PR number as INDEPENDENT optional
- *    fields, so an observation carrying only the URL is evidence too.
- *    Fires ONLY on a definitive no-live-evidence result
- *    ("missing") — conflicting evidence still parks — and honors the #1615
- *    exclusions.
+ *    necessarily the publisher); an AgentWork record names the agent an
+ *    authenticated start act tied to the PR. The record ties the identity to
+ *    the PR itself, so an ordinary claim release cannot strand the row and a
+ *    later unrelated claim by another agent cannot transfer it. Uncorrelated
+ *    claim history (the issue's lifecycle `claim` events) is NOT ownership
+ *    evidence and never resolves (#1844 review): it names who claimed the
+ *    ISSUE, not who ran THIS PR. Execution observations are NOT work records
+ *    and never resolve (#1844 re-review): the observations writer contract
+ *    carries no claim receipt, fence token, or lease data, and the source
+ *    contract forbids telemetry from claiming ownership — a reporter
+ *    identity, including a fix-pr worker reporting its own attempt or a
+ *    stale observer, is telemetry, not publication authority, and can never
+ *    bypass the #1615 human-owned classification. Observations stay
+ *    operator-visible (the maintainer-tier observation listing) as recovery
+ *    hints for the explicit operator assignment below; a row whose only
+ *    surviving evidence was an observation — or whose linked Issue row was
+ *    pruned — takes that operator path instead of auto-resolving. A record
+ *    counts only when its URL VERIFIES as this repo's PR (host, repo and
+ *    number): the URL is the tie, so a URL on another host or naming another
+ *    repo's PR is not evidence (#1844 review). Fires ONLY on a definitive
+ *    no-live-evidence result ("missing") — conflicting evidence still parks
+ *    — and honors the #1615 exclusions.
  * 5. "pr-author"       — no linked issue: the PR author login is the fallback
  *                        owner of PR repair work.
  * 6. "operator"        — an explicit operator stamp (recovery path).
@@ -288,17 +288,6 @@ export interface ClaimantFactsClient {
   agentWork?: {
     findMany?(args?: any): Promise<Array<{ agentName: string | null; prUrl: string | null }> | null | undefined>;
   };
-  // #1838/#1844: AgentExecution execution observations — the record
-  // production that actually carries the PR association (`workRefUrl` /
-  // `pullRequestNumber`; `Lease.prUrl` is only stamped by the operator
-  // reassign carry-over and `AgentWork.prUrl` is never written). PR-scoped:
-  // the model carries no issue FK. The wire contract accepts the PR URL and
-  // the PR number as independent optional fields, so a row carrying only the
-  // URL is read too. Optional like the other additive delegates: an absent
-  // surface never fabricates ownership.
-  agentExecution?: {
-    findMany?(args?: any): Promise<Array<{ agentName: string | null; workRefUrl: string | null }> | null | undefined>;
-  };
 }
 
 /** The PR a claimant resolution must be correlated to (the queue row's identity). */
@@ -330,67 +319,16 @@ function prUrlMatchesRef(prUrl: string | null | undefined, repo: string, prNumbe
 }
 
 /**
- * The distinct agent identities of the AgentExecution observations tied to
- * the referenced PR. Execution reports are PR-scoped — the model carries no
- * issue FK — so this read runs wherever a PR reference exists, including
- * when the linked Issue row is pruned (#1844 review). An observation counts
- * only when its URL verifies as THIS repo's PR (host, repo and number), so
- * neither a bare PR number nor a URL on another host is repo-correlated
- * evidence. Rows are read in two bounded queries instead of one unindexed
- * OR (#1844 review): number equality uses the `pullRequestNumber` index,
- * and the URL `contains` scan is narrowed to the legacy rows that carry no
- * number (the observation writer derives the number from a GitHub PR URL,
- * so that set stops growing). Rows are retention-bounded: terminal
- * observations prune per DISPATCH_AGENT_EXECUTION_RETENTION_MS.
- */
-async function readExecutionObservationAgents(
-  client: ClaimantFactsClient,
-  prRef: PrFixClaimRef,
-): Promise<Set<string>> {
-  const agents = new Set<string>();
-  if (!client.agentExecution?.findMany) return agents;
-  // The wire contract accepts `pullRequestUrl` and `pullRequestNumber` as
-  // INDEPENDENT optional fields (src/lib/agent-executions.ts), so an
-  // observation can carry the PR URL and no number. Both shapes are read;
-  // the row's own URL is verified below, so neither query can admit a row
-  // that does not name this PR.
-  const executions = [
-    ...(await client.agentExecution.findMany({
-      where: { workRefUrl: { not: null }, pullRequestNumber: prRef.number },
-      select: { agentName: true, workRefUrl: true },
-    })) ?? [],
-    ...(await client.agentExecution.findMany({
-      where: {
-        workRefUrl: { not: null },
-        pullRequestNumber: null,
-        OR: [
-          // html URL form: https://github.com/<org>/<repo>/pull/<number>
-          { workRefUrl: { contains: `${prRef.repo}/pull/${prRef.number}`, mode: "insensitive" } },
-          // API URL form: https://api.github.com/repos/<org>/<repo>/pulls/<number>
-          { workRefUrl: { contains: `${prRef.repo}/pulls/${prRef.number}`, mode: "insensitive" } },
-        ],
-      },
-      select: { agentName: true, workRefUrl: true },
-    })) ?? [],
-  ];
-  for (const execution of executions) {
-    const name = execution.agentName?.trim();
-    if (name && prUrlMatchesRef(execution.workRefUrl, prRef.repo, prRef.number)) agents.add(name);
-  }
-  return agents;
-}
-
-/**
  * The distinct agent identities of the durable work records tied to the
  * referenced PR: Lease and AgentWork rows on the issue whose `prUrl` is the
- * PR, plus the PR-scoped execution observations (see
- * `readExecutionObservationAgents`). A release deletes the lease row and an
- * expiry tombstone retains it — either way a record that survives was
- * written by an authenticated act, so it stays evidence for the PR it
- * names. `Lease.prUrl` is stamped only by the operator-reassign carry-over:
- * such a record names the agent the operator transferred the PR work to —
- * an explicit ownership transfer, not publication history. A malformed or
- * absent URL is not evidence.
+ * PR. A release deletes the lease row and an expiry tombstone retains it —
+ * either way a record that survives was written by an authenticated
+ * claim/start act, so it stays evidence for the PR it names. `Lease.prUrl`
+ * is stamped only by the operator-reassign carry-over: such a record names
+ * the agent the operator transferred the PR work to — an explicit ownership
+ * transfer, not publication history. A malformed or absent URL is not
+ * evidence. Execution observations are deliberately NOT read here
+ * (#1844 re-review): they are telemetry without ownership authority.
  */
 async function readPrCorrelatedWorkRecords(
   client: ClaimantFactsClient,
@@ -420,7 +358,6 @@ async function readPrCorrelatedWorkRecords(
       }),
     );
   }
-  for (const name of await readExecutionObservationAgents(client, prRef)) agents.add(name);
   return agents;
 }
 
@@ -473,15 +410,12 @@ export async function resolvePrFixClaimantFacts(
       // No issue row is a DEFINITIVE "no live source": like the #1503
       // missing-row rule, a pruned row cannot conceal a live claim, and
       // treating it as a read failure would strand the row forever. The
-      // PR-scoped execution observations carry no issue FK, so they stay
-      // available evidence even here (#1844 review); the Lease/AgentWork
-      // records need the linked issue and contribute nothing.
-      if (!prRef) return { state: "missing" };
-      const orphaned = claimantFromWorkRecordAgents(
-        await readExecutionObservationAgents(client, prRef),
-        options,
-      );
-      return orphaned ?? { state: "missing" };
+      // Lease/AgentWork work records need the linked issue, and execution
+      // observations are telemetry, not ownership evidence (#1844
+      // re-review) — a pruned row whose only surviving evidence was an
+      // observation takes the explicit operator-recovery path instead of
+      // auto-resolving.
+      return { state: "missing" };
     }
     const { agentLabelNames, ownerLabelNames } = splitClaimantLabels(row.labels as string[]);
     let leaseAgent: string | null = null;
@@ -499,13 +433,13 @@ export async function resolvePrFixClaimantFacts(
     // an ordinary claim release removes it, and #1695 invalidation clears the
     // agent-label-derived claimant with it, stranding the row unresolved. The
     // durable fallback is the PR-correlated work record: a Lease or AgentWork
-    // row on the issue whose `prUrl` is THIS PR, or an execution observation
-    // whose `workRefUrl` is THIS PR, names an authenticated identity tied to
-    // the PR (a lease work record names the agent the operator reassigned the
-    // PR work to; an observation names the authenticated reporter whose run
-    // covered it), and the tie to the PR is what makes it ownership evidence —
-    // a later unrelated claim by another agent (or a human board claim) never
-    // transfers it, and an ordinary release cannot strand it.
+    // row on the issue whose `prUrl` is THIS PR names an authenticated
+    // identity tied to the PR (a lease work record names the agent the
+    // operator reassigned the PR work to), and the tie to the PR is what
+    // makes it ownership evidence — a later unrelated claim by another agent
+    // (or a human board claim) never transfers it, and an ordinary release
+    // cannot strand it. Execution observations are NOT consulted: telemetry
+    // carries no ownership authority (#1844 re-review).
     // The issue's lifecycle `claim` events are NOT consulted: they name who
     // claimed the ISSUE, with no PR/publication/attempt correlation, and
     // representing them as original PR ownership is exactly the fabrication
@@ -617,7 +551,9 @@ export function ownershipAuthorizesHandout(evidence: PrFixOwnershipEvidence): bo
  * never classified human: a live `lease` holder, a `work-record` worker (a
  * Lease/AgentWork row is written by an authenticated claim/start act), and an
  * `operator` stamp are bearer-authenticated acts, so they are worker
- * identities by construction.
+ * identities by construction. Execution observations never resolve and never
+ * reach this classification (#1844 re-review): telemetry is not an
+ * authenticated ownership act.
  *
  * Fail-open by design: with NO worker identity space configured (an empty
  * set — `DISPATCH_PR_FIX_AGENTS` unset or empty), classification is
