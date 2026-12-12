@@ -83,6 +83,14 @@ function requeueKey(item: PrFixItem): string {
   return `${item.repo}#${item.pr}`;
 }
 
+// #1849 review: per-row record dismissal; identity-preserving when the key is absent.
+function withoutKey<T>(prev: Record<string, T>, key: string): Record<string, T> {
+  if (!(key in prev)) return prev;
+  const next = { ...prev };
+  delete next[key];
+  return next;
+}
+
 function parkedReason(item: PrFixItem): string {
   const outcome = PARKED_OUTCOME_LABELS[item.outcome ?? ""] ?? item.outcome ?? "no progress";
   const attempts = typeof item.fixAttempts === "number" ? item.fixAttempts : null;
@@ -102,7 +110,8 @@ export default function PrFixQueuePage() {
   const [error, setError] = useState("");
   // #1849 review: per-key in-flight state so concurrent requeues of different rows keep their own "Requeueing…".
   const [requeueingKeys, setRequeueingKeys] = useState<Set<string>>(new Set());
-  const [requeueError, setRequeueError] = useState("");
+  // #1849 review: per-row failure banners (requeueKey), so one row's refusal never clears or overwrites another row's.
+  const [requeueErrors, setRequeueErrors] = useState<Record<string, string>>({});
   // #1849 review: pending writer-death confirmations keyed per row (requeueKey),
   // so one row's requeue never clears another row's pending confirmation.
   const [requeueConfirms, setRequeueConfirms] = useState<Record<string, { item: PrFixItem; message: string }>>({});
@@ -132,23 +141,23 @@ export default function PrFixQueuePage() {
     fetchData();
   }, [fetchData]);
 
-  // #1849 review: drop one row's pending confirmation without touching other
-  // rows' pending confirmations.
-  const dismissRequeueConfirm = useCallback((key: string) => {
-    setRequeueConfirms((prev) => {
-      if (!(key in prev)) return prev;
-      const next = { ...prev };
-      delete next[key];
-      return next;
-    });
-  }, []);
+  // #1849 review: dismissal touches only the named row's entry, for confirmations and error banners alike.
+  const dismissRequeueConfirm = useCallback(
+    (key: string) => setRequeueConfirms((prev) => withoutKey(prev, key)),
+    [],
+  );
+
+  const dismissRequeueError = useCallback(
+    (key: string) => setRequeueErrors((prev) => withoutKey(prev, key)),
+    [],
+  );
 
   const postRequeue = useCallback(async (item: PrFixItem, confirmWriterDead: boolean) => {
     const key = requeueKey(item);
     if (requeueInFlight.current.has(key)) return;
     requeueInFlight.current.add(key);
     setRequeueingKeys((prev) => new Set(prev).add(key));
-    setRequeueError("");
+    setRequeueErrors((prev) => withoutKey(prev, key));
     dismissRequeueConfirm(key);
     try {
       // Fetch the current PR state so we can refuse requeue when the upstream
@@ -186,7 +195,7 @@ export default function PrFixQueuePage() {
       if (!confirmWriterDead && message.includes(CONFIRMATION_REFUSAL_TOKEN)) {
         setRequeueConfirms((prev) => ({ ...prev, [key]: { item, message } }));
       } else {
-        setRequeueError(message);
+        setRequeueErrors((prev) => ({ ...prev, [key]: message }));
       }
     } finally {
       requeueInFlight.current.delete(key);
@@ -230,11 +239,19 @@ export default function PrFixQueuePage() {
           <CardContent className="py-4 text-sm text-destructive">{error}</CardContent>
         </Card>
       )}
-      {requeueError && (
-        <Card className="border-destructive">
-          <CardContent className="py-4 text-sm text-destructive">Requeue failed: {requeueError}</CardContent>
+      {Object.entries(requeueErrors).map(([errorKey, message]) => (
+        <Card key={errorKey} className="border-destructive">
+          <CardContent className="py-4 text-sm text-destructive flex items-center justify-between gap-2">
+            <span className="flex min-w-0 items-center gap-2">
+              <Badge variant="destructive" className="shrink-0">{errorKey}</Badge>
+              <span className="min-w-0 break-words">Requeue failed: {message}</span>
+            </span>
+            <Button size="sm" variant="outline" className="shrink-0" onClick={() => dismissRequeueError(errorKey)}>
+              Dismiss
+            </Button>
+          </CardContent>
         </Card>
-      )}
+      ))}
       {Object.entries(requeueConfirms).map(([confirmKey, confirm]) => (
         <Card key={confirmKey} className="border-yellow-400">
           <CardHeader>

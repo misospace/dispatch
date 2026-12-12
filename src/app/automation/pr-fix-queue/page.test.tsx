@@ -414,4 +414,61 @@ describe("PR Fix Queue page", () => {
       expect(requeueBodies[2].pr).toBe(70);
     });
   });
+
+  describe("per-row requeue error banners (#1849 review)", () => {
+    const rowA = {
+      id: "a", repo: "org/repo", pr: 80, status: "BLOCKED", lane: "NEEDS_HUMAN",
+      reason: "conflict a", title: "Fix A", url: null, queuedAt: "2026-01-01T00:00:00Z",
+    };
+    const rowB = { ...rowA, id: "b", pr: 81, reason: "conflict b", title: "Fix B" };
+
+    it("keeps each row's refusal banner separate and clears only the retried row's", async () => {
+      const requeueCalls: number[] = [];
+      mockAuthedFetch.mockImplementation(async (url: string, init?: { body?: string }) => {
+        if (url.startsWith("/api/pr-fix-queue/queued")) return { ok: true, json: async () => [rowA, rowB] };
+        if (url.startsWith("/api/github/prs/")) return { ok: true, json: async () => ({ state: "open" }) };
+        const body = JSON.parse(init?.body ?? "{}");
+        requeueCalls.push(body.pr);
+        if (body.pr === 80) {
+          return { ok: false, json: async () => ({ error: "Cannot requeue: generation 8 has a live writer (run 42)" }) };
+        }
+        return requeueCalls.filter((pr) => pr === 81).length === 1
+          ? { ok: false, json: async () => ({ error: "Cannot requeue: upstream PR is merged or closed" }) }
+          : { ok: true, json: async () => ({ item: rowB }) };
+      });
+
+      render(<PrFixQueuePage />);
+      await waitFor(() => expect(screen.getByText("Fix A")).toBeInTheDocument());
+
+      // Row A's refusal banner names its own row.
+      fireEvent.click(screen.getAllByRole("button", { name: "Requeue" })[0]);
+      await waitFor(() =>
+        expect(screen.getByText(/Requeue failed: Cannot requeue: generation 8 has a live writer/)).toBeInTheDocument(),
+      );
+      expect(screen.getByText("org/repo#80")).toBeInTheDocument();
+
+      // Row B's refusal adds its own banner without overwriting row A's message.
+      fireEvent.click(screen.getAllByRole("button", { name: "Requeue" })[1]);
+      await waitFor(() =>
+        expect(screen.getByText(/Requeue failed: Cannot requeue: upstream PR is merged or closed/)).toBeInTheDocument(),
+      );
+      expect(screen.getByText(/Requeue failed: Cannot requeue: generation 8 has a live writer/)).toBeInTheDocument();
+      expect(screen.getByText("org/repo#81")).toBeInTheDocument();
+
+      // Retrying row B (now accepted) clears only row B's banner.
+      fireEvent.click(screen.getAllByRole("button", { name: "Requeue" })[1]);
+      await waitFor(() =>
+        expect(screen.queryByText(/Requeue failed: Cannot requeue: upstream PR is merged or closed/)).not.toBeInTheDocument(),
+      );
+      expect(screen.getByText(/Requeue failed: Cannot requeue: generation 8 has a live writer/)).toBeInTheDocument();
+      expect(screen.getByText("org/repo#80")).toBeInTheDocument();
+
+      // Dismiss drops exactly the banner it belongs to.
+      fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+      await waitFor(() =>
+        expect(screen.queryByText(/Requeue failed: Cannot requeue: generation 8 has a live writer/)).not.toBeInTheDocument(),
+      );
+      expect(requeueCalls).toEqual([80, 81, 81]);
+    });
+  });
 });
