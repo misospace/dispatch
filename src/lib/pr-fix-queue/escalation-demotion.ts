@@ -152,6 +152,7 @@ const DEMOTION_ROW_SELECT = {
   agentHandouts: true,
   claimant: true,
   claimantSource: true,
+  demotionDeferredAt: true,
 } as const;
 
 type DemotionRow = {
@@ -164,7 +165,25 @@ type DemotionRow = {
   agentHandouts: readonly string[] | null;
   claimant: string | null;
   claimantSource: string | null;
+  demotionDeferredAt: Date | null;
 };
+
+/** The only deferral reason this module persists (#1797). */
+const DEFERRAL_REASON_CLAIMANT_UNRESOLVED = "claimant-unresolved";
+
+/**
+ * #1797: stamp the row whose missing claimant holds the demotion, so the read-only
+ * Needs Attention projection can surface the stall instead of leaving it silent
+ * behind a log line. Pinned on the escalation lane so a concurrent lane change
+ * simply misses; an absent write surface (legacy/test client) is a no-op.
+ */
+async function markDemotionDeferred(client: PrFixQueueClient, rowId: string, at: Date): Promise<void> {
+  if (typeof client.prFixQueueItem?.updateMany !== "function") return;
+  await client.prFixQueueItem.updateMany({
+    where: { id: rowId, lane: "ESCALATED" },
+    data: { demotionDeferredReason: DEFERRAL_REASON_CLAIMANT_UNRESOLVED, demotionDeferredAt: at },
+  });
+}
 
 export async function demoteEscalatedIssueForOpenPr(
   client: PrFixQueueClient,
@@ -370,6 +389,12 @@ export async function demoteEscalatedIssueForOpenPr(
           issue: input.linkedIssue,
           rowId: row.id,
         });
+        // #1797: the stall is durable (the issue stays escalation-classified), so
+        // record WHICH row causes it and let the Needs Attention projection name it
+        // to an operator. First stamp only: the age must date the stall, not the
+        // latest follow-up that re-read it. This is surfacing evidence, never a
+        // demotion gate, and the decision pass has written nothing by this point.
+        if (row.demotionDeferredAt == null) await markDemotionDeferred(tx, row.id, now);
         return skip("claimant-unresolved");
       }
 
@@ -394,7 +419,14 @@ export async function demoteEscalatedIssueForOpenPr(
           claimant: row.claimant,
           claimantSource: row.claimantSource,
         },
-        data: { lane: "NORMAL", ...(claimantPatch ?? {}) },
+        data: {
+          lane: "NORMAL",
+          // #1797: the row is off the escalation lane now, so the deferral this
+          // stamp recorded is settled — clear it rather than leave stale evidence.
+          demotionDeferredReason: null,
+          demotionDeferredAt: null,
+          ...(claimantPatch ?? {}),
+        },
       });
       if (count !== 1) throw new Error(`#1713 demotion: row ${row.id} pin lost, rolling back`);
 

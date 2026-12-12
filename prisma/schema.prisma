@@ -507,6 +507,13 @@ model PrFixQueueItem {
   // See docs/pr-fix-ownership-contract.md.
   claimant                 String?
   claimantSource           String?
+  // #1797: the last #1713 escalation-demotion deferral observed on THIS row.
+  // Written only by the demotion's `claimant-unresolved` deferral and cleared by
+  // the row transfer. Read-only observation for the Needs Attention projection
+  // (#1541): it never gates the demotion, and the projection re-checks the live
+  // claimant and the issue lane rather than trusting the stamp.
+  demotionDeferredReason   String?
+  demotionDeferredAt       DateTime?
   // CI park-and-resume deferral (misospace/courier#495): server-side state
   // for Courier's "park while CI runs, reserve one repair opportunity, settle
   // the outcome" lifecycle over the PR-fix queue. Null `ciParkState` = no

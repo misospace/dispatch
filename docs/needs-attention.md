@@ -26,6 +26,42 @@ age, oldest first.
 | Ownership parked | `OwnershipReleaseIntent` `pending` with `parkedAt` set | An ownership release exhausted its bounded forge retries (#1254 §8.7) and parked. |
 | Review ready | `AgentExecution` `AWAITING_REVIEW`, not ended | An agent finished work and the PR awaits review. |
 | No-PR conclusion | `NoPrConclusion` rows | An agent concluded that no changes are needed. Clear the park or edit the issue to resume. |
+| Unowned escalation | `PrFixQueueItem` on the escalation lane whose #1713 demotion deferred for a missing claimant, joined to the issue still classified escalation | The issue cannot leave the escalation lane: the demotion refuses to move a row nobody owns, and no automated writer can give it one. Fix the row's claimant from the item. |
+
+## Unowned escalation (#1797)
+
+An escalation-classified issue is demoted to the default lane when its design
+settles on an open, non-draft, published PR (#1713). That demotion refuses to
+move a PR-fix row nobody owns: the #1569 ownership gate refuses a row with no
+claimant, or one whose only provenance is a label naming someone outside the
+declared PR-fix worker space, in every rollout mode. Transferring such a row
+would strand it with no automated route back, so the whole demotion defers and
+the issue stays escalation-classified. Nothing surfaced that stall — the issue
+simply never came back down.
+
+The row is stamped when the deferral happens (`demotionDeferredReason` /
+`demotionDeferredAt`), and the item is derived from the live state of both
+sides: the row must still sit on the escalation lane with no dispatchable
+claimant, and its issue must still be escalation-classified.
+
+"Unowned" is the demotion's own rule, not a new one:
+
+- No recorded claimant (`missing`, `ambiguous`, or a pre-contract row) — unowned.
+- A label-sourced or PR-author claimant naming an identity outside
+  `DISPATCH_PR_FIX_AGENTS` — unowned, because the gate refuses it as human-owned
+  and it dispatches nowhere.
+- A claimant an operator stamped, or one naming a declared worker — owned, so
+  the item never appears. An operator's deliberate call is never relabeled as a
+  missing claimant.
+- A deployment that declares no worker space at all keeps #1615's fail-open
+  reading: nothing is human-owned, so a labeled row is dispatchable.
+
+The item's action resolves the row's claimant through
+`POST /api/pr-fix-queue/claimant` — stamp when none is recorded, transfer when
+the recorded name is nobody dispatchable. It changes the row's claimant and
+nothing else; it never moves the issue lane. The item goes away when the row
+gets a dispatchable claimant, when the row leaves the escalation lane, or when a
+later settled follow-up lands the demotion.
 
 ## What does not appear
 
@@ -53,6 +89,8 @@ the item disappears or reclassifies on the next read:
 - An operator clears a no-PR-conclusion park, or an issue content edit ends
   it.
 - A parked ownership intent resolves through the reconciler.
+- An unowned escalation row gets a dispatchable claimant, leaves the escalation
+  lane, or its issue stops being escalation-classified.
 
 ## Files
 

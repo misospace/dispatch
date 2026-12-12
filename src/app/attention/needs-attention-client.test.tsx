@@ -44,6 +44,21 @@ const reviewReadyItem = {
   urgency: 3,
 };
 
+const unownedEscalationItem = {
+  id: "unowned_escalation:prfix9",
+  category: "unowned_escalation" as const,
+  title: "Escalated work held by an unowned PR-fix row",
+  repo: "org/repo",
+  issueNumber: 42,
+  prNumber: null,
+  url: "https://github.com/org/repo/issues/42",
+  reason: "escalation demotion deferred: the PR-fix row for org/repo#7 has no claimant",
+  decision: null,
+  ageStartedAt: "2026-11-04T11:00:00.000Z",
+  urgency: 2,
+  claimantAction: { repo: "org/repo", pr: 7, action: "stamp" as const },
+};
+
 beforeEach(() => {
   vi.mocked(authedFetch).mockReset();
 });
@@ -97,5 +112,82 @@ describe("NeedsAttentionClient", () => {
     vi.mocked(authedFetch).mockRejectedValue(new Error("unauthorized"));
     render(<NeedsAttentionClient />);
     await waitFor(() => expect(screen.getByText("unauthorized")).toBeTruthy());
+  });
+
+  it("renders the unowned escalation group with its label and claimant control", async () => {
+    vi.mocked(authedFetch).mockResolvedValue(snapshot([unownedEscalationItem]));
+    render(<NeedsAttentionClient />);
+    await waitFor(() => expect(screen.getByText("Unowned escalation")).toBeTruthy());
+    expect(screen.getByRole("button", { name: "Stamp claimant" })).toBeTruthy();
+    expect(screen.getByLabelText("Claimant for org/repo#7")).toBeTruthy();
+  });
+
+  it("renders no claimant control for an item without claimantAction", async () => {
+    vi.mocked(authedFetch).mockResolvedValue(snapshot([humanDecisionItem]));
+    render(<NeedsAttentionClient />);
+    await waitFor(() => expect(screen.getByText("Human decision")).toBeTruthy());
+    expect(screen.queryByRole("button", { name: /stamp claimant|transfer claimant/i })).toBeNull();
+  });
+
+  it("posts the exact claimant body on click", async () => {
+    vi.mocked(authedFetch).mockResolvedValue(snapshot([unownedEscalationItem]));
+    render(<NeedsAttentionClient />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Stamp claimant" })).toBeTruthy());
+    await userEvent.type(screen.getByLabelText("Claimant for org/repo#7"), "alpha");
+    await userEvent.click(screen.getByRole("button", { name: "Stamp claimant" }));
+    await waitFor(() =>
+      expect(vi.mocked(authedFetch)).toHaveBeenCalledWith("/api/pr-fix-queue/claimant", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repo: "org/repo", pr: 7, action: "stamp", claimant: "alpha" }),
+      }),
+    );
+  });
+
+  it("posts nothing when the identity is empty or whitespace", async () => {
+    vi.mocked(authedFetch).mockResolvedValue(snapshot([unownedEscalationItem]));
+    render(<NeedsAttentionClient />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Stamp claimant" })).toBeTruthy());
+    await userEvent.click(screen.getByRole("button", { name: "Stamp claimant" }));
+    await userEvent.type(screen.getByLabelText("Claimant for org/repo#7"), "   ");
+    await userEvent.click(screen.getByRole("button", { name: "Stamp claimant" }));
+    expect(vi.mocked(authedFetch)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(authedFetch)).toHaveBeenCalledWith("/api/needs-attention");
+  });
+
+  it("surfaces the server error on a failed claimant post and stays usable", async () => {
+    vi.mocked(authedFetch)
+      .mockResolvedValueOnce(snapshot([unownedEscalationItem]))
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 403,
+        json: async () => ({ error: "forbidden" }),
+      } as unknown as Response)
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 500,
+        json: async () => ({}),
+      } as unknown as Response);
+    render(<NeedsAttentionClient />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Stamp claimant" })).toBeTruthy());
+    await userEvent.type(screen.getByLabelText("Claimant for org/repo#7"), "alpha");
+    await userEvent.click(screen.getByRole("button", { name: "Stamp claimant" }));
+    await waitFor(() => expect(screen.getByText("forbidden")).toBeTruthy());
+    await userEvent.click(screen.getByRole("button", { name: "Stamp claimant" }));
+    await waitFor(() => expect(vi.mocked(authedFetch)).toHaveBeenCalledTimes(3));
+  });
+
+  it("reloads the snapshot after a successful claimant post", async () => {
+    vi.mocked(authedFetch)
+      .mockResolvedValueOnce(snapshot([unownedEscalationItem]))
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ ok: true }) } as unknown as Response)
+      .mockResolvedValueOnce(snapshot([]));
+    render(<NeedsAttentionClient />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Stamp claimant" })).toBeTruthy());
+    await userEvent.type(screen.getByLabelText("Claimant for org/repo#7"), "alpha");
+    await userEvent.click(screen.getByRole("button", { name: "Stamp claimant" }));
+    await waitFor(() => expect(screen.getByText("Nothing needs attention.")).toBeTruthy());
+    const urls = vi.mocked(authedFetch).mock.calls.map((call) => call[0]);
+    expect(urls).toEqual(["/api/needs-attention", "/api/pr-fix-queue/claimant", "/api/needs-attention"]);
   });
 });

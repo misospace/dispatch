@@ -9,15 +9,34 @@
  * stay the sole source of truth.
  */
 import { prisma } from "@/lib/prisma";
+import { laneMatchesConfigured } from "@/lib/lane-config";
+import { getExplicitEscalationLane } from "@/lib/pr-fix-queue/escalation-lane";
+import { prFixWorkerAgentIdentitySet } from "@/lib/pr-fix-queue/handout-ownership";
 import {
   computeNeedsAttention,
   type NeedsAttentionSnapshot,
+  type UnownedEscalationAttentionRow,
 } from "@/lib/needs-attention";
+
+/**
+ * The one #1713 deferral that needs an operator: every other reason retries on
+ * the next settled follow-up (a run in flight, a concurrent lane change).
+ */
+const DEFERRAL_REASON_CLAIMANT_UNRESOLVED = "claimant-unresolved";
+
+/** Case-insensitive (repo, issue number) key, matching the #1145 repo-casing rule. */
+function issueKey(repo: string, issueNumber: number): string {
+  return `${repo.toLowerCase()}#${issueNumber}`;
+}
 
 export async function collectNeedsAttentionSnapshot(
   now = new Date(),
 ): Promise<NeedsAttentionSnapshot> {
-  const [prFixRows, executionRows, intentRows, noPrRows] = await Promise.all([
+  // A deployment with no explicit escalation lane runs no #1713 demotion, so no
+  // row can carry the stamp and nothing joins (the same explicitness rule the
+  // demotion itself applies).
+  const escalationLane = getExplicitEscalationLane();
+  const [prFixRows, executionRows, intentRows, noPrRows, holdRows] = await Promise.all([
     prisma.prFixQueueItem.findMany({
       // Only the two statuses a human can unblock are candidates; QUEUED/
       // WAITING_EXTERNAL etc. are bounded automated states and are filtered
@@ -91,10 +110,86 @@ export async function collectNeedsAttentionSnapshot(
         },
       },
     }),
+    // #1797: escalation rows whose #1713 demotion deferred for a missing
+    // claimant. "ESCALATED" is the same literal the demotion's own CAS pins, and
+    // REBASE rows are outside its transfer set (#1327), so neither is inferred
+    // here — this mirrors the demotion's transfer set exactly.
+    prisma.prFixQueueItem.findMany({
+      where: {
+        lane: "ESCALATED",
+        type: { not: "REBASE" },
+        demotionDeferredReason: DEFERRAL_REASON_CLAIMANT_UNRESOLVED,
+        demotionDeferredAt: { not: null },
+      },
+      select: {
+        id: true,
+        repo: true,
+        pr: true,
+        issue: true,
+        claimant: true,
+        claimantSource: true,
+        demotionDeferredAt: true,
+      },
+    }),
   ]);
+
+  // The deferral only holds an issue that is STILL escalation-classified, so the
+  // row is joined to its issue and the issue's live lane decides: an operator
+  // re-classification, or a later demotion that did land, drops the item on the
+  // next read. A row with no linked issue never held an issue, so it never lists.
+  const targets = holdRows.flatMap((row) =>
+    row.issue != null && row.demotionDeferredAt != null
+      ? [
+          {
+            id: row.id,
+            repo: row.repo,
+            pr: row.pr,
+            claimant: row.claimant,
+            claimantSource: row.claimantSource,
+            deferredAt: row.demotionDeferredAt,
+            issueNumber: row.issue,
+          },
+        ]
+      : [],
+  );
+  const unownedEscalations: UnownedEscalationAttentionRow[] = [];
+  if (escalationLane && targets.length > 0) {
+    const issues = await prisma.issue.findMany({
+      where: {
+        repository: { fullName: { in: [...new Set(targets.map((t) => t.repo))], mode: "insensitive" } },
+        number: { in: [...new Set(targets.map((t) => t.issueNumber))] },
+      },
+      select: {
+        number: true,
+        title: true,
+        url: true,
+        currentLane: true,
+        repository: { select: { fullName: true } },
+      },
+    });
+    const heldBy = new Map(
+      issues
+        .filter((issue) => laneMatchesConfigured(issue.currentLane, escalationLane.id))
+        .map((issue) => [
+          issueKey(issue.repository.fullName, issue.number),
+          {
+            number: issue.number,
+            repoFullName: issue.repository.fullName,
+            title: issue.title,
+            url: issue.url,
+          },
+        ]),
+    );
+    for (const target of targets) {
+      const issue = heldBy.get(issueKey(target.repo, target.issueNumber));
+      if (issue) unownedEscalations.push({ ...target, issue });
+    }
+  }
 
   return computeNeedsAttention({
     now,
+    unownedEscalations,
+    workerAgents: prFixWorkerAgentIdentitySet(),
     prFixItems: prFixRows.map((row) => ({
       id: row.id,
       repo: row.repo,
