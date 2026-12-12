@@ -90,6 +90,10 @@ describe("resolveExplorationBudget", () => {
     expect(b.timeoutMs).toBe(200_000);
     // Unset override still comes from the mode.
     expect(b.maxFileBytes).toBe(4_096);
+    expect(b.overrides).toEqual([
+      { name: "DISPATCH_GROOMER_EXPLORE_MAX_BYTES", requested: 50_000, effective: 50_000 },
+      { name: "DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS", requested: 200_000, effective: 200_000 },
+    ]);
   });
 
   it("ignores non-numeric and out-of-range overrides", () => {
@@ -196,6 +200,114 @@ describe("resolveExplorationBudget", () => {
       expect(b.maxTotalBytes).toBe(98_304);
       expect(b.source).toBe("env");
       expect(b.windowTokens).toBeNull();
+    });
+  });
+
+  describe("recorded budget provenance (#1847)", () => {
+    it("records the derived source when only the per-file cap is overridden", () => {
+      const b = resolveExplorationBudget({
+        DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS: "262144",
+        DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES: "4096",
+      });
+      // The total budget still came from the model's window.
+      expect(b.source).toBe("derived");
+      expect(b.maxTotalBytes).toBe(Math.floor(262_144 * 0.35 * 3.5));
+      // The operator's override is still recorded.
+      expect(b.overrides).toEqual([
+        { name: "DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES", requested: 4_096, effective: 4_096 },
+      ]);
+      expect(b.maxFileBytes).toBe(4_096);
+    });
+
+    it("records the derived source when only the timeout is overridden", () => {
+      const b = resolveExplorationBudget({
+        DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS: "8192",
+        DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS: "200000",
+      });
+      expect(b.source).toBe("explore-derived");
+      expect(b.maxTotalBytes).toBe(Math.floor(8_192 * 0.35 * 3.5));
+      expect(b.overrides).toEqual([
+        { name: "DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS", requested: 200_000, effective: 200_000 },
+      ]);
+      expect(b.timeoutMs).toBe(200_000);
+    });
+
+    it("records the named mode when only the per-file cap is overridden", () => {
+      const b = resolveExplorationBudget({
+        DISPATCH_GROOMER_CONTEXT_MODE: "small",
+        DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES: "2048",
+      });
+      expect(b.source).toBe("small");
+      expect(b.maxTotalBytes).toBe(8_192);
+      expect(b.overrides).toEqual([
+        { name: "DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES", requested: 2_048, effective: 2_048 },
+      ]);
+    });
+
+    it("still records the operator override for the total byte budget", () => {
+      const b = resolveExplorationBudget({
+        DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS: "262144",
+        DISPATCH_GROOMER_EXPLORE_MAX_BYTES: "40960",
+      });
+      expect(b.source).toBe("env");
+      expect(b.maxTotalBytes).toBe(40_960);
+      expect(b.overrides).toEqual([
+        { name: "DISPATCH_GROOMER_EXPLORE_MAX_BYTES", requested: 40_960, effective: 40_960 },
+      ]);
+    });
+
+    it("names every applied override", () => {
+      const b = resolveExplorationBudget({
+        DISPATCH_GROOMER_EXPLORE_MAX_BYTES: "50000",
+        DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES: "4096",
+        DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS: "200000",
+      });
+      expect(b.source).toBe("env");
+      expect(b.overrides).toEqual([
+        { name: "DISPATCH_GROOMER_EXPLORE_MAX_BYTES", requested: 50_000, effective: 50_000 },
+        { name: "DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES", requested: 4_096, effective: 4_096 },
+        { name: "DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS", requested: 200_000, effective: 200_000 },
+      ]);
+    });
+
+    it("records the clamped value when a per-file cap exceeds the total byte budget", () => {
+      const b = resolveExplorationBudget({
+        DISPATCH_GROOMER_EXPLORE_MAX_BYTES: "10000",
+        DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES: "999999",
+      });
+      // The loop ran under the total budget, not under the pin that was asked
+      // for, so the record shows the clamped value.
+      expect(b.maxFileBytes).toBe(10_000);
+      expect(b.overrides).toEqual([
+        { name: "DISPATCH_GROOMER_EXPLORE_MAX_BYTES", requested: 10_000, effective: 10_000 },
+        { name: "DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES", requested: 999_999, effective: 10_000 },
+      ]);
+    });
+
+    it("records the clamped value when a per-file cap exceeds a derived total byte budget", () => {
+      const b = resolveExplorationBudget({
+        DISPATCH_GROOMER_CONTEXT_MODE: "small",
+        DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES: "999999",
+      });
+      expect(b.source).toBe("small");
+      expect(b.maxTotalBytes).toBe(8_192);
+      expect(b.maxFileBytes).toBe(8_192);
+      expect(b.overrides).toEqual([
+        { name: "DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES", requested: 999_999, effective: 8_192 },
+      ]);
+    });
+
+    it("records no override when the operator set nothing", () => {
+      expect(resolveExplorationBudget({}).overrides).toEqual([]);
+    });
+
+    it("ignores an override value the operator could not have meant", () => {
+      const b = resolveExplorationBudget({
+        DISPATCH_GROOMER_EXPLORE_MAX_BYTES: "not-a-number",
+        DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES: "10",
+      });
+      expect(b.source).toBe(DEFAULT_CONTEXT_MODE);
+      expect(b.overrides).toEqual([]);
     });
   });
 });

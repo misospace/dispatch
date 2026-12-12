@@ -80,7 +80,7 @@ export interface ExplorationInferenceBudget {
   maxFileBytes: number;
   timeoutMs: number;
   maxRounds: number;
-  /** Which sizing path produced the exploration budget. */
+  /** Which sizing path produced the total byte budget. */
   source: string;
 }
 
