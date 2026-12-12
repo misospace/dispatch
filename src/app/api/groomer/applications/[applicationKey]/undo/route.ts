@@ -1,9 +1,9 @@
 import { NextResponse } from "next/server";
 import { errorResponse } from "@/lib/api-errors";
-import { authorizeGroomerRequest, authErrorResponse } from "@/lib/auth";
+import { authorizeRequest, authErrorResponse } from "@/lib/auth";
 import { enforceRateLimit } from "@/lib/rate-limit";
 import { undoGroomingApplication, type UndoRefusalReason } from "@/lib/groomer/undo";
-import { undoApplicationStore, undoGitHub, undoStore } from "@/lib/groomer/undo-store";
+import { undoApplicationStore, undoGitHub, undoMutationGuard, undoStore } from "@/lib/groomer/undo-store";
 
 const RATE_LIMIT = { limit: 10, windowMs: 60_000 };
 const APPLICATION_KEY_PATTERN = /^[A-Za-z0-9_-]+$/;
@@ -50,7 +50,12 @@ export async function POST(
   context: { params: Promise<{ applicationKey: string }> },
 ) {
   try {
-    const auth = await authorizeGroomerRequest(request);
+    // Standard maintainer authorization only (#1738 review): this is an
+    // operator endpoint, not a scheduler operation, so the dedicated
+    // groomer credential (DISPATCH_GROOMER_TOKEN) is not accepted here even
+    // though the groomer routes take it. A worker token is refused 403 by the
+    // tier table, an anonymous caller 401.
+    const auth = await authorizeRequest(request);
     if (!auth.authorized) return authErrorResponse(auth);
 
     const limited = enforceRateLimit(`groomer/undo:${auth.throttleKey}`, RATE_LIMIT);
@@ -62,7 +67,12 @@ export async function POST(
     const note = await readNote(request);
 
     const result = await undoGroomingApplication(
-      { store: undoStore, github: undoGitHub, applicationStore: undoApplicationStore },
+      {
+        store: undoStore,
+        github: undoGitHub,
+        applicationStore: undoApplicationStore,
+        mutationGuard: undoMutationGuard,
+      },
       { applicationKey, actor: auth.actor, note },
     );
 

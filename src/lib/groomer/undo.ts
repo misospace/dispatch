@@ -7,12 +7,20 @@
  * from the snapshot plus the live state — and refused when the live state
  * drifted away from it.
  *
+ * The undo serializes against every other writer of the issue: it runs under
+ * the issue's mutation guard (the coordination claims, lease writes and
+ * assignments take), the local restore writes behind a row lock that
+ * revalidates the touched columns and the landing receipt, and the application
+ * key's lock release is fenced to the undo's own attempt version (#1738
+ * review). No database transaction is held across a GitHub call.
+ *
  * This module is pure: the ports below are its only way out, so the plan and
  * the execution are testable without a database or a network.
  */
 
 import {
   ACTIVE_CLAIM_MS,
+  readSteps,
   undoSnapshotIsConsumable,
   type ApplicationStore,
   type UndoReasonField,
@@ -27,6 +35,8 @@ export interface UndoApplicationRecord {
   repoFullName: string;
   issueNumber: number;
   status: string;
+  /** The applier's recorded step results, as stored on the row. */
+  steps: unknown;
   attempts: number;
   updatedAt: Date | string | null;
 }
@@ -74,15 +84,68 @@ export interface UndoAuditEntry {
   notes: string;
 }
 
+/** One local column an undo restores, with the value it must still hold. */
+export interface UndoIssueRestoreColumn {
+  /** The `Issue` column: `currentLane` or one of the reason fields. */
+  column: string;
+  /** The snapshot's pre-state: what the restore writes. */
+  restore: string | null;
+  /**
+   * The snapshot's after side: the value the column must still hold at the
+   * locked write. A column that moved away from it was written by somebody
+   * else in the meantime — the restore refuses instead of clobbering.
+   */
+  expectedSource: string | null;
+}
+
+/**
+ * The local restore the undo applies behind the Issue row lock (#1738
+ * review): the pre-state is read under that same lock and revalidated
+ * against the plan, so a concurrent writer serializes behind the transaction
+ * and its decision is never silently overwritten.
+ */
+export interface UndoIssueRestore {
+  issueId: string;
+  applicationKey: string;
+  columns: UndoIssueRestoreColumn[];
+  /**
+   * The landing receipt run the consumed snapshots were selected against.
+   * A newer landing for the key would mean the snapshots describe a pre-state
+   * an intervening write already replaced — the restore refuses.
+   */
+  landingRunId: string | null;
+}
+
+export type UndoIssueRestoreResult =
+  | { status: "written" }
+  | { status: "refused"; reason: "drift" | "stale_receipt" | "issue_missing" };
+
 /** The persistence an undo needs: the application, its snapshots, the issue. */
 export interface UndoStore {
   findApplication(applicationKey: string): Promise<UndoApplicationRecord | null>;
   listSnapshots(applicationKey: string): Promise<UndoSnapshotRow[]>;
   latestLandingRunId(applicationKey: string): Promise<string | null>;
   readIssue(issueId: string): Promise<UndoIssueState | null>;
-  writeIssue(issueId: string, data: Record<string, unknown>): Promise<void>;
+  restoreIssue(restore: UndoIssueRestore): Promise<UndoIssueRestoreResult>;
   createAuditLog(entry: UndoAuditEntry): Promise<string>;
+  /** The notes of the issue's recent `groomer_undo` audit rows, newest first. */
+  listUndoAuditNotes(issueId: string): Promise<Array<string | null>>;
   findActiveLeases(issueId: string): Promise<Array<{ agentName?: string | null }>>;
+}
+
+/**
+ * The issue mutation guard, as the undo needs it (#1738 review): the existing
+ * issue-level coordination point that claims, lease writes, assignments and
+ * releases all take. `withGuard` runs `fn` while the undo holds the issue's
+ * guard; `busy` means another mutation writer holds it, and the undo refuses
+ * rather than racing.
+ */
+export interface UndoMutationGuard {
+  withGuard<T>(
+    issueId: string,
+    operation: string,
+    fn: () => Promise<T>,
+  ): Promise<{ status: "completed"; value: T } | { status: "busy" }>;
 }
 
 /**
@@ -188,6 +251,48 @@ export function selectConsumableSnapshots(
 }
 
 /**
+ * Whether the application's recorded steps landed structural work the label
+ * inverse cannot represent (#1738 review): a decomposition (`children`) or a
+ * closure (`close`). The applier's `labels` snapshot folds the umbrella label
+ * in after a landed children step and the done-status after a landed close,
+ * so an inverse computed from the labels alone would remove the umbrella or
+ * revert the done-status while the children or the closure stand. The refusal
+ * is decided from the application's own recorded steps — never from the label
+ * diff, which cannot tell a groomer's structural landing from an operator's
+ * label edit. A failed children step still counts when it carries children
+ * that landed before the failure (the applier's partial-step carry).
+ */
+export function hasLandedStructuralStep(steps: unknown): boolean {
+  const recorded = readSteps(steps);
+  for (const stepName of ["children", "close"] as const) {
+    const result = recorded[stepName];
+    if (!result) continue;
+    if (result.status === "applied" || result.status === "replayed") return true;
+    const children = result.children;
+    if (children && (children.created.length > 0 || children.reused.length > 0)) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether any of the issue's recent `groomer_undo` audit rows names this
+ * application key — a completed undo's durable receipt. The notes column is
+ * free text, so each row's JSON is parsed and anything unreadable fails
+ * closed (it never counts as a receipt).
+ */
+export function undoAuditReceiptExists(notes: Array<string | null>, applicationKey: string): boolean {
+  return notes.some((entry) => {
+    if (!entry) return false;
+    try {
+      const parsed = JSON.parse(entry) as { applicationKey?: unknown };
+      return parsed !== null && typeof parsed === "object" && parsed.applicationKey === applicationKey;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
  * The label dimension. The mutation's after set is what it landed, its before
  * set is what the undo restores; the live set is what GitHub holds now.
  */
@@ -285,13 +390,28 @@ export interface UndoExecutionInput {
   note?: string | null;
   /** The consumable snapshots: the plan classifies them, the restore targets live in them. */
   snapshots: UndoSnapshotRow[];
+  /**
+   * The live label set the plan classified — the audit's observed pre-state.
+   * The audit records what was actually observed, never the snapshot's
+   * endpoint sets (#1738 review).
+   */
+  observedLabelsBefore: string[];
+  /**
+   * The key's latest landing receipt the consumable snapshots were selected
+   * against; the locked restore revalidates it at the write.
+   */
+  landingRunId: string | null;
 }
 
 /**
  * Apply the plan: labels on GitHub first, then the local lane/reason columns
- * in one write. The first failing step stops the rest, and the outcome says
- * exactly how far the undo got — GitHub and Postgres are not in one
- * transaction, so a partial undo is reported, never claimed as complete.
+ * behind the Issue row lock. The first failing step stops the rest, and the
+ * outcome says exactly how far the undo got — GitHub and Postgres are not in
+ * one transaction, and no database transaction is held across a network
+ * call, so a partial undo is reported, never claimed as complete. When the
+ * locked restore refuses after GitHub writes already landed (a concurrent
+ * writer moved a restored column, or the landing receipt advanced), the
+ * outcome is partial: the label state stands, the local columns do not.
  */
 export async function applyUndo(input: UndoExecutionInput): Promise<UndoExecution> {
   const { plan, github, store } = input;
@@ -299,6 +419,10 @@ export async function applyUndo(input: UndoExecutionInput): Promise<UndoExecutio
   let wroteAnything = false;
   let failed = false;
   let firstError: string | null = null;
+  // The audit's post-state: the observed pre set is the floor, and only a
+  // confirmed re-read of the live labels may replace it.
+  let labelsAfter: string[] = input.observedLabelsBefore;
+  let labelsPostState: "observed" | "unchanged" | "unknown" = "unchanged";
 
   const labels = plan.dimensions.find((dimension) => dimension.stepName === "labels");
   if (labels) {
@@ -324,6 +448,18 @@ export async function applyUndo(input: UndoExecutionInput): Promise<UndoExecutio
         firstError = errorMessage(error);
         results.set("labels", { step: "labels", status: "failed", detail: firstError });
       }
+      // Confirm the post-state with a live re-read: a failed call may still
+      // have landed server-side, so the audit records what GitHub holds now,
+      // not the plan's target. An unreadable post-state stays explicitly
+      // unknown — never silently recorded as the pre set or the target.
+      try {
+        const observed = await github.fetchLabels(input.repoFullName, input.issueNumber);
+        if (observed === null) throw new Error("label re-read returned no set");
+        labelsAfter = observed;
+        labelsPostState = "observed";
+      } catch {
+        labelsPostState = "unknown";
+      }
     }
   }
 
@@ -334,22 +470,55 @@ export async function applyUndo(input: UndoExecutionInput): Promise<UndoExecutio
     (dimension) => dimension.stepName !== "labels" && dimension.state === "at-target",
   );
   if (!failed && local.length > 0) {
-    const columns: Record<string, unknown> = {};
+    const columns: UndoIssueRestoreColumn[] = [];
+    const restoredSteps = new Set<string>();
     for (const dimension of local) {
-      if (dimension.stepName === "lane") columns.currentLane = restoreValue(input.snapshots, "lane");
-      else columns[reasonField(dimension.stepName)] = restoreValue(input.snapshots, dimension.stepName);
+      const row = input.snapshots.find((candidate) => candidate.stepName === dimension.stepName);
+      if (!row) continue;
+      restoredSteps.add(dimension.stepName);
+      if (dimension.stepName === "lane") {
+        columns.push({ column: "currentLane", restore: row.laneBefore ?? null, expectedSource: row.laneAfter ?? null });
+      } else {
+        columns.push({
+          column: reasonField(dimension.stepName),
+          restore: row.reasonBefore ?? null,
+          expectedSource: row.reasonAfter ?? null,
+        });
+      }
     }
     try {
-      await store.writeIssue(input.issueId, columns);
-      wroteAnything = true;
-      for (const dimension of local) {
-        results.set(dimension.stepName, { step: dimension.stepName, status: "applied", detail: "restored" });
+      const restore = await store.restoreIssue({
+        issueId: input.issueId,
+        applicationKey: input.applicationKey,
+        columns,
+        landingRunId: input.landingRunId,
+      });
+      if (restore.status === "written") {
+        wroteAnything = true;
+        for (const stepName of restoredSteps) {
+          results.set(stepName, { step: stepName, status: "applied", detail: "restored" });
+        }
+      } else {
+        // The locked fence refused: the touched columns moved (drift), the
+        // key's landing receipt advanced past the snapshots, or the issue row
+        // is gone. The plan's read predates the write; the write never
+        // happened, and whatever GitHub already holds stands.
+        failed = true;
+        firstError =
+          restore.reason === "drift"
+            ? "the live state drifted from the undo plan"
+            : restore.reason === "stale_receipt"
+              ? "the key's landing receipt advanced past the undo snapshots"
+              : "the issue row is gone";
+        for (const stepName of restoredSteps) {
+          results.set(stepName, { step: stepName, status: "failed", detail: firstError });
+        }
       }
     } catch (error) {
       failed = true;
       firstError = errorMessage(error);
-      for (const dimension of local) {
-        results.set(dimension.stepName, { step: dimension.stepName, status: "failed", detail: firstError });
+      for (const stepName of restoredSteps) {
+        results.set(stepName, { step: stepName, status: "failed", detail: firstError });
       }
     }
   }
@@ -362,20 +531,24 @@ export async function applyUndo(input: UndoExecutionInput): Promise<UndoExecutio
   const steps = STEP_ORDER.filter((stepName) => results.has(stepName)).map((stepName) => results.get(stepName)!);
   const outcome: UndoOutcome = failed ? (wroteAnything ? "partial" : "failed") : "complete";
 
-  const labelsRow = input.snapshots.find((row) => row.stepName === "labels");
   const auditEntry: UndoAuditEntry = {
     actor: input.actor,
     action: "groomer_undo",
     repoFullName: input.repoFullName,
     issueNumber: input.issueNumber,
     issueId: input.issueId,
-    beforeLabels: labelsRow?.labelsAfter ?? [],
-    afterLabels: labelsRow?.labelsBefore ?? [],
+    // Observed live state on both sides (#1738 review): the pre set is what
+    // the plan read, the post set is what a confirmed re-read holds — or the
+    // unchanged pre set when the undo touched no labels, flagged unknown when
+    // a written post-state could not be confirmed.
+    beforeLabels: input.observedLabelsBefore,
+    afterLabels: labelsAfter,
     success: outcome === "complete",
     errorMessage: firstError,
     notes: JSON.stringify({
       applicationKey: input.applicationKey,
       outcome,
+      labelsPostState,
       steps,
       note: input.note ?? null,
     }),
@@ -386,7 +559,8 @@ export async function applyUndo(input: UndoExecutionInput): Promise<UndoExecutio
     auditLogId = await store.createAuditLog(auditEntry);
   } catch (error) {
     // The undo already happened; the missing audit row makes it unproven, so
-    // the result must not report a plain success.
+    // the result must not report a plain success. A retry that finds the state
+    // at target reconciles the missing receipt durably (see the service).
     console.error("Groomer undo audit write failed:", error);
     steps.push({ step: "audit", status: "failed", detail: errorMessage(error) });
     return { outcome: outcome === "complete" ? "partial" : outcome, steps, auditLogId: null };
@@ -399,18 +573,11 @@ function reasonField(stepName: UndoStepName): UndoReasonField {
   return stepName.slice("reason:".length) as UndoReasonField;
 }
 
-/** The value a dimension restores: the snapshot's pre-state for that column. */
-function restoreValue(snapshots: UndoSnapshotRow[], stepName: UndoStepName): string | null {
-  const row = snapshots.find((candidate) => candidate.stepName === stepName);
-  if (!row) return null;
-  if (stepName === "lane") return row.laneBefore ?? null;
-  return row.reasonBefore ?? null;
-}
-
 export interface UndoServiceDeps {
   store: UndoStore;
   github: UndoGitHub;
   applicationStore: ApplicationStore;
+  mutationGuard: UndoMutationGuard;
   now?: () => Date;
 }
 
@@ -427,11 +594,16 @@ function refused(reason: UndoRefusalReason, message: string): UndoServiceResult 
 /**
  * Reverse one applied grooming mutation.
  *
- * The undo lock is taken on the application's own row (the applier's CAS), so
- * a concurrent grooming attempt reads the key as busy and refuses instead of
- * racing the undo. The lock is always released with the key's pre-undo
- * status: the undo is recorded in the audit log, and the application keeps
- * its replay semantics.
+ * The undo runs under the issue's mutation guard — the same coordination
+ * claims, lease writes, assignments and releases take — so a concurrent issue
+ * mutation either holds the guard (the undo refuses) or waits behind it, and
+ * the locked restore revalidates the touched columns and the landing receipt
+ * at the write itself. The application key's own compare-and-swap is taken on
+ * top of that: the key is held `in_progress` while the undo writes, so a
+ * concurrent grooming attempt on the same key reads it as busy and refuses.
+ * The lock is always released fenced to the attempt version this undo took,
+ * with the key's pre-undo status: the undo is recorded in the audit log, and
+ * the application keeps its replay semantics.
  */
 export async function undoGroomingApplication(
   deps: UndoServiceDeps,
@@ -448,10 +620,37 @@ export async function undoGroomingApplication(
     }
   }
 
+  // A landed decomposition or closure is structural work the label inverse
+  // cannot represent: undoing its labels would drop the umbrella or revert
+  // the done-status while the children or the closure stand. Refuse from the
+  // application's own recorded steps, never from the label diff.
+  if (hasLandedStructuralStep(record.steps)) {
+    return refused(
+      "unsupported_mutation_class",
+      "This application landed decomposition or closure; its structural effects are not undoable",
+    );
+  }
+
+  const guarded = await deps.mutationGuard.withGuard(record.issueId, "groom-undo", () =>
+    undoUnderGuard(deps, record, input),
+  );
+  if (guarded.status === "busy") {
+    return refused("busy", "Another issue mutation holds this issue");
+  }
+  return guarded.value;
+}
+
+async function undoUnderGuard(
+  deps: UndoServiceDeps,
+  record: UndoApplicationRecord,
+  input: UndoServiceInput,
+): Promise<UndoServiceResult> {
   const leases = await deps.store.findActiveLeases(record.issueId);
-  // The groomer's own lease does not block; any other worker does.
-  if (leases.some((lease) => lease.agentName !== "hosted-groomer")) {
-    return refused("issue_claimed", "The issue is claimed by another worker");
+  // Any active lease — a worker's or the groomer's own — excludes the undo:
+  // a live holder may still write labels or local state underneath it, and a
+  // holder that crashed within its lease window may resume.
+  if (leases.length > 0) {
+    return refused("issue_claimed", "The issue holds an active worker or groomer lease");
   }
 
   const claimed = await deps.applicationStore.claimUndo(input.applicationKey, {
@@ -464,6 +663,9 @@ export async function undoGroomingApplication(
   });
   if (!claimed) return refused("busy", "Another undo attempt holds this application key");
 
+  // The attempt version this undo's claim took (`claimUndo` increments it),
+  // which the release is fenced to.
+  const heldAttempts = record.attempts + 1;
   try {
     const liveLabels = await deps.github.fetchLabels(record.repoFullName, record.issueNumber);
     const liveIssue = await deps.store.readIssue(record.issueId);
@@ -488,16 +690,13 @@ export async function undoGroomingApplication(
     if (plan.state === "drift") {
       return refused("drift", "Live state drifted from the applied mutation; undo refused");
     }
+    // Unreachable while planUndo's contract holds — an unreadable label set
+    // is refused as `unavailable` above — so fail closed if it ever changes.
+    if (liveLabels === null) {
+      return refused("labels_unavailable", "The live labels could not be read");
+    }
     if (plan.state === "already-undone") {
-      return {
-        status: "completed",
-        outcome: "already_undone",
-        steps: [],
-        auditLogId: null,
-        applicationKey: input.applicationKey,
-        repoFullName: record.repoFullName,
-        issueNumber: record.issueNumber,
-      };
+      return await reconcileAlreadyUndone(deps, record, liveLabels, input);
     }
 
     const execution = await applyUndo({
@@ -511,6 +710,8 @@ export async function undoGroomingApplication(
       actor: input.actor,
       note: input.note ?? null,
       snapshots: usable,
+      observedLabelsBefore: liveLabels,
+      landingRunId: latestLandingRunId,
     });
 
     return {
@@ -523,6 +724,62 @@ export async function undoGroomingApplication(
       issueNumber: record.issueNumber,
     };
   } finally {
-    await deps.applicationStore.releaseUndo(input.applicationKey, record.status);
+    // Fenced to the attempt version this undo took: a successor that claimed
+    // the key in the meantime keeps its own status.
+    await deps.applicationStore.releaseUndo(input.applicationKey, record.status, heldAttempts);
   }
+}
+
+/**
+ * The already-undone answer, reconciled (#1738 review): a repeated undo whose
+ * first completion left no audit receipt is an unproven mutation, so the
+ * reconciliation is recorded durably instead of letting the missing receipt
+ * pass as a silent success. A repeated undo whose receipt exists writes
+ * nothing — the original contract.
+ */
+async function reconcileAlreadyUndone(
+  deps: UndoServiceDeps,
+  record: UndoApplicationRecord,
+  liveLabels: string[],
+  input: UndoServiceInput,
+): Promise<UndoServiceResult> {
+  const notes = await deps.store.listUndoAuditNotes(record.issueId);
+  if (undoAuditReceiptExists(notes, input.applicationKey)) {
+    return {
+      status: "completed",
+      outcome: "already_undone",
+      steps: [],
+      auditLogId: null,
+      applicationKey: input.applicationKey,
+      repoFullName: record.repoFullName,
+      issueNumber: record.issueNumber,
+    };
+  }
+  const auditLogId = await deps.store.createAuditLog({
+    actor: input.actor,
+    action: "groomer_undo",
+    repoFullName: record.repoFullName,
+    issueNumber: record.issueNumber,
+    issueId: record.issueId,
+    beforeLabels: liveLabels,
+    afterLabels: liveLabels,
+    success: true,
+    errorMessage: null,
+    notes: JSON.stringify({
+      applicationKey: input.applicationKey,
+      outcome: "already_undone",
+      reconciled: true,
+      steps: [],
+      note: input.note ?? null,
+    }),
+  });
+  return {
+    status: "completed",
+    outcome: "already_undone",
+    steps: [],
+    auditLogId,
+    applicationKey: input.applicationKey,
+    repoFullName: record.repoFullName,
+    issueNumber: record.issueNumber,
+  };
 }

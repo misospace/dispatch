@@ -199,6 +199,31 @@ describe("issue mutation guard", () => {
     expect(prisma.issueMutationGuard.create).toHaveBeenCalledTimes(2);
   });
 
+  it("removes a new groom-undo guard after a leaked throw so the issue is never wedged (#1738 review)", async () => {
+    // The undo has no resume branch: a leaked throw (a GitHub read failing
+    // mid-undo, a store outage) deletes the anchor instead of leaving a
+    // demoted row that would refuse every writer on the issue.
+    let stored: any = null;
+    vi.mocked(prisma.issueMutationGuard.create as any).mockImplementation(async ({ data }: any) => {
+      if (stored) throw { code: "P2002" };
+      stored = { ...data };
+      return stored;
+    });
+    vi.mocked(prisma.issueMutationGuard.findUnique as any).mockImplementation(async () => stored);
+    vi.mocked(prisma.issueMutationGuard.deleteMany as any).mockImplementation(async ({ where }: any) => {
+      if (stored?.ownerToken !== where.ownerToken) return { count: 0 };
+      stored = null;
+      return { count: 1 };
+    });
+    const undoRequest = { issueId: "issue-1", operation: "groom-undo" };
+    await expect(
+      withIssueMutationGuard(undoRequest, async () => { throw new Error("github read failed"); }),
+    ).rejects.toThrow("github read failed");
+    expect(stored).toBeNull();
+    const retry = await withIssueMutationGuard(undoRequest, async () => ({ complete: true, value: "undone" }));
+    expect(retry).toMatchObject({ status: "completed", value: "undone" });
+  });
+
   it("allows only the exact same agent to resume a nonexecuting stale-release (#1251)", async () => {
     // The stale-work sweep fences its whole decide-and-release pipeline under
     // "stale-release". A failed release leaves the guard non-executing; the

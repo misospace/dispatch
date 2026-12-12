@@ -909,8 +909,15 @@ export interface ApplicationStore {
    * concurrent grooming attempt is refused instead of racing the undo.
    */
   claimUndo(applicationKey: string, seen: ApplicationRecord): Promise<boolean>;
-  /** Release the undo lock, restoring the key's pre-undo status. */
-  releaseUndo(applicationKey: string, status: string): Promise<void>;
+  /**
+   * Release the undo lock, restoring the key's pre-undo status — fenced to
+   * the attempt version the undo's own `claimUndo` took (`claimUndo`
+   * increments `attempts`, so the holder knows it exactly). A successor
+   * that claimed the key in the meantime (its CAS bumped `attempts`, or its
+   * `save` moved the status) matches nothing here, so a stale undo never
+   * overwrites the successor's state.
+   */
+  releaseUndo(applicationKey: string, preStatus: string, heldAttempts: number): Promise<void>;
   /** Whether a hosted-groomer comment was recorded on this issue since `since`. */
   hasRecentComment(issueId: string, since: Date): Promise<boolean>;
   /**
@@ -1653,9 +1660,15 @@ export function makePrismaApplicationStore(client: ApplicationStoreClient): Appl
       });
       return count > 0;
     },
-    async releaseUndo(applicationKey, status) {
-      // Only the status: the applier's step record must survive the undo.
-      await delegate.update({ where: { applicationKey }, data: { status } });
+    async releaseUndo(applicationKey, preStatus, heldAttempts) {
+      // Only the status, and only while the key still carries the attempt
+      // version this undo's claim took: the applier's step record must
+      // survive the undo, and a successor that resumed or re-claimed the key
+      // in the meantime keeps its own state (its bump matches no row here).
+      await delegate.updateMany({
+        where: { applicationKey, status: "in_progress", attempts: heldAttempts },
+        data: { status: preStatus },
+      });
     },
     async hasRecentComment(issueId, since) {
       // A run's comment lands between its createdAt and its last update, so

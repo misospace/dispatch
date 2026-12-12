@@ -2,14 +2,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { mocks } = vi.hoisted(() => ({
   mocks: {
-    authorizeGroomerRequest: vi.fn(),
+    authorizeRequest: vi.fn(),
     undoGroomingApplication: vi.fn(),
     enforceRateLimit: vi.fn(),
   },
 }));
 
 vi.mock("@/lib/auth", () => ({
-  authorizeGroomerRequest: mocks.authorizeGroomerRequest,
+  authorizeRequest: mocks.authorizeRequest,
   authErrorResponse: vi.fn((auth: { forbidden?: boolean }) =>
     new Response(JSON.stringify({ error: auth.forbidden ? "Forbidden" : "Unauthorized" }), {
       status: auth.forbidden ? 403 : 401,
@@ -48,7 +48,7 @@ function completed(outcome: "complete" | "partial" | "failed" | "already_undone"
 describe("POST /api/groomer/applications/[applicationKey]/undo", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.authorizeGroomerRequest.mockResolvedValue({
+    mocks.authorizeRequest.mockResolvedValue({
       authorized: true,
       type: "basic",
       actor: "operator",
@@ -59,14 +59,14 @@ describe("POST /api/groomer/applications/[applicationKey]/undo", () => {
   });
 
   it("rejects a worker-tier token", async () => {
-    mocks.authorizeGroomerRequest.mockResolvedValue({ authorized: false, forbidden: true, requiredTier: "maintainer" });
+    mocks.authorizeRequest.mockResolvedValue({ authorized: false, forbidden: true, requiredTier: "maintainer" });
     const response = await POST(request(), context);
     expect(response.status).toBe(403);
     expect(mocks.undoGroomingApplication).not.toHaveBeenCalled();
   });
 
   it("rejects an anonymous caller", async () => {
-    mocks.authorizeGroomerRequest.mockResolvedValue({ authorized: false });
+    mocks.authorizeRequest.mockResolvedValue({ authorized: false });
     const response = await POST(request(), context);
     expect(response.status).toBe(401);
     expect(mocks.undoGroomingApplication).not.toHaveBeenCalled();
