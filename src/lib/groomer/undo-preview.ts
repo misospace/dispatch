@@ -9,13 +9,20 @@
  * The live state is compared strictly against the recorded post-state: an
  * unrelated label added after the landing is drift, because an undo that
  * overwrites an intervening human decision is worse than no undo at all.
+ *
+ * A claimed application and a claimed issue are refused as `in_progress`.
+ * Both can still move the issue, so a preview of them describes a state that
+ * is not final.
  */
+
+import { AGENT_PREFIX } from "@/types";
 
 import { resolveLatestLandingRunId, undoSnapshotIsConsumable } from "./mutation-applier";
 
 export type UndoPreviewRefusalReason =
   | "unknown_application"
   | "not_undoable"
+  | "in_progress"
   | "stale"
   | "already_undone"
   | "unavailable";
@@ -34,6 +41,15 @@ export interface UndoPreviewSnapshotRow {
   reasonAfter: string | null;
   invalidated: boolean;
   groomingRunId: string | null;
+}
+
+/** The application row the preview reads. */
+export interface UndoPreviewApplication {
+  applicationKey: string;
+  repoFullName: string;
+  issueNumber: number;
+  /** The applier's claim state: `in_progress` while the key is still claimed. */
+  status: string;
 }
 
 /** One landing receipt for an application key, newest `undoLandedAt` first. */
@@ -78,11 +94,15 @@ export interface UndoPreview {
   dimensions: UndoPreviewDimension[];
 }
 
-/** The application outcomes that mean the mutation actually landed. */
-const LANDED_APPLICATION_OUTCOMES = new Set(["applied", "partial"]);
-
-/** The snapshot outcomes that describe a landed mutation. */
-const LANDED_SNAPSHOT_OUTCOMES = new Set(["applied", "partial", "noop"]);
+/**
+ * The application outcomes that mean the mutation landed.
+ *
+ * The run's `applyOutcome` and a snapshot row's `outcome` are written from the
+ * same application outcome, so one set names both. A `noop` application is a
+ * landed local-only move: the applier had no GitHub write to make, but the
+ * lane or reason write landed and recorded its pre-state (#1846 review).
+ */
+const LANDED_OUTCOMES = new Set(["applied", "partial", "noop"]);
 
 /** The snapshot dimensions this preview can invert. */
 const KNOWN_STEP_NAMES = new Set([
@@ -111,6 +131,14 @@ function sameSet(a: Set<string>, b: Set<string>): boolean {
     if (!b.has(value)) return false;
   }
   return true;
+}
+
+/** The agent that claims the issue, if the live labels name one. */
+function claimingAgent(liveLabels: string[]): string | null {
+  for (const label of liveLabels) {
+    if (label.startsWith(AGENT_PREFIX)) return label.slice(AGENT_PREFIX.length);
+  }
+  return null;
 }
 
 function labelDimension(row: UndoPreviewSnapshotRow, liveLabels: string[]): UndoPreviewDimension {
@@ -162,13 +190,13 @@ export interface UndoPreviewLocalState {
 /**
  * The half of the preview that needs no live read.
  *
- * An unknown key, a landing that never happened, an observe-mode or failed
- * application, and a missing, superseded or unsupported pre-state are all
- * decidable from the stored rows, so a caller can refuse a hopeless preview
- * without spending a GitHub read on it.
+ * An unknown key, a claimed application, a landing that never happened, an
+ * observe-mode or failed application, and a missing, superseded or unsupported
+ * pre-state are all decidable from the stored rows, so a caller can refuse a
+ * hopeless preview without spending a GitHub read on it.
  */
 export function resolveUndoPreviewLocalState(input: {
-  application: { applicationKey: string; repoFullName: string; issueNumber: number } | null;
+  application: UndoPreviewApplication | null;
   runs: UndoPreviewRun[];
   snapshots: UndoPreviewSnapshotRow[];
 }): UndoPreviewLocalState {
@@ -177,6 +205,18 @@ export function resolveUndoPreviewLocalState(input: {
   if (application === null) {
     return {
       refusal: { reason: "unknown_application", message: "No grooming application found for that key" },
+      consumable: [],
+    };
+  }
+
+  // A claimed application can still land, so it is refused before the landing
+  // gate reads its missing receipt as "never landed" (#1846 review).
+  if (application.status === "in_progress") {
+    return {
+      refusal: {
+        reason: "in_progress",
+        message: "this grooming application is still claimed and can still land",
+      },
       consumable: [],
     };
   }
@@ -205,7 +245,7 @@ export function resolveUndoPreviewLocalState(input: {
   if (
     landingRun.applyOutcome !== null &&
     landingRun.applyOutcome !== undefined &&
-    !LANDED_APPLICATION_OUTCOMES.has(landingRun.applyOutcome)
+    !LANDED_OUTCOMES.has(landingRun.applyOutcome)
   ) {
     return {
       refusal: { reason: "not_undoable", message: "the application did not land, so there is nothing to undo" },
@@ -226,7 +266,7 @@ export function resolveUndoPreviewLocalState(input: {
       consumable: [],
     };
   }
-  if (consumable.some((row) => !LANDED_SNAPSHOT_OUTCOMES.has(row.outcome))) {
+  if (consumable.some((row) => !LANDED_OUTCOMES.has(row.outcome))) {
     return {
       refusal: { reason: "not_undoable", message: "the recorded mutation did not land" },
       consumable: [],
@@ -249,13 +289,13 @@ export function resolveUndoPreviewLocalState(input: {
  * Plan the undo of one applied groomer mutation, or explain why it cannot be
  * planned.
  *
- * The refusal order is fixed: an unknown key, an application that never
- * landed, a landing that is not undoable, a missing or superseded pre-state,
- * an unreadable live state, drift, and finally an undo that is already in
- * place.
+ * The refusal order is fixed: an unknown key, a claimed application, an
+ * application that never landed, a landing that is not undoable, a missing or
+ * superseded pre-state, an unreadable live state, drift, a claimed issue, and
+ * finally an undo that is already in place.
  */
 export function planUndoPreview(input: {
-  application: { applicationKey: string; repoFullName: string; issueNumber: number } | null;
+  application: UndoPreviewApplication | null;
   runs: UndoPreviewRun[];
   snapshots: UndoPreviewSnapshotRow[];
   liveLabels: string[] | null;
@@ -298,6 +338,14 @@ export function planUndoPreview(input: {
       message: "the live state no longer matches the recorded post-state",
       dimensions,
     };
+  }
+  // A claimed issue can still be worked on, so an undo of it describes a state
+  // that is not final (#1846 review). The claim is refused even when it
+  // predates the mutation: the preview cannot prove that a worker does not
+  // rely on the state the grooming moved.
+  const claim = claimingAgent(liveLabels);
+  if (claim !== null) {
+    return refuse("in_progress", `the issue is claimed by ${claim} and work is in progress`);
   }
   if (dimensions.every((dimension) => dimension.state === "at-target")) {
     return {

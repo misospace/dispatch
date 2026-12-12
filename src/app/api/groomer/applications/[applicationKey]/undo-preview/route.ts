@@ -18,6 +18,7 @@ const MAX_APPLICATION_KEY_LENGTH = 128;
 const REFUSAL_STATUS: Record<UndoPreviewRefusalReason, number> = {
   unknown_application: 404,
   not_undoable: 409,
+  in_progress: 409,
   stale: 409,
   already_undone: 409,
   unavailable: 503,

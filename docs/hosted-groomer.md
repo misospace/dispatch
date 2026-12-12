@@ -552,6 +552,8 @@ The path parameter is the `applicationKey` of the `GroomingApplication` row that
 
 Only a maintainer token can call the endpoint. A worker token and an anonymous caller both receive `403`.
 
+The middleware answers `401` to an anonymous API request before the route runs when the instance runs with `DISPATCH_AUTH_MODE=basic`. That gate applies to every API route in the repository. The `oidc`, `disabled` and unset modes let the request reach the route, and the route answers `403`.
+
 The response lists one dimension for each field that the mutation touched:
 
 - `labels` — the labels that an undo removes, and the labels that an undo restores.
@@ -566,10 +568,13 @@ Every dimension reports a state:
 
 The label comparison is strict. The live label set must equal the recorded post-state exactly. A label that a person added after the landing counts as drift, because an undo that overwrites that decision is worse than no undo at all.
 
+A lane move or a reason move lands without a GitHub write, so its application outcome is `noop`. The endpoint previews such a landing. The recorded pre-state of a local move is as reversible as the pre-state of a label move.
+
 The endpoint refuses with a reason instead of a diff:
 
 - `unknown_application` — no application matches the key.
 - `not_undoable` — the run never landed the mutation, or no snapshot names a reversible field.
+- `in_progress` — the grooming application is still claimed, or the issue carries an `agent/*` claim. Both can still move the issue, so the endpoint refuses instead of reporting a diff.
 - `stale` — the live state drifted from the recorded post-state.
 - `already_undone` — the recorded pre-state is already in place.
 - `unavailable` — the live labels or the issue could not be read.

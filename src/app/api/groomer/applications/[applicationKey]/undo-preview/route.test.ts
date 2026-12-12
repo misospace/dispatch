@@ -160,6 +160,95 @@ describe("GET /api/groomer/applications/[applicationKey]/undo-preview", () => {
     expect(mocks.fetchLabels).not.toHaveBeenCalled();
   });
 
+  it("returns 409 with the in-progress reason for a claimed application", async () => {
+    mocks.findApplication.mockResolvedValue({
+      applicationKey: "key-1",
+      issueId: "issue-1",
+      repoFullName: "org/repo",
+      issueNumber: 42,
+      status: "in_progress",
+      groomingRunId: "run-2",
+    });
+
+    const res = await GET(request(), { params: params() });
+
+    expect(res.status).toBe(409);
+    const body = await res.json();
+    expect(body.reason).toBe("in_progress");
+    expect(body.error).toBe("this grooming application is still claimed and can still land");
+    expect(mocks.fetchLabels).not.toHaveBeenCalled();
+  });
+
+  it("returns 409 with the in-progress reason for a claimed issue", async () => {
+    mocks.listSnapshots.mockResolvedValue([
+      {
+        stepName: "lane",
+        outcome: "applied",
+        labelsBefore: [],
+        labelsAfter: [],
+        laneBefore: "backlog",
+        laneAfter: "local",
+        reasonBefore: null,
+        reasonAfter: null,
+        invalidated: false,
+        groomingRunId: "run-2",
+      },
+    ]);
+    mocks.fetchLabels.mockResolvedValue(["status/ready", "agent/worker"]);
+
+    const res = await GET(request(), { params: params() });
+
+    expect(res.status).toBe(409);
+    const body = await res.json();
+    expect(body.reason).toBe("in_progress");
+    expect(body.error).toBe("the issue is claimed by worker and work is in progress");
+  });
+
+  it("returns the inverse diff of a landed local-only mutation", async () => {
+    mocks.listLandingRuns.mockResolvedValue([
+      {
+        id: "run-2",
+        mode: "auto",
+        dryRun: false,
+        applyOutcome: "noop",
+        undoLandedAt: new Date("2026-02-02T00:00:00.000Z"),
+      },
+    ]);
+    mocks.listSnapshots.mockResolvedValue([
+      {
+        stepName: "lane",
+        outcome: "noop",
+        labelsBefore: [],
+        labelsAfter: [],
+        laneBefore: "backlog",
+        laneAfter: "local",
+        reasonBefore: null,
+        reasonAfter: null,
+        invalidated: false,
+        groomingRunId: "run-2",
+      },
+    ]);
+    mocks.readIssue.mockResolvedValue({
+      currentLane: "local",
+      needsInfoReason: null,
+      blockedReason: null,
+      notReadyReason: null,
+    });
+
+    const res = await GET(request(), { params: params() });
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.undoable).toBe(true);
+    expect(body.dimensions).toHaveLength(1);
+    expect(body.dimensions[0]).toMatchObject({
+      stepName: "lane",
+      field: "currentLane",
+      state: "at-source",
+      restore: "backlog",
+    });
+  });
+
   it("returns 404 for an unknown application key", async () => {
     mocks.findApplication.mockResolvedValue(null);
 

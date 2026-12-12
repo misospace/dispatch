@@ -7,7 +7,7 @@ import {
   type UndoPreviewSnapshotRow,
 } from "./undo-preview";
 
-const APPLICATION = { applicationKey: "key-1", repoFullName: "org/repo", issueNumber: 42 };
+const APPLICATION = { applicationKey: "key-1", repoFullName: "org/repo", issueNumber: 42, status: "applied" };
 
 const NEWEST_RUN: UndoPreviewRun = {
   id: "run-2",
@@ -153,6 +153,62 @@ describe("planUndoPreview", () => {
     expect(preview.undoable).toBe(false);
     expect(preview.reason).toBe("stale");
     expect(preview.dimensions[0]?.state).toBe("drift");
+  });
+
+  it("plans the inverse diff of a landed local-only mutation", () => {
+    // A lane or reason move lands without a GitHub write, so the application
+    // outcome is `noop` while the recorded pre-state is still a real inverse.
+    const preview = planUndoPreview({
+      application: APPLICATION,
+      runs: [{ ...NEWEST_RUN, applyOutcome: "noop" }, PREVIOUS_RUN],
+      snapshots: [{ ...LANE_SNAPSHOT, outcome: "noop" }],
+      liveLabels: ["priority/p2", "status/ready"],
+      liveIssue: LIVE_ISSUE,
+    });
+
+    expect(preview.undoable).toBe(true);
+    expect(preview.reason).toBeNull();
+    expect(preview.dimensions).toEqual([
+      {
+        stepName: "lane",
+        field: "currentLane",
+        state: "at-source",
+        current: "local",
+        removals: [],
+        additions: [],
+        restore: "backlog",
+      },
+    ]);
+  });
+
+  it("refuses an application that is still claimed", () => {
+    const preview = planUndoPreview({
+      application: { ...APPLICATION, status: "in_progress" },
+      runs: LANDING_RUNS,
+      snapshots: [LABELS_SNAPSHOT],
+      liveLabels: ["priority/p2", "status/ready"],
+      liveIssue: LIVE_ISSUE,
+    });
+
+    expect(preview.undoable).toBe(false);
+    expect(preview.reason).toBe("in_progress");
+    expect(preview.message).toBe("this grooming application is still claimed and can still land");
+  });
+
+  it("refuses a claimed issue", () => {
+    // A lane-only landing records no label post-state, so the claim is the
+    // only evidence that the issue is still in progress.
+    const preview = planUndoPreview({
+      application: APPLICATION,
+      runs: LANDING_RUNS,
+      snapshots: [LANE_SNAPSHOT],
+      liveLabels: ["priority/p2", "status/ready", "agent/worker"],
+      liveIssue: LIVE_ISSUE,
+    });
+
+    expect(preview.undoable).toBe(false);
+    expect(preview.reason).toBe("in_progress");
+    expect(preview.message).toBe("the issue is claimed by worker and work is in progress");
   });
 
   it("refuses an observe-mode application", () => {
