@@ -3122,9 +3122,10 @@ describe("review-lane restore after the rebase prerequisite clears (#1817)", () 
       item.agentHandouts = ["alpha@1"];
       item.handoutReceipts = ["receipt-1"];
       item.handoutAcks = ["alpha@1"];
-      // The settlement proof: a finished run stamped with the attempt
-      // identity, an hour old — past the settlement grace, so the writer
-      // classifies `settled`.
+      // Advisory telemetry only (#1842): a finished run stamped with the
+      // attempt identity, an hour old — past the settlement grace, so the
+      // writer classifies `settled`. It never authorizes a restore: the
+      // dispatch evidence above is what the gate defers on.
       client.runs.push({
         id: `run-${item.id}`,
         prFixQueueItemId: item.id,
@@ -3150,9 +3151,9 @@ describe("review-lane restore after the rebase prerequisite clears (#1817)", () 
     headSha: "head-2",
   } as const;
 
-  it("re-queues a prerequisite row onto the review lane when the conflict clears", async () => {
+  it("re-queues a verified undispatched prerequisite row onto the review lane when the conflict clears", async () => {
     const client = makeLedgerClient();
-    const item = await prerequisiteRow(client);
+    const item = await prerequisiteRow(client, { dispatched: false });
 
     const cleared = await clearResolvedConflictItems(client, CLEARED);
 
@@ -3161,7 +3162,7 @@ describe("review-lane restore after the rebase prerequisite clears (#1817)", () 
     expect(item.status).toBe("QUEUED");
     expect(item.generation, "a fresh attempt").toBe(2);
     expect(item.attemptType ?? null, "the per-attempt lane stamp is cleared").toBeNull();
-    expect(item.agentHandouts, "the per-attempt hand-out records are cleared").toEqual([]);
+    expect(item.agentHandouts, "no hand-out records ride into the fresh attempt").toEqual([]);
     expect(item.attemptHeadSha, "the attempt baseline is refreshed to the observed head").toBe("head-2");
     expect(item.conflictState ?? null, "the marker is cleared in the same fenced write").toBeNull();
     expect(item.conflictHeadSha ?? null).toBeNull();
@@ -3225,10 +3226,13 @@ describe("review-lane restore after the rebase prerequisite clears (#1817)", () 
   // ─── #1817 review: the restore never races a writer ─────────────────────
   //
   // The restore opens a fresh attempt and erases the per-generation hand-out
-  // records, so a mergeability observation alone is never enough: the write
-  // is gated on the exact attempt settlement (the attempt-writer contract,
-  // #1840) or a verified undispatched row, and pinned on the dispatch /
-  // receipt / evidence-sequence identity the decision read.
+  // records, so a mergeability observation alone is never enough: a QUEUED
+  // row restores only when verified UNDISPATCHED at the current generation,
+  // a FIXED row's settlement landed by definition, and ANY current dispatch
+  // evidence defers — generation-level attempt-writer telemetry is advisory
+  // only (#1842) and must never authorize clearing a hand-out. The write is
+  // pinned on the dispatch / receipt / evidence-sequence identity the
+  // decision read.
 
   it("holds the restore against a live acknowledged writer: the marker stays", async () => {
     const client = makeLedgerClient();
@@ -3297,7 +3301,10 @@ describe("review-lane restore after the rebase prerequisite clears (#1817)", () 
 
   it("a concurrent hand-out that lands mid-sweep misses the restore's CAS pin", async () => {
     const client = makeLedgerClient();
-    const item = await prerequisiteRow(client);
+    // Undispatched at the decision read: the gate passes, and the rendezvous
+    // below lands the hand-out in the read→write gap — the CAS pins the EXACT
+    // undispatched identity the decision read, so the append misses them.
+    const item = await prerequisiteRow(client, { dispatched: false });
 
     // Materialized reads: the clear's `existing` is a snapshot, not a live
     // pointer a concurrent write mutates in place.
@@ -3308,12 +3315,13 @@ describe("review-lane restore after the rebase prerequisite clears (#1817)", () 
     };
     // Rendezvous: the hand-out lands just before the clear's write, the way
     // a committed concurrent transaction lands before Postgres re-checks the
-    // UPDATE predicate. The restore's receipt pin misses it.
+    // UPDATE predicate. The restore's dispatch/receipt pins miss it.
     let interleaved = false;
     const originalUpdateMany = client.prFixQueueItem.updateMany;
     client.prFixQueueItem.updateMany = async (args: any) => {
       if (!interleaved) {
         interleaved = true;
+        item.dispatchedGeneration = item.generation;
         item.dispatchedAt = new Date();
         item.agentHandouts = ["alpha@1", "beta@2"];
         item.handoutAcks = ["alpha@1", "beta@2"];
@@ -3333,27 +3341,27 @@ describe("review-lane restore after the rebase prerequisite clears (#1817)", () 
     expect(item.conflictState, "the marker survives a given-up restore").toBe("CONFLICTING");
   });
 
-  it("restores on a settled success whose settlement never landed, fencing the stale write", async () => {
+  it("holds the restore on settled telemetry while a current receipt stands (#1842)", async () => {
     const client = makeLedgerClient();
     const item = await prerequisiteRow(client);
     // The success report's run is stamped and finished past the grace
-    // (settled), but the row is STILL QUEUED — the queue settlement did not
-    // land. The writer is provably done, so the restore may proceed.
+    // (settled), but the row STILL carries its hand-out receipt: the
+    // classifier is generation-level ADVISORY telemetry — an old finished
+    // report says nothing about receipt rotation, and a new receipt in the
+    // same generation may belong to a writer the gate cannot see. Telemetry
+    // never authorizes clearing a hand-out: the marker and the receipt
+    // stay, and normal settlement or the operator's explicit release (#1842)
+    // moves the row.
 
     const cleared = await clearResolvedConflictItems(client, CLEARED);
 
-    expect(cleared).toBe(true);
-    expect(item.type).toBe("REVIEW_FEEDBACK");
-    expect(item.generation).toBe(2);
-    expect(item.handoutReceipts, "the consumed generation's records are erased").toEqual([]);
-    // The delayed settlement write, pinned on the identity the row had
-    // before the restore, misses: the fencing contract fences it out.
-    const stale = await client.prFixQueueItem.updateMany({
-      where: { id: item.id, generation: 1, handoutReceipts: { equals: ["receipt-1"] } },
-      data: { status: "FIXED" },
-    });
-    expect(stale.count, "the stale settlement write misses the restored row").toBe(0);
+    expect(cleared, "aged telemetry is not affirmative authorization").toBe(false);
+    expect(item.type).toBe("REBASE");
     expect(item.status).toBe("QUEUED");
+    expect(item.generation, "no fresh attempt minted").toBe(1);
+    expect(item.handoutReceipts, "the current receipt is preserved").toEqual(["receipt-1"]);
+    expect(item.agentHandouts).toEqual(["alpha@1"]);
+    expect(item.conflictState, "the marker is preserved while waiting").toBe("CONFLICTING");
   });
 
   it("defers the whole clear on an UNKNOWN mergeability observation", async () => {
@@ -3411,7 +3419,7 @@ describe("review-lane restore after the rebase prerequisite clears (#1817)", () 
       { id: "r3", actorLogin: "octocat", state: "COMMENTED", commitId: "head-2", submittedAt: "2026-10-02T10:00:00Z" },
     ]) {
       const client = makeLedgerClient();
-      const item = await prerequisiteRow(client);
+      const item = await prerequisiteRow(client, { dispatched: false });
 
       const cleared = await clearResolvedConflictItems(client, {
         ...CLEARED,

@@ -1286,16 +1286,19 @@ function hasCurrentGenerationDispatch(row: {
  * - a FIXED row's attempt settled by definition — the settlement landed, that
  *   is what FIXED records — and the restore write's CAS pins (generation,
  *   dispatch stamp, receipts, evidence sequence) fence any concurrent re-open;
- * - a QUEUED row restores only when its current attempt is SETTLED under the
- *   attempt-writer contract (#1840: the run ledger proves execution ended and
- *   the settlement left its grace window), or when the row is verified
- *   UNDISPATCHED at the current generation (no writer exists to fence).
+ * - a QUEUED row restores only when it is verified UNDISPATCHED at the current
+ *   generation (no dispatch stamp, no hand-out, no receipt, no ack — there is
+ *   no writer to fence).
  *
- * A live run, a settling report, or an unknown writer WITH dispatch evidence
- * all defer: the conflict marker stays and the next sweep re-decides. A
- * delayed settlement that lands after the restore misses the restore's
- * generation pin and is fenced out as stale — the fencing contract already
- * handles it.
+ * ANY current dispatch evidence defers: the conflict marker stays and the next
+ * sweep re-decides. Generation-level attempt-writer telemetry is advisory only
+ * (#1842) and must never authorize clearing a hand-out: a finished old run
+ * alongside a CURRENT receipt in the same generation still leaves a rotated
+ * writer the gate cannot see, and the CAS pins fence rotations AFTER the read,
+ * not an already-rotated writer. The row waits for its normal settlement (a
+ * landed report reopens a FIXED row through the branch above) or the operator's
+ * explicit dead-writer release (#1842); the classifier survives only as the
+ * live/settling advisory veto.
  */
 async function restoreWriterMayProceed(
   client: PrFixQueueClient,
@@ -1309,7 +1312,6 @@ async function restoreWriterMayProceed(
     headSha: headSha ?? null,
     attemptHeadSha: row.attemptHeadSha ?? null,
   });
-  if (evidence.state === "settled") return true;
   if (evidence.state === "live" || evidence.state === "settling") return false;
   return !hasCurrentGenerationDispatch(row);
 }
@@ -1538,8 +1540,8 @@ export async function clearResolvedConflictItems(
         // are the proof that only the PREREQUISITE finished.
         //
         // And the restore never races a writer (#1817 review): a QUEUED row
-        // restores only when its attempt is settled under the attempt-writer
-        // contract or the row is verified undispatched — see
+        // restores only when verified undispatched — any current dispatch
+        // evidence defers, telemetry included (#1842) — see
         // `restoreWriterMayProceed`.
         const ledger = isPrerequisiteRebaseRow ? await readReviewEvidenceRows(tx, existing.id) : [];
         const reconciliation = reconcileReviewEvidence({
