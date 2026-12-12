@@ -718,6 +718,44 @@ describe("review-evidence reconciliation before rebase routing (#1817)", () => {
     expect(after.conflictState).toBe("CONFLICTING");
   });
 
+  it("reconciles at the OBSERVED head, not the attempt baseline: a later review at the new head supersedes", async () => {
+    const client = makeClient();
+    // #1817 review: the row's `attemptHeadSha` is an IMMUTABLE older head the
+    // attempt was dispatched at. A reviewer's later review names the CURRENT
+    // (observed) head, so the reconciliation must read the observed head —
+    // preferring the attempt baseline would never match the newer review.
+    const OLD_BASELINE = "0".repeat(40);
+    seedReviewRow(client, { attemptHeadSha: OLD_BASELINE });
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([
+      liveReview({ id: 900 }),
+      // The SAME reviewer's own affirmative disposition at the observed head.
+      liveReview({ id: 901, state: "APPROVED", submittedAt: "2026-10-08T11:00:00Z", commitId: HEAD }),
+    ]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput(HEAD) as any);
+
+    const after = client.items[0];
+    expect(after.type, "the standing finding is superseded at the observed head").toBe("REBASE");
+    expect(after.conflictState ?? null).toBeNull();
+  });
+
+  it("defers supersession when the observed head is unobserved: no head, no review can supersede", async () => {
+    const client = makeClient();
+    seedReviewRow(client);
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([
+      liveReview({ id: 900 }),
+      liveReview({ id: 901, state: "APPROVED", submittedAt: "2026-10-08T11:00:00Z" }),
+    ]);
+
+    await enqueuePrFixItem(client, { ...conflictEnqueueInput(HEAD), headSha: undefined } as any);
+
+    const after = client.items[0];
+    expect(after.type, "an unobserved head authorizes no supersession").toBe("REVIEW_FEEDBACK");
+    expect(after.conflictState, "the finding keeps the row on the review lane").toBe("CONFLICTING");
+  });
+
   it("does not re-route a BLOCKED (human_decision) review row with cleared review evidence", async () => {
     const client = makeClient();
     seedReviewRow(client, {
@@ -977,6 +1015,32 @@ describe("prerequisite rebase routing for a conflicted review row (#1817)", () =
       expect(after.outcome).toBe(held.outcome);
       expect(after.reason, "the hold's reason is not silently replaced").toBe("Review feedback needs fixes");
     }
+  });
+
+  it("does not flip a row a writer holds right now: a current-generation dispatch stamp defers the flip", async () => {
+    const client = makeClient();
+    // The exact settled prerequisite, not generic stagnation (#1817 review):
+    // a dispatch stamp naming the CURRENT generation means a writer holds the
+    // attempt — retyping the row mid-hand-out would swap the work under a
+    // live writer on a stale stagnation count.
+    seedReviewRow(client, {
+      stagnationCount: 1,
+      dispatchedGeneration: 1,
+      dispatchedAt: new Date(Date.UTC(2026, 10, 8, 12, 0, 0)),
+      agentHandouts: ["alpha@1"],
+      handoutReceipts: ["receipt-1"],
+    });
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "the row waits for its live writer — no retype under it").toBe("REVIEW_FEEDBACK");
+    expect(after.status).toBe("QUEUED");
+    expect(after.generation).toBe(1);
+    expect(after.stagnationCount, "the counters are untouched").toBe(1);
+    expect(after.conflictState, "the marker still tracks the conflict").toBe("CONFLICTING");
   });
 
   it("is idempotent across repeated CONFLICTING observations on a prerequisite row", async () => {

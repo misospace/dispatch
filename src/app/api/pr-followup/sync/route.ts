@@ -484,6 +484,18 @@ export async function POST(request: NextRequest) {
               // the head the clearing was observed at, so a re-conflict at this
               // head still reads as a transition rather than a replay.
               headSha: prHeadSha,
+              // #1817 review: the restore-time reconciliation reads the PR's
+              // live reviews — the same read this sweep already made — so a
+              // restore re-reconciles the evidence against the forge instead
+              // of a historical ledger bit. A failed fetch yields [], which
+              // keeps every finding standing (conservative).
+              liveReviews: reviews.map((review) => ({
+                id: review.id == null ? "" : String(review.id),
+                actorLogin: review.user?.login ?? null,
+                state: review.state ?? null,
+                commitId: review.commit_id ?? null,
+                submittedAt: review.submitted_at ?? null,
+              })),
             });
           }
         }

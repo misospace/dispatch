@@ -105,7 +105,6 @@ async function readLiveReviews(repo: string, pr: number): Promise<ReviewEvidence
 async function readReviewEvidenceState(
   tx: PrFixQueueClient,
   itemId: string,
-  snapshot: any,
   inputHeadSha: string | null | undefined,
   liveReviews: readonly ReviewEvidenceLiveReview[] | null,
   reconcile: boolean,
@@ -118,10 +117,13 @@ async function readReviewEvidenceState(
     // that needs the forge's live reviews.
     reconciliation: reconcile
       ? reconcileReviewEvidence({
-          // The row's CURRENT head is what a reviewer's later review must
-          // name: a review bound to an older head still stands (a head move
-          // alone never withdraws a request).
-          headSha: snapshot.attemptHeadSha ?? snapshot.headSha ?? inputHeadSha ?? null,
+          // #1817 review: the OBSERVED current head is what a reviewer's
+          // later review must name — the attempt baseline (`attemptHeadSha`)
+          // is an immutable older head a newer review would never match. An
+          // unobserved head defers: `null` authorizes no supersession, so
+          // every finding stays standing (a head move alone never withdraws
+          // a request).
+          headSha: inputHeadSha ?? null,
           ledger,
           liveReviews,
         })
@@ -452,19 +454,26 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // live there) while the review findings stay durable and become
         // eligible again once the conflict clears.
         //
-        // The flip needs PROOF that the ordinary attempt could not proceed:
-        // the findings STILL STAND (the reconciliation says `actionable` — an
-        // `unknown` verdict is no proof) AND the row already burned an attempt
-        // without proven progress (#1543 stagnation; 0 means no attempt has
-        // settled without progress yet). A held row is never re-routed, and
-        // the flip is a ROUTING input only: status, generation, outcome,
-        // lane, claimant, attempt counters and the ledger rows stay untouched.
+        // The flip needs an EXACT SETTLED PREREQUISITE, not generic
+        // stagnation: the findings STILL STAND (the reconciliation says
+        // `actionable` — an `unknown` verdict is no proof), the row already
+        // burned a settled attempt without proven progress (#1543 stagnation;
+        // 0 means no attempt has settled without progress yet), AND the row
+        // is IDLE at the current generation — a dispatch stamp naming this
+        // generation means a writer holds the attempt RIGHT NOW, and retyping
+        // it mid-hand-out would swap the work under a live writer on a stale
+        // stagnation count. A held row is never re-routed, and the flip is a
+        // ROUTING input only: status, generation, outcome, lane, claimant,
+        // attempt counters and the ledger rows stay untouched.
+        const dispatchedThisGeneration =
+          snapshot.dispatchedGeneration != null && snapshot.dispatchedGeneration === snapshot.generation;
         const reviewPrerequisiteFlip =
           type === "REBASE" &&
           snapshot.type === "REVIEW_FEEDBACK" &&
           snapshot.status === "QUEUED" &&
           reviewReconciliation?.verdict === "actionable" &&
-          (snapshot.stagnationCount ?? 0) >= 1;
+          (snapshot.stagnationCount ?? 0) >= 1 &&
+          !dispatchedThisGeneration;
 
         // #1817: the row ALREADY carries the prerequisite state — a review row
         // routed through the rebase lane: REBASE-typed, a live CONFLICTING
@@ -642,8 +651,6 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // Evidence arriving before hand-out (dispatchedGeneration !==
         // generation, or never dispatched) still joins the same attempt, as
         // before.
-        const dispatchedThisGeneration =
-          snapshot.dispatchedGeneration != null && snapshot.dispatchedGeneration === snapshot.generation;
         const isPostDispatchNewEvidence =
           !isTerminalStatus &&
           !isKnownEvidence &&
@@ -942,7 +949,6 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         return readReviewEvidenceState(
           tx,
           existing.id,
-          rowSnapshot,
           input.headSha,
           liveReviews,
           type === "REBASE",

@@ -149,6 +149,25 @@ describe("reconcileReviewEvidence (#1817)", () => {
     expect(result.standing).toEqual(["review:acme/widgets#7:900"]);
   });
 
+  it("keeps the standing review when the SAME reviewer's later review carries no affirmative disposition", () => {
+    // #1817 review: supersession requires an AFFIRMATIVE disposition
+    // (APPROVED / CHANGES_REQUESTED). A PENDING draft and a COMMENTED-only
+    // review say nothing about the standing request — they never clear it.
+    for (const state of ["PENDING", "COMMENTED"]) {
+      const result = reconcileReviewEvidence({
+        headSha: HEAD,
+        ledger: [ledgerRow("review:acme/widgets#7:900", "review", true)],
+        liveReviews: [
+          liveReview({ id: "900", submittedAt: "2026-10-08T10:00:00Z" }),
+          liveReview({ id: "901", state, submittedAt: "2026-10-08T11:00:00Z" }),
+        ],
+      });
+
+      expect(result.verdict, `a ${state} review is not a disposition`).toBe("actionable");
+      expect(result.standing).toEqual(["review:acme/widgets#7:900"]);
+    }
+  });
+
   it("keeps a CHANGES_REQUESTED review bound to an OLDER head standing", () => {
     const result = reconcileReviewEvidence({
       headSha: HEAD,

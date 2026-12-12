@@ -15,10 +15,12 @@
  * - the ledger's stored `actionable` flag is the baseline: a review that left
  *   `changes_requested`, or an inline thread that was explicitly resolved or
  *   outdated, demands no work;
- * - a reviewer's OWN later review, written against the CURRENT head and not
- *   dismissed, withdraws their earlier request — the newest-per-reviewer
- *   convention GitHub's own branch protection applies (`deriveReviewDecision`
- *   / `deriveBlockingReview`);
+ * - a reviewer's OWN later review, written against the CURRENT head and
+ *   carrying an affirmative disposition (APPROVED or CHANGES_REQUESTED),
+ *   withdraws their earlier request — the newest-per-reviewer convention
+ *   GitHub's own branch protection applies (`deriveReviewDecision` /
+ *   `deriveBlockingReview`). A PENDING draft, a COMMENTED-only review, and a
+ *   dismissed re-review are not dispositions and never withdraw a request.
  * - a head move alone withdraws nothing. A CHANGES_REQUESTED review bound to
  *   an older head still stands until that same reviewer says otherwise.
  *
@@ -61,6 +63,15 @@ export interface ReviewEvidenceReconciliation {
 
 /** The ledger kinds that carry reviewer findings. */
 export const REVIEW_EVIDENCE_KINDS = new Set(["review", "review_comment"]);
+
+/**
+ * The review states that carry an AFFIRMATIVE disposition (#1817 review):
+ * the repo's own `deriveReviewDecision` convention gives weight to APPROVED
+ * and CHANGES_REQUESTED only. A PENDING (draft) or COMMENTED-only review is
+ * not a disposition — it never withdraws an outstanding request — and neither
+ * does a DISMISSED one. Only these states supersede an earlier finding.
+ */
+const AUTHORITATIVE_REVIEW_STATES = new Set(["APPROVED", "CHANGES_REQUESTED"]);
 
 function normKind(value: string | null | undefined): string {
   return (value ?? "").trim().toLowerCase();
@@ -128,12 +139,14 @@ function isNewerReview(
 
 /**
  * Whether the reviewer's own later review withdraws an earlier request: a
- * NEWER review by the SAME actor, written against the CURRENT head, whose
- * state is not DISMISSED.
+ * NEWER review by the SAME actor, written against the CURRENT head, carrying
+ * an AFFIRMATIVE disposition (APPROVED or CHANGES_REQUESTED).
  *
  * Only that shape clears the earlier finding. Another reviewer's approval, a
- * dismissed re-review, and a head move all leave the standing request alone
- * — Dispatch must not drop a reviewer's outstanding finding on an inference.
+ * PENDING draft, a COMMENTED-only review, a dismissed re-review, and a head
+ * move all leave the standing request alone — Dispatch must not drop a
+ * reviewer's outstanding finding on an inference, nor clear it on a state
+ * that is not an affirmative disposition (#1817 review).
  */
 function supersededByOwnersLaterReview(
   live: ReviewEvidenceLiveReview,
@@ -145,7 +158,7 @@ function supersededByOwnersLaterReview(
   return liveReviews.some((candidate) => {
     if (candidate.id === live.id) return false;
     if (!candidate.actorLogin || candidate.actorLogin !== live.actorLogin) return false;
-    if (normState(candidate.state) === "DISMISSED") return false;
+    if (!AUTHORITATIVE_REVIEW_STATES.has(normState(candidate.state))) return false;
     if ((candidate.commitId ?? "").trim() !== head) return false;
     return isNewerReview(candidate, live);
   });
