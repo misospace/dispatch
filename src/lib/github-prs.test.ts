@@ -517,6 +517,7 @@ describe("fetchLinkedPrHealthInput (#1784)", () => {
       mergeStateStatus: "dirty",
       reviewDecision: "CHANGES_REQUESTED",
       checkFailures: [{ name: "ci", conclusion: "failure" }],
+      reviewerObservation: null,
     });
 
     const merged = await fetchLinkedPrHealthInput("org/repo", { ...base, state: "closed", merged_at: T2 });
@@ -547,5 +548,97 @@ describe("fetchPullRequestHeadSha retry behavior (#1784)", () => {
 
     await expect(promise).resolves.toBe("sha-after-retry");
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+describe("fetchLinkedPrHealthInput reviewer observation (#1833)", () => {
+  const HEAD = "c".repeat(40);
+  const HOLD_DOC = {
+    schema: "review-handoff/v1",
+    review_id: "r-1",
+    head_sha: HEAD,
+    verdict: "request_changes",
+    review_result: "partial",
+    required_checks: "incomplete",
+    items: [],
+    items_total: 0,
+    items_truncated: false,
+    unresolved_requirement_ids: [],
+    unresolved_required_checks: [],
+    unresolved_review_obligations: [],
+    derived_obligation_state: "unavailable",
+  };
+  const holdBody = `**Review unavailable**\n\n<!-- ai-pr-reviewer-handoff:v1 -->\n\`\`\`json\n${JSON.stringify(HOLD_DOC)}\n\`\`\``;
+
+  function prHead() {
+    return {
+      number: 42,
+      url: "https://github.com/org/repo/pull/42",
+      title: "PR 42",
+      state: "open",
+      user: { login: "itsmiso-ai" },
+      head: { ref: "feature-x", sha: HEAD },
+      base: { ref: "main" },
+      created_at: T1,
+      updated_at: T1,
+      merged_at: null,
+      draft: false,
+    } as GithubPR;
+  }
+
+  it("withholds the signal only when every pending changes-request is a current reviewer hold", async () => {
+    process.env.PR_REVIEWER_IDENTITIES = "saffron[bot]";
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes("/reviews")) {
+        return jsonResponse(200, [{ user: { login: "saffron[bot]" }, state: "CHANGES_REQUESTED", submitted_at: T2, body: holdBody }]);
+      }
+      if (url.includes("/check-runs")) return jsonResponse(200, { check_runs: [] });
+      return jsonResponse(200, { mergeable_state: "blocked" });
+    });
+    try {
+      const input = await fetchLinkedPrHealthInput("org/repo", prHead());
+      expect(input.reviewDecision).toBe("CHANGES_REQUESTED");
+      expect(input.reviewerObservation).toEqual({ actionable: false });
+    } finally {
+      delete process.env.PR_REVIEWER_IDENTITIES;
+    }
+  });
+
+  it("a pending human changes-request is never suppressed by a reviewer hold", async () => {
+    process.env.PR_REVIEWER_IDENTITIES = "saffron[bot]";
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes("/reviews")) {
+        return jsonResponse(200, [
+          { user: { login: "saffron[bot]" }, state: "CHANGES_REQUESTED", submitted_at: T2, body: holdBody },
+          { user: { login: "octocat" }, state: "CHANGES_REQUESTED", submitted_at: T2, body: "guard the null case" },
+        ]);
+      }
+      if (url.includes("/check-runs")) return jsonResponse(200, { check_runs: [] });
+      return jsonResponse(200, { mergeable_state: "blocked" });
+    });
+    try {
+      const input = await fetchLinkedPrHealthInput("org/repo", prHead());
+      expect(input.reviewerObservation).toBeNull();
+    } finally {
+      delete process.env.PR_REVIEWER_IDENTITIES;
+    }
+  });
+
+  it("no reviewer identities configured means no extra read and no observation", async () => {
+    delete process.env.PR_REVIEWER_IDENTITIES;
+    let reviewReads = 0;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes("/reviews")) {
+        reviewReads++;
+        return jsonResponse(200, [{ user: { login: "octocat" }, state: "CHANGES_REQUESTED", submitted_at: T2 }]);
+      }
+      if (url.includes("/check-runs")) return jsonResponse(200, { check_runs: [] });
+      return jsonResponse(200, { mergeable_state: "blocked" });
+    });
+    const input = await fetchLinkedPrHealthInput("org/repo", prHead());
+    expect(input.reviewDecision).toBe("CHANGES_REQUESTED");
+    expect(input.reviewerObservation).toBeNull();
+    // The aggregate decision still comes from the health-signals read; the
+    // observation read is skipped entirely when no reviewer is configured.
+    expect(reviewReads).toBe(1);
   });
 });
