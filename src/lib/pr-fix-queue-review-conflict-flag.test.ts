@@ -687,6 +687,28 @@ describe("review-evidence reconciliation before rebase routing (#1817)", () => {
     expect(after.conflictState ?? null, "the collapse marker belongs to the collapsed review row").toBeNull();
   });
 
+  it("does not collapse-lift a row a writer holds at the current generation (#1817 review)", async () => {
+    const client = makeClient();
+    seedReviewRow(client, {
+      dispatchedGeneration: 1,
+      dispatchedAt: new Date(Date.UTC(2026, 10, 8, 12, 0, 0)),
+      agentHandouts: ["alpha@1"],
+      handoutReceipts: ["receipt-1"],
+    });
+    seedReviewEvidence(client, { kind: "review", actionable: false });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "a live writer's row is never retyped mid-attempt").toBe("REVIEW_FEEDBACK");
+    expect(after.reason).toBe("Review feedback needs fixes");
+    expect(after.status).toBe("QUEUED");
+    expect(after.generation).toBe(1);
+    expect(after.conflictState, "the conflict collapses into the row as the marker").toBe("CONFLICTING");
+    expect(after.conflictHeadSha).toBe("b".repeat(40));
+  });
+
   it("keeps the #1689 collapse while the review evidence still stands", async () => {
     const client = makeClient();
     seedReviewRow(client);

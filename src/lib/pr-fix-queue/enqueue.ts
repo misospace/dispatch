@@ -430,6 +430,13 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // mechanical lane, #1575); a terminal row is sticky and inert.
         const isNonTerminalStatus =
           snapshot.status === "QUEUED" || isDispositionedStatus;
+        // A dispatch stamp naming the CURRENT generation means a writer holds
+        // the attempt right now: no routing arm retypes a row under a live
+        // writer — the flip below defers on it, and so does the collapse lift
+        // (the row keeps the #1689 collapse and its marker; the next
+        // observation after the writer settles re-decides).
+        const dispatchedThisGeneration =
+          snapshot.dispatchedGeneration != null && snapshot.dispatchedGeneration === snapshot.generation;
         // #1817: the collapse is lifted ONLY when the row's review evidence is
         // verifiably CLEARED and the row is dispatchable. A held row
         // (BLOCKED/PARKED/WAITING_EXTERNAL) keeps the collapse exactly as
@@ -437,9 +444,12 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // auto-cleared or re-routed by a routing input, and its reason stays
         // visible. An `actionable` or `unknown` verdict keeps the #1689
         // precedence — genuinely outstanding review feedback still wins over
-        // the mechanical lane.
+        // the mechanical lane. A row a writer holds at the current generation
+        // is not retyped mid-attempt either (#1817 review): the lift waits
+        // for the writer to settle.
         const reviewEvidenceCleared = reviewReconciliation?.verdict === "cleared";
-        const reviewFeedbackCollapseLifted = reviewEvidenceCleared && snapshot.status === "QUEUED";
+        const reviewFeedbackCollapseLifted =
+          reviewEvidenceCleared && snapshot.status === "QUEUED" && !dispatchedThisGeneration;
         const reviewFeedbackConflictCollapse =
           type === "REBASE" &&
           snapshot.type === "REVIEW_FEEDBACK" &&
@@ -465,8 +475,6 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // stagnation count. A held row is never re-routed, and the flip is a
         // ROUTING input only: status, generation, outcome, lane, claimant,
         // attempt counters and the ledger rows stay untouched.
-        const dispatchedThisGeneration =
-          snapshot.dispatchedGeneration != null && snapshot.dispatchedGeneration === snapshot.generation;
         const reviewPrerequisiteFlip =
           type === "REBASE" &&
           snapshot.type === "REVIEW_FEEDBACK" &&
