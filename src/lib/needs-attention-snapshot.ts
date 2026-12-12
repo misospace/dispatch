@@ -129,6 +129,7 @@ export async function collectNeedsAttentionSnapshot(
         claimant: true,
         claimantSource: true,
         demotionDeferredAt: true,
+        demotionDeferredIssue: true,
       },
     }),
   ]);
@@ -136,9 +137,13 @@ export async function collectNeedsAttentionSnapshot(
   // The deferral only holds an issue that is STILL escalation-classified, so the
   // row is joined to its issue and the issue's live lane decides: an operator
   // re-classification, or a later demotion that did land, drops the item on the
-  // next read. A row with no linked issue never held an issue, so it never lists.
-  const targets = holdRows.flatMap((row) =>
-    row.issue != null && row.demotionDeferredAt != null
+  // next read. The stamp names the held issue when the row's stored `issue` is
+  // null (the demotion input knows the issue, the row may not), so the stamp
+  // wins: it is the issue the demotion actually held. A row with neither stays
+  // dropped — there is no known issue to show.
+  const targets = holdRows.flatMap((row) => {
+    const issueNumber = row.demotionDeferredIssue ?? row.issue;
+    return row.demotionDeferredAt != null && issueNumber != null
       ? [
           {
             id: row.id,
@@ -147,11 +152,11 @@ export async function collectNeedsAttentionSnapshot(
             claimant: row.claimant,
             claimantSource: row.claimantSource,
             deferredAt: row.demotionDeferredAt,
-            issueNumber: row.issue,
+            issueNumber,
           },
         ]
-      : [],
-  );
+      : [];
+  });
   const unownedEscalations: UnownedEscalationAttentionRow[] = [];
   if (escalationLane && targets.length > 0) {
     const issues = await prisma.issue.findMany({

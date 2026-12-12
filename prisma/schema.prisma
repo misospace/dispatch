@@ -514,6 +514,12 @@ model PrFixQueueItem {
   // claimant and the issue lane rather than trusting the stamp.
   demotionDeferredReason   String?
   demotionDeferredAt       DateTime?
+  // #1797: the issue the deferral was holding. The demotion may hold a row
+  // whose stored `issue` is NULL (the issue comes from the demotion input),
+  // so the stamp names the issue itself for the Needs Attention projection
+  // (#1541). Written with the rest of the stamp and cleared by the row
+  // transfer, so it never outlives the deferral it names.
+  demotionDeferredIssue    Int?
   // CI park-and-resume deferral (misospace/courier#495): server-side state
   // for Courier's "park while CI runs, reserve one repair opportunity, settle
   // the outcome" lifecycle over the PR-fix queue. Null `ciParkState` = no

@@ -246,7 +246,7 @@ describe("computeNeedsAttention", () => {
     const item = items[0];
     expect(item.id).toBe("unowned_escalation:hold1");
     // The SUBJECT is the held issue, not the blocking PR row: identity and link
-    // point at the issue, while the action names the row whose claimant is missing.
+    // point at the issue, while the guidance names the row that holds it.
     expect(item.title).toBe("Design the API");
     expect(item.repo).toBe("org/repo");
     expect(item.issueNumber).toBe(42);
@@ -255,7 +255,25 @@ describe("computeNeedsAttention", () => {
     expect(item.reason).toContain("org/repo#7");
     expect(item.ageStartedAt).toBe("2026-11-04T06:00:00.000Z");
     expect(item.urgency).toBe(2);
-    expect(item.claimantAction).toEqual({ repo: "org/repo", pr: 7, action: "stamp" });
+  });
+
+  it("carries read-only ownership-repair and lane-demotion guidance (#1797)", () => {
+    // The view writes nothing: the item names the blocking row and the steps
+    // that repair the row's ownership and end the hold on the issue's lane.
+    const { items } = compute({ unownedEscalations: [escalationHold()] });
+    const escalation = items[0].unownedEscalation!;
+    expect(escalation.repo).toBe("org/repo");
+    expect(escalation.pr).toBe(7);
+    expect(escalation.ownershipRepair).toEqual([
+      "Give the linked issue a dispatchable owner: label it with exactly one agent/<worker> label that names a declared PR-fix worker, or let a live lease on the issue name its holder.",
+      "Re-ingest the PR-fix row or requeue it, so it resolves the claimant again from the issue's live lease or labels.",
+      'If the row\'s recorded claimant names someone outside the declared PR-fix worker space, clear it with POST /api/pr-fix-queue/claimant and action "clear".',
+      "Stamping or transferring a claimant makes the row dispatchable, but it does not demote the issue: #1713 refuses to move a row with an operator-owned claimant.",
+    ]);
+    expect(escalation.laneDemotion).toEqual([
+      "The issue stays escalation-classified until the demotion lands.",
+      "The demotion lands on the next settled PR follow-up, once the row's claimant resolves to a dispatchable worker. The item then disappears.",
+    ]);
   });
 
   it("treats a legacy or ambiguous provenance with no claimant as unowned (#1797)", () => {
@@ -285,7 +303,7 @@ describe("computeNeedsAttention", () => {
     expect(items).toEqual([]);
   });
 
-  it("surfaces a label-sourced claimant outside the declared worker space with a transfer action (#1797)", () => {
+  it("surfaces a label-sourced claimant outside the declared worker space (#1797)", () => {
     // The gate refuses a human-owned claimant in every mode, so the row dispatches
     // nowhere: it is unowned in the sense the operator has to fix.
     const { items } = compute({
@@ -294,7 +312,8 @@ describe("computeNeedsAttention", () => {
     });
     expect(items.map((i) => i.category)).toEqual(["unowned_escalation"]);
     expect(items[0].reason).toContain("someone");
-    expect(items[0].claimantAction).toEqual({ repo: "org/repo", pr: 7, action: "transfer" });
+    expect(items[0].unownedEscalation?.repo).toBe("org/repo");
+    expect(items[0].unownedEscalation?.pr).toBe(7);
   });
 
   it("treats a label-sourced claimant as owned when the deployment declares no worker space (#1797)", () => {

@@ -9,10 +9,16 @@
 --                      for "claimant-unresolved".
 -- "demotionDeferredAt"     wall-clock stamp of that deferral; the Needs Attention
 --                      item's age.
+-- "demotionDeferredIssue"  the issue the deferral was holding. A held row can
+--                      carry a NULL stored `issue` (the demotion input knows the
+--                      issue), so the stamp names it for the Needs Attention
+--                      join.
 --
--- Observation only: neither column gates the demotion, and a successful row
--- transfer clears both. Additive only — new nullable columns, no drop or type
--- change — so `prisma migrate deploy` is safe against an existing database.
+-- Observation only: none of the three columns gates the demotion, and a
+-- successful row transfer clears all three. Additive only — new nullable
+-- columns, no drop or type change — so `prisma migrate deploy` is safe against
+-- an existing database.
 
 ALTER TABLE "PrFixQueueItem" ADD COLUMN "demotionDeferredReason" TEXT;
 ALTER TABLE "PrFixQueueItem" ADD COLUMN "demotionDeferredAt" TIMESTAMP(3);
+ALTER TABLE "PrFixQueueItem" ADD COLUMN "demotionDeferredIssue" INTEGER;

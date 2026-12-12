@@ -81,9 +81,15 @@ import type { PrFixQueueClient } from "./client";
  * open/non-draft/published (an unknown draft flag is NOT settled); the issue is
  * not escalation-classified; a live lease or live hand-out is in flight; the
  * recorded claimant is operator- or human-owned (permanent unless the operator
- * acts, per #1695); an affected row would land on the default lane with NO
- * claimant at all (see the `claimant-unresolved` gate below); the claimant read
- * is unavailable; or the write surface is absent.
+ * acts, per #1695); the claimant read is unavailable; or the write surface is
+ * absent.
+ *
+ * The one exception to "write nothing" is the `claimant-unresolved` deferral
+ * (an affected row would land on the default lane with NO claimant at all): it
+ * writes the #1797 observation stamp on that row — the deferral reason, the
+ * stamp time, and the linked issue — and nothing else. No lane change, no
+ * ownership write, no audit trail: the issue keeps its escalation
+ * classification and the row keeps its recorded claimant.
  */
 
 export interface EscalationDemotionInput {
@@ -176,12 +182,25 @@ const DEFERRAL_REASON_CLAIMANT_UNRESOLVED = "claimant-unresolved";
  * Needs Attention projection can surface the stall instead of leaving it silent
  * behind a log line. Pinned on the escalation lane so a concurrent lane change
  * simply misses; an absent write surface (legacy/test client) is a no-op.
+ *
+ * The stamp names the linked issue as well as the row: the demotion may hold a
+ * row whose stored `issue` is NULL (the issue comes from the demotion input),
+ * so without it the projection has no issue to join the stall to.
  */
-async function markDemotionDeferred(client: PrFixQueueClient, rowId: string, at: Date): Promise<void> {
+async function markDemotionDeferred(
+  client: PrFixQueueClient,
+  rowId: string,
+  at: Date,
+  linkedIssue: number,
+): Promise<void> {
   if (typeof client.prFixQueueItem?.updateMany !== "function") return;
   await client.prFixQueueItem.updateMany({
     where: { id: rowId, lane: "ESCALATED" },
-    data: { demotionDeferredReason: DEFERRAL_REASON_CLAIMANT_UNRESOLVED, demotionDeferredAt: at },
+    data: {
+      demotionDeferredReason: DEFERRAL_REASON_CLAIMANT_UNRESOLVED,
+      demotionDeferredAt: at,
+      demotionDeferredIssue: linkedIssue,
+    },
   });
 }
 
@@ -312,10 +331,15 @@ export async function demoteEscalatedIssueForOpenPr(
     // failed read defers the whole demotion rather than half-applying it.
     //
     // DECIDE FIRST, WRITE SECOND (#1713 review): the decision pass below performs
-    // NO write, so a deferral found on ANY row — including a row whose effective
-    // claimant would end up empty — cannot leave the rows already transferred in
-    // the same loop. Only after every row has a writable outcome does the apply
-    // pass CAS them, so the demotion stays all-or-nothing.
+    // NO routing write, so a deferral found on ANY row — including a row whose
+    // effective claimant would end up empty — cannot leave the rows already
+    // transferred in the same loop. Only after every row has a writable outcome
+    // does the apply pass CAS them, so the demotion stays all-or-nothing.
+    //
+    // The one write the decision pass DOES perform is the #1797 observation
+    // stamp on the claimant-less row (reason, time, linked issue). It is
+    // surfacing evidence, not a demotion: no lane change, no ownership write,
+    // no audit trail, and the issue keeps its escalation classification.
     type TransferDecision = { row: DemotionRow; claimantPatch: { claimant: string | null; claimantSource: string | null } | null; noteTail: string };
     const decisions: TransferDecision[] = [];
     let claimantResolution: Awaited<ReturnType<typeof resolvePrFixClaimantFacts>> = null;
@@ -393,8 +417,10 @@ export async function demoteEscalatedIssueForOpenPr(
         // record WHICH row causes it and let the Needs Attention projection name it
         // to an operator. First stamp only: the age must date the stall, not the
         // latest follow-up that re-read it. This is surfacing evidence, never a
-        // demotion gate, and the decision pass has written nothing by this point.
-        if (row.demotionDeferredAt == null) await markDemotionDeferred(tx, row.id, now);
+        // demotion gate: no lane change, no ownership write, no audit trail. The
+        // stamp names the linked issue too, because the held row's stored `issue`
+        // can be null.
+        if (row.demotionDeferredAt == null) await markDemotionDeferred(tx, row.id, now, input.linkedIssue);
         return skip("claimant-unresolved");
       }
 
@@ -425,6 +451,7 @@ export async function demoteEscalatedIssueForOpenPr(
           // stamp recorded is settled — clear it rather than leave stale evidence.
           demotionDeferredReason: null,
           demotionDeferredAt: null,
+          demotionDeferredIssue: null,
           ...(claimantPatch ?? {}),
         },
       });

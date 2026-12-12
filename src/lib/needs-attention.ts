@@ -43,14 +43,18 @@ export interface NeedsAttentionDecision {
 }
 
 /**
- * #1797: the in-app fix for a category whose blocker is a Dispatch record —
- * `POST /api/pr-fix-queue/claimant`, stamping an absent claimant or transferring
- * one that names nobody dispatchable. It never touches the issue lane.
+ * #1797: the PR-fix row whose missing claimant holds the #1713 demotion, plus
+ * the read-only steps that repair the row's ownership and end the hold on the
+ * issue's lane. Guidance only: the view writes nothing.
  */
-export interface NeedsAttentionClaimantAction {
+export interface NeedsAttentionUnownedEscalation {
+  /** The PR-fix row whose missing claimant holds the demotion. */
   repo: string;
   pr: number;
-  action: "stamp" | "transfer";
+  /** Read-only steps that repair the row's ownership. */
+  ownershipRepair: string[];
+  /** Read-only statement of what ends the hold on the issue's lane. */
+  laneDemotion: string[];
 }
 
 export interface NeedsAttentionItem {
@@ -71,8 +75,8 @@ export interface NeedsAttentionItem {
   ageStartedAt: string;
   /** 1 = most urgent. */
   urgency: number;
-  /** Present only where the operator can fix the record in-app (#1797). */
-  claimantAction?: NeedsAttentionClaimantAction;
+  /** Read-only repair guidance, unowned_escalation items only (#1797). */
+  unownedEscalation?: NeedsAttentionUnownedEscalation;
 }
 
 export interface NeedsAttentionSnapshot {
@@ -365,6 +369,24 @@ function deriveNoPrConclusion(row: NoPrConclusionAttentionRow): NeedsAttentionIt
 }
 
 /**
+ * #1797: the read-only repair steps for an unowned escalation row. Ownership
+ * repair and lane demotion are two different things: a dispatchable claimant
+ * makes the row hand-out-able, but only the demotion itself moves the issue
+ * off the escalation lane.
+ */
+const OWNERSHIP_REPAIR_STEPS: string[] = [
+  "Give the linked issue a dispatchable owner: label it with exactly one agent/<worker> label that names a declared PR-fix worker, or let a live lease on the issue name its holder.",
+  "Re-ingest the PR-fix row or requeue it, so it resolves the claimant again from the issue's live lease or labels.",
+  "If the row's recorded claimant names someone outside the declared PR-fix worker space, clear it with POST /api/pr-fix-queue/claimant and action \"clear\".",
+  "Stamping or transferring a claimant makes the row dispatchable, but it does not demote the issue: #1713 refuses to move a row with an operator-owned claimant.",
+];
+
+const LANE_DEMOTION_STEPS: string[] = [
+  "The issue stays escalation-classified until the demotion lands.",
+  "The demotion lands on the next settled PR follow-up, once the row's claimant resolves to a dispatchable worker. The item then disappears.",
+];
+
+/**
  * #1797: an issue held escalation-classified by a PR-fix row nobody can be handed
  * work under. The #1713 demotion refuses to move such a row off the escalation
  * lane (the #1569 gate refuses it in every mode, so a transfer would strand it
@@ -405,7 +427,12 @@ function deriveUnownedEscalation(
     decision: null,
     ageStartedAt: toIso(row.deferredAt),
     urgency: 2,
-    claimantAction: { repo: row.repo, pr: row.pr, action: recorded === "" ? "stamp" : "transfer" },
+    unownedEscalation: {
+      repo: row.repo,
+      pr: row.pr,
+      ownershipRepair: [...OWNERSHIP_REPAIR_STEPS],
+      laneDemotion: [...LANE_DEMOTION_STEPS],
+    },
   };
 }
 

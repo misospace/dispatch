@@ -33,6 +33,8 @@ interface DemoItem {
   /** #1797 deferral marker; absent until a deferral stamps it. */
   demotionDeferredReason?: string | null;
   demotionDeferredAt?: Date | null;
+  /** #1797: the issue the deferral was holding. */
+  demotionDeferredIssue?: number | null;
 }
 interface DemoStore {
   issue: DemoIssue | null;
@@ -968,6 +970,9 @@ describe("demoteEscalatedIssueForOpenPr — sibling linked PRs (#1713 review)", 
     const row = client.store.items[0];
     expect(row.demotionDeferredReason).toBe("claimant-unresolved");
     expect(row.demotionDeferredAt).toBeInstanceOf(Date);
+    // The stamp names the issue the demotion was holding, so the projection can
+    // join the stall to it even when the row's stored `issue` is null.
+    expect(row.demotionDeferredIssue).toBe(5);
     // First stamp wins: a later follow-up must not reset the age of a stall that
     // has been holding the whole time.
     const firstStamp = row.demotionDeferredAt;
@@ -1003,6 +1008,7 @@ describe("demoteEscalatedIssueForOpenPr — sibling linked PRs (#1713 review)", 
     });
     expect((await demoteEscalatedIssueForOpenPr(client, settledInput())).reason).toBe("claimant-unresolved");
     expect(client.store.items[0].demotionDeferredReason).toBe("claimant-unresolved");
+    expect(client.store.items[0].demotionDeferredIssue).toBe(5);
 
     // Ownership resolves, the demotion lands, and the stale stamp goes with it —
     // otherwise the Needs Attention view would keep reporting a settled stall.
@@ -1011,9 +1017,10 @@ describe("demoteEscalatedIssueForOpenPr — sibling linked PRs (#1713 review)", 
     expect(client.store.items[0].lane).toBe("NORMAL");
     expect(client.store.items[0].demotionDeferredReason).toBeNull();
     expect(client.store.items[0].demotionDeferredAt).toBeNull();
+    expect(client.store.items[0].demotionDeferredIssue).toBeNull();
   });
 
-  it("defers the whole demotion when only a SIBLING row lacks a claimant (atomic, zero writes)", async () => {
+  it("defers the whole demotion when only a SIBLING row lacks a claimant (atomic, stamp only)", async () => {
     const client = makeDemoClient({
       issueLane: "frontier",
       issueLabels: [],
@@ -1023,11 +1030,19 @@ describe("demoteEscalatedIssueForOpenPr — sibling linked PRs (#1713 review)", 
     const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
 
     expect(result).toEqual({ demoted: false, rowPresent: false, reason: "claimant-unresolved" });
-    // The decision pass writes nothing, so the observed row is untouched too:
-    // no half-applied lane split, and no audit trail for a demotion that did not run.
+    // The decision pass writes no routing change, so the observed row is untouched
+    // too: no half-applied lane split, and no audit trail for a demotion that did
+    // not run.
     expect(client.store.items.map((row: { lane: string }) => row.lane)).toEqual(["ESCALATED", "ESCALATED"]);
     expect(client.store.issue?.currentLane).toBe("frontier");
     expect(client.store.history).toHaveLength(0);
+    // The only write is the observation stamp, and it lands on the claimant-less
+    // sibling (the row that holds the demotion), not on the observed row.
+    const [observed, sibling] = client.store.items;
+    expect(observed.demotionDeferredReason).toBeUndefined();
+    expect(observed.demotionDeferredIssue).toBeUndefined();
+    expect(sibling.demotionDeferredReason).toBe("claimant-unresolved");
+    expect(sibling.demotionDeferredIssue).toBe(5);
   });
 
   it("transfers a claimant-less row once the records resolve, and the later retry demotes everything", async () => {

@@ -4,7 +4,6 @@ import { authedFetch } from "@/lib/client-auth";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
 import { ExternalLink, RefreshCw } from "lucide-react";
 import {
   NEEDS_ATTENTION_CATEGORIES,
@@ -33,54 +32,11 @@ function identity(item: NeedsAttentionItem): string {
 function ItemRow({
   item,
   now,
-  onResolved,
 }: {
   item: NeedsAttentionItem;
   now: string;
-  onResolved: () => void;
 }) {
-  const claimantAction = item.claimantAction;
-  const [claimant, setClaimant] = useState("");
-  const [claimantBusy, setClaimantBusy] = useState(false);
-  const [claimantMessage, setClaimantMessage] = useState<{ kind: "ok" | "error"; text: string } | null>(
-    null,
-  );
-
-  async function submitClaimant() {
-    const identityValue = claimant.trim();
-    if (!claimantAction || identityValue === "" || claimantBusy) return;
-    setClaimantBusy(true);
-    setClaimantMessage(null);
-    try {
-      const res = await authedFetch("/api/pr-fix-queue/claimant", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          repo: claimantAction.repo,
-          pr: claimantAction.pr,
-          action: claimantAction.action,
-          claimant: identityValue,
-        }),
-      });
-      if (res.ok) {
-        setClaimantMessage({ kind: "ok", text: `Claimant set to ${identityValue}; refreshing` });
-        onResolved();
-      } else {
-        let text = `Failed to update claimant (${res.status})`;
-        try {
-          const body = (await res.json()) as { error?: unknown };
-          if (typeof body?.error === "string") text = body.error;
-        } catch {
-          // non-JSON error body keeps the generic message
-        }
-        setClaimantMessage({ kind: "error", text });
-      }
-    } catch {
-      setClaimantMessage({ kind: "error", text: "Failed to update claimant" });
-    } finally {
-      setClaimantBusy(false);
-    }
-  }
+  const escalation = item.unownedEscalation;
 
   return (
     <div className="flex items-start justify-between gap-4 py-2">
@@ -90,29 +46,24 @@ function ItemRow({
           <span className="text-muted-foreground text-sm">{identity(item)}</span>
         </div>
         <div className="text-sm text-muted-foreground">{item.reason}</div>
-        {claimantAction ? (
-          <>
-            <div className="mt-2 flex items-center gap-2">
-              <Input
-                aria-label={`Claimant for ${claimantAction.repo}#${claimantAction.pr}`}
-                placeholder="agent name or GitHub login"
-                value={claimant}
-                onChange={(event) => setClaimant(event.target.value)}
-                disabled={claimantBusy}
-                className="h-8 max-w-56 text-sm"
-              />
-              <Button size="sm" disabled={claimantBusy} onClick={submitClaimant}>
-                {claimantAction.action === "stamp" ? "Stamp claimant" : "Transfer claimant"}
-              </Button>
+        {escalation ? (
+          <div className="mt-2 space-y-1 text-sm text-muted-foreground">
+            <div>
+              Blocking PR-fix row: {escalation.repo}#{escalation.pr}
             </div>
-            {claimantMessage ? (
-              <div
-                className={`mt-1 text-sm ${claimantMessage.kind === "error" ? "text-red-500" : "text-green-600"}`}
-              >
-                {claimantMessage.text}
-              </div>
-            ) : null}
-          </>
+            <div>To repair the row&apos;s ownership:</div>
+            <ul className="list-disc pl-5">
+              {escalation.ownershipRepair.map((step) => (
+                <li key={step}>{step}</li>
+              ))}
+            </ul>
+            <div>To end the hold on the issue&apos;s lane:</div>
+            <ul className="list-disc pl-5">
+              {escalation.laneDemotion.map((step) => (
+                <li key={step}>{step}</li>
+              ))}
+            </ul>
+          </div>
         ) : null}
         {item.decision?.question ? (
           <div className="mt-1 text-sm">
@@ -205,12 +156,7 @@ export function NeedsAttentionClient() {
           </CardHeader>
           <CardContent className="divide-y">
             {group.items.map((item) => (
-              <ItemRow
-                key={item.id}
-                item={item}
-                now={data?.now ?? new Date().toISOString()}
-                onResolved={load}
-              />
+              <ItemRow key={item.id} item={item} now={data?.now ?? new Date().toISOString()} />
             ))}
           </CardContent>
         </Card>

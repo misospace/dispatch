@@ -93,6 +93,7 @@ const HOLD_ROW = {
   claimant: null,
   claimantSource: "missing",
   demotionDeferredAt: new Date("2026-11-04T06:00:00.000Z"),
+  demotionDeferredIssue: null,
 };
 
 const ESCALATION_ISSUE_ROW = {
@@ -290,6 +291,7 @@ describe("collectNeedsAttentionSnapshot", () => {
             claimant: true,
             claimantSource: true,
             demotionDeferredAt: true,
+            demotionDeferredIssue: true,
           }),
         }),
       );
@@ -326,7 +328,8 @@ describe("collectNeedsAttentionSnapshot", () => {
       expect(item.prNumber).toBeNull();
       expect(item.url).toBe("https://github.com/org/repo/issues/42");
       expect(item.ageStartedAt).toBe("2026-11-04T06:00:00.000Z");
-      expect(item.claimantAction).toEqual({ repo: "org/repo", pr: 7, action: "stamp" });
+      expect(item.unownedEscalation?.repo).toBe("org/repo");
+      expect(item.unownedEscalation?.pr).toBe(7);
     });
 
     it("asks for the linked issues case-insensitively on repo (#1145 casing rule)", async () => {
@@ -358,16 +361,72 @@ describe("collectNeedsAttentionSnapshot", () => {
       expect(snapshot.items).toEqual([]);
     });
 
-    it("drops a deferral whose row has no linked issue, without reading any issue", async () => {
+    it("drops a deferral whose row names no issue at all, without reading any issue", async () => {
+      // No stored issue AND no stamped issue: there is no known issue to join
+      // the stall to, so the row cannot be shown.
       setLaneConfig(MULTI_LANE);
       mocks.prFixQueueItem.findMany.mockImplementation((args: { where?: Record<string, unknown> }) =>
-        Promise.resolve(args?.where?.lane === "ESCALATED" ? [{ ...HOLD_ROW, issue: null }] : []),
+        Promise.resolve(
+          args?.where?.lane === "ESCALATED"
+            ? [{ ...HOLD_ROW, issue: null, demotionDeferredIssue: null }]
+            : [],
+        ),
       );
 
       const snapshot = await collectNeedsAttentionSnapshot(NOW);
 
       expect(snapshot.items).toEqual([]);
       expect(mocks.issue.findMany).not.toHaveBeenCalled();
+    });
+
+    it("surfaces a deferral whose row has no stored issue but a stamped one", async () => {
+      // The demotion holds a row whose stored `issue` is null (the issue comes
+      // from the demotion input), so the stamp names it: the stall must not
+      // disappear from the view.
+      setLaneConfig(MULTI_LANE);
+      mocks.prFixQueueItem.findMany.mockImplementation((args: { where?: Record<string, unknown> }) =>
+        Promise.resolve(
+          args?.where?.lane === "ESCALATED"
+            ? [{ ...HOLD_ROW, issue: null, demotionDeferredIssue: 42 }]
+            : [],
+        ),
+      );
+      mocks.issue.findMany.mockResolvedValue([ESCALATION_ISSUE_ROW]);
+
+      const snapshot = await collectNeedsAttentionSnapshot(NOW);
+
+      expect(snapshot.items).toHaveLength(1);
+      const item = snapshot.items[0];
+      expect(item.id).toBe("unowned_escalation:hold1");
+      expect(item.issueNumber).toBe(42);
+      expect(item.url).toBe("https://github.com/org/repo/issues/42");
+      const args = mocks.issue.findMany.mock.calls[0]?.[0] as {
+        where: { number: { in: number[] } };
+      };
+      expect(args.where.number.in).toEqual([42]);
+    });
+
+    it("prefers the stamped issue over the row's stored one", async () => {
+      // The stamp names the issue the demotion actually held; the stored
+      // `issue` column can lag behind it.
+      setLaneConfig(MULTI_LANE);
+      mocks.prFixQueueItem.findMany.mockImplementation((args: { where?: Record<string, unknown> }) =>
+        Promise.resolve(
+          args?.where?.lane === "ESCALATED"
+            ? [{ ...HOLD_ROW, issue: 7, demotionDeferredIssue: 42 }]
+            : [],
+        ),
+      );
+      mocks.issue.findMany.mockResolvedValue([ESCALATION_ISSUE_ROW]);
+
+      const snapshot = await collectNeedsAttentionSnapshot(NOW);
+
+      expect(snapshot.items).toHaveLength(1);
+      expect(snapshot.items[0].issueNumber).toBe(42);
+      const args = mocks.issue.findMany.mock.calls[0]?.[0] as {
+        where: { number: { in: number[] } };
+      };
+      expect(args.where.number.in).toEqual([42]);
     });
 
     it("honours the declared PR-fix worker space when deciding who owns the row", async () => {
@@ -390,8 +449,8 @@ describe("collectNeedsAttentionSnapshot", () => {
 
       const snapshot = await collectNeedsAttentionSnapshot(NOW);
 
-      expect(snapshot.items.map((i) => [i.id, i.claimantAction?.action])).toEqual([
-        ["unowned_escalation:human", "transfer"],
+      expect(snapshot.items.map((i) => [i.id, i.unownedEscalation?.pr])).toEqual([
+        ["unowned_escalation:human", 7],
       ]);
     });
   });
