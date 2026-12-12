@@ -345,6 +345,7 @@ export async function requeuePrFix(input: {
   pr: number;
   isPrMergedOrClosed?: boolean;
   note?: string | null;
+  confirmWriterDead?: boolean;
 }): Promise<unknown> {
   return mcJson<unknown>("/api/pr-fix-queue/requeue", {
     method: "POST",

@@ -432,6 +432,24 @@ as the `pr-fix-sweep` job:
   dated by the dispatch stamp so already-stranded rows stay recoverable. Queue listings expose the stuck generation
   (`handoutAcks`, `dispatchedAt`, `dispatchedGeneration`) and a derived
   `idleReason`; the observability snapshot counts `overdueAcked`.
+- **Settled generations held by a stale acknowledged hand-out (#1840):** an
+  acknowledgement pins a generation only while its attempt runs. When the
+  attempt ends and the row stays `QUEUED` at that generation, the holder is
+  skipped for re-hand and the item strands. The run ledger's attempt identity
+  `(item, generation)` is generation-level telemetry: `tasks/report` stamps it
+  after checking repo/PR and the issued generation range only — never the
+  agent, the hand-out token, or a successful settlement — and a
+  same-generation release/reclaim (#1256, #1340) rotates a fresh receipt onto
+  the same generation. So no automatic pass may clear an acknowledged hand-out
+  from ledger evidence: an aged report from a former holder cannot prove
+  anything about the current receipt holder, and clearing a live one would
+  fence its later report out as stale. The release is therefore an operator
+  escape hatch: `POST /api/pr-fix-queue/requeue` accepts such a row only with
+  an explicit `confirmWriterDead: true`, refuses `live`, `settling`, and
+  unreadable-ledger attempts, and CAS-pins the generation, the dispatch stamp
+  and the exact hand-out/receipt arrays so a receipt rotated in after the read
+  survives untouched. Automatic recovery waits for settlement evidence tied to
+  the current receipt (#1840 stays open).
 - A **merged or closed** PR goes `STALE` (nothing left to fix).
 - A **hard-deleted** PR also goes `STALE` (#1641). A hard-deleted PR is in no
   PR listing, so the merged and closed reap never sees the row. Two routes run
