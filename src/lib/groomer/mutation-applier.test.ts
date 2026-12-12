@@ -665,6 +665,23 @@ function memoryStore(initial?: ApplicationRecord): ApplicationStore & {
       row.updatedAt = new Date();
       return true;
     },
+    claimUndo: async (key, seen) => {
+      const row = rows.get(key);
+      if (!row || row.attempts !== seen.attempts || row.status !== seen.status) return false;
+      row.attempts += 1;
+      row.status = "in_progress";
+      row.updatedAt = new Date();
+      return true;
+    },
+    releaseUndo: async (key, preStatus, heldAttempts) => {
+      // Mirrors the Prisma store's fence: the release lands only while the
+      // key still carries the attempt version this undo's claim took.
+      const row = rows.get(key);
+      if (!row) return;
+      if (row.status !== "in_progress" || row.attempts !== heldAttempts) return;
+      row.status = preStatus;
+      row.updatedAt = new Date();
+    },
     claimChild: async (input) => {
       const existing = children.get(input.childKey) ?? null;
       if (!existing) {
@@ -1998,6 +2015,20 @@ describe("makePrismaApplicationStore", () => {
     const store = makePrismaApplicationStore(c);
     const seen = { applicationKey: KEY, groomingRunId: "r0", status: "in_progress", steps: {}, attempts: 1, updatedAt: new Date(0) };
     expect(await store.resume(KEY, seen)).toBe(false);
+  });
+
+  it("fences the undo release to the attempt version the undo's claim took (#1738 review)", async () => {
+    const c = client();
+    const store = makePrismaApplicationStore(c);
+    await store.releaseUndo(KEY, "applied", 3);
+    // The release is a CAS on the held attempt version: a successor that
+    // claimed the key in the meantime matches no row, so its state survives.
+    expect(c.groomingApplication.updateMany).toHaveBeenCalledWith({
+      where: { applicationKey: KEY, status: "in_progress", attempts: 3 },
+      data: { status: "applied" },
+    });
+    // Never the unconditional `update` that would overwrite a successor.
+    expect(c.groomingApplication.update).not.toHaveBeenCalled();
   });
 
   it("looks for a recorded hosted-groomer comment on this issue inside the window", async () => {

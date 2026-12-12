@@ -827,6 +827,8 @@ describe("bearer token tiers (#1111)", () => {
     expect(requiredTierForRoute("/api/issues/claim", "GET")).toBe("maintainer");
     expect(requiredTierForRoute("/api/agents/saffron/next-task", "GET")).toBe("worker");
     expect(requiredTierForRoute("/api/issues/state", "GET")).toBe("worker");
+    // The groomer undo endpoint is maintainer-only (dispatch#1738).
+    expect(requiredTierForRoute("/api/groomer/applications/abc123/undo", "POST")).toBe("maintainer");
   });
 
   it("admits worker tokens to the execution observation endpoint (#1495), POST only", () => {
