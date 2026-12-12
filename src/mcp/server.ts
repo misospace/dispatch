@@ -188,6 +188,7 @@ export async function requeuePrFixHandler(args: ExtraArgs): Promise<ToolResult> 
       pr: args.pr as number,
       isPrMergedOrClosed: args.isPrMergedOrClosed === true,
       note: typeof args.note === "string" ? args.note : null,
+      confirmWriterDead: args.confirmWriterDead === true,
     }),
   );
 }
@@ -416,7 +417,7 @@ export function createServer(): McpServerType {
     "requeue_pr_fix",
     {
       description:
-        "Return a BLOCKED pr-fix item to QUEUED with its attempt counter reset, so the loop works it again. Refuses if the upstream PR is already merged or closed. Writes an audit row.",
+        "Return a BLOCKED pr-fix item to QUEUED with its attempt counter reset, so the loop works it again. Refuses if the upstream PR is already merged or closed. A QUEUED row whose current generation was handed out releases only with confirmWriterDead: true (#1840). Writes an audit row.",
       inputSchema: {
         repo: z.string().describe("GitHub repo full name (e.g. 'org/repo')"),
         pr: z.number().int().positive().describe("Pull request number"),
@@ -424,6 +425,10 @@ export function createServer(): McpServerType {
           .boolean()
           .describe("Pass true to refuse requeue because the upstream PR is already merged or closed"),
         note: z.string().optional().describe("Optional note explaining the requeue"),
+        confirmWriterDead: z
+          .boolean()
+          .optional()
+          .describe("Required true to release a QUEUED row whose current generation was handed out: confirms that the hand-out's writer is gone (#1840)"),
       },
     },
     requeuePrFixHandler,

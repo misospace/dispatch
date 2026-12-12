@@ -495,6 +495,90 @@ liveness:
   observability snapshot counts `overdueAcked` stuck generations. The
   scheduled sweep remains default-disabled.
 
+### Settled generations held by a stale acknowledged hand-out (#1840)
+
+An acknowledgement pins its generation while the attempt runs. The pin leaks
+when the attempt ends and the row stays `QUEUED` at that generation. The
+holder is skipped for re-hand (`agentAlreadyHanded`), so no worker takes the
+item again. The acknowledgement keeps the reclaim ladder away, and the
+agent-wide liveness probe of #1419 keeps it away longer: a worker that is
+busy with other work looks alive, so the settled generation waits for the
+ack-liveness window. New actionable evidence lands on the row and is never
+addressed.
+
+Dispatch reads the run ledger through an ADVISORY attempt writer state
+(`classifyPrFixAttemptWriter`, `src/lib/pr-fix-queue/attempt-writer.ts`).
+It gates the operator release below against observed liveness; it never
+authorizes an automatic clearing:
+
+| State | Evidence | Meaning |
+|-------|----------|---------|
+| `settled` | a run row stamped with the attempt identity `(item, generation)`, finished, and finished past the settlement grace | the latest stamped run reported and left its bounded settlement window — generation-level telemetry, never proof about the current receipt holder |
+| `settling` | a run row stamped with the same attempt identity and a finish stamp, but inside the settlement grace | the run finished, but its queue settlement may still be resolving — `tasks/report` persists the run BEFORE it settles the queue row |
+| `live` | a run row stamped with the same attempt identity and no finish stamp | a writer is still executing on that generation — defensive floor: `tasks/report` stamps the pair only on the finished run row it creates, so a worker that has not reported yet leaves no stamped row and reads `unknown` |
+| `unknown` | no run row for that attempt identity | the attempt state cannot be established — this is where a still-running, not-yet-reported worker actually appears |
+
+The grace exists because `tasks/report` commits the finished run row BEFORE
+it settles the queue row. A fresh finish stamp therefore reads as `settling`
+until the bounded settlement window (`SETTLEMENT_GRACE_FORGE_CALLS` ×
+`githubCallBudgetMs()`) elapses. The LATEST finished run governs the grace,
+so an aged earlier stamp cannot hide a report that is still resolving.
+
+**The ledger is telemetry, not receipt-bound settlement proof.**
+`tasks/report` stamps the `(prFixQueueItemId, prFixGeneration)` pair after
+verifying repo/PR and the issued generation range only (#1183). It never
+verifies the reporting agent, the hand-out token, or a successful queue
+settlement. And a same-generation capacity release or reclaim (#1256, #1340)
+rotates a FRESH receipt onto the SAME generation. So an aged report from a
+former holder is evidence stamped on the very generation a new holder has
+acknowledged. A timeout cannot fix that: silence says nothing about WHICH
+writer ended.
+
+**Why no automatic recovery ships here.** An automatic pass over generation
+telemetry cannot tell "the current receipt's writer ended" from "some earlier
+holder of this same generation reported long ago". Clearing a hand-out on the
+second reading would wipe a live second writer's receipt and fence its later
+report out as a stale generation — exactly the regression #1840 must not
+introduce. Automatic recovery waits for settlement evidence tied to the
+current receipt; #1840 stays open for it. This fix adds no scheduler and no
+new telemetry subsystem.
+
+**What ships: a fenced operator release.**
+`POST /api/pr-fix-queue/requeue` accepts a `QUEUED` row whose current
+generation was handed out, and the release mints a fresh generation with the
+hand-out state and the dispatch stamp cleared. Because Dispatch cannot prove
+the writer is gone, the operator must say so: the call must carry
+`confirmWriterDead: true`, and a call without it changes nothing. The refusal
+names the hand-out holders the call would clear, so the operator confirms the
+right worker. The release then runs through a compare-and-swap pinned on the
+observed generation, the dispatch stamp, AND the exact `handoutReceipts`,
+`agentHandouts`, `handoutAcks` and `handoutAckTimes` arrays. A receipt that
+rotated onto the same generation after the operator's read fails the pin and
+the release no-ops: the call can only clear the hand-out it confirmed.
+
+The advisory floor holds even with confirmation:
+
+- a `live` attempt is refused — a run row without a finish stamp is an
+  observed live writer, and no confirmation makes it dead (defensive floor:
+  current writers stamp only finished runs, so a not-yet-reported worker
+  reads `unknown` instead);
+- a `settling` attempt is refused — its terminal report may still be landing,
+  and a release would fence it out as stale and lose a genuine hold or a
+  done-like conclusion; retry after the settlement grace elapses;
+- an unreadable ledger is refused — that is retryable, not evidence.
+
+For the `unknown` shape (no stamped row yet) the ledger can prove presence,
+never absence: the release rests on the operator's confirmation, which is
+exactly why it is required and never inferred from a timeout.
+
+`BLOCKED`, `PARKED` and `FIXED` releases consult neither the confirmation nor
+the gate; they are the unchanged human-decision paths. A `QUEUED` row that
+was never handed out stays refused, because it needs no release; a `QUEUED`
+row whose stamp names an older generation is refused with its own reason —
+that stamp died with its generation. A `QUEUED`-to-`QUEUED` mark is not a
+release: `markPrFixItem` keeps the generation, the acknowledgement and the
+dispatch stamp as they are.
+
 ### Audit trail
 
 Every transition appends an immutable `PrFixHistory` row. **Proposed** fields
@@ -511,7 +595,8 @@ next reactivation or operator requeue).
 | Control | Effect |
 |---------|--------|
 | `POST /api/pr-fix-queue/requeue` | Release `BLOCKED`, `PARKED`, or `FIXED`; fresh generation; reset attempt and reclaim budgets. |
-| Mark to `QUEUED` (maintainer tier) | Release a sticky settlement including `STALE`/`IGNORED`; fresh generation; +1 attempt. |
+| `POST /api/pr-fix-queue/requeue` for a `QUEUED` row whose current generation was handed out (#1840) | Release a generation that was handed out and never settled (the stale acknowledged hand-out shape); fresh generation; the hand-out state and the dispatch stamp are cleared. REQUIRES explicit `confirmWriterDead: true` — the run ledger is generation-level telemetry, never proof about the current receipt holder. Refused while the attempt classifies as `live` or `settling` (releasing would fence the in-flight or still-settling report out as stale, even with confirmation) and while the run ledger is unreadable (retryable). The write is pinned on the observed generation, dispatch stamp and the exact hand-out/receipt arrays, so a same-generation receipt rotated in after the read is never released. A `QUEUED` row that was never handed out stays refused, and so does a `QUEUED` row whose dispatch stamp names an older generation — each with its own reason. |
+| Mark to `QUEUED` (maintainer tier) | Release a sticky settlement including `STALE`/`IGNORED`; fresh generation; +1 attempt. A `QUEUED` to `QUEUED` mark is NOT a release: it leaves the generation, the acknowledgement and the dispatch stamp as they are. |
 | `POST /api/pr-fix-queue/requeue` for `WAITING_EXTERNAL` (**Proposed**) | Explicitly end an external wait early; today `requeue` rejects it (`src/lib/pr-fix-queue/requeue.ts:38`). |
 | Maintainer hold (**Proposed**) | Explicit hold that evidence cannot override; cleared only by an operator. |
 | `GET /api/audit` / `PrFixHistory` | Inspect why an item is held and what evidence has arrived since. |
