@@ -48,6 +48,8 @@ interface DemoOptions {
   issueLane?: string | null;
   issueLabels?: string[];
   leaseAgent?: string | null;
+  /** The linked issue's number (the fixture's default is 5). */
+  issueNumber?: number;
   existingRow?: Partial<DemoItem> | null;
   /** Force the issue-lane CAS to lose (simulates a concurrent operator write). */
   forceIssueCasMiss?: boolean;
@@ -101,7 +103,7 @@ function makeDemoClient(opts: DemoOptions = {}) {
   const store: DemoStore = {
     issue: {
       id: "iss-1",
-      number: 5,
+      number: opts.issueNumber ?? 5,
       fullName: repo,
       currentLane: opts.issueLane === undefined ? "frontier" : opts.issueLane,
       labels: opts.issueLabels ?? [],
@@ -980,6 +982,43 @@ describe("demoteEscalatedIssueForOpenPr — sibling linked PRs (#1713 review)", 
     expect(client.store.items[0].demotionDeferredAt?.getTime()).toBe(firstStamp?.getTime());
     // Stamping is observation only: the deferral still writes no lane change and
     // no audit trail, and the issue keeps its escalation classification.
+    expect(row.lane).toBe("ESCALATED");
+    expect(client.store.issue?.currentLane).toBe("frontier");
+    expect(client.store.history).toHaveLength(0);
+    expect(client.store.issueLanes).toHaveLength(0);
+  });
+
+  it("re-stamps the row when the held issue changes, so a re-pointed row cannot keep surfacing the earlier issue (#1797 review)", async () => {
+    // A queued row's linked issue CAN be re-pointed: the enqueue refreshes
+    // `issue` from the PR's currently extracted linked issue, which the PR
+    // title/body (or a commit message) can change. The row carries a stamp for
+    // issue 5; the next settled follow-up holds issue 6 instead.
+    const earlierStamp = new Date("2020-01-01T00:00:00.000Z");
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      issueLabels: [],
+      issueNumber: 6,
+      existingRow: {
+        pr: 42,
+        issue: 5,
+        claimant: null,
+        claimantSource: "missing",
+        demotionDeferredReason: "claimant-unresolved",
+        demotionDeferredAt: earlierStamp,
+        demotionDeferredIssue: 5,
+      },
+    });
+    expect((await demoteEscalatedIssueForOpenPr(client, settledInput({ linkedIssue: 6 }))).reason).toBe(
+      "claimant-unresolved",
+    );
+
+    const row = client.store.items[0];
+    // The stamp follows the held issue: left naming issue 5, it would keep
+    // surfacing the earlier issue and hide the newly held one.
+    expect(row.demotionDeferredIssue).toBe(6);
+    // A different held issue is a different stall, so its age starts now.
+    expect(row.demotionDeferredAt!.getTime()).toBeGreaterThan(earlierStamp.getTime());
+    // Stamping is still observation only.
     expect(row.lane).toBe("ESCALATED");
     expect(client.store.issue?.currentLane).toBe("frontier");
     expect(client.store.history).toHaveLength(0);

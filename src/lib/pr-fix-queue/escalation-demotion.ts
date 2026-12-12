@@ -90,6 +90,12 @@ import type { PrFixQueueClient } from "./client";
  * stamp time, and the linked issue — and nothing else. No lane change, no
  * ownership write, no audit trail: the issue keeps its escalation
  * classification and the row keeps its recorded claimant.
+ *
+ * The stamp names the issue it is holding, and it FOLLOWS that issue: a row's
+ * linked issue can be re-pointed (the enqueue refreshes `issue` from the PR's
+ * currently extracted linked issue), so a deferral for a different issue
+ * re-stamps the row rather than leaving it to surface the earlier issue while
+ * a newer one is held.
  */
 
 export interface EscalationDemotionInput {
@@ -159,6 +165,7 @@ const DEMOTION_ROW_SELECT = {
   claimant: true,
   claimantSource: true,
   demotionDeferredAt: true,
+  demotionDeferredIssue: true,
 } as const;
 
 type DemotionRow = {
@@ -172,6 +179,7 @@ type DemotionRow = {
   claimant: string | null;
   claimantSource: string | null;
   demotionDeferredAt: Date | null;
+  demotionDeferredIssue: number | null;
 };
 
 /** The only deferral reason this module persists (#1797). */
@@ -415,12 +423,22 @@ export async function demoteEscalatedIssueForOpenPr(
         });
         // #1797: the stall is durable (the issue stays escalation-classified), so
         // record WHICH row causes it and let the Needs Attention projection name it
-        // to an operator. First stamp only: the age must date the stall, not the
-        // latest follow-up that re-read it. This is surfacing evidence, never a
-        // demotion gate: no lane change, no ownership write, no audit trail. The
-        // stamp names the linked issue too, because the held row's stored `issue`
-        // can be null.
-        if (row.demotionDeferredAt == null) await markDemotionDeferred(tx, row.id, now, input.linkedIssue);
+        // to an operator. The stamp names the linked issue too, because the held
+        // row's stored `issue` can be null.
+        //
+        // The stamp follows the held issue (#1797 review): a row's linked issue
+        // CAN be re-pointed — the enqueue refreshes `issue` from the PR's
+        // currently extracted linked issue, which the PR title/body (or a commit
+        // message) can change — so a stamp left naming the earlier issue would
+        // keep surfacing that earlier issue and hide the newly held one. A
+        // deferral for a DIFFERENT issue therefore re-stamps (new issue, fresh
+        // time — a new stall starts now), while a deferral for the SAME issue
+        // keeps the first time, so the age dates the stall and not the latest
+        // follow-up that re-read it. This is surfacing evidence, never a demotion
+        // gate: no lane change, no ownership write, no audit trail.
+        if (row.demotionDeferredIssue !== input.linkedIssue) {
+          await markDemotionDeferred(tx, row.id, now, input.linkedIssue);
+        }
         return skip("claimant-unresolved");
       }
 

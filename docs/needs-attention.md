@@ -44,7 +44,10 @@ The row is stamped when the deferral happens (`demotionDeferredReason` /
 the live state of both sides: the row must still sit on the escalation lane with
 no dispatchable claimant, and its issue must still be escalation-classified.
 The stamp names the issue the demotion was holding, so a row that carries no
-stored issue still surfaces.
+stored issue still surfaces. The stamp follows that issue: a queued row's linked
+issue can be re-pointed (the enqueue refreshes it from the PR's currently
+extracted linked issue), so a deferral for a different issue re-stamps the row
+rather than leaving the view on the earlier issue while a newer one is held.
 
 "Unowned" is the demotion's own rule, not a new one:
 
