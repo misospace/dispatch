@@ -855,6 +855,22 @@ describe("review-evidence reconciliation before rebase routing (#1817)", () => {
     expect(githubPrsMocks.fetchPullRequestReviews).not.toHaveBeenCalled();
     expect(client.items[0].type).toBe("REVIEW_FEEDBACK");
   });
+
+  it("does not read the live reviews for a brand-new conflict row (#1817 review)", async () => {
+    githubPrsMocks.fetchPullRequestReviews.mockReset();
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    const client = makeClient();
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    expect(
+      githubPrsMocks.fetchPullRequestReviews,
+      "a brand-new conflict has no review evidence to reconcile: no forge call",
+    ).not.toHaveBeenCalled();
+    const row = client.items[0];
+    expect(row.type).toBe("REBASE");
+    expect(row.status).toBe("QUEUED");
+  });
 });
 
 // ─── Prerequisite rebase routing for a conflicted review row (#1817) ─────────

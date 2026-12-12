@@ -182,12 +182,21 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
   const claimantPatch = ingestionClaimantPatch(claimantResolution);
 
   // #1817: the review-evidence reconciliation needs the PR's live reviews, and
-  // ONLY a REBASE observation can change a row's routing — so the read is
-  // skipped entirely for every other observation (the hot path pays no extra
-  // API call). It runs BEFORE the transaction: no network call may run inside
-  // the pinned-write loop (#1124), and a failed read fails open to null (an
-  // unreadable forge never clears a finding).
-  const liveReviews = type === "REBASE" ? await readLiveReviews(input.repo, input.pr) : null;
+  // ONLY a REBASE observation on an EXISTING row can change a row's routing —
+  // a brand-new conflict has no review evidence to reconcile. So the read is
+  // skipped for every other observation AND for a new row (one unique-index
+  // existence probe first; the hot path pays no forge call). It runs BEFORE
+  // the transaction: no network call may run inside the pinned-write loop
+  // (#1124), and a failed read fails open to null (an unreadable forge never
+  // clears a finding). A row created between probe and transaction reads the
+  // same null fail-open: #1689 precedence keeps, the next sweep re-decides.
+  const rowMayExist =
+    type === "REBASE" &&
+    (await client.prFixQueueItem.findUnique({
+      where: { repo_pr: { repo: input.repo, pr: input.pr } },
+      select: { id: true },
+    })) !== null;
+  const liveReviews = rowMayExist ? await readLiveReviews(input.repo, input.pr) : null;
 
   let previousStatus: PrFixStatus | undefined;
   const item = await client.$transaction(async (tx) => {
