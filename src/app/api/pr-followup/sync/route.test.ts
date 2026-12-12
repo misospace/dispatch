@@ -379,6 +379,79 @@ describe("POST /api/pr-followup/sync", () => {
     vi.unstubAllGlobals();
   });
 
+  // #1817 review: GitHub returns reviews oldest-first, so a record cap on the
+  // sweep's reviews read truncates the NEWEST reviews — exactly the ones the
+  // restore-time reconciliation needs to find a superseding approval. The read
+  // paginates to the end (the reason the adapter paginates fully), and the
+  // complete set rides into the clear call.
+  it("hands the clear call the COMPLETE review set across pages (#1817 review)", async () => {
+    process.env.GITHUB_TOKEN = "gh_fake_token";
+    mocks.getTrackedRepos.mockResolvedValue(["misospace/windowstead"]);
+    mocks.isAllowedBotAuthor.mockReturnValue(true);
+
+    const pageOne = Array.from({ length: 100 }, (_, i) => ({
+      id: i + 1,
+      state: "COMMENTED",
+      user: { login: "reviewer" },
+      submitted_at: `2026-11-15T10:00:${String(i).padStart(2, "0")}Z`,
+      commit_id: "head-266",
+    }));
+    const pageTwo = [
+      {
+        id: 101,
+        state: "APPROVED",
+        user: { login: "reviewer" },
+        submitted_at: "2026-11-15T12:00:00Z",
+        commit_id: "head-266",
+      },
+    ];
+    const res2 = (data: unknown, headers?: Headers) => ({
+      ok: true,
+      headers: headers ?? new Headers(),
+      json: async () => data,
+      text: async () => "",
+    });
+    const fetchMock = vi.fn(async (url: string) => {
+      const u = String(url);
+      if (u.includes("/pulls?state=open")) {
+        return res2([{
+          id: 1, number: 266, url: "https://gh/pr/266", title: "fix", body: "Fixes #256",
+          state: "open", user: { login: "itsmiso-ai" },
+          head: { ref: "foreman/x/issue-256", sha: "head-266" },
+          base: { ref: "main" }, merged_at: null, draft: false,
+        }]);
+      }
+      if (/\/pulls\/\d+$/.test(u)) return res2({ mergeable_state: "clean", mergeable: true });
+      if (u.includes("/pulls/266/reviews")) {
+        if (u.includes("page=2")) return res2(pageTwo);
+        const headers = new Headers();
+        headers.set(
+          "Link",
+          `<https://api.github.com/repos/misospace/windowstead/pulls/266/reviews?per_page=100&page=2>; rel="next"`,
+        );
+        return res2(pageOne, headers);
+      }
+      return res2([]);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const res = await postRequest(true);
+    expect(res.status).toBe(200);
+
+    expect(mocks.clearResolvedConflictItems).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        repoFullName: "misospace/windowstead",
+        prNumber: 266,
+        liveReviews: expect.arrayContaining([
+          expect.objectContaining({ id: "101", state: "APPROVED" }),
+        ]),
+      }),
+    );
+
+    vi.unstubAllGlobals();
+  });
+
   // #1637: the ingestion gate refuses queue work whose head repo is not the
   // base repo, so the sync scan must project the list endpoint's
   // head.repo.full_name into every event it produces — the route is a pure

@@ -223,7 +223,12 @@ export async function POST(request: NextRequest) {
         const checksUrl = `${githubApi}/repos/${owner}/${repo}/commits/${pr.head?.ref ?? ""}/check-runs?status=completed&per_page=100`;
         const [comments, reviews, reviewComments, checkRuns, mergeState] = await Promise.all([
           fetchPaginated<GithubComment>(commentsUrl, 100).catch(() => [] as GithubComment[]),
-          fetchPaginated<GithubReview>(reviewsUrl, 100).catch(() => [] as GithubReview[]),
+          // Paginate to the END: GitHub returns reviews oldest-first, so a
+          // record cap truncates the NEWEST reviews — exactly the ones review
+          // evidence ingestion and the #1817 restore-time reconciliation need
+          // (a superseding approval past a cap would read as absent). Same
+          // reason the `fetchPullRequestReviews` adapter paginates fully.
+          fetchPaginated<GithubReview>(reviewsUrl).catch(() => [] as GithubReview[]),
           fetchPaginated<GithubReviewComment>(reviewCommentsUrl, 100).catch(() => [] as GithubReviewComment[]),
           fetchPaginated<GithubCheckRun>(
             checksUrl,
