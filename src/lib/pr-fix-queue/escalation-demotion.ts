@@ -91,11 +91,11 @@ import type { PrFixQueueClient } from "./client";
  * ownership write, no audit trail: the issue keeps its escalation
  * classification and the row keeps its recorded claimant.
  *
- * The stamp names the issue it is holding, and it FOLLOWS that issue: a row's
- * linked issue can be re-pointed (the enqueue refreshes `issue` from the PR's
- * currently extracted linked issue), so a deferral for a different issue
- * re-stamps the row rather than leaving it to surface the earlier issue while
- * a newer one is held.
+ * The stamp names the issue it holds, and it FOLLOWS that issue. A row's linked
+ * issue can be re-pointed (the enqueue refreshes `issue` from the PR's
+ * currently extracted linked issue). A deferral for a different issue then
+ * re-stamps the row, so the view does not keep surfacing the earlier issue
+ * while a newer one is held.
  */
 
 export interface EscalationDemotionInput {
@@ -427,15 +427,12 @@ export async function demoteEscalatedIssueForOpenPr(
         // row's stored `issue` can be null.
         //
         // The stamp follows the held issue (#1797 review): a row's linked issue
-        // CAN be re-pointed — the enqueue refreshes `issue` from the PR's
-        // currently extracted linked issue, which the PR title/body (or a commit
-        // message) can change — so a stamp left naming the earlier issue would
-        // keep surfacing that earlier issue and hide the newly held one. A
-        // deferral for a DIFFERENT issue therefore re-stamps (new issue, fresh
-        // time — a new stall starts now), while a deferral for the SAME issue
-        // keeps the first time, so the age dates the stall and not the latest
-        // follow-up that re-read it. This is surfacing evidence, never a demotion
-        // gate: no lane change, no ownership write, no audit trail.
+        // can be re-pointed (the enqueue refreshes `issue` from the PR's
+        // currently extracted linked issue), so a stamp left naming the earlier
+        // issue would keep surfacing it and hide the newly held one. A deferral
+        // for a DIFFERENT issue re-stamps (new issue, fresh time); a deferral
+        // for the SAME issue keeps the first time, so the age dates the stall.
+        // Observation only: no lane change, no ownership write, no audit trail.
         if (row.demotionDeferredIssue !== input.linkedIssue) {
           await markDemotionDeferred(tx, row.id, now, input.linkedIssue);
         }
