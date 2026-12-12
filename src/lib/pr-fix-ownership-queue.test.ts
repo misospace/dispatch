@@ -6,10 +6,13 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  ackPrFixHandout,
+  agentHandoutToken,
   backfillPrFixClaimant,
   createLinkedPrFixItem,
   enqueuePrFixItem,
   evaluatePrFixHandoutOwnership,
+  invalidateStaleAgentLabelClaimants,
   listQueuedPrFixItems,
   prFixOwnershipMode,
   prFixWorkerAgentIdentitySet,
@@ -111,7 +114,9 @@ function makeClient(
         if (!client.row) return { count: 0 };
         const matchesId = where.id === undefined || where.id === client.row.id;
         const matchesClaimantNull = where.claimant === undefined || where.claimant === client.row.claimant;
-        if (matchesId && matchesClaimantNull) {
+        const matchesClaimantSource =
+          where.claimantSource === undefined || where.claimantSource === client.row.claimantSource;
+        if (matchesId && matchesClaimantNull && matchesClaimantSource) {
           client.row = { ...client.row, ...data };
           return { count: 1 };
         }
@@ -159,6 +164,22 @@ function makeClient(
 function withListSurface(client: any) {
   client.prFixQueueItem.findMany = async ({ where }: any) =>
     where?.status === "WAITING_EXTERNAL" ? [] : client.row ? [client.row] : [];
+  return client;
+}
+
+/** Adds the row scan invalidateStaleAgentLabelClaimants needs, filtered the way
+ * Prisma filters (repo, issue, claimantSource, non-null claimant) so a
+ * work-record-provenance row is provably outside the agent-label sweep. */
+function withClaimantScanSurface(client: any) {
+  client.prFixQueueItem.findMany = async ({ where }: any) => {
+    const row = client.row;
+    if (!row) return [];
+    if (where?.repo !== undefined && row.repo !== where.repo) return [];
+    if (where?.issue !== undefined && row.issue !== where.issue) return [];
+    if (where?.claimantSource !== undefined && row.claimantSource !== where.claimantSource) return [];
+    if (where?.claimant?.not === null && row.claimant === null) return [];
+    return [row];
+  };
   return client;
 }
 
@@ -851,6 +872,106 @@ describe("#1838/#1844: durable ownership survives claim release", () => {
     } finally {
       delete process.env.DISPATCH_PR_FIX_AGENTS;
     }
+  });
+
+  it("drives the #1838 lifecycle: publication, invalidation, repeated sync, hand-out, and ack (#1844 review)", async () => {
+    // Courier published PR 42 on issue #7: the authenticated execution report
+    // is the durable publication evidence. The queue-side claim was
+    // label-derived and the lease already expired by publication time.
+    const facts = {
+      issueRow: { id: "iss-7", labels: ["status/in-review", "agent/courier-x"] },
+      leaseAgent: null as string | null,
+      executionRecords: [{ agentName: "courier-x", workRefUrl: prUrl42 }],
+    };
+    const client = withClaimantScanSurface(makeClient(null, facts));
+
+    // Sync pass 1 — the followup-pr row is ingested with live label evidence.
+    await enqueuePrFixItem(client, { ...ENQUEUE_INPUT, issue: 7 });
+    expect(client.row.claimant).toBe("courier-x");
+    expect(client.row.claimantSource).toBe("agent-label");
+
+    // The incident: the claim was released and the webhook drops agent/courier-x.
+    facts.issueRow.labels = ["status/in-review"];
+
+    // #1695 invalidation clears the agent-label-derived claimant — the exact
+    // stranding the durable work-record fallback exists to heal.
+    const invalidated = await invalidateStaleAgentLabelClaimants(client, {
+      repo: "org/repo",
+      issue: 7,
+      labelsAfter: ["status/in-review"],
+    });
+    expect(invalidated.invalidated).toBe(1);
+    expect(client.row.claimant).toBeNull();
+    expect(client.row.claimantSource).toBeNull();
+    expect(client.row.status).toBe("QUEUED");
+
+    // Issuance contact — the hand-out backfill re-resolves from the PR's
+    // execution observation.
+    const recovered = await backfillPrFixClaimant(client, {
+      id: client.row.id, repo: "org/repo", pr: 42, issue: 7, author: "bot",
+      claimant: null, claimantSource: null,
+    });
+    expect(recovered).toEqual({ claimant: "courier-x", claimantSource: "work-record" });
+
+    // Repeated sync/reconcile passes stay inert: re-ingestion, the agent-label
+    // sweep (work-record provenance is outside its scope), and a short-
+    // circuiting backfill — the identity never churns and the row never re-strands.
+    for (let pass = 0; pass < 2; pass += 1) {
+      await enqueuePrFixItem(client, { ...ENQUEUE_INPUT, issue: 7 });
+      expect(
+        (await invalidateStaleAgentLabelClaimants(client, {
+          repo: "org/repo",
+          issue: 7,
+          labelsAfter: ["status/in-review"],
+        })).invalidated,
+      ).toBe(0);
+      expect(
+        await backfillPrFixClaimant(client, {
+          id: client.row.id, repo: "org/repo", pr: 42, issue: 7, author: "bot",
+          claimant: client.row.claimant, claimantSource: client.row.claimantSource,
+        }),
+      ).toEqual({ claimant: "courier-x", claimantSource: "work-record" });
+      expect(client.row.status).toBe("QUEUED");
+    }
+
+    // Hand-out — the recovered row authorizes the gate in every mode, and the
+    // queue projection carries the versioned evidence the executor consumes.
+    for (const mode of ["enforce", "audit", "off"] as const) {
+      expect(evaluatePrFixHandoutOwnership(client.row, mode, new Set(["courier-x"])).decision).toBe("eligible");
+    }
+    const handedOut = toAgentQueuePrFixItem(client.row);
+    expect(handedOut.claimant).toBe("courier-x");
+    expect(handedOut.ownership).toMatchObject({
+      contract: 1,
+      originalClaimant: "courier-x",
+      provenance: "work-record",
+    });
+
+    // Acknowledgment — the next-task route's stamp (dispatchedGeneration/
+    // dispatchedAt + the agent's hand-out token) lets the executor's ack land
+    // and pin the generation (#1211). This ack is the Dispatch-side gate the
+    // upstream executor.start (Courier CoderRun) waits on.
+    const generation = client.row.generation;
+    client.row = {
+      ...client.row,
+      dispatchedGeneration: generation,
+      dispatchedAt: new Date().toISOString(),
+      agentHandouts: [agentHandoutToken("courier-x", generation)],
+    };
+    expect(
+      await ackPrFixHandout(client, { repo: "org/repo", pr: 42, agentName: "courier-x", generation }),
+    ).toMatchObject({ acknowledged: true });
+    expect(client.row.handoutAcks).toContain(agentHandoutToken("courier-x", generation));
+    expect(
+      await ackPrFixHandout(client, { repo: "org/repo", pr: 42, agentName: "courier-x", generation }),
+    ).toMatchObject({ acknowledged: false, reason: "already-acknowledged" });
+
+    // A later unrelated claim can never transfer the recorded ownership.
+    facts.leaseAgent = "courier-z";
+    facts.issueRow.labels = ["status/in-review", "agent/courier-z"];
+    await enqueuePrFixItem(client, { ...ENQUEUE_INPUT, issue: 7, evidenceKey: "review:org/repo#42:2" });
+    expect(client.row.claimant).toBe("courier-x");
+    expect(client.row.claimantSource).toBe("work-record");
   });
 });
 
