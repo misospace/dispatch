@@ -2237,15 +2237,113 @@ describe("extractLinkedIssue commit fallback", () => {
   it("links a bare reference at the start of the text", () => {
     expect(extractLinkedIssue({ title: "t", body: "#42 does the thing" })).toBe(42);
   });
+});
 
-  it("still prefers a guarded bare reference over the commit fallback", () => {
+describe("extractLinkedIssue #1844 review hardening", () => {
+  it("does not treat a URL fragment preceded by a slash as an issue reference", () => {
+    expect(
+      extractLinkedIssue({
+        title: "chore: docs",
+        body: "see https://example.com/docs/page/#42 for context",
+      }),
+    ).toBeNull();
+  });
+
+  it("still links a bare reference in a parenthesis", () => {
+    expect(extractLinkedIssue({ title: "t", body: "context (#42) and notes" })).toBe(42);
+  });
+
+  it("resolves the corroborated repo-scoped branch convention over an incidental bare reference (#1070 shape)", () => {
+    expect(
+      extractLinkedIssue({
+        title: "fix: carry forward",
+        body: "That work is issue #996 and stays out of this change.",
+        headBranch: "courier/misospace/courier/issue-994",
+        baseRepoFullName: "misospace/courier",
+      }),
+    ).toBe(994);
+  });
+
+  it("matches the convention's org/repo case-insensitively", () => {
+    expect(
+      extractLinkedIssue({
+        title: "t",
+        body: "b",
+        headBranch: "courier/MISOSPACE/Courier/issue-994",
+        baseRepoFullName: "misospace/courier",
+      }),
+    ).toBe(994);
+  });
+
+  it("ignores the convention when the org/repo does not match the base repo", () => {
+    expect(
+      extractLinkedIssue({
+        title: "t",
+        body: "see #996",
+        headBranch: "courier/misospace/courier/issue-994",
+        baseRepoFullName: "misospace/dispatch",
+      }),
+    ).toBe(996);
+  });
+
+  it("ignores off-convention branch shapes", () => {
+    expect(
+      extractLinkedIssue({ title: "t", body: "b", headBranch: "courier/misospace/courier/feature-994", baseRepoFullName: "misospace/courier" }),
+    ).toBeNull();
+    expect(extractLinkedIssue({ title: "t", body: "b", headBranch: "courier/issue-994", baseRepoFullName: "misospace/courier" })).toBeNull();
+    expect(extractLinkedIssue({ title: "t", body: "b", headBranch: "issue-994", baseRepoFullName: "misospace/courier" })).toBeNull();
+  });
+
+  it("keeps an explicit declaration ahead of the branch convention", () => {
+    expect(
+      extractLinkedIssue({
+        title: "t",
+        body: "Closes #742",
+        headBranch: "courier/misospace/courier/issue-994",
+        baseRepoFullName: "misospace/courier",
+      }),
+    ).toBe(742);
+  });
+
+  it("keeps the branch convention ahead of a commit declaration", () => {
+    expect(
+      extractLinkedIssue({
+        title: "t",
+        body: "see #996",
+        headBranch: "courier/misospace/courier/issue-994",
+        baseRepoFullName: "misospace/courier",
+        commitMessages: ["Fixes #1000"],
+      }),
+    ).toBe(994);
+  });
+
+  it("prefers a commit's closing declaration over an incidental bare reference", () => {
     expect(
       extractLinkedIssue({
         title: "t",
         body: "note #7",
         commitMessages: ["Fixes #99"],
       }),
-    ).toBe(7);
+    ).toBe(99);
+  });
+
+  it("defers ambiguous bare references instead of guessing the first", () => {
+    expect(extractLinkedIssue({ title: "t", body: "see #7 and also #9" })).toBeNull();
+  });
+
+  it("links a repeated identical bare reference", () => {
+    expect(extractLinkedIssue({ title: "t", body: "#42 does the thing, see #42" })).toBe(42);
+  });
+
+  it("skips bare references when allowBareReference is false", () => {
+    expect(extractLinkedIssue({ title: "t", body: "see #42" }, { allowBareReference: false })).toBeNull();
+    expect(extractLinkedIssue({ title: "t", body: "Closes #42" }, { allowBareReference: false })).toBe(42);
+    expect(
+      extractLinkedIssue(
+        { title: "t", body: "b", headBranch: "courier/misospace/courier/issue-994", baseRepoFullName: "misospace/courier" },
+        { allowBareReference: false },
+      ),
+    ).toBe(994);
   });
 });
 

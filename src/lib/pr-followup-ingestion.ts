@@ -378,50 +378,107 @@ export function computeEvidenceKey(
 // ─── Linked Issue Extraction ────────────────────────────────────────────────
 
 const CLOSING_KEYWORD = /\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?)\s+#(\d+)\b/i;
-// A "#" fused to a word character, dot, dash, or ampersand is an entity escape
-// ("&#8203;") or URL fragment ("CHANGELOG.md#751"), not an issue reference.
-const GUARDED_BARE_REFERENCE = /(?<![\w.\-&])#(\d+)/;
+// A "#" fused to a word character, dot, dash, ampersand, or slash is an entity
+// escape ("&#8203;"), a URL fragment ("CHANGELOG.md#751", "page/#42"), or a
+// repo-qualified ref ("org/repo#42") — never a bare issue reference (#1838,
+// #1844 review).
+const GUARDED_BARE_REFERENCE = /(?<![\w.\-&/])#(\d+)/g;
 // A markdown link is an explicit hyperlink, not a bare reference: its text can
 // quote another repo's numbers ("[#21358](https://github.com/other/repo/pull/21358)"),
 // so links are stripped before the bare-reference scan (#1844 review).
 const MARKDOWN_LINK = /\[[^\]]*\]\([^)]*\)/g;
+// A repo-scoped work-branch convention ("<namespace>/<org>/<repo>/issue-<N>",
+// the shape Courier pushes): the org/repo segments must match the PR's base
+// repo, so the branch names a concrete issue of THIS repo — corroborated
+// evidence, not a guess (#1844 review). The namespace segment carries no
+// identity; a branch whose org/repo does not match the base repo is ignored.
+const REPO_SCOPED_BRANCH_ISSUE = /^[^/]+\/([^/]+)\/([^/]+)\/issue-(\d+)$/;
+
+export interface LinkedIssueExtractionOptions {
+  /**
+   * When false, the guarded bare-reference scan is skipped: only an explicit
+   * closing declaration or a corroborated branch convention resolves. The sync
+   * uses this to decide whether commit messages are worth fetching — a commit's
+   * closing declaration must not lose to an incidental "#N" in the body.
+   */
+  allowBareReference?: boolean;
+}
 
 /**
- * Extract the linked issue number from a PR, in precedence: an explicit
- * closing-keyword declaration in the title/body ("Closes #42"), then a
- * guarded bare "#42" reference in the title/body, then a closing-keyword
-   * declaration in the commit messages. A wrong link is worse than none:
-   * quoted release notes carry entity escapes, anchor fragments, and markdown
-   * links to another repo's numbers that only look like references, and an
-   * incidental early "#N" must not outrank a later explicit declaration
-   * (#1838, #1844 review).
+ * The issue number a repo-scoped work branch names, or null when the branch
+ * is absent, off-convention, or its org/repo segments do not match the base
+ * repo (#1844 review: the convention counts only where it is corroborated).
+ */
+function corroboratedBranchIssue(
+  headBranch: string | null | undefined,
+  baseRepoFullName: string | null | undefined,
+): number | null {
+  if (!headBranch || !baseRepoFullName) return null;
+  const match = headBranch.match(REPO_SCOPED_BRANCH_ISSUE);
+  if (!match) return null;
+  if (`${match[1]}/${match[2]}`.toLowerCase() !== baseRepoFullName.toLowerCase()) return null;
+  return parseInt(match[3], 10);
+}
+
+/**
+ * Extract the linked issue number from a PR, in precedence:
+ * 1. an explicit closing-keyword declaration in the title/body ("Closes #42");
+ * 2. a repo-scoped work-branch convention corroborated by the base repo
+ *    ("<namespace>/misospace/courier/issue-994" against base misospace/courier);
+ * 3. a closing-keyword declaration in the commit messages;
+ * 4. a guarded bare "#42" in the title/body — but ONLY when exactly one
+ *    distinct number appears; several distinct bare references are ambiguous
+ *    and defer (null) instead of guessing the first (#1844 review).
+ *
+ * A wrong link is worse than none: quoted release notes carry entity escapes,
+ * anchor fragments, and markdown links to another repo's numbers that only
+ * look like references, and an incidental early "#N" must not outrank a
+ * declaration or a corroborated convention — Courier #1070's body quoted a
+ * DIFFERENT issue ("That work is issue #996 and stays out of this change")
+ * while its branch named the real parent (#1844 review).
  *
  * `commitMessages` is a fallback for PRs whose title and body carry no
- * reference at all. A PR opened by automation can lose the reference in its
- * body while the commit that did the work still names the issue, and an
- * unlinked PR drops out of follow-up entirely — no linked-issue health, no
+ * declaration or convention. A PR opened by automation can lose the reference
+ * in its body while the commit that did the work still names the issue, and
+ * an unlinked PR drops out of follow-up entirely — no linked-issue health, no
  * queued fix, so a CHANGES_REQUESTED review is never acted on.
  *
  * Commits are matched more strictly than the body: only a closing keyword
  * counts. A bare "#123" in a commit message is as likely to be a reference to
  * a prior PR as a declaration of what this one fixes.
  */
-export function extractLinkedIssue(pr: {
-  title?: string | null;
-  body?: string | null;
-  commitMessages?: readonly (string | null | undefined)[];
-}): number | null {
+export function extractLinkedIssue(
+  pr: {
+    title?: string | null;
+    body?: string | null;
+    commitMessages?: readonly (string | null | undefined)[];
+    /** Head branch ref — corroboration input for the branch convention. */
+    headBranch?: string | null;
+    /** Base repo full name — the convention's org/repo must match it. */
+    baseRepoFullName?: string | null;
+  },
+  options?: LinkedIssueExtractionOptions,
+): number | null {
   const text = [pr.title, pr.body].filter(Boolean).join("\n").replace(MARKDOWN_LINK, " ");
   const declared = text.match(CLOSING_KEYWORD);
   if (declared) return parseInt(declared[1], 10);
 
-  const bare = text.match(GUARDED_BARE_REFERENCE);
-  if (bare) return parseInt(bare[1], 10);
+  const convention = corroboratedBranchIssue(pr.headBranch, pr.baseRepoFullName);
+  if (convention !== null) return convention;
 
   for (const message of pr.commitMessages ?? []) {
     const closing = (message ?? "").match(CLOSING_KEYWORD);
     if (closing) return parseInt(closing[1], 10);
   }
+
+  if (options?.allowBareReference === false) return null;
+
+  // Bare references defer when the text names more than one distinct number:
+  // the extractor cannot tell which one is the parent, and a wrong link is
+  // worse than none (#1844 review).
+  const numbers = new Set<string>();
+  for (const match of text.matchAll(GUARDED_BARE_REFERENCE)) numbers.add(match[1]);
+  if (numbers.size === 1) return parseInt([...numbers][0], 10);
   return null;
 }
 
