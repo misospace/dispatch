@@ -1,0 +1,528 @@
+/**
+ * Operator-facing undo of a landed groomer mutation (dispatch#1738).
+ *
+ * The hosted groomer mutates two places: labels on GitHub and the lane/reason
+ * columns of Dispatch's `Issue` row. Since #1736 every landed step carries a
+ * typed before/after snapshot, so the inverse of a landed mutation is computed
+ * from the snapshot plus the live state — and refused when the live state
+ * drifted away from it.
+ *
+ * This module is pure: the ports below are its only way out, so the plan and
+ * the execution are testable without a database or a network.
+ */
+
+import {
+  ACTIVE_CLAIM_MS,
+  undoSnapshotIsConsumable,
+  type ApplicationStore,
+  type UndoReasonField,
+  type UndoStepName,
+} from "./mutation-applier";
+import { errorMessage } from "./sanitize";
+
+/** The application row an undo targets, as the undo reads it. */
+export interface UndoApplicationRecord {
+  applicationKey: string;
+  issueId: string;
+  repoFullName: string;
+  issueNumber: number;
+  status: string;
+  attempts: number;
+  updatedAt: Date | string | null;
+}
+
+/** One stored undo snapshot row, as the undo reads it. */
+export interface UndoSnapshotRow {
+  stepName: string;
+  outcome: string;
+  labelsBefore: string[];
+  labelsAfter: string[];
+  laneBefore: string | null;
+  laneAfter: string | null;
+  reasonBefore: string | null;
+  reasonAfter: string | null;
+  invalidated: boolean;
+  groomingRunId: string | null;
+}
+
+/** The local `Issue` columns an undo can restore. */
+export interface UndoIssueState {
+  currentLane: string | null;
+  needsInfoReason: string | null;
+  blockedReason: string | null;
+  notReadyReason: string | null;
+}
+
+/** The GitHub writes an undo needs: one label call per label. */
+export interface UndoGitHub {
+  fetchLabels(repoFullName: string, issueNumber: number): Promise<string[] | null>;
+  addLabel(repoFullName: string, issueNumber: number, label: string): Promise<void>;
+  removeLabel(repoFullName: string, issueNumber: number, label: string): Promise<void>;
+}
+
+/** The audit row an executed undo writes. */
+export interface UndoAuditEntry {
+  actor: string;
+  action: "groomer_undo";
+  repoFullName: string;
+  issueNumber: number;
+  issueId: string;
+  beforeLabels: string[];
+  afterLabels: string[];
+  success: boolean;
+  errorMessage: string | null;
+  notes: string;
+}
+
+/** The persistence an undo needs: the application, its snapshots, the issue. */
+export interface UndoStore {
+  findApplication(applicationKey: string): Promise<UndoApplicationRecord | null>;
+  listSnapshots(applicationKey: string): Promise<UndoSnapshotRow[]>;
+  latestLandingRunId(applicationKey: string): Promise<string | null>;
+  readIssue(issueId: string): Promise<UndoIssueState | null>;
+  writeIssue(issueId: string, data: Record<string, unknown>): Promise<void>;
+  createAuditLog(entry: UndoAuditEntry): Promise<string>;
+  findActiveLeases(issueId: string): Promise<Array<{ agentName?: string | null }>>;
+}
+
+/**
+ * Where a dimension stands relative to the applied mutation:
+ * - at-source: the mutation is still in effect; the undo has work to do.
+ * - at-target: the mutation is already reversed; the undo has nothing to do.
+ * - partial: a previous attempt did part of the work; the rest is left.
+ * - drift: the live state no longer matches either side; undo is refused.
+ */
+export type UndoDimensionState = "at-source" | "at-target" | "partial" | "drift";
+
+export interface UndoDimensionPlan {
+  stepName: UndoStepName;
+  state: UndoDimensionState;
+  /** Labels to remove (the mutation added them). */
+  removals: string[];
+  /** Labels to restore (the mutation removed them). */
+  additions: string[];
+}
+
+export type UndoRefusalReason =
+  | "unknown_application"
+  | "busy"
+  | "issue_claimed"
+  | "no_inverse"
+  | "unsupported_mutation_class"
+  | "drift"
+  | "labels_unavailable"
+  | "issue_missing";
+
+export interface UndoPlan {
+  state: "ready" | "already-undone" | "drift" | "unsupported" | "unavailable";
+  reason?: UndoRefusalReason;
+  dimensions: UndoDimensionPlan[];
+}
+
+export type UndoStepStatus = "applied" | "noop" | "failed";
+
+export interface UndoStepResult {
+  step: string;
+  status: UndoStepStatus;
+  detail?: string;
+}
+
+export type UndoOutcome = "complete" | "partial" | "failed";
+
+export interface UndoExecution {
+  outcome: UndoOutcome;
+  steps: UndoStepResult[];
+  auditLogId: string | null;
+}
+
+export type UndoServiceResult =
+  | {
+      status: "completed";
+      outcome: "complete" | "partial" | "failed" | "already_undone";
+      steps: UndoStepResult[];
+      auditLogId: string | null;
+      applicationKey: string;
+      repoFullName: string;
+      issueNumber: number;
+    }
+  | { status: "refused"; reason: UndoRefusalReason; message: string };
+
+/** The persisted reason columns, in the order the undo restores them. */
+const REASON_FIELDS: readonly UndoReasonField[] = ["needsInfoReason", "blockedReason", "notReadyReason"];
+
+/** The dimensions, in the order the undo applies them. */
+const STEP_ORDER: readonly UndoStepName[] = [
+  "labels",
+  "lane",
+  "reason:needsInfoReason",
+  "reason:blockedReason",
+  "reason:notReadyReason",
+];
+
+function isSupportedStep(stepName: string): stepName is UndoStepName {
+  if (stepName === "labels" || stepName === "lane") return true;
+  return REASON_FIELDS.some((field) => stepName === `reason:${field}`);
+}
+
+function sameSet(left: string[], right: string[]): boolean {
+  if (left.length !== right.length) return false;
+  const sorted = [...right].sort();
+  return [...left].sort().every((label, index) => label === sorted[index]);
+}
+
+function difference(left: string[], right: string[]): string[] {
+  const other = new Set(right);
+  return left.filter((label) => !other.has(label));
+}
+
+/**
+ * The snapshot rows an undo may consume: a tombstoned row, or one whose
+ * landing run is no longer the key's latest, describes a pre-state an
+ * intervening write already replaced — its inverse would skip that decision.
+ */
+export function selectConsumableSnapshots(
+  rows: UndoSnapshotRow[],
+  latestLandingRunId: string | null,
+): UndoSnapshotRow[] {
+  return rows.filter((row) => undoSnapshotIsConsumable(row, latestLandingRunId));
+}
+
+/**
+ * The label dimension. The mutation's after set is what it landed, its before
+ * set is what the undo restores; the live set is what GitHub holds now.
+ */
+function planLabelsDimension(row: UndoSnapshotRow, liveLabels: string[]): UndoDimensionPlan {
+  const after = new Set(row.labelsAfter);
+  const before = new Set(row.labelsBefore);
+  const live = new Set(liveLabels);
+  const added = difference(row.labelsAfter, row.labelsBefore);
+  const removed = difference(row.labelsBefore, row.labelsAfter);
+  const untouched = row.labelsAfter.filter((label) => before.has(label));
+  // A label nobody in this mutation accounts for, or an untouched label that
+  // vanished: the live state is not the mutation's state, so the inverse
+  // would overwrite somebody else's decision.
+  const foreign = liveLabels.filter((label) => !after.has(label) && !removed.includes(label));
+  const lost = untouched.filter((label) => !live.has(label));
+  if (foreign.length > 0 || lost.length > 0) {
+    return { stepName: "labels", state: "drift", removals: [], additions: [] };
+  }
+  const removals = added.filter((label) => live.has(label)).sort();
+  const additions = removed.filter((label) => !live.has(label)).sort();
+  if (removals.length === 0 && additions.length === 0) {
+    return { stepName: "labels", state: "at-target", removals, additions };
+  }
+  const atSource = sameSet(removals, added) && sameSet(additions, removed);
+  return { stepName: "labels", state: atSource ? "at-source" : "partial", removals, additions };
+}
+
+/** The lane and reason dimensions: one before/after pair against one column. */
+function planValueDimension(
+  stepName: UndoStepName,
+  live: string | null,
+  before: string | null,
+  after: string | null,
+): UndoDimensionPlan {
+  const state: UndoDimensionState = live === after ? "at-source" : live === before ? "at-target" : "drift";
+  return { stepName, state, removals: [], additions: [] };
+}
+
+export interface UndoPlanInput {
+  snapshots: UndoSnapshotRow[];
+  liveLabels: string[] | null;
+  liveIssue: UndoIssueState;
+}
+
+/**
+ * The inverse of the applied mutation, computed from the consumable snapshots
+ * and the live state. A plan is refused rather than guessed: an unreadable
+ * label set, an unsupported mutation class and a drifted live state all yield
+ * no plan to execute.
+ */
+export function planUndo(input: UndoPlanInput): UndoPlan {
+  const { snapshots, liveLabels, liveIssue } = input;
+  if (snapshots.length === 0) return { state: "unavailable", reason: "no_inverse", dimensions: [] };
+  if (snapshots.some((row) => !isSupportedStep(row.stepName))) {
+    return { state: "unsupported", reason: "unsupported_mutation_class", dimensions: [] };
+  }
+  // An unreadable label set is not an empty label set: without it the labels
+  // dimension cannot be classified at all.
+  if (liveLabels === null) return { state: "unavailable", reason: "labels_unavailable", dimensions: [] };
+
+  const dimensions: UndoDimensionPlan[] = [];
+  for (const stepName of STEP_ORDER) {
+    const row = snapshots.find((candidate) => candidate.stepName === stepName);
+    if (!row) continue;
+    if (stepName === "labels") {
+      dimensions.push(planLabelsDimension(row, liveLabels));
+      continue;
+    }
+    if (stepName === "lane") {
+      dimensions.push(planValueDimension(stepName, liveIssue.currentLane, row.laneBefore, row.laneAfter));
+      continue;
+    }
+    const field = stepName.slice("reason:".length) as UndoReasonField;
+    dimensions.push(planValueDimension(stepName, liveIssue[field], row.reasonBefore, row.reasonAfter));
+  }
+
+  if (dimensions.some((dimension) => dimension.state === "drift")) {
+    return { state: "drift", reason: "drift", dimensions };
+  }
+  if (dimensions.length > 0 && dimensions.every((dimension) => dimension.state === "at-target")) {
+    return { state: "already-undone", dimensions };
+  }
+  return { state: "ready", dimensions };
+}
+
+export interface UndoExecutionInput {
+  plan: UndoPlan;
+  github: UndoGitHub;
+  store: UndoStore;
+  applicationKey: string;
+  repoFullName: string;
+  issueNumber: number;
+  issueId: string;
+  actor: string;
+  note?: string | null;
+  /** The consumable snapshots: the plan classifies them, the restore targets live in them. */
+  snapshots: UndoSnapshotRow[];
+}
+
+/**
+ * Apply the plan: labels on GitHub first, then the local lane/reason columns
+ * in one write. The first failing step stops the rest, and the outcome says
+ * exactly how far the undo got — GitHub and Postgres are not in one
+ * transaction, so a partial undo is reported, never claimed as complete.
+ */
+export async function applyUndo(input: UndoExecutionInput): Promise<UndoExecution> {
+  const { plan, github, store } = input;
+  const results = new Map<string, UndoStepResult>();
+  let wroteAnything = false;
+  let failed = false;
+  let firstError: string | null = null;
+
+  const labels = plan.dimensions.find((dimension) => dimension.stepName === "labels");
+  if (labels) {
+    if (labels.state === "at-target") {
+      results.set("labels", { step: "labels", status: "noop", detail: "labels already restored" });
+    } else {
+      try {
+        for (const label of labels.removals) {
+          await github.removeLabel(input.repoFullName, input.issueNumber, label);
+          wroteAnything = true;
+        }
+        for (const label of labels.additions) {
+          await github.addLabel(input.repoFullName, input.issueNumber, label);
+          wroteAnything = true;
+        }
+        results.set("labels", {
+          step: "labels",
+          status: "applied",
+          detail: `removed ${labels.removals.length}, restored ${labels.additions.length}`,
+        });
+      } catch (error) {
+        failed = true;
+        firstError = errorMessage(error);
+        results.set("labels", { step: "labels", status: "failed", detail: firstError });
+      }
+    }
+  }
+
+  const local = plan.dimensions.filter(
+    (dimension) => dimension.stepName !== "labels" && (dimension.state === "at-source" || dimension.state === "partial"),
+  );
+  const settled = plan.dimensions.filter(
+    (dimension) => dimension.stepName !== "labels" && dimension.state === "at-target",
+  );
+  if (!failed && local.length > 0) {
+    const columns: Record<string, unknown> = {};
+    for (const dimension of local) {
+      if (dimension.stepName === "lane") columns.currentLane = restoreValue(input.snapshots, "lane");
+      else columns[reasonField(dimension.stepName)] = restoreValue(input.snapshots, dimension.stepName);
+    }
+    try {
+      await store.writeIssue(input.issueId, columns);
+      wroteAnything = true;
+      for (const dimension of local) {
+        results.set(dimension.stepName, { step: dimension.stepName, status: "applied", detail: "restored" });
+      }
+    } catch (error) {
+      failed = true;
+      firstError = errorMessage(error);
+      for (const dimension of local) {
+        results.set(dimension.stepName, { step: dimension.stepName, status: "failed", detail: firstError });
+      }
+    }
+  }
+  if (!failed) {
+    for (const dimension of settled) {
+      results.set(dimension.stepName, { step: dimension.stepName, status: "noop", detail: "already restored" });
+    }
+  }
+
+  const steps = STEP_ORDER.filter((stepName) => results.has(stepName)).map((stepName) => results.get(stepName)!);
+  const outcome: UndoOutcome = failed ? (wroteAnything ? "partial" : "failed") : "complete";
+
+  const labelsRow = input.snapshots.find((row) => row.stepName === "labels");
+  const auditEntry: UndoAuditEntry = {
+    actor: input.actor,
+    action: "groomer_undo",
+    repoFullName: input.repoFullName,
+    issueNumber: input.issueNumber,
+    issueId: input.issueId,
+    beforeLabels: labelsRow?.labelsAfter ?? [],
+    afterLabels: labelsRow?.labelsBefore ?? [],
+    success: outcome === "complete",
+    errorMessage: firstError,
+    notes: JSON.stringify({
+      applicationKey: input.applicationKey,
+      outcome,
+      steps,
+      note: input.note ?? null,
+    }),
+  };
+
+  let auditLogId: string | null = null;
+  try {
+    auditLogId = await store.createAuditLog(auditEntry);
+  } catch (error) {
+    // The undo already happened; the missing audit row makes it unproven, so
+    // the result must not report a plain success.
+    console.error("Groomer undo audit write failed:", error);
+    steps.push({ step: "audit", status: "failed", detail: errorMessage(error) });
+    return { outcome: outcome === "complete" ? "partial" : outcome, steps, auditLogId: null };
+  }
+
+  return { outcome, steps, auditLogId };
+}
+
+function reasonField(stepName: UndoStepName): UndoReasonField {
+  return stepName.slice("reason:".length) as UndoReasonField;
+}
+
+/** The value a dimension restores: the snapshot's pre-state for that column. */
+function restoreValue(snapshots: UndoSnapshotRow[], stepName: UndoStepName): string | null {
+  const row = snapshots.find((candidate) => candidate.stepName === stepName);
+  if (!row) return null;
+  if (stepName === "lane") return row.laneBefore ?? null;
+  return row.reasonBefore ?? null;
+}
+
+export interface UndoServiceDeps {
+  store: UndoStore;
+  github: UndoGitHub;
+  applicationStore: ApplicationStore;
+  now?: () => Date;
+}
+
+export interface UndoServiceInput {
+  applicationKey: string;
+  actor: string;
+  note?: string | null;
+}
+
+function refused(reason: UndoRefusalReason, message: string): UndoServiceResult {
+  return { status: "refused", reason, message };
+}
+
+/**
+ * Reverse one applied grooming mutation.
+ *
+ * The undo lock is taken on the application's own row (the applier's CAS), so
+ * a concurrent grooming attempt reads the key as busy and refuses instead of
+ * racing the undo. The lock is always released with the key's pre-undo
+ * status: the undo is recorded in the audit log, and the application keeps
+ * its replay semantics.
+ */
+export async function undoGroomingApplication(
+  deps: UndoServiceDeps,
+  input: UndoServiceInput,
+): Promise<UndoServiceResult> {
+  const now = deps.now ?? (() => new Date());
+  const record = await deps.store.findApplication(input.applicationKey);
+  if (!record) return refused("unknown_application", "No grooming application found for that key");
+
+  if (record.status === "in_progress") {
+    const updatedAt = record.updatedAt ? new Date(record.updatedAt).getTime() : NaN;
+    if (Number.isFinite(updatedAt) && now().getTime() - updatedAt < ACTIVE_CLAIM_MS) {
+      return refused("busy", "Another attempt holds this application key");
+    }
+  }
+
+  const leases = await deps.store.findActiveLeases(record.issueId);
+  // The groomer's own lease does not block; any other worker does.
+  if (leases.some((lease) => lease.agentName !== "hosted-groomer")) {
+    return refused("issue_claimed", "The issue is claimed by another worker");
+  }
+
+  const claimed = await deps.applicationStore.claimUndo(input.applicationKey, {
+    applicationKey: input.applicationKey,
+    groomingRunId: null,
+    status: record.status,
+    steps: null,
+    attempts: record.attempts,
+    updatedAt: record.updatedAt,
+  });
+  if (!claimed) return refused("busy", "Another undo attempt holds this application key");
+
+  try {
+    const liveLabels = await deps.github.fetchLabels(record.repoFullName, record.issueNumber);
+    const liveIssue = await deps.store.readIssue(record.issueId);
+    if (!liveIssue) return refused("issue_missing", "The issue this application targeted no longer exists");
+
+    const latestLandingRunId = await deps.store.latestLandingRunId(input.applicationKey);
+    const rows = await deps.store.listSnapshots(input.applicationKey);
+    const usable = selectConsumableSnapshots(rows, latestLandingRunId);
+    if (usable.length === 0) {
+      return refused("no_inverse", "No undo snapshot is available for this application key");
+    }
+
+    const plan = planUndo({ snapshots: usable, liveLabels, liveIssue });
+    if (plan.state === "unsupported") {
+      return refused("unsupported_mutation_class", "This mutation class cannot be undone");
+    }
+    if (plan.state === "unavailable") {
+      return plan.reason === "labels_unavailable"
+        ? refused("labels_unavailable", "The live labels could not be read")
+        : refused("no_inverse", "No undo snapshot is available for this application key");
+    }
+    if (plan.state === "drift") {
+      return refused("drift", "Live state drifted from the applied mutation; undo refused");
+    }
+    if (plan.state === "already-undone") {
+      return {
+        status: "completed",
+        outcome: "already_undone",
+        steps: [],
+        auditLogId: null,
+        applicationKey: input.applicationKey,
+        repoFullName: record.repoFullName,
+        issueNumber: record.issueNumber,
+      };
+    }
+
+    const execution = await applyUndo({
+      plan,
+      github: deps.github,
+      store: deps.store,
+      applicationKey: input.applicationKey,
+      repoFullName: record.repoFullName,
+      issueNumber: record.issueNumber,
+      issueId: record.issueId,
+      actor: input.actor,
+      note: input.note ?? null,
+      snapshots: usable,
+    });
+
+    return {
+      status: "completed",
+      outcome: execution.outcome,
+      steps: execution.steps,
+      auditLogId: execution.auditLogId,
+      applicationKey: input.applicationKey,
+      repoFullName: record.repoFullName,
+      issueNumber: record.issueNumber,
+    };
+  } finally {
+    await deps.applicationStore.releaseUndo(input.applicationKey, record.status);
+  }
+}

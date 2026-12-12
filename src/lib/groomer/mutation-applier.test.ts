@@ -665,6 +665,20 @@ function memoryStore(initial?: ApplicationRecord): ApplicationStore & {
       row.updatedAt = new Date();
       return true;
     },
+    claimUndo: async (key, seen) => {
+      const row = rows.get(key);
+      if (!row || row.attempts !== seen.attempts || row.status !== seen.status) return false;
+      row.attempts += 1;
+      row.status = "in_progress";
+      row.updatedAt = new Date();
+      return true;
+    },
+    releaseUndo: async (key, status) => {
+      const row = rows.get(key);
+      if (!row) return;
+      row.status = status;
+      row.updatedAt = new Date();
+    },
     claimChild: async (input) => {
       const existing = children.get(input.childKey) ?? null;
       if (!existing) {

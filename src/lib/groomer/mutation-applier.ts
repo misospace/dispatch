@@ -901,6 +901,16 @@ export interface ApplicationStore {
    * resuming the same abandoned claim exactly one proceeds.
    */
   resume(applicationKey: string, seen: ApplicationRecord): Promise<boolean>;
+  /**
+   * Take the undo lock for a key, atomically (dispatch#1738): succeeds only if
+   * the record is still as `seen` (same status and attempt count), so of two
+   * concurrent undo attempts exactly one proceeds. On success the key is held
+   * `in_progress` — the state an application attempt reads as busy, so a
+   * concurrent grooming attempt is refused instead of racing the undo.
+   */
+  claimUndo(applicationKey: string, seen: ApplicationRecord): Promise<boolean>;
+  /** Release the undo lock, restoring the key's pre-undo status. */
+  releaseUndo(applicationKey: string, status: string): Promise<void>;
   /** Whether a hosted-groomer comment was recorded on this issue since `since`. */
   hasRecentComment(issueId: string, since: Date): Promise<boolean>;
   /**
@@ -1633,6 +1643,19 @@ export function makePrismaApplicationStore(client: ApplicationStoreClient): Appl
         data: { attempts: { increment: 1 } },
       });
       return count > 0;
+    },
+    async claimUndo(applicationKey, seen) {
+      // The same compare-and-swap as `resume`, but the winner also takes the
+      // lock: `in_progress` is what an application attempt reads as busy.
+      const { count } = await delegate.updateMany({
+        where: { applicationKey, status: seen.status, attempts: seen.attempts },
+        data: { status: "in_progress", attempts: { increment: 1 } },
+      });
+      return count > 0;
+    },
+    async releaseUndo(applicationKey, status) {
+      // Only the status: the applier's step record must survive the undo.
+      await delegate.update({ where: { applicationKey }, data: { status } });
     },
     async hasRecentComment(issueId, since) {
       // A run's comment lands between its createdAt and its last update, so
