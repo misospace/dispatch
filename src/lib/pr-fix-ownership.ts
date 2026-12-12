@@ -27,8 +27,12 @@ import { parsePullRequestReference } from "./lifecycle-backfill";
  *    evidence: `Lease.prUrl` is stamped only by the operator-reassign
  *    carry-over, so its identity is the agent the operator TRANSFERRED the
  *    PR work to (the current owner by an explicit operator act, not
- *    necessarily the publisher); an AgentWork record names the agent an
- *    authenticated start act tied to the PR. The record ties the identity to
+ *    necessarily the publisher); an AgentWork record would name the agent
+ *    an authenticated start act tied to the PR, but no production writer
+ *    stamps `AgentWork.prUrl` today, so that kind is reserved and the read
+ *    is defensive. Current production code stamps neither field on the
+ *    normal path, so the fallback is dormant today and fires only where
+ *    such records exist (#1844 re-review). The record ties the identity to
  *    the PR itself, so an ordinary claim release cannot strand the row and a
  *    later unrelated claim by another agent cannot transfer it. Uncorrelated
  *    claim history (the issue's lifecycle `claim` events) is NOT ownership
@@ -322,13 +326,16 @@ function prUrlMatchesRef(prUrl: string | null | undefined, repo: string, prNumbe
  * The distinct agent identities of the durable work records tied to the
  * referenced PR: Lease and AgentWork rows on the issue whose `prUrl` is the
  * PR. A release deletes the lease row and an expiry tombstone retains it —
- * either way a record that survives was written by an authenticated
- * claim/start act, so it stays evidence for the PR it names. `Lease.prUrl`
- * is stamped only by the operator-reassign carry-over: such a record names
+ * either way a record that survives ties the identity to the PR through a
+ * record, so it stays evidence for the PR it names. `Lease.prUrl` is
+ * stamped only by the operator-reassign carry-over: such a record names
  * the agent the operator transferred the PR work to — an explicit ownership
- * transfer, not publication history. A malformed or absent URL is not
- * evidence. Execution observations are deliberately NOT read here
- * (#1844 re-review): they are telemetry without ownership authority.
+ * transfer, not publication history. No production writer stamps either
+ * field on the normal path today, so these records are dormant in
+ * production and the read is defensive (#1844 re-review). A malformed or
+ * absent URL is not evidence. Execution observations are deliberately NOT
+ * read here (#1844 re-review): they are telemetry without ownership
+ * authority.
  */
 async function readPrCorrelatedWorkRecords(
   client: ClaimantFactsClient,
@@ -548,10 +555,10 @@ export function ownershipAuthorizesHandout(evidence: PrFixOwnershipEvidence): bo
  * auto-offered to a connector pool that cannot own it.
  *
  * Sources that DO authenticate the identity through Dispatch's own API are
- * never classified human: a live `lease` holder, a `work-record` worker (a
- * Lease/AgentWork row is written by an authenticated claim/start act), and an
- * `operator` stamp are bearer-authenticated acts, so they are worker
- * identities by construction. Execution observations never resolve and never
+ * never classified human: a live `lease` holder, a `work-record` worker (the
+ * record is written through an authenticated Dispatch act — today only the
+ * operator-reassign carry-over), and an `operator` stamp are
+ * bearer-authenticated acts, so they are worker identities by construction. Execution observations never resolve and never
  * reach this classification (#1844 re-review): telemetry is not an
  * authenticated ownership act.
  *
