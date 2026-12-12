@@ -209,15 +209,9 @@ export async function POST(request: NextRequest) {
         };
         let linkedIssue = extractLinkedIssue(prFacts, { allowBareReference: false });
         if (linkedIssue === null) {
-          // #1844: resolve the explicit declaration and the corroborated branch
-          // convention FIRST; when neither hits, the commit messages are
-          // consulted so a commit's closing declaration can still decide the
-          // parent (Courier #1070), and only then does the guarded bare
-          // reference apply. The commit fetch is spent only when it can change
-          // the answer: a title/body that names exactly one issue is taken as
-          // it stands, so the common PR costs no extra GitHub call per cycle
-          // (#1844 review). An unlinked PR never reaches follow-up, so a
-          // review requesting changes on it is never queued for a fix.
+          // The commit fetch is spent only when it can still change the answer
+          // (#1844 review): a title/body naming exactly one issue is taken as
+          // it stands, so the common PR costs no extra GitHub call per cycle.
           let commitMessages: string[] | null = null;
           if (linkedIssueNeedsCommitMessages(prFacts)) {
             try {
