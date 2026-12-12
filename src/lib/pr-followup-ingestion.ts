@@ -420,6 +420,46 @@ function corroboratedBranchIssue(
   return parseInt(match[3], 10);
 }
 
+/** The title/body text every reference scan reads: markdown links stripped. */
+function linkedIssueText(pr: { title?: string | null; body?: string | null }): string {
+  return [pr.title, pr.body].filter(Boolean).join("\n").replace(MARKDOWN_LINK, " ");
+}
+
+/** The distinct bare issue numbers the guarded scan finds in the text. */
+function bareReferenceNumbers(text: string): Set<string> {
+  const numbers = new Set<string>();
+  for (const match of text.matchAll(GUARDED_BARE_REFERENCE)) numbers.add(match[1]);
+  return numbers;
+}
+
+/**
+ * Whether the commit messages can still CHANGE this PR's linked issue — the
+ * sync's cue for spending a GitHub API call on them.
+ *
+ * A closing declaration in the title/body, or a corroborated branch
+ * convention, already decides the link, and no commit can outrank either, so
+ * the fetch would be wasted. Otherwise the commits matter only when the
+ * title/body scan cannot decide on its own: it names NO issue (the
+ * declaration may live only in the commit that did the work) or SEVERAL (an
+ * ambiguous body that a commit declaration can disambiguate).
+ *
+ * A title/body that names exactly ONE issue is taken as it stands — the
+ * long-standing behavior, and the common case. Fetching every such PR's
+ * commits on every sync cycle is a materially larger GitHub call surface for
+ * a rarer wrong-link case (#1844 review).
+ */
+export function linkedIssueNeedsCommitMessages(pr: {
+  title?: string | null;
+  body?: string | null;
+  headBranch?: string | null;
+  baseRepoFullName?: string | null;
+}): boolean {
+  const text = linkedIssueText(pr);
+  if (text.match(CLOSING_KEYWORD)) return false;
+  if (corroboratedBranchIssue(pr.headBranch, pr.baseRepoFullName) !== null) return false;
+  return bareReferenceNumbers(text).size !== 1;
+}
+
 /**
  * Extract the linked issue number from a PR, in precedence:
  * 1. an explicit closing-keyword declaration in the title/body ("Closes #42");
@@ -443,6 +483,10 @@ function corroboratedBranchIssue(
  * an unlinked PR drops out of follow-up entirely — no linked-issue health, no
  * queued fix, so a CHANGES_REQUESTED review is never acted on.
  *
+ * The commits are consulted only when they can still change the answer (see
+ * `linkedIssueNeedsCommitMessages`): a title/body that names exactly one
+ * issue is taken as it stands, so the common PR costs no extra fetch.
+ *
  * Commits are matched more strictly than the body: only a closing keyword
  * counts. A bare "#123" in a commit message is as likely to be a reference to
  * a prior PR as a declaration of what this one fixes.
@@ -459,7 +503,7 @@ export function extractLinkedIssue(
   },
   options?: LinkedIssueExtractionOptions,
 ): number | null {
-  const text = [pr.title, pr.body].filter(Boolean).join("\n").replace(MARKDOWN_LINK, " ");
+  const text = linkedIssueText(pr);
   const declared = text.match(CLOSING_KEYWORD);
   if (declared) return parseInt(declared[1], 10);
 
@@ -476,8 +520,7 @@ export function extractLinkedIssue(
   // Bare references defer when the text names more than one distinct number:
   // the extractor cannot tell which one is the parent, and a wrong link is
   // worse than none (#1844 review).
-  const numbers = new Set<string>();
-  for (const match of text.matchAll(GUARDED_BARE_REFERENCE)) numbers.add(match[1]);
+  const numbers = bareReferenceNumbers(text);
   if (numbers.size === 1) return parseInt([...numbers][0], 10);
   return null;
 }

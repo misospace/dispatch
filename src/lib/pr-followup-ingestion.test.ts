@@ -3,6 +3,7 @@ import { buildFailureMarker } from "./ci-failure-ingestion";
 import { resetLaneConfig, setLaneConfig } from "./lane-config";
 import {
   extractLinkedIssue,
+  linkedIssueNeedsCommitMessages,
   classifyFeedback,
   parseAiReviewerFindings,
   isInformationalComment,
@@ -2344,6 +2345,45 @@ describe("extractLinkedIssue #1844 review hardening", () => {
         { allowBareReference: false },
       ),
     ).toBe(994);
+  });
+});
+
+describe("linkedIssueNeedsCommitMessages (#1844 review)", () => {
+  it("does not spend a commit fetch when a declaration already decides the link", () => {
+    expect(linkedIssueNeedsCommitMessages({ title: "t", body: "Closes #42" })).toBe(false);
+  });
+
+  it("does not spend a commit fetch when the branch convention decides the link", () => {
+    expect(
+      linkedIssueNeedsCommitMessages({
+        title: "t",
+        body: "see #996",
+        headBranch: "courier/misospace/courier/issue-994",
+        baseRepoFullName: "misospace/courier",
+      }),
+    ).toBe(false);
+  });
+
+  it("does not spend a commit fetch when the title/body name exactly one issue", () => {
+    expect(linkedIssueNeedsCommitMessages({ title: "t", body: "note #7" })).toBe(false);
+    expect(linkedIssueNeedsCommitMessages({ title: "t", body: "note #7 and #7 again" })).toBe(false);
+  });
+
+  it("spends a commit fetch when the title/body name no issue", () => {
+    expect(linkedIssueNeedsCommitMessages({ title: "t", body: "no reference here" })).toBe(true);
+  });
+
+  it("spends a commit fetch when the title/body name several issues", () => {
+    expect(linkedIssueNeedsCommitMessages({ title: "t", body: "note #7 and also #8" })).toBe(true);
+  });
+
+  it("counts only real references, not markdown links or fragments", () => {
+    expect(
+      linkedIssueNeedsCommitMessages({
+        title: "t",
+        body: "autofix ([#21358](https://github.com/eslint/eslint/pull/21358)) and https://example.com/page/#42",
+      }),
+    ).toBe(true);
   });
 });
 

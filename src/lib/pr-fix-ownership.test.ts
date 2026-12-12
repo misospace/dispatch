@@ -457,8 +457,10 @@ describe("#1838/#1844: durable PR-correlated work-record fallback", () => {
     // by the operator-reassign carry-over and AgentWork.prUrl is never
     // written, so the execution observation — the record production that
     // carries the PR tie (workRefUrl / pullRequestNumber) — is the durable
-    // evidence. The read is PR-scoped (no issue FK) and filtered to this PR's
-    // number with a non-null URL.
+    // evidence. The read is PR-scoped (no issue FK) and accepts either
+    // correlation: the wire contract carries the PR URL and the PR number as
+    // INDEPENDENT optional fields, so an observation that reports only the
+    // URL must be read too (#1844 review).
     const { client, executionReads } = fakeFactsClient({
       issue: { id: "row-1", labels: [] },
       lease: null,
@@ -470,7 +472,58 @@ describe("#1838/#1844: durable PR-correlated work-record fallback", () => {
       claimant: "courier-x",
       source: "work-record",
     });
-    expect(executionReads.where).toEqual({ pullRequestNumber: PR.number, workRefUrl: { not: null } });
+    expect(executionReads.where).toEqual({
+      OR: [
+        { pullRequestNumber: PR.number },
+        { workRefUrl: { contains: `${PR.repo}/pull/${PR.number}`, mode: "insensitive" } },
+        { workRefUrl: { contains: `${PR.repo}/pulls/${PR.number}`, mode: "insensitive" } },
+      ],
+      workRefUrl: { not: null },
+    });
+  });
+
+  it("resolves from an execution observation that carries only the PR URL", async () => {
+    // No pullRequestNumber at all: the source reported the PR URL and the
+    // number independently, so the number filter alone would drop the row.
+    const { client } = fakeFactsClient({
+      issue: { id: "row-1", labels: [] },
+      lease: null,
+      executionRecords: [{ agentName: "courier-x", workRefUrl: prUrl }],
+    });
+
+    await expect(resolvePrFixClaimantFacts(client, "org/repo", 42, undefined, undefined, PR)).resolves.toEqual({
+      state: "resolved",
+      claimant: "courier-x",
+      source: "work-record",
+    });
+  });
+
+  it("accepts the API URL form of the PR reference", async () => {
+    const { client } = fakeFactsClient({
+      issue: { id: "row-1", labels: [] },
+      lease: null,
+      executionRecords: [{ agentName: "courier-x", workRefUrl: "https://api.github.com/repos/org/repo/pulls/1070" }],
+    });
+
+    await expect(resolvePrFixClaimantFacts(client, "org/repo", 42, undefined, undefined, PR)).resolves.toEqual({
+      state: "resolved",
+      claimant: "courier-x",
+      source: "work-record",
+    });
+  });
+
+  it("ignores an execution observation whose URL is on another host (#1844 review)", async () => {
+    // The host is part of the tie: a URL that merely LOOKS like this repo's
+    // PR path on a foreign host is not evidence for this repo's PR.
+    const { client } = fakeFactsClient({
+      issue: { id: "row-1", labels: [] },
+      lease: null,
+      executionRecords: [{ agentName: "courier-x", workRefUrl: "https://evil.example.com/org/repo/pull/1070" }],
+    });
+
+    await expect(resolvePrFixClaimantFacts(client, "org/repo", 42, undefined, undefined, PR)).resolves.toEqual({
+      state: "missing",
+    });
   });
 
   it("ignores an execution observation tied to a different PR", async () => {
@@ -847,6 +900,30 @@ describe("ownershipAuthorizesHandout", () => {
         owningLane: "NORMAL",
         originalClaimant: null,
         provenance: "legacy",
+      }),
+    ).toBe(false);
+  });
+
+  it("decides on the claimant, never on the provenance string (#1844 review)", () => {
+    // The provenance value set is descriptive and open: a peer that meets a
+    // value it does not know (the `work-record` value is newer than the first
+    // peers that negotiated this capability) must read the same decision —
+    // the claimant authorizes, its absence refuses — so an unrecognized
+    // provenance can neither unlock a hand-out nor revoke one.
+    expect(
+      ownershipAuthorizesHandout({
+        contract: PR_FIX_OWNERSHIP_CONTRACT_VERSION,
+        owningLane: "NORMAL",
+        originalClaimant: "alpha",
+        provenance: "some-future-source" as never,
+      }),
+    ).toBe(true);
+    expect(
+      ownershipAuthorizesHandout({
+        contract: PR_FIX_OWNERSHIP_CONTRACT_VERSION,
+        owningLane: "NORMAL",
+        originalClaimant: null,
+        provenance: "some-future-source" as never,
       }),
     ).toBe(false);
   });
