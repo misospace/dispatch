@@ -91,8 +91,8 @@ describe("resolveExplorationBudget", () => {
     // Unset override still comes from the mode.
     expect(b.maxFileBytes).toBe(4_096);
     expect(b.overrides).toEqual([
-      "DISPATCH_GROOMER_EXPLORE_MAX_BYTES",
-      "DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS",
+      { name: "DISPATCH_GROOMER_EXPLORE_MAX_BYTES", requested: 50_000, effective: 50_000 },
+      { name: "DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS", requested: 200_000, effective: 200_000 },
     ]);
   });
 
@@ -213,7 +213,9 @@ describe("resolveExplorationBudget", () => {
       expect(b.source).toBe("derived");
       expect(b.maxTotalBytes).toBe(Math.floor(262_144 * 0.35 * 3.5));
       // The operator's override is still recorded.
-      expect(b.overrides).toEqual(["DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES"]);
+      expect(b.overrides).toEqual([
+        { name: "DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES", requested: 4_096, effective: 4_096 },
+      ]);
       expect(b.maxFileBytes).toBe(4_096);
     });
 
@@ -224,7 +226,9 @@ describe("resolveExplorationBudget", () => {
       });
       expect(b.source).toBe("explore-derived");
       expect(b.maxTotalBytes).toBe(Math.floor(8_192 * 0.35 * 3.5));
-      expect(b.overrides).toEqual(["DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS"]);
+      expect(b.overrides).toEqual([
+        { name: "DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS", requested: 200_000, effective: 200_000 },
+      ]);
       expect(b.timeoutMs).toBe(200_000);
     });
 
@@ -235,7 +239,9 @@ describe("resolveExplorationBudget", () => {
       });
       expect(b.source).toBe("small");
       expect(b.maxTotalBytes).toBe(8_192);
-      expect(b.overrides).toEqual(["DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES"]);
+      expect(b.overrides).toEqual([
+        { name: "DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES", requested: 2_048, effective: 2_048 },
+      ]);
     });
 
     it("still records the operator override for the total byte budget", () => {
@@ -245,7 +251,9 @@ describe("resolveExplorationBudget", () => {
       });
       expect(b.source).toBe("env");
       expect(b.maxTotalBytes).toBe(40_960);
-      expect(b.overrides).toEqual(["DISPATCH_GROOMER_EXPLORE_MAX_BYTES"]);
+      expect(b.overrides).toEqual([
+        { name: "DISPATCH_GROOMER_EXPLORE_MAX_BYTES", requested: 40_960, effective: 40_960 },
+      ]);
     });
 
     it("names every applied override", () => {
@@ -256,9 +264,36 @@ describe("resolveExplorationBudget", () => {
       });
       expect(b.source).toBe("env");
       expect(b.overrides).toEqual([
-        "DISPATCH_GROOMER_EXPLORE_MAX_BYTES",
-        "DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES",
-        "DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS",
+        { name: "DISPATCH_GROOMER_EXPLORE_MAX_BYTES", requested: 50_000, effective: 50_000 },
+        { name: "DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES", requested: 4_096, effective: 4_096 },
+        { name: "DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS", requested: 200_000, effective: 200_000 },
+      ]);
+    });
+
+    it("records the clamped value when a per-file cap exceeds the total byte budget", () => {
+      const b = resolveExplorationBudget({
+        DISPATCH_GROOMER_EXPLORE_MAX_BYTES: "10000",
+        DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES: "999999",
+      });
+      // The loop ran under the total budget, not under the pin that was asked
+      // for, so the record shows the clamped value.
+      expect(b.maxFileBytes).toBe(10_000);
+      expect(b.overrides).toEqual([
+        { name: "DISPATCH_GROOMER_EXPLORE_MAX_BYTES", requested: 10_000, effective: 10_000 },
+        { name: "DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES", requested: 999_999, effective: 10_000 },
+      ]);
+    });
+
+    it("records the clamped value when a per-file cap exceeds a derived total byte budget", () => {
+      const b = resolveExplorationBudget({
+        DISPATCH_GROOMER_CONTEXT_MODE: "small",
+        DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES: "999999",
+      });
+      expect(b.source).toBe("small");
+      expect(b.maxTotalBytes).toBe(8_192);
+      expect(b.maxFileBytes).toBe(8_192);
+      expect(b.overrides).toEqual([
+        { name: "DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES", requested: 999_999, effective: 8_192 },
       ]);
     });
 

@@ -26,6 +26,10 @@
  * budget, so it never rewrites `source` — a run whose budget came from the
  * model's window says so even when the operator also pinned the per-file cap
  * (#1847).
+ *
+ * Each recorded override carries the value the operator set and the value the
+ * loop ran under. A per-file cap above the total byte budget is clamped down,
+ * and the record shows that clamp instead of a pin the loop never had.
  */
 
 import { BYTES_PER_TOKEN } from "./stage-window";
@@ -36,10 +40,20 @@ export type ContextMode = "small" | "medium" | "large";
 export type ExplorationBudgetSource = "env" | "explore-derived" | "derived" | ContextMode;
 
 /** The operator-set variables that override parts of the exploration budget. */
-export type ExplorationBudgetOverride =
+export type ExplorationBudgetOverrideName =
   | "DISPATCH_GROOMER_EXPLORE_MAX_BYTES"
   | "DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES"
   | "DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS";
+
+/** One operator-set variable, with the value the loop ran under. */
+export interface ExplorationBudgetOverride {
+  /** The variable the operator set. */
+  name: ExplorationBudgetOverrideName;
+  /** The value the operator set, in the unit the variable's name implies. */
+  requested: number;
+  /** The value the loop ran under; below `requested` when it was clamped. */
+  effective: number;
+}
 
 /** The limits the exploration loop runs under, however they were sized. */
 export interface ExplorationBudgetLimits {
@@ -54,7 +68,8 @@ export interface ExplorationBudgetLimits {
 export interface ExplorationBudget extends ExplorationBudgetLimits {
   /** Which sizing path produced the total byte budget. */
   source: ExplorationBudgetSource;
-  /** The operator-set variables that were applied; empty when none. */
+  /** The operator-set variables that were applied, with the values the loop
+   *  ran under; empty when none. */
   overrides: ExplorationBudgetOverride[];
   /** The exploration stage's declared window in tokens; null when it declared none. */
   windowTokens: number | null;
@@ -172,13 +187,6 @@ export function resolveExplorationBudget(
   const fileOverride = parseIntEnv(env.DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES, 512);
   const timeoutOverride = parseIntEnv(env.DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS, 1_000);
 
-  // #1847: the operator's overrides are recorded by name, so the run row
-  // still shows what was pinned even when the total budget was derived.
-  const overrides: ExplorationBudgetOverride[] = [];
-  if (totalOverride !== null) overrides.push("DISPATCH_GROOMER_EXPLORE_MAX_BYTES");
-  if (fileOverride !== null) overrides.push("DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES");
-  if (timeoutOverride !== null) overrides.push("DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS");
-
   // #1789: with a declared exploration window the derived budget is the
   // ceiling of the tool output. An explicit byte budget above it contradicts
   // the window the operator declared, and picking either one silently would
@@ -192,10 +200,39 @@ export function resolveExplorationBudget(
   }
 
   const maxTotalBytes = totalOverride ?? base.maxTotalBytes;
+  // Never let a single file exceed the whole budget, however it was set.
+  const maxFileBytes = Math.min(fileOverride ?? base.maxFileBytes, maxTotalBytes);
+
+  // #1847: the operator's overrides are recorded by name and by the value the
+  // loop ran under, so the run row shows what was pinned even when the total
+  // budget was derived — and shows a clamped per-file cap for the cap that
+  // was actually in force, not the one that was asked for.
+  const overrides: ExplorationBudgetOverride[] = [];
+  if (totalOverride !== null) {
+    overrides.push({
+      name: "DISPATCH_GROOMER_EXPLORE_MAX_BYTES",
+      requested: totalOverride,
+      effective: maxTotalBytes,
+    });
+  }
+  if (fileOverride !== null) {
+    overrides.push({
+      name: "DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES",
+      requested: fileOverride,
+      effective: maxFileBytes,
+    });
+  }
+  if (timeoutOverride !== null) {
+    overrides.push({
+      name: "DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS",
+      requested: timeoutOverride,
+      effective: timeoutOverride,
+    });
+  }
+
   return {
     maxTotalBytes,
-    // Never let a single file exceed the whole budget, however it was set.
-    maxFileBytes: Math.min(fileOverride ?? base.maxFileBytes, maxTotalBytes),
+    maxFileBytes,
     timeoutMs: timeoutOverride ?? base.timeoutMs,
     // Where the total byte budget came from (#1847): the operator's explicit
     // byte budget, or the path that derived it. A per-file or timeout
