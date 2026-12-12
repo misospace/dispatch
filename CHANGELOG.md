@@ -1,5 +1,77 @@
 # Changelog
 
+## [0.5.78](https://github.com/misospace/dispatch/compare/v0.5.77...v0.5.78) (2026-12-12)
+
+
+### Features
+
+* **attention:** surface issues held escalation-classified by an unowned escalation row ([#1797](https://github.com/misospace/dispatch/issues/1797)) ([#1848](https://github.com/misospace/dispatch/issues/1848)) ([38f4f7f](https://github.com/misospace/dispatch/commit/38f4f7f924c5f4ff30f82a8e8370f19826b3fd8c))
+* **chart:** default pod/container securityContext for deployment + migrate Job ([#1782](https://github.com/misospace/dispatch/issues/1782)) ([#1808](https://github.com/misospace/dispatch/issues/1808)) ([fb48813](https://github.com/misospace/dispatch/commit/fb48813c947e92dca4cab3604e126e4d04368810))
+* **deps:** update dependency astro (7.4.14 → 7.5.0) ([#1815](https://github.com/misospace/dispatch/issues/1815)) ([1496332](https://github.com/misospace/dispatch/commit/14963327f00744fa8260b7a0c8da4f6585f6091a))
+* **deps:** update dependency eslint (10.16.0 → 10.17.0) ([#1839](https://github.com/misospace/dispatch/issues/1839)) ([49cefe6](https://github.com/misospace/dispatch/commit/49cefe694f77afe8b8e26d729bf577cc902f7ee7))
+* **deps:** update dependency jsdom (31.0.1 → 31.1.0) ([#1816](https://github.com/misospace/dispatch/issues/1816)) ([b9feb79](https://github.com/misospace/dispatch/commit/b9feb7991a0021ece77d25c6daf2b4f2cf11fd6f))
+* **deps:** update dependency jsdom (31.1.0 → 31.2.0) ([#1824](https://github.com/misospace/dispatch/issues/1824)) ([968cd7e](https://github.com/misospace/dispatch/commit/968cd7e481d6565162413fc2e7b40adfe222321b))
+* **deps:** update dependency lucide-react (1.87.0 → 1.88.0) ([#1776](https://github.com/misospace/dispatch/issues/1776)) ([295bccf](https://github.com/misospace/dispatch/commit/295bccfce44e3b02dd508e98f43b90410e673028))
+* **deps:** update dependency lucide-react (1.88.0 → 1.89.0) ([#1795](https://github.com/misospace/dispatch/issues/1795)) ([6357321](https://github.com/misospace/dispatch/commit/63573214d11821dc48e192d2508cd89064156d23))
+* **deps:** update dependency lucide-react (1.89.0 → 1.90.0) ([#1827](https://github.com/misospace/dispatch/issues/1827)) ([0fc08c4](https://github.com/misospace/dispatch/commit/0fc08c47db9dc42ae3cca5b5b79c1089767a80a3))
+* **deps:** update dependency lucide-react (1.90.0 → 1.91.0) ([#1851](https://github.com/misospace/dispatch/issues/1851)) ([84127dd](https://github.com/misospace/dispatch/commit/84127ddec0cea376ea8706efdd50e6e6b3eb6e32))
+* **deps:** update node.js (26.14.0 → v26.15.0) ([#1798](https://github.com/misospace/dispatch/issues/1798)) ([d6ab8e0](https://github.com/misospace/dispatch/commit/d6ab8e00acf4e238a8c609ea1573a933bd0d2534))
+* **groomer:** attribute hosted-groomer inference usage to exploration, planning and repair ([#1790](https://github.com/misospace/dispatch/issues/1790)) ([#1807](https://github.com/misospace/dispatch/issues/1807)) ([a50d9b5](https://github.com/misospace/dispatch/commit/a50d9b53869e35d74852d499e75dfd25cd3f4434))
+* **groomer:** opt-in stage model bindings for hosted grooming ([#1789](https://github.com/misospace/dispatch/issues/1789)) ([#1805](https://github.com/misospace/dispatch/issues/1805)) ([e7d53ea](https://github.com/misospace/dispatch/commit/e7d53eac0449ed43da0c41eb63f0955ff0158399))
+* **groomer:** persist typed before/after snapshots for applied mutations ([#1736](https://github.com/misospace/dispatch/issues/1736)) ([#1770](https://github.com/misospace/dispatch/issues/1770)) ([27cfed9](https://github.com/misospace/dispatch/commit/27cfed99daad427fb9c302e21a1e8f7ab69153a1))
+* **helm:** update chart common (5.3.0 → 5.4.0) ([#1799](https://github.com/misospace/dispatch/issues/1799)) ([5ae6ac3](https://github.com/misospace/dispatch/commit/5ae6ac3edff952b1f756fd33bb0f1d245209605c))
+* **license:** verify image and chart license artifacts in CI ([#1766](https://github.com/misospace/dispatch/issues/1766)) ([c7d153a](https://github.com/misospace/dispatch/commit/c7d153a59cdec0ce7028f1a00ef111f95b4c81f5))
+* **pr-fix:** demote design-classed issues to the default lane once their PR is open ([#1713](https://github.com/misospace/dispatch/issues/1713)) ([#1792](https://github.com/misospace/dispatch/issues/1792)) ([7e6085b](https://github.com/misospace/dispatch/commit/7e6085b8cdcbbb990932b22cb037345e9e90a8d0))
+* **release:** attach source archive and provenance to every release ([#1800](https://github.com/misospace/dispatch/issues/1800)) ([b894479](https://github.com/misospace/dispatch/commit/b8944799a91a4dbeeb73c8669c9002814c70fc86))
+* **security:** redact credentials from CI job-log excerpts ([#1781](https://github.com/misospace/dispatch/issues/1781)) ([#1796](https://github.com/misospace/dispatch/issues/1796)) ([b5c6497](https://github.com/misospace/dispatch/commit/b5c64979d61d55bac8060c86660670c2a1a1d3ad))
+* **ui:** adopt the shared Misospace design system v0.1.0 ([#1823](https://github.com/misospace/dispatch/issues/1823)) ([2735c3f](https://github.com/misospace/dispatch/commit/2735c3fa58311e9ff0cb3c8d9cdf716e99947824))
+* **ui:** migrate shared component wrappers onto the vendored ms-* primitives ([#1826](https://github.com/misospace/dispatch/issues/1826)) ([7a06750](https://github.com/misospace/dispatch/commit/7a067504da0edd648f3b2db0eb57b2ac5642ce69))
+
+
+### Bug Fixes
+
+* **ci:** await the fetchPaginated promise in fetchPackages so its 404 guard can fire ([#1812](https://github.com/misospace/dispatch/issues/1812)) ([77039fa](https://github.com/misospace/dispatch/commit/77039fa2b928c500f084cc15c298391298380bd7))
+* **ci:** make the manual release commit the chart version it publishes ([#1809](https://github.com/misospace/dispatch/issues/1809)) ([3b8cc69](https://github.com/misospace/dispatch/commit/3b8cc69a9a3e0311706fc5cc6aeb11fded4ba280))
+* **deps:** update dependency @radix-ui/react-slot (1.5.0 → 1.5.1) ([#1774](https://github.com/misospace/dispatch/issues/1774)) ([83e42c2](https://github.com/misospace/dispatch/commit/83e42c2ee49bbc18b90e402564cc0bbe66be7da9))
+* **deps:** update dependency @radix-ui/react-slot (1.5.1 → 1.5.2) ([#1779](https://github.com/misospace/dispatch/issues/1779)) ([16a59d3](https://github.com/misospace/dispatch/commit/16a59d361c40a7ad392568e81a7ad1b1db001f32))
+* **deps:** update dependency @radix-ui/react-slot (1.5.2 → 1.5.3) ([#1788](https://github.com/misospace/dispatch/issues/1788)) ([4e149a0](https://github.com/misospace/dispatch/commit/4e149a0198b144f35ea2e3c248a70945bbe758f0))
+* **deps:** update dependency @testing-library/user-event (14.6.14 → 14.6.15) ([#1813](https://github.com/misospace/dispatch/issues/1813)) ([1680645](https://github.com/misospace/dispatch/commit/1680645016ac7b6b8f0b8cdec9579eacd2ea0b5f))
+* **deps:** update dependency @types/node (26.6.11 → 26.6.12) ([#1814](https://github.com/misospace/dispatch/issues/1814)) ([9fd9ff2](https://github.com/misospace/dispatch/commit/9fd9ff2c0a178944e844de9f7c13a9cd5323dc45))
+* **deps:** update dependency astro (7.5.0 → 7.5.1) ([#1835](https://github.com/misospace/dispatch/issues/1835)) ([60aaa21](https://github.com/misospace/dispatch/commit/60aaa213f8adadc7b7ee04a17d2bfed223d0f3cc))
+* **deps:** update dependency eslint-config-next (16.5.0 → 16.5.1) ([#1785](https://github.com/misospace/dispatch/issues/1785)) ([3a37d76](https://github.com/misospace/dispatch/commit/3a37d763c87ddced06a5f270ff057d421eb529b5))
+* **deps:** update dependency next (16.5.0 → 16.5.1) ([#1786](https://github.com/misospace/dispatch/issues/1786)) ([867ff59](https://github.com/misospace/dispatch/commit/867ff590919164fa697edb0668796251b26da899))
+* **groomer:** record the repair turn's effective budget, not the configured cap ([#1790](https://github.com/misospace/dispatch/issues/1790) follow-up) ([#1819](https://github.com/misospace/dispatch/issues/1819)) ([8ad695d](https://github.com/misospace/dispatch/commit/8ad695db6325aa7bdfab98529ba9fda3aa26056d))
+* **groomer:** record where the exploration byte budget came from ([#1847](https://github.com/misospace/dispatch/issues/1847)) ([#1853](https://github.com/misospace/dispatch/issues/1853)) ([8036f72](https://github.com/misospace/dispatch/commit/8036f72bf8f82f5afd23afaf33302513f8a0e6ab))
+* **groomer:** refuse in-flight issues before exploration and model inference ([#1772](https://github.com/misospace/dispatch/issues/1772)) ([#1777](https://github.com/misospace/dispatch/issues/1777)) ([37c6990](https://github.com/misospace/dispatch/commit/37c6990b0e71841f545ef4cd1bc2432eb338e73c))
+* **groomer:** reject userinfo/query credentials in DISPATCH_LLM_BASE_URL at config load ([#1741](https://github.com/misospace/dispatch/issues/1741)) ([#1794](https://github.com/misospace/dispatch/issues/1794)) ([f87f9a0](https://github.com/misospace/dispatch/commit/f87f9a04247a221eabd0497b3f92b707625eb92c))
+* **groomer:** stop re-grooming a prepared issue for a missing agent claim ([#1778](https://github.com/misospace/dispatch/issues/1778)) ([933c35f](https://github.com/misospace/dispatch/commit/933c35fba123dc7e864ce817dbc655db58b79e80))
+* **issues:** exclude live-state dependents from the closed-issue retention prune ([#1775](https://github.com/misospace/dispatch/issues/1775)) ([#1804](https://github.com/misospace/dispatch/issues/1804)) ([1e41042](https://github.com/misospace/dispatch/commit/1e410429d81c90e25316b592d241b3b8f790684a))
+* **pr-fix:** fence the operator release of a stale acknowledged hand-out ([#1840](https://github.com/misospace/dispatch/issues/1840)) ([#1842](https://github.com/misospace/dispatch/issues/1842)) ([d5624a5](https://github.com/misospace/dispatch/commit/d5624a5f2bf567fe986afc4697e4b420e936302b))
+* **pr-fix:** reconcile review evidence before routing the rebase lane ([#1841](https://github.com/misospace/dispatch/issues/1841)) ([ffc7828](https://github.com/misospace/dispatch/commit/ffc7828342cd0a7ff2e5c42df498b11fbb2b76a7))
+* **prune:** reject invalid closed-issue retention settings before the pass starts ([#1834](https://github.com/misospace/dispatch/issues/1834)) ([dd82d09](https://github.com/misospace/dispatch/commit/dd82d096fac6045056255d96882c345d8d460f64)), closes [#1828](https://github.com/misospace/dispatch/issues/1828)
+* **reconcile:** shrink the bounded reopen timeline read with the documented exclude param ([#1734](https://github.com/misospace/dispatch/issues/1734)) ([#1768](https://github.com/misospace/dispatch/issues/1768)) ([13d25a3](https://github.com/misospace/dispatch/commit/13d25a3f7289f87426b28906f916010bd46db878))
+* **release:** stop release asset publishing when the asset lookup fails ([#1830](https://github.com/misospace/dispatch/issues/1830)) ([#1832](https://github.com/misospace/dispatch/issues/1832)) ([9d1fde1](https://github.com/misospace/dispatch/commit/9d1fde1bf01b2013888bdbdaa4b02d43cffb314e))
+* **security:** raise the minimatch advisory floor to 11.0.10 ([#1783](https://github.com/misospace/dispatch/issues/1783)) ([#1806](https://github.com/misospace/dispatch/issues/1806)) ([37aecc4](https://github.com/misospace/dispatch/commit/37aecc4ee8974810b6a22ec76226249550e988e4))
+* **webhooks:** reject malformed non-ASCII signatures without throwing ([#1716](https://github.com/misospace/dispatch/issues/1716)) ([#1765](https://github.com/misospace/dispatch/issues/1765)) ([7f1bbc4](https://github.com/misospace/dispatch/commit/7f1bbc4e9e7a3f5b5bb98ad01b0a081b38c25336))
+
+
+### Chores
+
+* **deps:** lock file maintenance ([#1780](https://github.com/misospace/dispatch/issues/1780)) ([854bdce](https://github.com/misospace/dispatch/commit/854bdce0c751bbb59c8feebc75052709fb669a76))
+
+
+### Documentation
+
+* add SECURITY.md ([#1821](https://github.com/misospace/dispatch/issues/1821)) ([00cbac5](https://github.com/misospace/dispatch/commit/00cbac5e190130838b86dd75a985493e48261df3))
+* **chart:** document real Secret env wiring in secret-contract.md ([#1831](https://github.com/misospace/dispatch/issues/1831)) ([259a8d4](https://github.com/misospace/dispatch/commit/259a8d4daef628e16258ef3e662d1a8b65da27fa))
+
+
+### Refactors
+
+* consolidate seven identical unknown-object guards into json-guards ([#1837](https://github.com/misospace/dispatch/issues/1837)) ([fcc79da](https://github.com/misospace/dispatch/commit/fcc79dad8a95d416c518d2db28af34a7226c0ebe))
+* remove dead code (unused exports and helpers) ([#1764](https://github.com/misospace/dispatch/issues/1764)) ([dc5eb36](https://github.com/misospace/dispatch/commit/dc5eb36ce5c162a38e9d358fb04ccfd58edf6db4))
+* use shared resolvePrNumber in release-pulse ([#1787](https://github.com/misospace/dispatch/issues/1787)) ([9cff6bf](https://github.com/misospace/dispatch/commit/9cff6bf185cf235f08cc6671583051273f34cf4f))
+
 ## [0.5.77](https://github.com/misospace/dispatch/compare/v0.5.76...v0.5.77) (2026-12-04)
 
 
