@@ -1,0 +1,182 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import {
+  TEST_AGENT_TOKEN as mockToken,
+  authedRequest,
+  makeDispatchEnvMockWithSafeEqual,
+} from "@/test/route-helpers";
+
+const { mocks, WORKER_TOKEN } = vi.hoisted(() => ({
+  WORKER_TOKEN: "worker-token",
+  mocks: {
+    findApplication: vi.fn(),
+    listLandingRuns: vi.fn(),
+    listSnapshots: vi.fn(),
+    readIssue: vi.fn(),
+    fetchLabels: vi.fn(),
+  },
+}));
+
+vi.mock("@/lib/dispatch-env", () =>
+  makeDispatchEnvMockWithSafeEqual(mockToken, { [WORKER_TOKEN]: "worker" }),
+);
+
+vi.mock("@/lib/prisma", () => ({
+  prisma: { auditLog: { create: vi.fn(async () => ({})) } },
+}));
+
+vi.mock("@/lib/groomer/undo-preview-store", () => ({
+  undoPreviewStore: {
+    findApplication: mocks.findApplication,
+    listLandingRuns: mocks.listLandingRuns,
+    listSnapshots: mocks.listSnapshots,
+    readIssue: mocks.readIssue,
+  },
+  undoPreviewGitHub: { fetchLabels: mocks.fetchLabels },
+}));
+
+import { GET } from "./route";
+import { resetRateLimits } from "@/lib/rate-limit";
+
+const FORBIDDEN_MESSAGE =
+  "Forbidden: this endpoint requires a maintainer token (DISPATCH_AGENT_TOKEN); worker tokens (DISPATCH_WORKER_TOKEN) are restricted";
+
+function request(options: { token?: string; includeAuth?: boolean } = {}) {
+  return authedRequest("http://localhost/api/groomer/applications/key-1/undo-preview", {
+    token: options.token ?? mockToken,
+    includeAuth: options.includeAuth ?? true,
+  });
+}
+
+function params(applicationKey = "key-1") {
+  return Promise.resolve({ applicationKey });
+}
+
+describe("GET /api/groomer/applications/[applicationKey]/undo-preview", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    resetRateLimits();
+    process.env.DISPATCH_AGENT_TOKEN = mockToken;
+    mocks.findApplication.mockResolvedValue({
+      applicationKey: "key-1",
+      issueId: "issue-1",
+      repoFullName: "org/repo",
+      issueNumber: 42,
+      status: "applied",
+      groomingRunId: "run-2",
+    });
+    mocks.listLandingRuns.mockResolvedValue([
+      {
+        id: "run-2",
+        mode: "auto",
+        dryRun: false,
+        applyOutcome: "applied",
+        undoLandedAt: new Date("2026-02-02T00:00:00.000Z"),
+      },
+    ]);
+    mocks.listSnapshots.mockResolvedValue([
+      {
+        stepName: "labels",
+        outcome: "applied",
+        labelsBefore: ["status/backlog"],
+        labelsAfter: ["status/ready"],
+        laneBefore: null,
+        laneAfter: null,
+        reasonBefore: null,
+        reasonAfter: null,
+        invalidated: false,
+        groomingRunId: "run-2",
+      },
+    ]);
+    mocks.readIssue.mockResolvedValue({
+      currentLane: "backlog",
+      needsInfoReason: null,
+      blockedReason: null,
+      notReadyReason: null,
+    });
+    mocks.fetchLabels.mockResolvedValue(["status/ready"]);
+  });
+
+  it("refuses a worker-tier token", async () => {
+    const res = await GET(request({ token: WORKER_TOKEN }), { params: params() });
+
+    expect(res.status).toBe(403);
+    expect((await res.json()).error).toBe(FORBIDDEN_MESSAGE);
+    expect(mocks.findApplication).not.toHaveBeenCalled();
+  });
+
+  it("refuses an anonymous caller", async () => {
+    const res = await GET(request({ includeAuth: false }), { params: params() });
+
+    expect(res.status).toBe(403);
+    expect((await res.json()).error).toBe(FORBIDDEN_MESSAGE);
+    expect(mocks.findApplication).not.toHaveBeenCalled();
+  });
+
+  it("returns the inverse diff for an undoable application", async () => {
+    const res = await GET(request(), { params: params() });
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.applicationKey).toBe("key-1");
+    expect(body.repoFullName).toBe("org/repo");
+    expect(body.issueNumber).toBe(42);
+    expect(body.undoable).toBe(true);
+    expect(body.reason).toBeNull();
+    expect(body.message).toBeNull();
+    expect(body.dimensions).toHaveLength(1);
+    expect(body.dimensions[0]).toMatchObject({
+      stepName: "labels",
+      field: "labels",
+      state: "at-source",
+      removals: ["status/ready"],
+      additions: ["status/backlog"],
+    });
+  });
+
+  it("returns 409 with the stale reason when the live state drifted", async () => {
+    mocks.fetchLabels.mockResolvedValue(["status/ready", "agent/worker"]);
+
+    const res = await GET(request(), { params: params() });
+
+    expect(res.status).toBe(409);
+    const body = await res.json();
+    expect(body.outcome).toBe("refused");
+    expect(body.undoable).toBe(false);
+    expect(body.reason).toBe("stale");
+    expect(body.error).toBe("the live state no longer matches the recorded post-state");
+    expect(body.dimensions[0].state).toBe("drift");
+  });
+
+  it("returns 409 without a live read for an application that never landed", async () => {
+    mocks.listLandingRuns.mockResolvedValue([]);
+
+    const res = await GET(request(), { params: params() });
+
+    expect(res.status).toBe(409);
+    const body = await res.json();
+    expect(body.reason).toBe("not_undoable");
+    expect(body.error).toBe("no landed mutation is recorded for this application key");
+    expect(mocks.fetchLabels).not.toHaveBeenCalled();
+  });
+
+  it("returns 404 for an unknown application key", async () => {
+    mocks.findApplication.mockResolvedValue(null);
+
+    const res = await GET(request(), { params: params() });
+
+    expect(res.status).toBe(404);
+    const body = await res.json();
+    expect(body.reason).toBe("unknown_application");
+    expect(body.error).toBe("No grooming application found for that key");
+    expect(mocks.fetchLabels).not.toHaveBeenCalled();
+  });
+
+  it("returns 400 for a malformed application key", async () => {
+    const res = await GET(request(), { params: params("bad key!") });
+
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toBe("Invalid application key");
+    expect(mocks.findApplication).not.toHaveBeenCalled();
+  });
+});

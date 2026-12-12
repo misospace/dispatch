@@ -539,6 +539,45 @@ The projection write happens after the application finalizes, so a failed issue 
 
 The heal orders stored writes by their provenance, and a tombstone carries provenance too: an application that carried no signal clears the column with ownership evidence, so a later replay of an older signal-bearing key sees the newer application's tombstone and skips — it no longer mistakes the deliberate clear for its own lost write (the gap closed here, dispatch#1487). A stored projection whose provenance is unusable (missing or malformed `appliedAt`, on a tombstone or on a set projection) reads as no ownership and the heal still repairs — fail-open toward repairing lost writes, the heal's standing bias; both writers always fill provenance, so only hand-written data reaches that state. The heal stamps the application's **recorded applied-at**, never wall-clock time: ownership time is what orders two applications against each other, and without a recorded applied-at there is no ordering key, so nothing is written at all rather than a stamp that would outrank every recorded applied-at and block a newer application's own repair. The read-compare-write is not atomic, and it is safe because the hosted groomer is the only writer of this column and its runs are serialized under the groomer lock. One legacy window remains: a column cleared to a bare `null` by a pre-#1487 deployment carries no evidence, so a replay of an older signal-bearing key may still re-assert the stale signal; the next fresh groom — or a replay of the clear that owns the column — re-owns it and closes the window.
 
+## Undo preview (dispatch#1737)
+
+Every landed grooming mutation records a snapshot of the state that it replaced. The snapshot holds the label set, the lane and the three reason columns before and after the write. The preview endpoint reads that record and the live issue state. It reports the inverse diff, which is the change that an undo would make. It never writes anything.
+
+```http
+GET /api/groomer/applications/{applicationKey}/undo-preview
+Authorization: Bearer <DISPATCH_AGENT_TOKEN>
+```
+
+The path parameter is the `applicationKey` of the `GroomingApplication` row that the run recorded.
+
+Only a maintainer token can call the endpoint. A worker token and an anonymous caller both receive `403`.
+
+The response lists one dimension for each field that the mutation touched:
+
+- `labels` — the labels that an undo removes, and the labels that an undo restores.
+- `lane` — the `Issue.currentLane` value that an undo restores.
+- `reason:needsInfoReason`, `reason:blockedReason`, `reason:notReadyReason` — the reason text that an undo restores.
+
+Every dimension reports a state:
+
+- `at-source` — the live value still carries the mutation, so an undo would change it.
+- `at-target` — the live value already carries the recorded pre-state.
+- `drift` — the live value matches neither the pre-state nor the post-state.
+
+The label comparison is strict. The live label set must equal the recorded post-state exactly. A label that a person added after the landing counts as drift, because an undo that overwrites that decision is worse than no undo at all.
+
+The endpoint refuses with a reason instead of a diff:
+
+- `unknown_application` — no application matches the key.
+- `not_undoable` — the run never landed the mutation, or no snapshot names a reversible field.
+- `stale` — the live state drifted from the recorded post-state.
+- `already_undone` — the recorded pre-state is already in place.
+- `unavailable` — the live labels or the issue could not be read.
+
+The status is `404` for `unknown_application`, `409` for the other refusals, and `503` for `unavailable`. The body carries the reason, the message and the dimensions that were computed, so the operator sees which field drifted.
+
+This endpoint does not undo anything. It does not claim the application key, does not write an audit row and does not change the issue.
+
 ## History and Audit
 
 Every hosted grooming run is recorded in a dedicated `GroomingRun` table. Operators can inspect recent runs at `/groomer` (also reachable via `/automation/groomer`, which redirects there), including dry-run plans, write-mode applied mutations, context warnings, the LLM output summary, labels before/after, lane before/after, and the failure stage when a run fails.
