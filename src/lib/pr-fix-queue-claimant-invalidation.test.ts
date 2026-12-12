@@ -115,6 +115,43 @@ describe("#1695 claimant invalidation and operator mutations", () => {
     expect(gate).toMatchObject({ decision: "eligible", refusal: null });
   });
 
+  it("restores ownership from the PR's durable work record when the claim was released, not transferred (#1838/#1844)", async () => {
+    // The incident shape: Courier claimed the issue, published a PR, then the
+    // claim was released normally — no new agent label replaces it. #1695
+    // invalidation clears the transient agent-label evidence, and the
+    // issuance backfill re-resolves from the durable work record tied to the
+    // PR instead of stranding the row unresolved forever.
+    const fake = makeClient([row("stale", "courier-x", "agent-label")]);
+    await invalidateStaleAgentLabelClaimants(fake.client, { repo: "org/repo", issue: 42, labelsAfter: [] });
+    expect(fake.rows[0]).toMatchObject({ claimant: null, claimantSource: null });
+    fake.client.issue.findFirst = async () => ({ id: "issue-1", labels: ["status/in-review"] });
+    fake.client.lease = {
+      findFirst: async () => null,
+      findMany: async () => [{ agentName: "courier-x", prUrl: "https://github.com/org/repo/pull/90" }],
+    };
+    const backfilled = await backfillPrFixClaimant(fake.client, {
+      id: "stale",
+      repo: "org/repo",
+      pr: 90,
+      issue: 42,
+      author: "bot",
+      claimant: fake.rows[0].claimant,
+      claimantSource: fake.rows[0].claimantSource,
+    });
+    expect(backfilled).toEqual({ claimant: "courier-x", claimantSource: "work-record" });
+    expect(fake.rows[0]).toMatchObject({ claimant: "courier-x", claimantSource: "work-record" });
+    const gate = evaluatePrFixHandoutOwnership(
+      { repo: "org/repo", pr: 90, claimant: "courier-x", claimantSource: "work-record", lane: "NORMAL" },
+      "enforce",
+      new Set(),
+    );
+    expect(gate).toMatchObject({ decision: "eligible", refusal: null });
+    // The restored claimant is NOT auto-invalidated by a later label-cache
+    // pass: #1695 only clears agent-label evidence.
+    expect(await invalidateStaleAgentLabelClaimants(fake.client, { repo: "org/repo", issue: 42, labelsAfter: [] })).toEqual({ invalidated: 0 });
+    expect(fake.rows[0]).toMatchObject({ claimant: "courier-x", claimantSource: "work-record" });
+  });
+
   it("does not overwrite a concurrent operator transfer", async () => {
     const fake = makeClient([row("race", "courier-x", "agent-label")]);
     const updateMany = fake.client.prFixQueueItem.updateMany;

@@ -26,7 +26,9 @@ At ingestion or materialization, claimant provenance resolves in this order:
 1. `lease` — a live, unexpired `Lease` on the linked issue.
 2. `agent-label` — exactly one distinct `agent/<name>` label.
 3. `owner-label` — exactly one distinct `owner/<name>` label.
-4. `pr-author` — no linked issue; uses the PR author login.
+4. `work-record` — #1838/#1844 durable fallback: a `Lease` or `AgentWork` work record on the linked issue whose `prUrl` is THIS PR, or an `AgentExecution` execution observation whose `workRefUrl` is THIS PR, names an authenticated identity tied to the PR. The two record kinds are different evidence (#1844 review): a `Lease` record with a `prUrl` comes only from the operator-reassign carry-over, so it names the agent the operator transferred the PR work to — the owner by an explicit operator act, not necessarily the original publisher, and if the transfer predates ingestion that transferee IS the owner at ingestion; an execution observation names the authenticated reporter whose run was reported against this PR. Observations are the everyday production evidence, because `AgentWork.prUrl` is never written on the normal path and `Lease.prUrl` is stamped only on that reassign carry-over. Observations are PR-scoped (the model carries no issue foreign key), so they are consulted even when the linked Issue row no longer exists; Lease and AgentWork records still need the linked issue. A record counts only when its URL VERIFIES as this repository's PR — host, repo and number, in either the html form (`https://github.com/<org>/<repo>/pull/<n>`) or the API form (`https://api.github.com/repos/<org>/<repo>/pulls/<n>`). A URL on another host, a bare PR number without a verifying URL, and another repo's PR are not repo-correlated evidence. The wire contract accepts the PR URL and the PR number as independent optional fields, so an observation carrying only the URL is read too. They are also retention-bounded: terminal rows prune per `DISPATCH_AGENT_EXECUTION_RETENTION_MS`, so a pruned record leaves the fallback without it and the row stays recoverable by the operator. Live assignment evidence is transient — an ordinary claim release removes the lease and the `agent/*` label, and #1695 invalidation clears the agent-label-derived claimant with it — but the work record ties the identity to the PR itself, so PR-fix ownership survives normal claim release and a later unrelated claim by another agent (or a human board claim) cannot transfer it. The issue's claim history (`claim` lifecycle events) is NOT ownership evidence: it names who claimed the ISSUE, with no PR/publication/attempt correlation, and never resolves from it (#1844 review). The fallback fires ONLY on a definitive no-live-evidence result: conflicting/ambiguous evidence still parks, two distinct agents tied to the same PR park as ambiguous, an excluded (#1615 rebase-executor) name never resolves, and a failed read records nothing. It is consulted at every resolution point that carries the PR identity (ingestion, materialization, issuance backfill, operator requeue, rebase transfer).
+5. `pr-author` — no linked issue; uses the PR author login.
+6. `operator` — an explicit operator stamp (recovery path).
 
 Only the recovery endpoint can stamp `operator`.
 
@@ -36,7 +38,7 @@ Failure states:
 - `missing` — no source resolved.
 - `legacy` — the row predates this contract, so `claimantSource` is NULL. Treated like missing.
 
-A recorded claimant is never overwritten or refreshed, with two #1695 exceptions: label-cache writers invalidate stale `agent-label` evidence, pinned on the exact recorded pair, and operator clear/transfer, pinned on the observed claimant and provenance pair. Invalidation runs in every mode and applies to all row statuses, including FIXED: FIXED is a recoverable tombstone (#940/#1218), and requeue re-resolves only while the claimant is NULL. The invalidation is audited in `PrFixHistory` and its note names the invalidated identity (there is no ingestion-time capture note). `operator`, `pr-author`, `lease`, and `owner-label` sources are never auto-invalidated. The operator stamp refuses a row that already carries a claimant (`409`), and a successful stamp is audited in `PrFixHistory`.
+A recorded claimant is never overwritten or refreshed, with two #1695 exceptions: label-cache writers invalidate stale `agent-label` evidence, pinned on the exact recorded pair, and operator clear/transfer, pinned on the observed claimant and provenance pair. Invalidation runs in every mode and applies to all row statuses, including FIXED: FIXED is a recoverable tombstone (#940/#1218), and requeue re-resolves only while the claimant is NULL. The invalidation is audited in `PrFixHistory` and its note names the invalidated identity (there is no ingestion-time capture note). `operator`, `pr-author`, `lease`, `owner-label`, and `work-record` sources are never auto-invalidated — the work-record fallback exists precisely so a label-cache pass cannot strand the row it resolved from (#1838), and its evidence is PR-scoped, not label-scoped; operator clear/transfer remains the override. The operator stamp refuses a row that already carries a claimant (`409`), and a successful stamp is audited in `PrFixHistory`.
 
 ## Enforcement at issuance (next-task)
 
@@ -44,7 +46,7 @@ The ownership gate applies to every automatic hand-out: normal, escalation, unfi
 
 Unresolved ownership never authorizes an automatic hand-out, in every rollout mode. The gate logs each refusal with the provenance.
 
-Before refusing, the gate makes one lazy re-resolution attempt from the authoritative records (Lease, labels, PR author) and backfills conditionally, only when `claimant` is NULL. That is the bulk recovery path for legacy rows. The `off` mode does not run this attempt.
+Before refusing, the gate makes one lazy re-resolution attempt from the authoritative records (Lease, labels, the PR-associated durable work records, PR author) and backfills conditionally, only when `claimant` is NULL. That is the bulk recovery path for legacy rows and for rows stranded by a released claim (#1838). The `off` mode does not run this attempt.
 
 Mode env `DISPATCH_PR_FIX_OWNERSHIP_MODE`:
 
@@ -104,6 +106,7 @@ Queue listings carry `claimant`, `claimantSource`, and `ownership` additively.
 ### Reading the provenance
 
 - `originalClaimant` is the authority. A row that carries a claimant dispatches, whatever its `provenance` says.
+- The `provenance` value set is DESCRIPTIVE and open within contract 1: it names why a claimant was recorded, and only the two failure states below refuse. Both failure states always carry a null `originalClaimant`, so the authorization signal is the claimant, never the provenance string. A peer that meets a provenance value it does not know — the `work-record` value (#1838/#1844) is newer than the first peers that negotiated `pr-ownership-evidence:1` — reads the same decision: a claimed row dispatches, an unclaimed row refuses. Dispatch's own writer maps any unrecognized source to `legacy`, so the server never ships an unknown provenance string.
 - `provenance: "legacy"` means the row predates this contract or has no recorded source. It does not by itself mean "unowned": a claimant-bearing row with no recorded source still reports `legacy` and still dispatches. An invalidated (#1695) or operator-cleared row also reports `legacy` while unresolved (`claimant` NULL and `claimantSource` NULL).
 - `missing` and `ambiguous` are the recorded failure states. Both refuse an automatic hand-out in every mode.
 - The ownership block rides on a granted hand-out only. The gate refuses a row with no resolvable claimant in every mode, so a shipped block always names an identity.
@@ -130,7 +133,7 @@ The operator declares the PR-fix worker identity space with `DISPATCH_PR_FIX_AGE
 
 Fail-open rule: an unset or empty `DISPATCH_PR_FIX_AGENTS` declares no space. Classification is then unavailable, nothing is human-owned, and dispatch behaves as before #1615. An incomplete list can strand items, so declare the full connector set when you opt in.
 
-A live `lease` holder and an `operator` stamp never classify as human-owned. Both identities authenticated to Dispatch through its own API, so they are worker identities by construction.
+A live `lease` holder, a `work-record` worker, and an `operator` stamp never classify as human-owned. All three authenticated to Dispatch through its own API — a work record is written by an authenticated claim/start act — so they are worker identities by construction.
 
 ### Rebase-executor claimants (Part B)
 

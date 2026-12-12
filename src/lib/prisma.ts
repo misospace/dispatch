@@ -197,6 +197,12 @@ function asPrFixQueueTx(tx: Prisma.TransactionClient): PrFixQueueClient {
     prFixHistory: tx.prFixHistory,
     // #1569: live-lease read for original-claimant resolution.
     lease: tx.lease,
+    // #1838/#1844: AgentWork work-record read for the PR-correlated
+    // original-claimant fallback.
+    agentWork: tx.agentWork,
+    // #1838/#1844: execution-observation read (workRefUrl / pullRequestNumber)
+    // for the PR-correlated original-claimant fallback.
+    agentExecution: tx.agentExecution,
     // #1419: the dead-owner recovery probes read agent-run liveness off this
     // delegate; without it they fail closed (treat every acked attempt as
     // live) instead of reclaiming blind.
@@ -232,6 +238,12 @@ export function asPrFixQueueClient(client: PrismaClient): PrFixQueueClient {
     prFixHistory: client.prFixHistory,
     // #1569: live-lease read for original-claimant resolution.
     lease: client.lease,
+    // #1838/#1844: AgentWork work-record read for the PR-correlated
+    // original-claimant fallback.
+    agentWork: client.agentWork,
+    // #1838/#1844: execution-observation read (workRefUrl / pullRequestNumber)
+    // for the PR-correlated original-claimant fallback.
+    agentExecution: client.agentExecution,
     agentRun: client.agentRun,
     capacityHandoff: client.capacityHandoff,
     prFixEvidence: client.prFixEvidence,

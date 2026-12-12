@@ -17,6 +17,7 @@
  */
 
 import { isUniqueViolation } from "@/lib/prisma-errors";
+import { parsePullRequestReference } from "@/lib/lifecycle-backfill";
 
 // ---------------------------------------------------------------------------
 // Vocabularies
@@ -308,6 +309,14 @@ export function validateExecutionObservation(input: unknown): ExecutionObservati
         "pullRequestUrl must be an http(s) URL",
       );
     }
+  }
+
+  // #1844 review: keep the PR-number correlation index-backed for the durable
+  // claimant fallback. A GitHub PR URL with no wire number still names the
+  // PR, so store its number; an explicit wire number is never overwritten,
+  // and a URL that is not a GitHub PR reference leaves the number null.
+  if (pullRequestNumber === null && pullRequestUrl !== null) {
+    pullRequestNumber = parsePullRequestReference(pullRequestUrl)?.number ?? null;
   }
 
   return {

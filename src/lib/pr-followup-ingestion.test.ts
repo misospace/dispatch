@@ -3,6 +3,7 @@ import { buildFailureMarker } from "./ci-failure-ingestion";
 import { resetLaneConfig, setLaneConfig } from "./lane-config";
 import {
   extractLinkedIssue,
+  linkedIssueNeedsCommitMessages,
   classifyFeedback,
   parseAiReviewerFindings,
   isInformationalComment,
@@ -2144,6 +2145,245 @@ describe("extractLinkedIssue commit fallback", () => {
     expect(
       extractLinkedIssue({ title: "t", body: "b", commitMessages: [null, undefined, ""] }),
     ).toBeNull();
+  });
+
+  it("prefers a closing-keyword declaration over an earlier bare reference", () => {
+    expect(
+      extractLinkedIssue({
+        title: "t",
+        body: "see #2 for context\n\nCloses #742",
+      }),
+    ).toBe(742);
+  });
+
+  it("lets a keyword in the title win over a bare reference in the body", () => {
+    expect(
+      extractLinkedIssue({
+        title: "fix: x (Fixes #1)",
+        body: "context #9",
+      }),
+    ).toBe(1);
+  });
+
+  it("does not treat an HTML-entity-escaped reference as an issue link", () => {
+    expect(
+      extractLinkedIssue({
+        title: "chore(deps): bump eslint",
+        body: "autofix ([#&#8203;21358](https://redirect.github.com/eslint/eslint/pull/21358))",
+      }),
+    ).toBeNull();
+  });
+
+  it("does not treat a changelog anchor fragment as an issue link", () => {
+    expect(
+      extractLinkedIssue({
+        title: "chore(deps): bump astro",
+        body: "### [`v7.5.1`](https://redirect.github.com/withastro/astro/blob/HEAD/packages/astro/CHANGELOG.md#751)",
+      }),
+    ).toBeNull();
+  });
+
+  it("does not fabricate a parent from a Renovate-style release body", () => {
+    expect(
+      extractLinkedIssue({
+        title: "chore(deps): update dependency astro to v7.5.1",
+        body: [
+          "Bumps [astro](https://github.com/withastro/astro) from 7.5.0 to 7.5.1.",
+          "<details>",
+          "<summary>Release notes</summary>",
+          "<blockquote>",
+          "<h2>v7.5.1</h2>",
+          "<ul>",
+          "<li>fix: typo in CLI help ([#&#8203;21358](https://redirect.github.com/withastro/astro/pull/21358))</li>",
+          "</ul>",
+          "<h3><a href=\"https://github.com/withastro/astro/blob/HEAD/packages/astro/CHANGELOG.md#751\">7.5.1</a> (2026-11-20)</h3>",
+          "</blockquote>",
+          "</details>",
+        ].join("\n"),
+      }),
+    ).toBeNull();
+  });
+
+  it("does not treat a plain markdown link to another repo as a bare reference", () => {
+    expect(
+      extractLinkedIssue({
+        title: "chore(deps): bump eslint",
+        body: "autofix ([#21358](https://github.com/eslint/eslint/pull/21358))",
+      }),
+    ).toBeNull();
+  });
+
+  it("ignores a reference inside markdown link text when a real one follows", () => {
+    expect(
+      extractLinkedIssue({
+        title: "t",
+        body: "upstream quoted [#21358](https://github.com/other/repo/pull/21358) and [see #7](https://example.com)\n\nCloses #742",
+      }),
+    ).toBe(742);
+  });
+
+  it("still links a legitimate bare reference with no keyword anywhere", () => {
+    expect(extractLinkedIssue({ title: "t", body: "see #42 for context" })).toBe(42);
+  });
+
+  it("keeps a bare reference next to an unrelated markdown link", () => {
+    expect(
+      extractLinkedIssue({
+        title: "t",
+        body: "Bumps [astro](https://github.com/withastro/astro) — see #42 for context",
+      }),
+    ).toBe(42);
+  });
+
+  it("links a bare reference at the start of the text", () => {
+    expect(extractLinkedIssue({ title: "t", body: "#42 does the thing" })).toBe(42);
+  });
+});
+
+describe("extractLinkedIssue #1844 review hardening", () => {
+  it("does not treat a URL fragment preceded by a slash as an issue reference", () => {
+    expect(
+      extractLinkedIssue({
+        title: "chore: docs",
+        body: "see https://example.com/docs/page/#42 for context",
+      }),
+    ).toBeNull();
+  });
+
+  it("still links a bare reference in a parenthesis", () => {
+    expect(extractLinkedIssue({ title: "t", body: "context (#42) and notes" })).toBe(42);
+  });
+
+  it("resolves the corroborated repo-scoped branch convention over an incidental bare reference (#1070 shape)", () => {
+    expect(
+      extractLinkedIssue({
+        title: "fix: carry forward",
+        body: "That work is issue #996 and stays out of this change.",
+        headBranch: "courier/misospace/courier/issue-994",
+        baseRepoFullName: "misospace/courier",
+      }),
+    ).toBe(994);
+  });
+
+  it("matches the convention's org/repo case-insensitively", () => {
+    expect(
+      extractLinkedIssue({
+        title: "t",
+        body: "b",
+        headBranch: "courier/MISOSPACE/Courier/issue-994",
+        baseRepoFullName: "misospace/courier",
+      }),
+    ).toBe(994);
+  });
+
+  it("ignores the convention when the org/repo does not match the base repo", () => {
+    expect(
+      extractLinkedIssue({
+        title: "t",
+        body: "see #996",
+        headBranch: "courier/misospace/courier/issue-994",
+        baseRepoFullName: "misospace/dispatch",
+      }),
+    ).toBe(996);
+  });
+
+  it("ignores off-convention branch shapes", () => {
+    expect(
+      extractLinkedIssue({ title: "t", body: "b", headBranch: "courier/misospace/courier/feature-994", baseRepoFullName: "misospace/courier" }),
+    ).toBeNull();
+    expect(extractLinkedIssue({ title: "t", body: "b", headBranch: "courier/issue-994", baseRepoFullName: "misospace/courier" })).toBeNull();
+    expect(extractLinkedIssue({ title: "t", body: "b", headBranch: "issue-994", baseRepoFullName: "misospace/courier" })).toBeNull();
+  });
+
+  it("keeps an explicit declaration ahead of the branch convention", () => {
+    expect(
+      extractLinkedIssue({
+        title: "t",
+        body: "Closes #742",
+        headBranch: "courier/misospace/courier/issue-994",
+        baseRepoFullName: "misospace/courier",
+      }),
+    ).toBe(742);
+  });
+
+  it("keeps the branch convention ahead of a commit declaration", () => {
+    expect(
+      extractLinkedIssue({
+        title: "t",
+        body: "see #996",
+        headBranch: "courier/misospace/courier/issue-994",
+        baseRepoFullName: "misospace/courier",
+        commitMessages: ["Fixes #1000"],
+      }),
+    ).toBe(994);
+  });
+
+  it("prefers a commit's closing declaration over an incidental bare reference", () => {
+    expect(
+      extractLinkedIssue({
+        title: "t",
+        body: "note #7",
+        commitMessages: ["Fixes #99"],
+      }),
+    ).toBe(99);
+  });
+
+  it("defers ambiguous bare references instead of guessing the first", () => {
+    expect(extractLinkedIssue({ title: "t", body: "see #7 and also #9" })).toBeNull();
+  });
+
+  it("links a repeated identical bare reference", () => {
+    expect(extractLinkedIssue({ title: "t", body: "#42 does the thing, see #42" })).toBe(42);
+  });
+
+  it("skips bare references when allowBareReference is false", () => {
+    expect(extractLinkedIssue({ title: "t", body: "see #42" }, { allowBareReference: false })).toBeNull();
+    expect(extractLinkedIssue({ title: "t", body: "Closes #42" }, { allowBareReference: false })).toBe(42);
+    expect(
+      extractLinkedIssue(
+        { title: "t", body: "b", headBranch: "courier/misospace/courier/issue-994", baseRepoFullName: "misospace/courier" },
+        { allowBareReference: false },
+      ),
+    ).toBe(994);
+  });
+});
+
+describe("linkedIssueNeedsCommitMessages (#1844 review)", () => {
+  it("does not spend a commit fetch when a declaration already decides the link", () => {
+    expect(linkedIssueNeedsCommitMessages({ title: "t", body: "Closes #42" })).toBe(false);
+  });
+
+  it("does not spend a commit fetch when the branch convention decides the link", () => {
+    expect(
+      linkedIssueNeedsCommitMessages({
+        title: "t",
+        body: "see #996",
+        headBranch: "courier/misospace/courier/issue-994",
+        baseRepoFullName: "misospace/courier",
+      }),
+    ).toBe(false);
+  });
+
+  it("does not spend a commit fetch when the title/body name exactly one issue", () => {
+    expect(linkedIssueNeedsCommitMessages({ title: "t", body: "note #7" })).toBe(false);
+    expect(linkedIssueNeedsCommitMessages({ title: "t", body: "note #7 and #7 again" })).toBe(false);
+  });
+
+  it("spends a commit fetch when the title/body name no issue", () => {
+    expect(linkedIssueNeedsCommitMessages({ title: "t", body: "no reference here" })).toBe(true);
+  });
+
+  it("spends a commit fetch when the title/body name several issues", () => {
+    expect(linkedIssueNeedsCommitMessages({ title: "t", body: "note #7 and also #8" })).toBe(true);
+  });
+
+  it("counts only real references, not markdown links or fragments", () => {
+    expect(
+      linkedIssueNeedsCommitMessages({
+        title: "t",
+        body: "autofix ([#21358](https://github.com/eslint/eslint/pull/21358)) and https://example.com/page/#42",
+      }),
+    ).toBe(true);
   });
 });
 
