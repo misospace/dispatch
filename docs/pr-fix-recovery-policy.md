@@ -515,8 +515,8 @@ authorizes an automatic clearing:
 |-------|----------|---------|
 | `settled` | a run row stamped with the attempt identity `(item, generation)`, finished, and finished past the settlement grace | the latest stamped run reported and left its bounded settlement window — generation-level telemetry, never proof about the current receipt holder |
 | `settling` | a run row stamped with the same attempt identity and a finish stamp, but inside the settlement grace | the run finished, but its queue settlement may still be resolving — `tasks/report` persists the run BEFORE it settles the queue row |
-| `live` | a run row stamped with the same attempt identity and no finish stamp | a writer is still executing on that generation |
-| `unknown` | no run row for that attempt identity | the attempt state cannot be established |
+| `live` | a run row stamped with the same attempt identity and no finish stamp | a writer is still executing on that generation — defensive floor: `tasks/report` stamps the pair only on the finished run row it creates, so a worker that has not reported yet leaves no stamped row and reads `unknown` |
+| `unknown` | no run row for that attempt identity | the attempt state cannot be established — this is where a still-running, not-yet-reported worker actually appears |
 
 The grace exists because `tasks/report` commits the finished run row BEFORE
 it settles the queue row. A fresh finish stamp therefore reads as `settling`
@@ -559,11 +559,17 @@ the release no-ops: the call can only clear the hand-out it confirmed.
 The advisory floor holds even with confirmation:
 
 - a `live` attempt is refused — a run row without a finish stamp is an
-  observed live writer, and no confirmation makes it dead;
+  observed live writer, and no confirmation makes it dead (defensive floor:
+  current writers stamp only finished runs, so a not-yet-reported worker
+  reads `unknown` instead);
 - a `settling` attempt is refused — its terminal report may still be landing,
   and a release would fence it out as stale and lose a genuine hold or a
   done-like conclusion; retry after the settlement grace elapses;
 - an unreadable ledger is refused — that is retryable, not evidence.
+
+For the `unknown` shape (no stamped row yet) the ledger can prove presence,
+never absence: the release rests on the operator's confirmation, which is
+exactly why it is required and never inferred from a timeout.
 
 `BLOCKED`, `PARKED` and `FIXED` releases consult neither the confirmation nor
 the gate; they are the unchanged human-decision paths. A `QUEUED` row that

@@ -25,10 +25,15 @@ import { githubCallBudgetMs } from "../github-auth";
  *   that window would fence the in-flight settlement out as stale, so a
  *   settling attempt keeps its generation.
  * - `live` — a run row for the same attempt identity exists and is NOT
- *   finished: a writer is still executing on that attempt.
+ *   finished: a writer is still executing on that attempt. Defensive floor
+ *   only: `tasks/report` stamps the attempt identity on the run row it creates
+ *   at report time (already finished), so no current writer produces an
+ *   unfinished stamped row and a worker still executing reads as `unknown`.
  * - `unknown` — no attempt-scoped run evidence: the attempt's state cannot be
- *   established (it may still be running, or its run rows may have been
- *   pruned). Fail CLOSED: an unknown writer is never treated as settled.
+ *   established (the writer may still be running without having reported yet,
+ *   or its run rows may have been pruned). Fail CLOSED: an unknown writer is
+ *   never treated as settled; only the operator's explicit dead-writer
+ *   confirmation releases it (#1840).
  *
  * The AGENT-WIDE activity probe (#1419) is deliberately NOT consulted here:
  * "this agent worked on something else recently" says nothing about whether
@@ -81,11 +86,11 @@ export interface PrFixAttemptWriterEvidence {
  * it was issued (`prFixQueueItemId` + `prFixGeneration`, #1183) — the
  * existing lifecycle contract, so no new table and no new writer is needed.
  *
- * Fail CLOSED: an absent run surface, an unreadable ledger, or a row without
- * a finish stamp yields `unknown`, which every caller treats as "a writer may
- * still be running" and therefore never reclaims. A finished run inside the
- * settlement grace yields `settling` for the same reason: its report's queue
- * settlement may still be resolving.
+ * Fail CLOSED: an absent run surface or an unreadable ledger yields `unknown`,
+ * and an unfinished stamped row yields `live` — every caller treats both as
+ * "a writer may still be running" and therefore never reclaims. A finished
+ * run inside the settlement grace yields `settling` for the same reason: its
+ * report's queue settlement may still be resolving.
  */
 export async function classifyPrFixAttemptWriter(
   client: PrFixQueueClient,
