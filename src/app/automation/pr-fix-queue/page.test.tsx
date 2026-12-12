@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, fireEvent } from "@testing-library/react";
 import PrFixQueuePage from "./page";
 
 const { mockAuthedFetch } = vi.hoisted(() => ({
@@ -9,6 +9,11 @@ const { mockAuthedFetch } = vi.hoisted(() => ({
 vi.mock("@/lib/client-auth", () => ({
   authedFetch: mockAuthedFetch,
 }));
+
+// #1849: the API's refusal for releasing a handed-out generation without
+// `confirmWriterDead`, verbatim from `requeuePrFixItem` (#1840 branch).
+const WRITER_DEATH_REFUSAL =
+  "Cannot requeue: generation 7 was handed out held by agent/alpha; releasing a handed-out generation requires explicit confirmation that its writer is dead — send confirmWriterDead: true";
 
 describe("PR Fix Queue page", () => {
   beforeEach(() => {
@@ -108,6 +113,97 @@ describe("PR Fix Queue page", () => {
 
     await waitFor(() => {
       expect(screen.getByText(/org\/repo#99/)).toBeInTheDocument();
+    });
+  });
+
+  describe("confirmWriterDead two-step requeue (#1849)", () => {
+    const item = {
+      id: "1", repo: "org/repo", pr: 42, status: "BLOCKED", lane: "NEEDS_HUMAN",
+      reason: "merge conflict", title: "Fix auth", url: null, queuedAt: "2026-01-01T00:00:00Z",
+    };
+
+    function mockFlow(requeueResponses: Array<{ ok: boolean; error?: string }>) {
+      const requeueBodies: Array<Record<string, unknown>> = [];
+      mockAuthedFetch.mockImplementation(async (url: string, init?: { body?: string }) => {
+        if (url.startsWith("/api/pr-fix-queue/queued")) return { ok: true, json: async () => [item] };
+        if (url.startsWith("/api/github/prs/")) return { ok: true, json: async () => ({ state: "open" }) };
+        requeueBodies.push(JSON.parse(init?.body ?? "{}"));
+        const response = requeueResponses[requeueBodies.length - 1] ?? { ok: true };
+        return { ok: response.ok, json: async () => (response.error ? { error: response.error } : { item }) };
+      });
+      return requeueBodies;
+    }
+
+    it("prompts with the verbatim refusal and retries once with confirmWriterDead on confirm", async () => {
+      const requeueBodies = mockFlow([{ ok: false, error: WRITER_DEATH_REFUSAL }, { ok: true }]);
+
+      render(<PrFixQueuePage />);
+      await waitFor(() => expect(screen.getByText("Fix auth")).toBeInTheDocument());
+
+      fireEvent.click(screen.getByRole("button", { name: "Requeue" }));
+
+      await waitFor(() => expect(screen.getByText(WRITER_DEATH_REFUSAL)).toBeInTheDocument());
+      expect(screen.getByText(/Requeue needs confirmation/i)).toBeInTheDocument();
+      // The page waits for the operator; no retry fires on its own.
+      expect(requeueBodies).toHaveLength(1);
+      expect(requeueBodies[0]).not.toHaveProperty("confirmWriterDead");
+
+      fireEvent.click(screen.getByRole("button", { name: /confirm writer is dead/i }));
+
+      await waitFor(() => expect(requeueBodies).toHaveLength(2));
+      expect(requeueBodies[1].confirmWriterDead).toBe(true);
+      expect(requeueBodies[1].repo).toBe("org/repo");
+      expect(requeueBodies[1].pr).toBe(42);
+      await waitFor(() => expect(screen.queryByText(WRITER_DEATH_REFUSAL)).not.toBeInTheDocument());
+    });
+
+    it("cancel dismisses the prompt without a second attempt", async () => {
+      const requeueBodies = mockFlow([{ ok: false, error: WRITER_DEATH_REFUSAL }]);
+
+      render(<PrFixQueuePage />);
+      await waitFor(() => expect(screen.getByText("Fix auth")).toBeInTheDocument());
+
+      fireEvent.click(screen.getByRole("button", { name: "Requeue" }));
+      await waitFor(() => expect(screen.getByText(WRITER_DEATH_REFUSAL)).toBeInTheDocument());
+
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+      await waitFor(() => expect(screen.queryByText(WRITER_DEATH_REFUSAL)).not.toBeInTheDocument());
+      expect(requeueBodies).toHaveLength(1);
+    });
+
+    it("shows the error banner, not a second prompt, when the confirmed retry is refused again", async () => {
+      const liveWriterRefusal =
+        "Cannot requeue: generation 7 has a live writer (run 42); releasing now would fence that worker's report out as a stale generation";
+      const requeueBodies = mockFlow([{ ok: false, error: WRITER_DEATH_REFUSAL }, { ok: false, error: liveWriterRefusal }]);
+
+      render(<PrFixQueuePage />);
+      await waitFor(() => expect(screen.getByText("Fix auth")).toBeInTheDocument());
+
+      fireEvent.click(screen.getByRole("button", { name: "Requeue" }));
+      await waitFor(() => expect(screen.getByText(WRITER_DEATH_REFUSAL)).toBeInTheDocument());
+      fireEvent.click(screen.getByRole("button", { name: /confirm writer is dead/i }));
+
+      await waitFor(() =>
+        expect(screen.getByText(/Requeue failed: Cannot requeue: generation 7 has a live writer/)).toBeInTheDocument(),
+      );
+      expect(screen.queryByText(/Requeue needs confirmation/i)).not.toBeInTheDocument();
+      expect(requeueBodies).toHaveLength(2);
+    });
+
+    it("keeps ordinary requeue refusals as a plain error banner with no prompt", async () => {
+      const requeueBodies = mockFlow([{ ok: false, error: "Cannot requeue: upstream PR is merged or closed" }]);
+
+      render(<PrFixQueuePage />);
+      await waitFor(() => expect(screen.getByText("Fix auth")).toBeInTheDocument());
+
+      fireEvent.click(screen.getByRole("button", { name: "Requeue" }));
+
+      await waitFor(() =>
+        expect(screen.getByText(/Requeue failed: Cannot requeue: upstream PR is merged or closed/)).toBeInTheDocument(),
+      );
+      expect(screen.queryByText(/Requeue needs confirmation/i)).not.toBeInTheDocument();
+      expect(requeueBodies).toHaveLength(1);
     });
   });
 });

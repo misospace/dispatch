@@ -42,6 +42,10 @@ interface PrFixItem {
   claimantAmbiguous?: boolean;
 }
 
+// #1849: the API's confirmation refusal for a handed-out generation names this
+// clause; matching it turns the refusal into a confirm-and-retry prompt.
+const CONFIRMATION_REFUSAL_CLAUSE = "requires explicit confirmation that its writer is dead";
+
 const PARKED_OUTCOME_LABELS: Record<string, string> = {
   no_progress: "no progress",
   infra_failure: "infra / auth failure",
@@ -81,6 +85,9 @@ export default function PrFixQueuePage() {
   const [error, setError] = useState("");
   const [requeueingKey, setRequeueingKey] = useState<string | null>(null);
   const [requeueError, setRequeueError] = useState("");
+  // #1849: the item whose requeue the API refused with the writer-confirmation
+  // refusal, plus the refusal text shown verbatim in the confirm prompt.
+  const [requeueConfirm, setRequeueConfirm] = useState<{ item: PrFixItem; message: string } | null>(null);
 
   const fetchData = useCallback(async () => {
     try {
@@ -103,10 +110,11 @@ export default function PrFixQueuePage() {
     fetchData();
   }, [fetchData]);
 
-  const requeue = useCallback(async (item: PrFixItem) => {
+  const postRequeue = useCallback(async (item: PrFixItem, confirmWriterDead: boolean) => {
     const key = `${item.repo}#${item.pr}`;
     setRequeueingKey(key);
     setRequeueError("");
+    setRequeueConfirm(null);
     try {
       // Fetch the current PR state so we can refuse requeue when the upstream
       // PR is already merged or closed (consistent with classify_pr_lifecycle
@@ -127,6 +135,9 @@ export default function PrFixQueuePage() {
           pr: item.pr,
           isPrMergedOrClosed,
           note: "requeue from queue page",
+          // #1849: only the operator-confirmed retry carries the field; a
+          // plain requeue never pre-arms the release.
+          ...(confirmWriterDead ? { confirmWriterDead: true } : {}),
         }),
       });
       const data = await res.json().catch(() => null);
@@ -135,11 +146,18 @@ export default function PrFixQueuePage() {
       }
       await fetchData();
     } catch (err) {
-      setRequeueError(err instanceof Error ? err.message : "Failed to requeue");
+      const message = err instanceof Error ? err.message : "Failed to requeue";
+      if (!confirmWriterDead && message.includes(CONFIRMATION_REFUSAL_CLAUSE)) {
+        setRequeueConfirm({ item, message });
+      } else {
+        setRequeueError(message);
+      }
     } finally {
       setRequeueingKey(null);
     }
   }, [fetchData]);
+
+  const requeue = useCallback((item: PrFixItem) => postRequeue(item, false), [postRequeue]);
 
   const blocked = items.filter((i) => i.status === "BLOCKED");
   const parked = items.filter((i) => i.status === "PARKED");
@@ -174,6 +192,35 @@ export default function PrFixQueuePage() {
       {requeueError && (
         <Card className="border-destructive">
           <CardContent className="py-4 text-sm text-destructive">Requeue failed: {requeueError}</CardContent>
+        </Card>
+      )}
+      {requeueConfirm && (
+        <Card className="border-yellow-400">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2">
+              Requeue needs confirmation
+              <Badge className="bg-yellow-100 text-yellow-700">
+                {requeueConfirm.item.repo}#{requeueConfirm.item.pr}
+              </Badge>
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            {/* #1849: shown verbatim so the operator confirms the exact holders the API named. */}
+            <p className="text-sm">{requeueConfirm.message}</p>
+            <p className="text-sm text-muted-foreground">
+              This generation was handed to a worker. Confirm only if that worker
+              is gone — releasing now fences out any report the worker still sends
+              as a stale generation.
+            </p>
+            <div className="flex gap-2">
+              <Button size="sm" onClick={() => postRequeue(requeueConfirm.item, true)}>
+                Confirm writer is dead — release
+              </Button>
+              <Button size="sm" variant="outline" onClick={() => setRequeueConfirm(null)}>
+                Cancel
+              </Button>
+            </div>
+          </CardContent>
         </Card>
       )}
 
