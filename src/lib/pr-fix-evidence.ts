@@ -144,7 +144,11 @@ export function computeEvidenceVersion(kind: PrFixEvidenceKind, fields: Evidence
       // an actionable shape. Unknown defers (see isActionableEvidenceVersion).
       return `commit=${norm(fields.commitId)}|updated=${norm(fields.updatedAt)}|resolved=${fields.resolved === true ? "y" : fields.resolved === false ? "n" : "u"}|outdated=${fields.outdated === true ? "y" : fields.outdated === false ? "n" : "u"}`;
     case "comment":
-      return `updated=${norm(fields.updatedAt)}|actor=${norm(fields.actorLogin)}`;
+      // #1833: the reviewer-intake token joins the comment version when the
+      // machine surface decided, mirroring `review`: a re-observation
+      // restamps the stored version to the authoritative decision, and rows
+      // without a token keep their exact pre-#1833 shape.
+      return `updated=${norm(fields.updatedAt)}|actor=${norm(fields.actorLogin)}${fields.reviewerIntake ? `|ri=${norm(fields.reviewerIntake)}` : ""}`;
     case "check_run":
       return `head=${norm(fields.headSha)}|status=${norm(fields.checkStatus)}|conclusion=${norm(fields.conclusion)}${fields.reviewCheckClass ? `|rj=${norm(fields.reviewCheckClass)}` : ""}`;
     case "merge_state":
@@ -177,6 +181,11 @@ export function isActionableEvidenceVersion(
       // rather than silently dropping reviewer feedback.
       return fields.resolved !== true && fields.outdated !== true;
     case "comment":
+      // #1833: a current-head machine envelope that decided this comment
+      // carries its intake token — the token IS the actionability decision
+      // (a zero-item hold records a clearing transition, never work). Rows
+      // without the token keep the conservative pre-#1833 unconditional-true.
+      if (fields.reviewerIntake) return norm(fields.reviewerIntake) === "findings";
       return true;
     case "check_run":
       return FAILING_CHECK_CONCLUSIONS.has(norm(fields.conclusion));

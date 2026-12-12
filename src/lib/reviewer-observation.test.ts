@@ -94,20 +94,27 @@ function unavailableZeroItemBody(): string {
 describe("parseReviewerHandoffBlock", () => {
   it("reads the first anchored block with the exact fence grammar", () => {
     const body = `preamble\n${handoffBlock(handoffDoc())}\ntail`;
-    const payload = parseReviewerHandoffBlock(body);
-    expect(payload).not.toBeNull();
-    expect(JSON.parse(payload as string).schema).toBe("review-handoff/v1");
+    const located = parseReviewerHandoffBlock(body);
+    expect(located.status).toBe("ok");
+    if (located.status === "ok") {
+      expect(JSON.parse(located.payload).schema).toBe("review-handoff/v1");
+    }
   });
 
-  it("refuses an anchor whose line carries trailing content", () => {
+  it("reads an anchor whose line carries trailing content as absent", () => {
     const body = `<!-- ai-pr-reviewer-handoff:v1 --> trailing\n\`\`\`json\n{}\n\`\`\``;
-    expect(parseReviewerHandoffBlock(body)).toBeNull();
+    expect(parseReviewerHandoffBlock(body).status).toBe("absent");
   });
 
-  it("refuses a mismatched fence closer", () => {
+  it("refuses a mismatched fence closer as a malformed anchored block", () => {
     const body = `<!-- ai-pr-reviewer-handoff:v1 -->\n\`\`\`json\n{"a":1}\n\`\`\`\``;
     // FOUR backticks closer — must not match the three-backtick opener.
-    expect(parseReviewerHandoffBlock(body)).toBeNull();
+    expect(parseReviewerHandoffBlock(body).status).toBe("malformed_fence");
+  });
+
+  it("refuses a non-json fence after the anchor as malformed", () => {
+    const body = `<!-- ai-pr-reviewer-handoff:v1 -->\n\`\`\`\n{"a":1}\n\`\`\``;
+    expect(parseReviewerHandoffBlock(body).status).toBe("malformed_fence");
   });
 });
 
@@ -397,6 +404,46 @@ describe("classifyReviewerObservation", () => {
       currentHeadSha: HEAD,
     });
     expect(obs.authority).toBe("stale");
+  });
+
+  it("binds a legacy marker only to a real matching head (#1833)", () => {
+    configure();
+    // Marker without a head: binds to nothing — it must not suppress
+    // genuine feedback nor deliver work on an unbound marker.
+    const markerWithoutHead = classifyReviewerObservation({
+      actorLogin: "saffron[bot]",
+      body: `<!-- ai-pr-reviewer:${JSON.stringify({ review_result: "partial" })} -->`,
+      currentHeadSha: HEAD,
+    });
+    expect(markerWithoutHead.authority).toBe("unbound");
+    expect(markerWithoutHead.reason).toBe("no_head_to_bind");
+    expect(reviewerIntakeVersionToken(markerWithoutHead)).toBeNull();
+
+    // No observed head to bind against: same unbound decision.
+    const withoutObservedHead = classifyReviewerObservation({
+      actorLogin: "saffron[bot]",
+      body: `<!-- ai-pr-reviewer:${JSON.stringify({ head_sha: HEAD, review_result: "issues" })} -->`,
+      currentHeadSha: null,
+    });
+    expect(withoutObservedHead.authority).toBe("unbound");
+    expect(reviewerIntakeVersionToken(withoutObservedHead)).toBeNull();
+  });
+
+  it("refuses a malformed anchored fence instead of falling through to legacy authority (#1833)", () => {
+    configure();
+    // Anchor present, fence grammar broken, plus a legacy marker that would
+    // decide on its own: the malformed block must not silently defer to it.
+    const body =
+      `<!-- ai-pr-reviewer-handoff:v1 -->\n\`\`\`json\n{"schema": "review-handoff/v1"}\n\`\`\`\`\n\n` +
+      `<!-- ai-pr-reviewer:${JSON.stringify({ head_sha: HEAD, review_result: "partial" })} -->`;
+    const obs = classifyReviewerObservation({
+      actorLogin: "saffron[bot]",
+      body,
+      currentHeadSha: HEAD,
+    });
+    expect(obs.authority).toBe("malformed");
+    expect(obs.reason).toBe("document_refused_fence");
+    expect(obs.source).toBe("handoff");
   });
 
   it("reports a plain body as no machine surface", () => {

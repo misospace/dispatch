@@ -3553,6 +3553,113 @@ describe("reviewer-observation intake (#1833)", () => {
     expect(key).not.toBeNull();
   });
 
+  it("a DISMISSED review is not re-admitted by a current findings envelope (no item)", async () => {
+    // Sync deliberately re-reads dismissed reviews: the original findings
+    // body is still attached, but the native state is a withdrawal. The
+    // envelope must not flip it back into work.
+    const client = makeLedgerClient();
+    const key = await ingestReviewEvent(client, reviewOpts({
+      reviewState: "DISMISSED",
+      reviewBody: rHandoffBlock(rHandoffDoc({ items: R_FINDINGS, items_total: 1 })),
+    }));
+    expect(key).toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(0);
+    expect(client.items).toHaveLength(0);
+    expect(client.ledger).toHaveLength(0);
+  });
+
+  it("a DISMISSED re-read withdraws an existing actionable review to a non-actionable transition", async () => {
+    const client = makeLedgerClient();
+    // The findings review opens the item first.
+    const first = await ingestReviewEvent(client, reviewOpts({
+      reviewBody: rHandoffBlock(rHandoffDoc({ items: R_FINDINGS, items_total: 1 })),
+    }));
+    expect(first).not.toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(1);
+    expect(client.items).toHaveLength(1);
+
+    // The forge dismisses the review; sync re-reads it with the same
+    // findings body. Zero enqueue, and the identity's ledger row restamps
+    // to the withdrawal as a NON-actionable transition.
+    const second = await ingestReviewEvent(client, reviewOpts({
+      reviewState: "DISMISSED",
+      reviewBody: rHandoffBlock(rHandoffDoc({ items: R_FINDINGS, items_total: 1 })),
+    }));
+    expect(second).toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(1);
+    expect(client.items).toHaveLength(1);
+    expect(client.ledger).toHaveLength(1);
+    expect(client.ledger[0]).toMatchObject({
+      identity: "review:org/repo#42:r1",
+      kind: "review",
+      actionable: false,
+    });
+    expect(client.ledger[0].version).toContain("state=dismissed");
+  });
+
+  it("a PENDING review is not admitted even with a current findings envelope", async () => {
+    const client = makeLedgerClient();
+    const key = await ingestReviewEvent(client, reviewOpts({
+      reviewState: "PENDING",
+      reviewBody: rHandoffBlock(rHandoffDoc({ items: R_FINDINGS, items_total: 1 })),
+    }));
+    expect(key).toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(0);
+    expect(client.items).toHaveLength(0);
+  });
+
+  it("a held managed comment records a non-actionable transition against its existing identity", async () => {
+    const client = makeLedgerClient();
+    // A genuine findings comment delivers first.
+    const first = await ingestCommentEvent(client, {
+      repoFullName: "org/repo",
+      headRepoFullName: "org/repo",
+      prNumber: 42,
+      branch: "fix/test",
+      url: "https://github.com/org/repo/pull/42",
+      title: "Fix test",
+      author: "itsmiso-ai",
+      commentBody: rHandoffBlock(rHandoffDoc({ items: R_FINDINGS, items_total: 1 })),
+      commentId: "c4",
+      actorLogin: "saffron[bot]",
+      updatedAt: "2026-12-01T10:00:00Z",
+      headSha: R_HEAD,
+      source: "sync",
+    });
+    expect(first).not.toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(1);
+
+    // The reviewer's current-head hold envelope re-observes the SAME
+    // comment: the identity's ledger row restamps to the clearing
+    // transition — recorded, never work.
+    const second = await ingestCommentEvent(client, {
+      repoFullName: "org/repo",
+      headRepoFullName: "org/repo",
+      prNumber: 42,
+      branch: "fix/test",
+      url: "https://github.com/org/repo/pull/42",
+      title: "Fix test",
+      author: "itsmiso-ai",
+      commentBody: rHandoffBlock(
+        rHandoffDoc({ review_result: "partial", required_checks: "incomplete", derived_obligation_state: "unavailable" }),
+      ),
+      commentId: "c4",
+      actorLogin: "saffron[bot]",
+      updatedAt: "2026-12-01T11:00:00Z",
+      headSha: R_HEAD,
+      source: "sync",
+    });
+    expect(second).toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(1);
+    expect(client.ledger).toHaveLength(1);
+    expect(client.ledger[0]).toMatchObject({
+      identity: "comment:org/repo#42:c4",
+      kind: "comment",
+      actionable: false,
+    });
+    expect(client.ledger[0].version).toContain("|ri=hold");
+  });
+
   it("a reviewer-job check failure from provider evidence is not CI_FAILURE work", async () => {
     const client = makeClient();
     const key = await ingestCheckRunEvent(client, {

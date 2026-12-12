@@ -154,6 +154,42 @@ export async function listDurablePostDispatchEntries(
 }
 
 /**
+ * #1833: the durable ledger is the authoritative CURRENT state of an
+ * identity; the bounded cache can only ever look stale. When the ledger's
+ * LATEST row for an identity is NON-actionable (a cleared condition, a
+ * dismissed review, a held managed comment), it supersedes every cached
+ * copy of the identity, so a known-cleared review-only observation cannot
+ * mint a successor coding generation at settlement. A LATER actionable row
+ * (a fresh findings observation) un-supersedes. Identities the ledger
+ * never recorded keep the legacy kind-based decision — the fallback exists
+ * for genuinely unrecorded entries (pre-#1249 rows, lost stamps) only.
+ */
+export async function dropLedgerSupersededEntries(
+  client: PrFixQueueClient,
+  itemId: string,
+  entries: string[],
+): Promise<string[]> {
+  if (entries.length === 0 || !client.prFixEvidence) return entries;
+  const identities = new Set<string>();
+  for (const entry of entries) identities.add(parsePostDispatchEvidenceEntry(entry).key);
+  const rows = await client.prFixEvidence.findMany({
+    where: { itemId, identity: { in: [...identities] } },
+  });
+  const latest = new Map<string, any>();
+  for (const row of rows ?? []) {
+    const current = latest.get(row.identity);
+    if (!current || (row.sequence ?? 0) > (current.sequence ?? 0)) latest.set(row.identity, row);
+  }
+  const superseded = new Set(
+    [...latest.entries()]
+      .filter(([, row]) => row.actionable === false)
+      .map(([identity]) => identity),
+  );
+  if (superseded.size === 0) return entries;
+  return entries.filter((entry) => !superseded.has(parsePostDispatchEvidenceEntry(entry).key));
+}
+
+/**
  * Append one post-dispatch evidence entry, evicting the OLDEST NON-PRIORITY
  * entry when the list would exceed `maxItems` (#1119). Priority = parsed
  * eventType is `review` / `review_comment` / `comment`: a human asking for
@@ -206,14 +242,14 @@ export function encodePostDispatchEvidenceKey(evidenceKey: string, headSha: stri
  * back as "unknown" — it was never recorded. Unknown event types are
  * non-actionable (fail-closed) in `hasActionablePostDispatchEvidence`.
  */
-function parsePostDispatchEvidenceEntry(entry: string): { eventType: string; head: string } {
+function parsePostDispatchEvidenceEntry(entry: string): { eventType: string; head: string; key: string } {
   const at = entry.indexOf("@");
   const keyPart = at >= 0 ? entry.slice(0, at) : entry;
   const headPart = at >= 0 ? entry.slice(at + 1) : "";
   const colon = keyPart.indexOf(":");
   const eventType = colon >= 0 ? keyPart.slice(0, colon) : keyPart;
   const head = /^[0-9a-fA-F]{4,64}$/.test(headPart) ? headPart : "unknown";
-  return { eventType, head };
+  return { eventType, head, key: keyPart };
 }
 
 /**

@@ -501,6 +501,13 @@ function reviewObservation(event: PrFollowupEvent): ReviewerObservation {
 }
 
 function reviewEventActionable(event: PrFollowupEvent): boolean {
+  // #1833: native state is authoritative for review validity. A DISMISSED
+  // review is a withdrawal to record and a PENDING review is not published
+  // yet, so neither may be flipped actionable by a body envelope — sync
+  // deliberately re-reads dismissed reviews, and the envelope's old findings
+  // would recreate the withdrawn work.
+  const state = (event.state ?? "").trim().toLowerCase();
+  if (state === "dismissed" || state === "pending") return false;
   const observation = reviewObservation(event);
   if (observation.authority === "current") return observation.actionable;
   return isActionableEvidenceVersion("review", { state: event.state });
@@ -550,6 +557,16 @@ const INGEST_DESCRIPTORS: Record<PrFollowupEvent["eventType"], IngestDescriptor>
         !isInformationalComment(event.body) &&
         (mentionsBotIdentity(event.body) || classifyFeedback(event.body ?? "") === "actionable")
       );
+    },
+    // #1833: a configured reviewer's current-head hold envelope is an
+    // authoritative clearing observation — record it against the comment's
+    // existing identity so a pre-rollout actionable copy receives its
+    // non-actionable ledger transition (and settlement supersedes its cached
+    // copy). Comments the machine surface does not decide keep pre-#1833
+    // behavior: ignored, unrecorded.
+    recordOnly: (event) => {
+      const observation = reviewObservation(event);
+      return observation.authority === "current" && !observation.actionable;
     },
     filterTerminalPr: false,
     sourceId: (event) => event.id,
@@ -760,8 +777,11 @@ function evidenceFieldsFor(event: PrFollowupEvent) {
     mergeStateStatus: event.mergeStateStatus ?? null,
     // #1833: the machine-surface decision rides the version so a re-observation
     // restamps a pre-#1833 ledger row to the authoritative actionability.
+    // Both the review and the conversation-comment surfaces carry the token.
     reviewerIntake:
-      kind === "review" ? reviewerIntakeVersionToken(reviewObservation(event)) : null,
+      kind === "review" || kind === "comment"
+        ? reviewerIntakeVersionToken(reviewObservation(event))
+        : null,
     reviewCheckClass:
       kind === "check_run" ? classifyReviewCheckFailure(event.checkName, event.body) : null,
   };

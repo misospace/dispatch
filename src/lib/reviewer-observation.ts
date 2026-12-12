@@ -98,26 +98,37 @@ export function isReviewerCheckName(name: string | null | undefined): boolean {
 // ─── Handoff block parsing (fail-closed, mirrors the producer parser) ───────
 
 /**
- * Extract the first anchored handoff block from a managed body: the anchor
+ * Locate the first anchored handoff block in a managed body: the anchor
  * must end its line, the next line opens a `json` fence of at least three
  * backticks, the payload is a single line, and the closer repeats the opener
  * exactly. A look-alike anchor embedded in other prose still resolves the
  * same way — what makes it authoritative is the CALLER's author check
  * (`isReviewerIdentity`), never the marker alone: any reader of a repository
  * can post a look-alike block.
+ *
+ * #1833: the locator distinguishes "no anchor at all" (`absent`) from
+ * "anchor present but the fence grammar is broken" (`malformed_fence`). A
+ * malformed anchored block is refused metadata the caller reads as deciding
+ * nothing — it must never silently fall through to the legacy telemetry
+ * marker.
  */
-export function parseReviewerHandoffBlock(body: string | null | undefined): string | null {
-  if (!body) return null;
+export type ReviewerHandoffBlock =
+  | { status: "absent" }
+  | { status: "malformed_fence" }
+  | { status: "ok"; payload: string };
+
+export function parseReviewerHandoffBlock(body: string | null | undefined): ReviewerHandoffBlock {
+  if (!body) return { status: "absent" };
   const lines = body.split("\n");
   for (let i = 0; i + 3 < lines.length; i++) {
     if (lines[i].trimEnd() !== REVIEW_HANDOFF_ANCHOR) continue;
     const opener = lines[i + 1].trimEnd().match(/^(`{3,})json$/);
-    if (!opener) return null;
+    if (!opener) return { status: "malformed_fence" };
     const payload = lines[i + 2].trimEnd();
-    if (lines[i + 3].trimEnd() !== opener[1]) return null;
-    return payload;
+    if (lines[i + 3].trimEnd() !== opener[1]) return { status: "malformed_fence" };
+    return { status: "ok", payload };
   }
-  return null;
+  return { status: "absent" };
 }
 
 export type HandoffRejectCode =
@@ -389,8 +400,13 @@ export function classifyReviewerObservation(input: {
   const body = input.body ?? "";
 
   const block = parseReviewerHandoffBlock(body);
-  if (block !== null) {
-    const parsed = parseReviewerHandoff(block);
+  if (block.status === "malformed_fence") {
+    // #1833: an anchored block whose fence grammar is broken is refused
+    // metadata: it decides nothing, and never defers to the legacy marker.
+    return holdObservation("malformed", "handoff", "document_refused_fence");
+  }
+  if (block.status === "ok") {
+    const parsed = parseReviewerHandoff(block.payload);
     if (!parsed.ok) {
       return holdObservation("malformed", "handoff", `document_refused_${parsed.code}`);
     }
@@ -428,7 +444,15 @@ export function classifyReviewerObservation(input: {
   const legacy = parseLegacyReviewerTelemetry(body);
   if (legacy?.reviewResult) {
     const currentHead = (input.currentHeadSha ?? "").trim().toLowerCase();
-    if (legacy.headSha && currentHead && legacy.headSha.toLowerCase() !== currentHead) {
+    const legacyHead = (legacy.headSha ?? "").trim().toLowerCase();
+    // #1833: a legacy marker decides ONLY against a real matching head.
+    // A missing head on either side binds to nothing — fail open to the
+    // pre-#1833 gate rather than suppress genuine feedback on an unbound
+    // marker.
+    if (!legacyHead || !currentHead) {
+      return holdObservation("unbound", "legacy-telemetry", "no_head_to_bind");
+    }
+    if (legacyHead !== currentHead) {
       return holdObservation("stale", "legacy-telemetry", "head_mismatch");
     }
     if (LEGACY_FINDINGS_RESULTS.has(legacy.reviewResult)) {
