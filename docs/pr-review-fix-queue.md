@@ -438,7 +438,11 @@ as the `pr-fix-sweep` job:
   attempt-scoped evidence only: a run row stamped with the attempt identity
   `(item, generation)`, which is the `prFixQueueItemId` and `prFixGeneration`
   pair that `tasks/report` writes. A finished run row means the attempt
-  settled. An unfinished run row means a writer is live. No run row means the
+  reported; it counts as `settled` only once the run is past the settlement
+  grace, because the report route persists the run BEFORE it settles the queue
+  row and a scan inside that window must not fence the in-flight report out as
+  stale — a run inside the grace reads as `settling` and keeps its generation.
+  An unfinished run row means a writer is live. No run row means the
   state is unknown, and an unknown writer is never reclaimed. The agent-wide
   activity probe of #1419 is not evidence about this attempt. A worker that is
   busy with other work must not hold a settled generation forever.

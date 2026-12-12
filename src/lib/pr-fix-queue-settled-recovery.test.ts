@@ -16,7 +16,7 @@
  */
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { recoverSettledAcknowledgedPrFixGenerations } from "@/lib/pr-fix-queue";
-import { classifyPrFixAttemptWriter } from "@/lib/pr-fix-queue/attempt-writer";
+import { classifyPrFixAttemptWriter, prFixSettlementGraceMs } from "@/lib/pr-fix-queue/attempt-writer";
 import { requeuePrFixItem } from "@/lib/pr-fix-queue/requeue";
 
 const githubPrsMocks = vi.hoisted(() => ({
@@ -84,17 +84,24 @@ function makeClient(options: FakeOptions = {}) {
       }
     },
     agentRun: {
-      findFirst: async ({ where }: any) => {
+      findFirst: async ({ where, orderBy }: any) => {
         const w = where ?? {};
-        return (
-          runs.find(
-            (r) =>
-              (w.prFixQueueItemId === undefined || r.itemId === w.prFixQueueItemId) &&
-              (w.prFixGeneration === undefined || r.generation === w.prFixGeneration) &&
-              (w.finishedAt === undefined ||
-                (w.finishedAt === null ? r.finishedAt == null : r.finishedAt === w.finishedAt)),
-          ) ?? null
+        let matches = runs.filter(
+          (r) =>
+            (w.prFixQueueItemId === undefined || r.itemId === w.prFixQueueItemId) &&
+            (w.prFixGeneration === undefined || r.generation === w.prFixGeneration) &&
+            (w.finishedAt === undefined ||
+              (w.finishedAt === null ? r.finishedAt == null : r.finishedAt === w.finishedAt)),
         );
+        if (orderBy?.finishedAt === "desc") {
+          // Mirror the production ordering: the LATEST finished run governs.
+          matches = [...matches].sort((a, b) => {
+            const at = a.finishedAt ? a.finishedAt.getTime() : -Infinity;
+            const bt = b.finishedAt ? b.finishedAt.getTime() : -Infinity;
+            return bt - at;
+          });
+        }
+        return matches[0] ?? null;
       },
     },
     issue: {
@@ -210,9 +217,9 @@ function stuckRow(overrides: Record<string, any> = {}): any {
 }
 
 /** The attempt-scoped run row the report path stamps (#1183). */
-function settledRun(overrides: Partial<{ finishedAt: Date | null }> = {}) {
+function settledRun(overrides: Partial<{ id: string; finishedAt: Date | null }> = {}) {
   return {
-    id: "run-1",
+    id: overrides.id ?? "run-1",
     agentName: AGENT,
     itemId: "item-1",
     generation: 3,
@@ -238,6 +245,56 @@ describe("attempt writer classification (#1840)", () => {
     expect(evidence.state).toBe("settled");
     expect(evidence.runId).toBe("run-1");
     expect(evidence.finishedAt).toBeInstanceOf(Date);
+  });
+
+  it("reads a finished run inside the settlement grace as settling, not settled", async () => {
+    const finishedAt = new Date("2026-01-01T02:00:00Z");
+    const client = makeClient({ runs: [settledRun({ finishedAt })] });
+
+    const evidence = await classifyPrFixAttemptWriter(client, {
+      itemId: "item-1",
+      generation: 3,
+      now: new Date(finishedAt.getTime() + prFixSettlementGraceMs() - 1),
+    });
+
+    expect(evidence.state).toBe("settling");
+    expect(evidence.runId).toBe("run-1");
+    expect(evidence.finishedAt).toBeInstanceOf(Date);
+  });
+
+  it("reads a finished run at the settlement grace boundary as settled", async () => {
+    const finishedAt = new Date("2026-01-01T02:00:00Z");
+    const client = makeClient({ runs: [settledRun({ finishedAt })] });
+
+    const evidence = await classifyPrFixAttemptWriter(client, {
+      itemId: "item-1",
+      generation: 3,
+      now: new Date(finishedAt.getTime() + prFixSettlementGraceMs()),
+    });
+
+    expect(evidence.state).toBe("settled");
+  });
+
+  it("lets the latest finished run govern when an attempt reported twice", async () => {
+    const earlyAt = new Date("2026-01-01T02:00:00Z");
+    const lateAt = new Date("2026-01-01T03:00:00Z");
+    const client = makeClient({
+      runs: [
+        settledRun({ id: "run-early", finishedAt: earlyAt }),
+        settledRun({ id: "run-late", finishedAt: lateAt }),
+      ],
+    });
+
+    // The early run is past the grace, but the late report is still inside
+    // it: the attempt's settlement may still be resolving.
+    const evidence = await classifyPrFixAttemptWriter(client, {
+      itemId: "item-1",
+      generation: 3,
+      now: new Date(lateAt.getTime() + prFixSettlementGraceMs() - 1),
+    });
+
+    expect(evidence.state).toBe("settling");
+    expect(evidence.runId).toBe("run-late");
   });
 
   it("reads an unfinished attempt-scoped run as a live writer", async () => {
@@ -359,6 +416,41 @@ describe("settled acknowledged generation recovery (#1840)", () => {
     expect(report.recovered).toBe(0);
     expect(report.skippedUnknownWriter).toBe(1);
     expect(row.generation).toBe(3);
+  });
+
+  it("keeps a generation whose report is still settling", async () => {
+    // #1840 review: the report route persists the finished run BEFORE it
+    // settles the queue row. A scan inside that window must not reopen the
+    // generation — the in-flight settlement would be fenced out as stale and
+    // its terminal outcome lost.
+    const row = stuckRow();
+    const client = makeClient({ items: [row], runs: [settledRun({ finishedAt: new Date() })] });
+
+    const report = await recoverSettledAcknowledgedPrFixGenerations(client, {
+      isPrMergedOrClosed: alwaysOpen,
+      hasActionableEvidence: alwaysActionable,
+    });
+
+    expect(report.recovered).toBe(0);
+    expect(report.skippedSettling).toBe(1);
+    expect(row.generation).toBe(3);
+    expect(row.handoutAcks).toEqual([`${AGENT}@3`]);
+  });
+
+  it("recovers the same generation once the settlement grace has elapsed", async () => {
+    const row = stuckRow();
+    const finishedAt = new Date("2026-01-01T02:00:00Z");
+    const client = makeClient({ items: [row], runs: [settledRun({ finishedAt })] });
+
+    const report = await recoverSettledAcknowledgedPrFixGenerations(client, {
+      now: new Date(finishedAt.getTime() + prFixSettlementGraceMs() + 1000),
+      isPrMergedOrClosed: alwaysOpen,
+      hasActionableEvidence: alwaysActionable,
+    });
+
+    expect(report.recovered).toBe(1);
+    expect(report.skippedSettling).toBe(0);
+    expect(row.generation).toBe(4);
   });
 
   it("keeps a settled generation with no new actionable evidence", async () => {

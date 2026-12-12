@@ -19,7 +19,7 @@ export type { EvidenceObservation } from "./pr-fix-queue/evidence";
 export { maxPrFixStagnation, attemptHeadAdvanced, externalWaitCooldownMs, reconcileExternalWaitTriggers } from "./pr-fix-queue/external-wait";
 export { ackPrFixHandout, reclaimStalePrFixHandouts } from "./pr-fix-queue/claim-handout";
 export type { ReclaimStalePrFixHandoutsOptions, ReclaimStalePrFixHandoutsReport } from "./pr-fix-queue/claim-handout";
-export { classifyPrFixAttemptWriter } from "./pr-fix-queue/attempt-writer";
+export { classifyPrFixAttemptWriter, prFixSettlementGraceMs, SETTLEMENT_GRACE_FORGE_CALLS } from "./pr-fix-queue/attempt-writer";
 export type { PrFixAttemptWriterEvidence, PrFixAttemptWriterState } from "./pr-fix-queue/attempt-writer";
 export { recoverSettledAcknowledgedPrFixGenerations } from "./pr-fix-queue/settled-recovery";
 export type { SettledRecoveryOptions, SettledRecoveryReport } from "./pr-fix-queue/settled-recovery";

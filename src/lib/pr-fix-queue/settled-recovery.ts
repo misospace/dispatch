@@ -35,6 +35,8 @@ export interface SettledRecoveryReport {
   recovered: number;
   /** Rows whose attempt still has a live writer. */
   skippedLiveWriter: number;
+  /** Rows whose attempt reported but whose settlement may still be resolving. */
+  skippedSettling: number;
   /** Rows whose attempt state could not be established (fail closed). */
   skippedUnknownWriter: number;
   /** Rows with no new actionable evidence since the hand-out. */
@@ -86,9 +88,10 @@ async function defaultIsPrMergedOrClosed(repo: string, pr: number): Promise<bool
  * - the row must be `QUEUED` with its CURRENT generation handed out and
  *   acknowledged (the stale acknowledged hand-out shape);
  * - the attempt must be SETTLED by ATTEMPT-SPECIFIC evidence (a finished run
- *   row stamped with the attempt identity). A live writer or an unknown
- *   writer is never reclaimed — the busy agent's unrelated activity is not
- *   evidence about this attempt either way;
+ *   row stamped with the attempt identity, past the settlement grace). A live
+ *   writer, a report still settling, or an unknown writer is never reclaimed —
+ *   the busy agent's unrelated activity is not evidence about this attempt
+ *   either way;
  * - the PR must still be open (a merged/closed PR is the terminal reap's
  *   job);
  * - NEW actionable evidence must justify the reopen. Without it there is
@@ -115,12 +118,14 @@ export async function recoverSettledAcknowledgedPrFixGenerations(
         generation: item.generation,
         headSha: item.headSha ?? null,
         attemptHeadSha: item.attemptHeadSha ?? null,
+        now,
       }));
 
   const report: SettledRecoveryReport = {
     examined: 0,
     recovered: 0,
     skippedLiveWriter: 0,
+    skippedSettling: 0,
     skippedUnknownWriter: 0,
     skippedNoActionableEvidence: 0,
     skippedClosed: 0,
@@ -161,10 +166,16 @@ export async function recoverSettledAcknowledgedPrFixGenerations(
         }
 
         // Attempt-scoped writer state. A live writer keeps the generation; an
-        // unknown writer keeps it too (fail closed).
+        // unknown writer keeps it too (fail closed). A settling attempt keeps
+        // it as well: its report may still be resolving, and reopening now
+        // would fence that settlement out as stale.
         const writer = await classify(item);
         if (writer.state === "live") {
           report.skippedLiveWriter++;
+          continue;
+        }
+        if (writer.state === "settling") {
+          report.skippedSettling++;
           continue;
         }
         if (writer.state !== "settled") {

@@ -1,13 +1,22 @@
 import { type PrFixQueueClient } from "./client";
 import { attemptHeadAdvanced } from "./external-wait";
+import { githubCallBudgetMs } from "../github-auth";
 
 /**
  * Writer state of ONE queue attempt, derived from ATTEMPT-SPECIFIC evidence
  * only (#1840).
  *
- * - `settled` — the attempt's execution ended: a run row stamped with the
- *   attempt identity `(item, generation)` exists and is finished. The attempt
- *   reported; it is not writing to the PR any more.
+ * - `settled` — the attempt's execution ended AND its queue settlement is no
+ *   longer in flight: a run row stamped with the attempt identity
+ *   `(item, generation)` exists, is finished, and finished past the
+ *   settlement grace. The attempt reported; it is not writing to the PR any
+ *   more.
+ * - `settling` — a run row stamped with the attempt identity exists and is
+ *   finished, but the run is inside the settlement grace: `tasks/report`
+ *   persists the run BEFORE it settles the queue row, so the report's
+ *   terminal outcome may still be resolving. A recovery scan inside that
+ *   window would reopen the generation and fence the in-flight settlement
+ *   out as stale, so a settling attempt keeps its generation.
  * - `live` — a run row for the same attempt identity exists and is NOT
  *   finished: a writer is still executing on that attempt.
  * - `unknown` — no attempt-scoped run evidence: the attempt's state cannot be
@@ -19,13 +28,27 @@ import { attemptHeadAdvanced } from "./external-wait";
  * THIS attempt ended, and using it as proof of attempt liveness let a busy
  * worker pin a settled generation forever (#1840).
  */
-export type PrFixAttemptWriterState = "settled" | "live" | "unknown";
+export type PrFixAttemptWriterState = "settled" | "settling" | "live" | "unknown";
+
+/**
+ * #1840 review: the settlement grace. The worst-case forge chain of
+ * `resolvePrFixFromAgentReport` (merge-state check + bounded re-decision head
+ * fetches + surface writes + transfer head re-checks) is six budgeted calls;
+ * eight keeps the grace above the bound as the chain grows. Derived from
+ * `githubCallBudgetMs()` so it tracks `DISPATCH_GITHUB_TIMEOUT_MS` like the
+ * other bounded-silence premises (#1347).
+ */
+export const SETTLEMENT_GRACE_FORGE_CALLS = 8;
+
+export function prFixSettlementGraceMs(): number {
+  return SETTLEMENT_GRACE_FORGE_CALLS * githubCallBudgetMs();
+}
 
 export interface PrFixAttemptWriterEvidence {
   state: PrFixAttemptWriterState;
   /** The attempt-scoped run row that decided the state (audit only). */
   runId: string | null;
-  /** When the attempt's execution ended (`settled` only). */
+  /** When the attempt's execution ended (`settled`/`settling`). */
   finishedAt: Date | null;
   /**
    * Whether the attempt's PUBLICATION landed: the observed head advanced past
@@ -45,7 +68,9 @@ export interface PrFixAttemptWriterEvidence {
  *
  * Fail CLOSED: an absent run surface, an unreadable ledger, or a row without
  * a finish stamp yields `unknown`, which every caller treats as "a writer may
- * still be running" and therefore never reclaims.
+ * still be running" and therefore never reclaims. A finished run inside the
+ * settlement grace yields `settling` for the same reason: its report's queue
+ * settlement may still be resolving.
  */
 export async function classifyPrFixAttemptWriter(
   client: PrFixQueueClient,
@@ -54,8 +79,11 @@ export async function classifyPrFixAttemptWriter(
     generation: number;
     headSha?: string | null;
     attemptHeadSha?: string | null;
+    /** Evaluation instant for the settlement grace (default: now). */
+    now?: Date;
   },
 ): Promise<PrFixAttemptWriterEvidence> {
+  const now = params.now ?? new Date();
   const published = attemptHeadAdvanced(params.headSha ?? null, params.attemptHeadSha ?? null);
   const unknown: PrFixAttemptWriterEvidence = { state: "unknown", runId: null, finishedAt: null, published };
   // An absent surface (legacy/test client) proves nothing: fail closed.
@@ -74,15 +102,23 @@ export async function classifyPrFixAttemptWriter(
     if (live) {
       return { state: "live", runId: live.id ?? null, finishedAt: null, published };
     }
+    // The LATEST finished run governs the grace: a retry's settlement is the
+    // authoritative one, and an aged earlier report must not hide a later one
+    // that is still resolving.
     const finished = await client.agentRun.findFirst({
       where: { prFixQueueItemId: params.itemId, prFixGeneration: params.generation },
+      orderBy: { finishedAt: "desc" },
       select: { id: true, finishedAt: true },
     });
     if (finished && finished.finishedAt != null) {
+      const finishedAt = new Date(finished.finishedAt);
+      if (now.getTime() < finishedAt.getTime() + prFixSettlementGraceMs()) {
+        return { state: "settling", runId: finished.id ?? null, finishedAt, published };
+      }
       return {
         state: "settled",
         runId: finished.id ?? null,
-        finishedAt: new Date(finished.finishedAt),
+        finishedAt,
         published,
       };
     }

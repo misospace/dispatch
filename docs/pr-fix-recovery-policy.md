@@ -511,7 +511,8 @@ Dispatch classifies the attempt from attempt-scoped evidence only
 
 | State | Evidence | Meaning |
 |-------|----------|---------|
-| `settled` | a run row stamped with the attempt identity `(item, generation)` and a finish stamp | the attempt reported; it is not writing to the PR any more |
+| `settled` | a run row stamped with the attempt identity `(item, generation)`, finished, and finished past the settlement grace | the attempt reported AND its queue settlement is no longer in flight; it is not writing to the PR any more |
+| `settling` | a run row stamped with the same attempt identity and a finish stamp, but inside the settlement grace | the attempt reported, but its settlement may still be resolving — `tasks/report` persists the run BEFORE it settles the queue row |
 | `live` | a run row stamped with the same attempt identity and no finish stamp | a writer is still executing on that attempt |
 | `unknown` | no run row for that attempt identity | the attempt state cannot be established |
 
@@ -523,6 +524,26 @@ attempts read as `unknown` and stay protected. An unreadable ledger
 and an absent ledger both read as `unknown`, and `unknown` never authorizes a
 recovery. The agent-wide activity probe is not consulted: activity on other
 work says nothing about this attempt.
+
+**Why `settled` needs a grace.** The report route persists the finished run
+row BEFORE it settles the queue row (the dedupe claim and the run commit
+together; settlement runs after, with its own bounded forge chain), so a
+finish stamp alone does not prove the settlement landed. A recovery scan
+inside that window would reopen the generation and fence the in-flight report
+out as stale, skipping its terminal outcome — a genuine hold or a done-like
+conclusion would be lost and the work re-dispatched. The classifier therefore
+withholds `settled` while the run is inside the settlement grace
+(`SETTLEMENT_GRACE_FORGE_CALLS` × `githubCallBudgetMs()`, above the
+worst-case forge chain of `resolvePrFixFromAgentReport`: merge-state check +
+bounded re-decision head fetches + surface writes + transfer head re-checks).
+The LATEST finished run governs the grace, so an aged earlier report cannot
+hide a retry that is still resolving. A `settling` attempt keeps its
+generation exactly like a live or unknown one. Once the grace elapses, a
+finished run proves the settlement either landed (the row left the stale
+shape and is no longer scanned) or never will (a crashed report): recovery
+may proceed. The residual premise is the bounded-silence trade the #1347
+fetch bounds and the #1419 ack window encode: the settlement phase cannot
+outlive its forge-call budget.
 
 The recovery (`recoverSettledAcknowledgedPrFixGenerations`,
 `src/lib/pr-fix-queue/settled-recovery.ts`) runs inside the pr-followup sync,
@@ -552,8 +573,9 @@ What the recovery does not do:
 - it does not clear an acknowledgement blindly. Only a settled attempt
   releases the pin;
 - it does not use agent-wide activity as proof of attempt liveness;
-- it does not reclaim a live or unknown writer, so it never creates a second
-  writer on one branch;
+- it does not reclaim a live, settling, or unknown writer, so it never
+  creates a second writer on one branch and never fences an in-flight report
+  out as stale;
 - it does not touch a genuine hold. `BLOCKED` and `PARKED` rows are not
   scanned, and evidence never overrides a human decision;
 - it adds no scheduler, queue, service or model. The pass is item-driven and
