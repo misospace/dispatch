@@ -23,18 +23,27 @@ import { parsePullRequestReference } from "./lifecycle-backfill";
  * 3. "owner-label"     — exactly one distinct `owner/<name>` label on the issue.
  * 4. "work-record"     — #1838/#1844 durable fallback: a Lease or AgentWork
  *    work record on the linked issue whose `prUrl` is THIS PR, or an
- *    AgentExecution observation whose `workRefUrl` is THIS PR, names its
- *    authenticated worker. The record ties the identity to the PR itself, so
- *    an ordinary claim release cannot strand the row and a later unrelated
- *    claim by another agent cannot transfer it. Uncorrelated claim history
- *    (the issue's lifecycle `claim` events) is NOT ownership evidence and
- *    never resolves (#1844 review): it names who claimed the ISSUE, not who
- *    published THIS PR. Execution observations are retention-bounded (terminal
- *    rows prune per DISPATCH_AGENT_EXECUTION_RETENTION_MS); a pruned record
- *    leaves the fallback without it and the row stays recoverable by the
- *    operator. A record counts only when its URL VERIFIES as this repo's PR
- *    (host, repo and number): the URL is the tie, so a URL on another host
- *    or naming another repo's PR is not evidence (#1844 review). The wire
+ *    AgentExecution observation whose `workRefUrl` is THIS PR, names an
+ *    authenticated identity tied to the PR. The two kinds carry different
+ *    evidence: `Lease.prUrl` is stamped only by the operator-reassign
+ *    carry-over, so its identity is the agent the operator TRANSFERRED the
+ *    PR work to (the current owner by an explicit operator act, not
+ *    necessarily the publisher); an execution observation names the
+ *    authenticated reporter whose run was reported against this PR. The
+ *    record ties the identity to the PR itself, so an ordinary claim
+ *    release cannot strand the row and a later unrelated claim by another
+ *    agent cannot transfer it. Uncorrelated claim history (the issue's
+ *    lifecycle `claim` events) is NOT ownership evidence and never resolves
+ *    (#1844 review): it names who claimed the ISSUE, not who ran THIS PR.
+ *    Execution observations are PR-scoped (no issue FK), so they are
+ *    consulted even when the linked Issue row is pruned (#1844 review);
+ *    Lease/AgentWork records still need the linked issue. Execution
+ *    observations are retention-bounded (terminal rows prune per
+ *    DISPATCH_AGENT_EXECUTION_RETENTION_MS); a pruned record leaves the
+ *    fallback without it and the row stays recoverable by the operator. A
+ *    record counts only when its URL VERIFIES as this repo's PR (host,
+ *    repo and number): the URL is the tie, so a URL on another host or
+ *    naming another repo's PR is not evidence (#1844 review). The wire
  *    contract accepts the PR URL and the PR number as INDEPENDENT optional
  *    fields, so an observation carrying only the URL is evidence too.
  *    Fires ONLY on a definitive no-live-evidence result
@@ -321,18 +330,67 @@ function prUrlMatchesRef(prUrl: string | null | undefined, repo: string, prNumbe
 }
 
 /**
+ * The distinct agent identities of the AgentExecution observations tied to
+ * the referenced PR. Execution reports are PR-scoped — the model carries no
+ * issue FK — so this read runs wherever a PR reference exists, including
+ * when the linked Issue row is pruned (#1844 review). An observation counts
+ * only when its URL verifies as THIS repo's PR (host, repo and number), so
+ * neither a bare PR number nor a URL on another host is repo-correlated
+ * evidence. Rows are read in two bounded queries instead of one unindexed
+ * OR (#1844 review): number equality uses the `pullRequestNumber` index,
+ * and the URL `contains` scan is narrowed to the legacy rows that carry no
+ * number (the observation writer derives the number from a GitHub PR URL,
+ * so that set stops growing). Rows are retention-bounded: terminal
+ * observations prune per DISPATCH_AGENT_EXECUTION_RETENTION_MS.
+ */
+async function readExecutionObservationAgents(
+  client: ClaimantFactsClient,
+  prRef: PrFixClaimRef,
+): Promise<Set<string>> {
+  const agents = new Set<string>();
+  if (!client.agentExecution?.findMany) return agents;
+  // The wire contract accepts `pullRequestUrl` and `pullRequestNumber` as
+  // INDEPENDENT optional fields (src/lib/agent-executions.ts), so an
+  // observation can carry the PR URL and no number. Both shapes are read;
+  // the row's own URL is verified below, so neither query can admit a row
+  // that does not name this PR.
+  const executions = [
+    ...(await client.agentExecution.findMany({
+      where: { workRefUrl: { not: null }, pullRequestNumber: prRef.number },
+      select: { agentName: true, workRefUrl: true },
+    })) ?? [],
+    ...(await client.agentExecution.findMany({
+      where: {
+        workRefUrl: { not: null },
+        pullRequestNumber: null,
+        OR: [
+          // html URL form: https://github.com/<org>/<repo>/pull/<number>
+          { workRefUrl: { contains: `${prRef.repo}/pull/${prRef.number}`, mode: "insensitive" } },
+          // API URL form: https://api.github.com/repos/<org>/<repo>/pulls/<number>
+          { workRefUrl: { contains: `${prRef.repo}/pulls/${prRef.number}`, mode: "insensitive" } },
+        ],
+      },
+      select: { agentName: true, workRefUrl: true },
+    })) ?? [],
+  ];
+  for (const execution of executions) {
+    const name = execution.agentName?.trim();
+    if (name && prUrlMatchesRef(execution.workRefUrl, prRef.repo, prRef.number)) agents.add(name);
+  }
+  return agents;
+}
+
+/**
  * The distinct agent identities of the durable work records tied to the
  * referenced PR: Lease and AgentWork rows on the issue whose `prUrl` is the
- * PR, plus AgentExecution observations whose `workRefUrl` is the PR (the
- * execution reports are PR-scoped — the model carries no issue FK, and an
- * observation counts only when its URL verifies as THIS repo's PR: host,
- * repo and number, so neither a bare PR number nor a URL on another host is
- * repo-correlated evidence). A release deletes the lease row and an expiry
- * tombstone retains it — either way a record that survives was written by an
- * authenticated act, so it stays evidence for the PR it names. A malformed or
+ * PR, plus the PR-scoped execution observations (see
+ * `readExecutionObservationAgents`). A release deletes the lease row and an
+ * expiry tombstone retains it — either way a record that survives was
+ * written by an authenticated act, so it stays evidence for the PR it
+ * names. `Lease.prUrl` is stamped only by the operator-reassign carry-over:
+ * such a record names the agent the operator transferred the PR work to —
+ * an explicit ownership transfer, not publication history. A malformed or
  * absent URL is not evidence.
- * Execution rows are retention-bounded: terminal observations prune per
- * DISPATCH_AGENT_EXECUTION_RETENTION_MS.
  */
 async function readPrCorrelatedWorkRecords(
   client: ClaimantFactsClient,
@@ -362,34 +420,25 @@ async function readPrCorrelatedWorkRecords(
       }),
     );
   }
-  if (client.agentExecution?.findMany) {
-    // The wire contract accepts `pullRequestUrl` and `pullRequestNumber` as
-    // INDEPENDENT optional fields (src/lib/agent-executions.ts), so an
-    // observation can carry the PR URL and no number — the number filter
-    // alone drops it (#1844 review). Both correlations are read here; the
-    // row's own URL is verified against this PR below, so neither branch can
-    // admit a row that does not name this PR.
-    const executions = await client.agentExecution.findMany({
-      where: {
-        OR: [
-          { pullRequestNumber: prRef.number },
-          // html URL form: https://github.com/<org>/<repo>/pull/<number>
-          { workRefUrl: { contains: `${prRef.repo}/pull/${prRef.number}`, mode: "insensitive" } },
-          // API URL form: https://api.github.com/repos/<org>/<repo>/pulls/<number>
-          { workRefUrl: { contains: `${prRef.repo}/pulls/${prRef.number}`, mode: "insensitive" } },
-        ],
-        workRefUrl: { not: null },
-      },
-      select: { agentName: true, workRefUrl: true },
-    });
-    collect(
-      (executions ?? []).map((execution) => ({
-        agentName: execution.agentName,
-        prUrl: execution.workRefUrl,
-      })),
-    );
-  }
+  for (const name of await readExecutionObservationAgents(client, prRef)) agents.add(name);
   return agents;
+}
+
+/**
+ * Resolve a set of PR-tied agent identities to a claimant decision: one
+ * eligible identity resolves as "work-record"; two distinct eligible
+ * identities are conflicting publication evidence and park as "ambiguous"
+ * instead of picking a representative; none stays unresolved. Excluded
+ * (#1615) names never resolve and never manufacture the ambiguity.
+ */
+function claimantFromWorkRecordAgents(
+  agents: ReadonlySet<string>,
+  options?: ClaimantResolutionOptions,
+): ClaimantResolution | null {
+  const eligible = [...agents].filter((name) => !isExcludedClaimant(name, options));
+  if (eligible.length === 1) return { state: "resolved", claimant: eligible[0], source: "work-record" };
+  if (eligible.length > 1) return { state: "ambiguous" };
+  return null;
 }
 
 /**
@@ -421,10 +470,18 @@ export async function resolvePrFixClaimantFacts(
       select: { id: true, labels: true },
     });
     if (!row) {
-      // No issue row is a DEFINITIVE "no source": like the #1503 missing-row
-      // rule, a pruned row cannot conceal a live claim, and treating it as a
-      // read failure would strand the row forever.
-      return { state: "missing" };
+      // No issue row is a DEFINITIVE "no live source": like the #1503
+      // missing-row rule, a pruned row cannot conceal a live claim, and
+      // treating it as a read failure would strand the row forever. The
+      // PR-scoped execution observations carry no issue FK, so they stay
+      // available evidence even here (#1844 review); the Lease/AgentWork
+      // records need the linked issue and contribute nothing.
+      if (!prRef) return { state: "missing" };
+      const orphaned = claimantFromWorkRecordAgents(
+        await readExecutionObservationAgents(client, prRef),
+        options,
+      );
+      return orphaned ?? { state: "missing" };
     }
     const { agentLabelNames, ownerLabelNames } = splitClaimantLabels(row.labels as string[]);
     let leaseAgent: string | null = null;
@@ -443,10 +500,12 @@ export async function resolvePrFixClaimantFacts(
     // agent-label-derived claimant with it, stranding the row unresolved. The
     // durable fallback is the PR-correlated work record: a Lease or AgentWork
     // row on the issue whose `prUrl` is THIS PR, or an execution observation
-    // whose `workRefUrl` is THIS PR, names the authenticated worker who
-    // published/ran it, and the tie to the PR is what makes it ownership
-    // evidence — a later unrelated claim by another agent (or a human board
-    // claim) never transfers it, and an ordinary release cannot strand it.
+    // whose `workRefUrl` is THIS PR, names an authenticated identity tied to
+    // the PR (a lease work record names the agent the operator reassigned the
+    // PR work to; an observation names the authenticated reporter whose run
+    // covered it), and the tie to the PR is what makes it ownership evidence —
+    // a later unrelated claim by another agent (or a human board claim) never
+    // transfers it, and an ordinary release cannot strand it.
     // The issue's lifecycle `claim` events are NOT consulted: they name who
     // claimed the ISSUE, with no PR/publication/attempt correlation, and
     // representing them as original PR ownership is exactly the fabrication
@@ -456,12 +515,7 @@ export async function resolvePrFixClaimantFacts(
     // the catch below (nothing is recorded).
     if (!prRef) return live;
     const workRecordAgents = await readPrCorrelatedWorkRecords(client, row.id, prRef);
-    const eligible = [...workRecordAgents].filter((name) => !isExcludedClaimant(name, options));
-    if (eligible.length === 1) return { state: "resolved", claimant: eligible[0], source: "work-record" };
-    // Two distinct agents tied to the same PR is conflicting publication
-    // evidence: it parks for recovery instead of picking a representative.
-    if (eligible.length > 1) return { state: "ambiguous" };
-    return live;
+    return claimantFromWorkRecordAgents(workRecordAgents, options) ?? live;
   } catch {
     return null;
   }

@@ -1704,6 +1704,7 @@ model AgentExecution {
   @@unique([agentName, executionId])
   @@index([executionState, lastObservedAt])
   @@index([agentName, lastObservedAt])
+  @@index([pullRequestNumber])
 }
 
 // (#1537, parent #1349) Dispatch-owned external contribution request for

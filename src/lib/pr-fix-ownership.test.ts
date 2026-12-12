@@ -38,11 +38,11 @@ function fakeFactsClient(opts: {
   client: ClaimantFactsClient;
   leaseWhere: { issueId: string | null; expiredAt: { gt: Date } | null };
   workRecords: { reads: number };
-  executionReads: { reads: number; where: unknown };
+  executionReads: { reads: number; wheres: unknown[] };
 } {
   const leaseWhere: { issueId: string | null; expiredAt: { gt: Date } | null } = { issueId: null, expiredAt: null };
   const workRecords = { reads: 0 };
-  const executionReads = { reads: 0, where: null as unknown };
+  const executionReads = { reads: 0, wheres: [] as unknown[] };
   if (opts.throw !== undefined) {
     const fail = () => {
       throw new Error(opts.throw);
@@ -80,7 +80,7 @@ function fakeFactsClient(opts: {
     client.agentExecution = {
       findMany: (query: { where?: unknown }) => {
         executionReads.reads += 1;
-        executionReads.where = query.where;
+        executionReads.wheres.push(query.where);
         if (opts.throwExecutions !== undefined) throw new Error(opts.throwExecutions);
         return Promise.resolve(opts.executionRecords ?? []);
       },
@@ -472,14 +472,19 @@ describe("#1838/#1844: durable PR-correlated work-record fallback", () => {
       claimant: "courier-x",
       source: "work-record",
     });
-    expect(executionReads.where).toEqual({
-      OR: [
-        { pullRequestNumber: PR.number },
-        { workRefUrl: { contains: `${PR.repo}/pull/${PR.number}`, mode: "insensitive" } },
-        { workRefUrl: { contains: `${PR.repo}/pulls/${PR.number}`, mode: "insensitive" } },
-      ],
-      workRefUrl: { not: null },
-    });
+    // The number correlation is index-backed (#1844 review); the URL
+    // contains scan stays for the legacy rows that carry no number.
+    expect(executionReads.wheres).toEqual([
+      { workRefUrl: { not: null }, pullRequestNumber: PR.number },
+      {
+        workRefUrl: { not: null },
+        pullRequestNumber: null,
+        OR: [
+          { workRefUrl: { contains: `${PR.repo}/pull/${PR.number}`, mode: "insensitive" } },
+          { workRefUrl: { contains: `${PR.repo}/pulls/${PR.number}`, mode: "insensitive" } },
+        ],
+      },
+    ]);
   });
 
   it("resolves from an execution observation that carries only the PR URL", async () => {
@@ -696,6 +701,75 @@ describe("#1838/#1844: durable PR-correlated work-record fallback", () => {
     });
 
     await expect(resolvePrFixClaimantFacts(client, "org/repo", 42)).resolves.toEqual({ state: "missing" });
+  });
+
+  it("resolves a pruned-issue row from its PR-scoped execution observation (#1844 review)", async () => {
+    // The execution observation carries no issue FK, so a row whose linked
+    // Issue was pruned still has durable, PR-correlated evidence.
+    const { client } = fakeFactsClient({
+      issue: null,
+      executionRecords: [{ agentName: "courier-x", workRefUrl: prUrl }],
+    });
+
+    await expect(resolvePrFixClaimantFacts(client, "org/repo", 42, undefined, undefined, PR)).resolves.toEqual({
+      state: "resolved",
+      claimant: "courier-x",
+      source: "work-record",
+    });
+  });
+
+  it("parks a pruned-issue row as ambiguous when two execution agents are tied to the PR", async () => {
+    const { client } = fakeFactsClient({
+      issue: null,
+      executionRecords: [
+        { agentName: "courier-x", workRefUrl: prUrl },
+        { agentName: "courier-y", workRefUrl: prUrl },
+      ],
+    });
+
+    await expect(
+      resolvePrFixClaimantFacts(client, "org/repo", 42, undefined, undefined, PR),
+    ).resolves.toEqual({ state: "ambiguous" });
+  });
+
+  it("keeps an excluded name out of the pruned-issue execution fallback", async () => {
+    const { client } = fakeFactsClient({
+      issue: null,
+      executionRecords: [{ agentName: "courier-rebase", workRefUrl: prUrl }],
+    });
+
+    await expect(
+      resolvePrFixClaimantFacts(
+        client,
+        "org/repo",
+        42,
+        undefined,
+        { excludeClaimantNames: new Set(["courier-rebase"]) },
+        PR,
+      ),
+    ).resolves.toEqual({ state: "missing" });
+  });
+
+  it("ignores a pruned-issue execution observation whose URL is not this PR", async () => {
+    const { client } = fakeFactsClient({
+      issue: null,
+      executionRecords: [{ agentName: "courier-x", workRefUrl: "https://github.com/other/repo/pull/1070" }],
+    });
+
+    await expect(
+      resolvePrFixClaimantFacts(client, "org/repo", 42, undefined, undefined, PR),
+    ).resolves.toEqual({ state: "missing" });
+  });
+
+  it("reports unavailable when the pruned-issue execution read fails", async () => {
+    const { client } = fakeFactsClient({
+      issue: null,
+      throwExecutions: "db down",
+    });
+
+    await expect(
+      resolvePrFixClaimantFacts(client, "org/repo", 42, undefined, undefined, PR),
+    ).resolves.toBeNull();
   });
 });
 
