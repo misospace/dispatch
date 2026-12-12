@@ -26,6 +26,59 @@ age, oldest first.
 | Ownership parked | `OwnershipReleaseIntent` `pending` with `parkedAt` set | An ownership release exhausted its bounded forge retries (#1254 §8.7) and parked. |
 | Review ready | `AgentExecution` `AWAITING_REVIEW`, not ended | An agent finished work and the PR awaits review. |
 | No-PR conclusion | `NoPrConclusion` rows | An agent concluded that no changes are needed. Clear the park or edit the issue to resume. |
+| Unowned escalation | `PrFixQueueItem` on the escalation lane whose #1713 demotion deferred for a missing claimant, joined to the issue still classified escalation | The issue cannot leave the escalation lane: the demotion refuses to move a row nobody owns, and no automated writer can give it one. The item names the blocking row and the read-only steps that repair it. |
+
+## Unowned escalation (#1797)
+
+An escalation-classified issue is demoted to the default lane when its design
+settles on an open, non-draft, published PR (#1713). That demotion refuses to
+move a PR-fix row nobody owns: the #1569 ownership gate refuses a row with no
+claimant, or one whose only provenance is a label naming someone outside the
+declared PR-fix worker space, in every rollout mode. Transferring such a row
+would strand it with no automated route back, so the whole demotion defers and
+the issue stays escalation-classified. Nothing surfaced that stall — the issue
+simply never came back down.
+
+The row is stamped when the deferral happens (`demotionDeferredReason` /
+`demotionDeferredAt` / `demotionDeferredIssue`), and the item is derived from
+the live state of both sides: the row must still sit on the escalation lane with
+no dispatchable claimant, and its issue must still be escalation-classified.
+The stamp names the issue the demotion was holding, so a row that carries no
+stored issue still surfaces. The stamp follows that issue. A queued row's
+linked issue can be re-pointed, because the enqueue refreshes it from the PR's
+currently extracted linked issue. So a deferral for a different issue re-stamps
+the row, and the view names the newly held issue instead of the earlier one.
+
+"Unowned" is the demotion's own rule, not a new one:
+
+- No recorded claimant (`missing`, `ambiguous`, or a pre-contract row) — unowned.
+- A label-sourced or PR-author claimant naming an identity outside
+  `DISPATCH_PR_FIX_AGENTS` — unowned, because the gate refuses it as human-owned
+  and it dispatches nowhere.
+- A claimant an operator stamped, or one naming a declared worker — owned, so
+  the item never appears. An operator's deliberate call is never relabeled as a
+  missing claimant.
+- A deployment that declares no worker space at all keeps #1615's fail-open
+  reading: nothing is human-owned, so a labeled row is dispatchable.
+
+The item is guidance, not an action. The view writes nothing, so the item names
+the blocking row and lists the two halves of the recovery instead of changing
+any record:
+
+- Ownership repair: give the linked issue a dispatchable owner, re-ingest or
+  requeue the row so it resolves the claimant again, or clear a recorded
+  claimant that names someone outside the declared worker space.
+- Lane demotion: the issue stays escalation-classified until the demotion lands,
+  and the demotion lands on the next settled PR follow-up once the row's claimant
+  resolves to a dispatchable worker.
+
+The two halves are separate. A claimant stamp or transfer makes the row
+dispatchable, but it does not demote the issue: #1713 refuses to move a row with
+an operator-owned claimant. Such a stamp also ends the item, because an operator
+decision is not a missing claimant. The issue can still be escalation-classified
+after that, so check its lane when the hold matters. Otherwise the item goes
+away when the row gets a dispatchable claimant, when the row leaves the
+escalation lane, or when a later settled follow-up lands the demotion.
 
 ## What does not appear
 
@@ -53,6 +106,8 @@ the item disappears or reclassifies on the next read:
 - An operator clears a no-PR-conclusion park, or an issue content edit ends
   it.
 - A parked ownership intent resolves through the reconciler.
+- An unowned escalation row gets a dispatchable claimant, leaves the escalation
+  lane, or its issue stops being escalation-classified.
 
 ## Files
 

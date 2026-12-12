@@ -81,9 +81,21 @@ import type { PrFixQueueClient } from "./client";
  * open/non-draft/published (an unknown draft flag is NOT settled); the issue is
  * not escalation-classified; a live lease or live hand-out is in flight; the
  * recorded claimant is operator- or human-owned (permanent unless the operator
- * acts, per #1695); an affected row would land on the default lane with NO
- * claimant at all (see the `claimant-unresolved` gate below); the claimant read
- * is unavailable; or the write surface is absent.
+ * acts, per #1695); the claimant read is unavailable; or the write surface is
+ * absent.
+ *
+ * The one exception to "write nothing" is the `claimant-unresolved` deferral
+ * (an affected row would land on the default lane with NO claimant at all): it
+ * writes the #1797 observation stamp on that row — the deferral reason, the
+ * stamp time, and the linked issue — and nothing else. No lane change, no
+ * ownership write, no audit trail: the issue keeps its escalation
+ * classification and the row keeps its recorded claimant.
+ *
+ * The stamp names the issue it holds, and it FOLLOWS that issue. A row's linked
+ * issue can be re-pointed (the enqueue refreshes `issue` from the PR's
+ * currently extracted linked issue). A deferral for a different issue then
+ * re-stamps the row, so the view does not keep surfacing the earlier issue
+ * while a newer one is held.
  */
 
 export interface EscalationDemotionInput {
@@ -152,6 +164,8 @@ const DEMOTION_ROW_SELECT = {
   agentHandouts: true,
   claimant: true,
   claimantSource: true,
+  demotionDeferredAt: true,
+  demotionDeferredIssue: true,
 } as const;
 
 type DemotionRow = {
@@ -164,7 +178,39 @@ type DemotionRow = {
   agentHandouts: readonly string[] | null;
   claimant: string | null;
   claimantSource: string | null;
+  demotionDeferredAt: Date | null;
+  demotionDeferredIssue: number | null;
 };
+
+/** The only deferral reason this module persists (#1797). */
+const DEFERRAL_REASON_CLAIMANT_UNRESOLVED = "claimant-unresolved";
+
+/**
+ * #1797: stamp the row whose missing claimant holds the demotion, so the read-only
+ * Needs Attention projection can surface the stall instead of leaving it silent
+ * behind a log line. Pinned on the escalation lane so a concurrent lane change
+ * simply misses; an absent write surface (legacy/test client) is a no-op.
+ *
+ * The stamp names the linked issue as well as the row: the demotion may hold a
+ * row whose stored `issue` is NULL (the issue comes from the demotion input),
+ * so without it the projection has no issue to join the stall to.
+ */
+async function markDemotionDeferred(
+  client: PrFixQueueClient,
+  rowId: string,
+  at: Date,
+  linkedIssue: number,
+): Promise<void> {
+  if (typeof client.prFixQueueItem?.updateMany !== "function") return;
+  await client.prFixQueueItem.updateMany({
+    where: { id: rowId, lane: "ESCALATED" },
+    data: {
+      demotionDeferredReason: DEFERRAL_REASON_CLAIMANT_UNRESOLVED,
+      demotionDeferredAt: at,
+      demotionDeferredIssue: linkedIssue,
+    },
+  });
+}
 
 export async function demoteEscalatedIssueForOpenPr(
   client: PrFixQueueClient,
@@ -293,10 +339,15 @@ export async function demoteEscalatedIssueForOpenPr(
     // failed read defers the whole demotion rather than half-applying it.
     //
     // DECIDE FIRST, WRITE SECOND (#1713 review): the decision pass below performs
-    // NO write, so a deferral found on ANY row — including a row whose effective
-    // claimant would end up empty — cannot leave the rows already transferred in
-    // the same loop. Only after every row has a writable outcome does the apply
-    // pass CAS them, so the demotion stays all-or-nothing.
+    // NO routing write, so a deferral found on ANY row — including a row whose
+    // effective claimant would end up empty — cannot leave the rows already
+    // transferred in the same loop. Only after every row has a writable outcome
+    // does the apply pass CAS them, so the demotion stays all-or-nothing.
+    //
+    // The one write the decision pass DOES perform is the #1797 observation
+    // stamp on the claimant-less row (reason, time, linked issue). It is
+    // surfacing evidence, not a demotion: no lane change, no ownership write,
+    // no audit trail, and the issue keeps its escalation classification.
     type TransferDecision = { row: DemotionRow; claimantPatch: { claimant: string | null; claimantSource: string | null } | null; noteTail: string };
     const decisions: TransferDecision[] = [];
     let claimantResolution: Awaited<ReturnType<typeof resolvePrFixClaimantFacts>> = null;
@@ -370,6 +421,21 @@ export async function demoteEscalatedIssueForOpenPr(
           issue: input.linkedIssue,
           rowId: row.id,
         });
+        // #1797: the stall is durable (the issue stays escalation-classified), so
+        // record WHICH row causes it and let the Needs Attention projection name it
+        // to an operator. The stamp names the linked issue too, because the held
+        // row's stored `issue` can be null.
+        //
+        // The stamp follows the held issue (#1797 review): a row's linked issue
+        // can be re-pointed (the enqueue refreshes `issue` from the PR's
+        // currently extracted linked issue), so a stamp left naming the earlier
+        // issue would keep surfacing it and hide the newly held one. A deferral
+        // for a DIFFERENT issue re-stamps (new issue, fresh time); a deferral
+        // for the SAME issue keeps the first time, so the age dates the stall.
+        // Observation only: no lane change, no ownership write, no audit trail.
+        if (row.demotionDeferredIssue !== input.linkedIssue) {
+          await markDemotionDeferred(tx, row.id, now, input.linkedIssue);
+        }
         return skip("claimant-unresolved");
       }
 
@@ -394,7 +460,15 @@ export async function demoteEscalatedIssueForOpenPr(
           claimant: row.claimant,
           claimantSource: row.claimantSource,
         },
-        data: { lane: "NORMAL", ...(claimantPatch ?? {}) },
+        data: {
+          lane: "NORMAL",
+          // #1797: the row is off the escalation lane now, so the deferral this
+          // stamp recorded is settled — clear it rather than leave stale evidence.
+          demotionDeferredReason: null,
+          demotionDeferredAt: null,
+          demotionDeferredIssue: null,
+          ...(claimantPatch ?? {}),
+        },
       });
       if (count !== 1) throw new Error(`#1713 demotion: row ${row.id} pin lost, rolling back`);
 

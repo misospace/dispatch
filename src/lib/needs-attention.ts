@@ -17,7 +17,14 @@
  * Resolution is automatic by construction: when the underlying
  * record moves (e.g. fresh evidence requeues a BLOCKED human-decision item,
  * which also clears `decisionDetail`), the item simply stops being derived.
+ *
+ * `unowned_escalation` (#1797) is derived from another subsystem's row: a #1713
+ * escalation demotion that deferred because the linked PR-fix row has no
+ * claimant. The hand-out gate refuses an unowned claimant in every mode, so that
+ * stall has no automated recovery even though the row itself stays `QUEUED`.
  */
+
+import { claimantIsHumanOwned, prFixOwnershipEvidence } from "@/lib/pr-fix-ownership";
 
 export type NeedsAttentionCategory =
   | "human_decision"
@@ -26,12 +33,28 @@ export type NeedsAttentionCategory =
   | "invalid_wait"
   | "review_ready"
   | "ownership_parked"
-  | "no_pr_conclusion";
+  | "no_pr_conclusion"
+  | "unowned_escalation";
 
 export interface NeedsAttentionDecision {
   question: string | null;
   options: string[];
   evidence: string | null;
+}
+
+/**
+ * #1797: the PR-fix row whose missing claimant holds the #1713 demotion, plus
+ * the read-only steps that repair the row's ownership and end the hold on the
+ * issue's lane. Guidance only: the view writes nothing.
+ */
+export interface NeedsAttentionUnownedEscalation {
+  /** The PR-fix row whose missing claimant holds the demotion. */
+  repo: string;
+  pr: number;
+  /** Read-only steps that repair the row's ownership. */
+  ownershipRepair: string[];
+  /** Read-only statement of what ends the hold on the issue's lane. */
+  laneDemotion: string[];
 }
 
 export interface NeedsAttentionItem {
@@ -52,6 +75,8 @@ export interface NeedsAttentionItem {
   ageStartedAt: string;
   /** 1 = most urgent. */
   urgency: number;
+  /** Read-only repair guidance, unowned_escalation items only (#1797). */
+  unownedEscalation?: NeedsAttentionUnownedEscalation;
 }
 
 export interface NeedsAttentionSnapshot {
@@ -104,12 +129,41 @@ export interface NoPrConclusionAttentionRow {
   issue: { number: number; repoFullName: string; title: string; url: string } | null;
 }
 
+/**
+ * #1797: an escalation PR-fix row the #1713 demotion could not move because it
+ * has no claimant, plus the escalation-classified issue that stall holds. The
+ * collector re-reads both sides live: the row's lane, its recorded claimant pair,
+ * and the issue's lane. The persisted deferral stamp only dates the stall.
+ */
+export interface UnownedEscalationAttentionRow {
+  /** The `PrFixQueueItem` whose missing claimant holds the demotion. */
+  id: string;
+  repo: string;
+  pr: number;
+  claimant: string | null;
+  claimantSource: string | null;
+  deferredAt: Date | string;
+  issue: { number: number; repoFullName: string; title: string; url: string };
+}
+
 export interface NeedsAttentionInput {
   now: Date | string;
   prFixItems: PrFixAttentionRow[];
   agentExecutions: AgentExecutionAttentionRow[];
   ownershipIntents: OwnershipIntentAttentionRow[];
   noPrConclusions: NoPrConclusionAttentionRow[];
+  /**
+   * #1797: escalation PR-fix rows whose #1713 demotion deferred for a missing
+   * claimant, joined to the escalation-classified issue they hold.
+   */
+  unownedEscalations: UnownedEscalationAttentionRow[];
+  /**
+   * The declared PR-fix worker space (#1615), lowercase — what tells "names a
+   * dispatchable worker" from "names nobody". Unset declares no space, so nothing
+   * is human-owned: the same fail-open reading the hand-out gate gives an unset
+   * `DISPATCH_PR_FIX_AGENTS`.
+   */
+  workerAgents?: ReadonlySet<string>;
 }
 
 /** `https://github.com/<owner>/<repo>/...` prefix → `<owner>/<repo>`. */
@@ -137,6 +191,9 @@ function parseDecision(detail: unknown): NeedsAttentionDecision {
   const evidence = typeof record.evidence === "string" && record.evidence.trim() ? record.evidence : null;
   return { question, options, evidence };
 }
+
+/** An undeclared worker space: nothing is human-owned (#1615 fail-open). */
+const EMPTY_WORKER_AGENTS: ReadonlySet<string> = new Set<string>();
 
 function toIso(value: Date | string): string {
   return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
@@ -312,6 +369,74 @@ function deriveNoPrConclusion(row: NoPrConclusionAttentionRow): NeedsAttentionIt
 }
 
 /**
+ * #1797: the read-only repair steps for an unowned escalation row. Ownership
+ * repair and lane demotion are two different things: a dispatchable claimant
+ * makes the row hand-out-able, but only the demotion itself moves the issue
+ * off the escalation lane.
+ */
+const OWNERSHIP_REPAIR_STEPS: string[] = [
+  "Give the linked issue a dispatchable owner: label it with exactly one agent/<worker> label that names a declared PR-fix worker, or let a live lease on the issue name its holder.",
+  "Re-ingest the PR-fix row or requeue it, so it resolves the claimant again from the issue's live lease or labels.",
+  "If the row's recorded claimant names someone outside the declared PR-fix worker space, clear it with POST /api/pr-fix-queue/claimant and action \"clear\".",
+  "Stamping or transferring a claimant makes the row dispatchable, but it does not demote the issue: #1713 refuses to move a row with an operator-owned claimant.",
+];
+
+const LANE_DEMOTION_STEPS: string[] = [
+  "The issue stays escalation-classified until the demotion lands.",
+  "The demotion lands on the next settled PR follow-up, once the row's claimant resolves to a dispatchable worker. The item then disappears.",
+];
+
+/**
+ * #1797: an issue held escalation-classified by a PR-fix row nobody can be handed
+ * work under. The #1713 demotion refuses to move such a row off the escalation
+ * lane (the #1569 gate refuses it in every mode, so a transfer would strand it
+ * with no automated route back) and refuses to demote the issue with it, and no
+ * automated writer can give the row a claimant.
+ *
+ * "Unowned" is the demotion's own human-ownership rule, so an operator's
+ * deliberate call is never relabeled as a missing claimant: no recorded claimant
+ * (`missing`/`ambiguous`/legacy) is unowned, as is a claimant from an
+ * unauthenticated source (issue label or PR author) naming an identity outside
+ * the declared worker space; an operator stamp or a declared worker is owned.
+ */
+function deriveUnownedEscalation(
+  row: UnownedEscalationAttentionRow,
+  workerAgents: ReadonlySet<string>,
+): NeedsAttentionItem | null {
+  const recorded = row.claimant?.trim() ?? "";
+  const namedNonWorker =
+    recorded !== "" &&
+    claimantIsHumanOwned(
+      prFixOwnershipEvidence({ claimant: row.claimant, claimantSource: row.claimantSource }),
+      workerAgents,
+    );
+  // A recorded claimant that is neither absent nor human-owned names someone
+  // dispatchable: the row is owned, so it holds nothing an operator must unblock.
+  if (recorded !== "" && !namedNonWorker) return null;
+  return {
+    id: `unowned_escalation:${row.id}`,
+    category: "unowned_escalation",
+    title: row.issue.title,
+    repo: row.issue.repoFullName,
+    issueNumber: row.issue.number,
+    prNumber: null,
+    url: row.issue.url,
+    reason: namedNonWorker
+      ? `escalation demotion deferred: the PR-fix row for ${row.repo}#${row.pr} names ${recorded}, outside the declared PR-fix worker space`
+      : `escalation demotion deferred: the PR-fix row for ${row.repo}#${row.pr} has no claimant`,
+    decision: null,
+    ageStartedAt: toIso(row.deferredAt),
+    urgency: 2,
+    unownedEscalation: {
+      repo: row.repo,
+      pr: row.pr,
+      ownershipRepair: [...OWNERSHIP_REPAIR_STEPS],
+      laneDemotion: [...LANE_DEMOTION_STEPS],
+    },
+  };
+}
+
+/**
  * Derive the full Needs Attention view from the collected rows. The input is
  * authoritative current state, so re-deriving after any underlying change
  * (new comment evidence requeuing a blocked item, an execution ending, an
@@ -319,11 +444,13 @@ function deriveNoPrConclusion(row: NoPrConclusionAttentionRow): NeedsAttentionIt
  * the projection holds no state of its own.
  */
 export function computeNeedsAttention(input: NeedsAttentionInput): NeedsAttentionSnapshot {
+  const workerAgents = input.workerAgents ?? EMPTY_WORKER_AGENTS;
   const items = [
     ...input.prFixItems.map(derivePrFixItem),
     ...input.agentExecutions.map(deriveAgentExecution),
     ...input.ownershipIntents.map(deriveOwnershipIntent),
     ...input.noPrConclusions.map(deriveNoPrConclusion),
+    ...input.unownedEscalations.map((row) => deriveUnownedEscalation(row, workerAgents)),
   ].filter((item): item is NeedsAttentionItem => item !== null);
   items.sort((a, b) => {
     if (a.urgency !== b.urgency) return a.urgency - b.urgency;
@@ -345,6 +472,7 @@ export const NEEDS_ATTENTION_CATEGORIES: Array<{
   { category: "security_failure", label: "Security failure", urgency: 2 },
   { category: "invalid_wait", label: "Invalid external wait", urgency: 2 },
   { category: "ownership_parked", label: "Ownership parked", urgency: 2 },
+  { category: "unowned_escalation", label: "Unowned escalation", urgency: 2 },
   { category: "review_ready", label: "Review ready", urgency: 3 },
   { category: "no_pr_conclusion", label: "No-PR conclusion", urgency: 3 },
 ];
