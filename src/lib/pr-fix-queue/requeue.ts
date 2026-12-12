@@ -68,6 +68,8 @@ export async function requeuePrFixItem(client: PrFixQueueClient, rawInput: Reque
             existing.author,
             undefined,
             rebaseExecutorClaimantExclusion(existing.type),
+            // #1844: correlate the durable work-record fallback to this row's PR.
+            { repo: input.repo, number: input.pr },
           )
         : null;
     // #1569: the re-resolved claimant rides its OWN write, pinned on

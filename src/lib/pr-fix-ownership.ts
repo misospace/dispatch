@@ -19,12 +19,16 @@
  * 1. "lease"           — a live `Lease` on the linked issue names the holder.
  * 2. "agent-label"     — exactly one distinct `agent/<name>` label on the issue.
  * 3. "owner-label"     — exactly one distinct `owner/<name>` label on the issue.
- * 4. "lifecycle-claim" — #1838 durable fallback: the issue's most recent
- *    `claim` lifecycle event names an agent. Claim release and label cleanup
- *    remove the transient assignment evidence above, but the lifecycle stream
- *    (#1202) is append-only and authenticated, so PR-fix ownership survives
- *    them. Fires ONLY on a definitive no-live-evidence result ("missing") —
- *    conflicting evidence still parks — and honors the #1615 exclusions.
+ * 4. "work-record"     — #1838/#1844 durable fallback: a Lease or AgentWork
+ *    work record on the linked issue whose `prUrl` is THIS PR names its
+ *    authenticated worker. The record ties the identity to the PR itself, so
+ *    an ordinary claim release cannot strand the row and a later unrelated
+ *    claim by another agent cannot transfer it. Uncorrelated claim history
+ *    (the issue's lifecycle `claim` events) is NOT ownership evidence and
+ *    never resolves (#1844 review): it names who claimed the ISSUE, not who
+ *    published THIS PR. Fires ONLY on a definitive no-live-evidence result
+ *    ("missing") — conflicting evidence still parks — and honors the #1615
+ *    exclusions.
  * 5. "pr-author"       — no linked issue: the PR author login is the fallback
  *                        owner of PR repair work.
  * 6. "operator"        — an explicit operator stamp (recovery path).
@@ -71,7 +75,7 @@ export type PrFixClaimantSource =
   | "lease"
   | "agent-label"
   | "owner-label"
-  | "lifecycle-claim"
+  | "work-record"
   | "pr-author"
   | "operator";
 
@@ -239,13 +243,86 @@ export function splitClaimantLabels(labels: readonly string[] | null | undefined
 /** Minimal read surface needed to resolve claimant facts (testable). */
 export interface ClaimantFactsClient {
   issue?: { findFirst(args?: any): Promise<{ id: string; labels: string[] } | null | undefined> };
-  lease?: { findFirst(args?: any): Promise<{ agentName: string } | null | undefined> };
-  // #1838: durable claim-evidence read for the lifecycle-claim fallback.
-  // Optional like the other additive delegates: an absent surface never
-  // fabricates claim history — resolution simply has no durable fallback.
-  issueLifecycleEvent?: {
-    findFirst(args?: any): Promise<{ agentName: string | null } | null | undefined>;
+  lease?: {
+    findFirst(args?: any): Promise<{ agentName: string } | null | undefined>;
+    // #1838/#1844: durable work-record read for the PR-correlated fallback.
+    // Optional like the other additive delegates: an absent surface never
+    // fabricates ownership — resolution simply has no correlated fallback.
+    findMany?(args?: any): Promise<Array<{ agentName: string | null; prUrl: string | null }> | null | undefined>;
   };
+  // #1838/#1844: AgentWork run/report records — the same PR-correlated
+  // evidence family as the lease work records.
+  agentWork?: {
+    findMany?(args?: any): Promise<Array<{ agentName: string | null; prUrl: string | null }> | null | undefined>;
+  };
+}
+
+/** The PR a claimant resolution must be correlated to (the queue row's identity). */
+export interface PrFixClaimRef {
+  /** Queue-folded repo full name (the PR's base repo). */
+  repo: string;
+  /** The PR number the work record must be tied to. */
+  number: number;
+}
+
+/**
+ * True when a stored work-record URL is the referenced PR: its path ends in
+ * `<org>/<repo>/pull/<number>` with the org/repo matching case-insensitively
+ * (#1145 casing convention). Work records store human-facing GitHub URLs;
+ * any other shape (malformed, an issue URL, another repo's PR) is not
+ * evidence for this PR.
+ */
+function prUrlMatchesRef(prUrl: string | null | undefined, repo: string, prNumber: number): boolean {
+  if (typeof prUrl !== "string" || prUrl.trim() === "") return false;
+  let pathname: string;
+  try {
+    pathname = new URL(prUrl).pathname;
+  } catch {
+    return false;
+  }
+  const segments = pathname.split("/").filter((segment) => segment !== "");
+  if (segments.length < 4) return false;
+  const last = segments.length;
+  if (segments[last - 2] !== "pull" || segments[last - 1] !== String(prNumber)) return false;
+  return `${segments[last - 4]}/${segments[last - 3]}`.toLowerCase() === repo.toLowerCase();
+}
+
+/**
+ * The distinct agent identities of the durable work records (Lease, AgentWork)
+ * on one issue whose `prUrl` is the referenced PR. A release deletes the lease
+ * row and an expiry tombstone retains it — either way a record that survives
+ * was written by an authenticated act, so it stays evidence for the PR it
+ * names. A malformed or absent URL is not evidence.
+ */
+async function readPrCorrelatedWorkRecords(
+  client: ClaimantFactsClient,
+  issueId: string,
+  prRef: PrFixClaimRef,
+): Promise<Set<string>> {
+  const agents = new Set<string>();
+  const collect = (rows: Array<{ agentName: string | null; prUrl: string | null }> | null | undefined) => {
+    for (const record of rows ?? []) {
+      const name = record.agentName?.trim();
+      if (name && prUrlMatchesRef(record.prUrl, prRef.repo, prRef.number)) agents.add(name);
+    }
+  };
+  if (client.lease?.findMany) {
+    collect(
+      await client.lease.findMany({
+        where: { issueId, prUrl: { not: null } },
+        select: { agentName: true, prUrl: true },
+      }),
+    );
+  }
+  if (client.agentWork?.findMany) {
+    collect(
+      await client.agentWork.findMany({
+        where: { issueId, prUrl: { not: null } },
+        select: { agentName: true, prUrl: true },
+      }),
+    );
+  }
+  return agents;
 }
 
 /**
@@ -255,6 +332,10 @@ export interface ClaimantFactsClient {
  * store a confident failure state either.
  * `repo` is the queue-folded repo; `Issue.repository.fullName` keeps GitHub
  * casing, so the issue lookup matches case-insensitively (#1145 convention).
+ * `prRef` is the PR the row is about: the durable work-record fallback
+ * correlates its evidence to THAT PR, so it is passed at every queue-side
+ * resolution point. Without it the fallback has nothing to correlate to and
+ * resolution stays at the live evidence.
  */
 export async function resolvePrFixClaimantFacts(
   client: ClaimantFactsClient,
@@ -262,6 +343,7 @@ export async function resolvePrFixClaimantFacts(
   issueNumber: number,
   now: Date = new Date(),
   options?: ClaimantResolutionOptions,
+  prRef?: PrFixClaimRef | null,
 ): Promise<ClaimantResolution | null> {
   try {
     const row = await client.issue?.findFirst({
@@ -289,25 +371,28 @@ export async function resolvePrFixClaimantFacts(
     }
     const live = resolveClaimantFromIssueFacts({ leaseAgent, agentLabelNames, ownerLabelNames }, options);
     if (live.state !== "missing") return live;
-    // #1838: the live assignment evidence (lease / labels) is transient — an
-    // ordinary claim release removes it, and #1695 invalidation clears the
-    // agent-label-derived claimant with it, stranding the row unresolved.
-    // The lifecycle stream (#1202) is an append-only, authenticated record of
-    // who claimed the issue, so consult its most recent `claim` event before
-    // declaring ownership missing. The fallback fires ONLY on a definitive
+    // #1838/#1844: the live assignment evidence (lease / labels) is transient —
+    // an ordinary claim release removes it, and #1695 invalidation clears the
+    // agent-label-derived claimant with it, stranding the row unresolved. The
+    // durable fallback is the PR-correlated work record: a Lease or AgentWork
+    // row on the issue whose `prUrl` is THIS PR names the authenticated worker
+    // who published/ran it, and the tie to the PR is what makes it ownership
+    // evidence — a later unrelated claim by another agent (or a human board
+    // claim) never transfers it, and an ordinary release cannot strand it.
+    // The issue's lifecycle `claim` events are NOT consulted: they name who
+    // claimed the ISSUE, with no PR/publication/attempt correlation, and
+    // representing them as original PR ownership is exactly the fabrication
+    // #1844 review refuses (#1838). The fallback fires ONLY on a definitive
     // no-live-evidence result: conflicting/ambiguous evidence still parks, an
     // excluded (#1615) name never resolves, and a failed read propagates to
     // the catch below (nothing is recorded).
-    if (!client.issueLifecycleEvent) return live;
-    const latestClaim = await client.issueLifecycleEvent.findFirst({
-      where: { issueId: row.id, kind: "claim", agentName: { not: null } },
-      orderBy: [{ occurredAt: "desc" }, { observedAt: "desc" }],
-      select: { agentName: true },
-    });
-    const claimant = latestClaim?.agentName?.trim();
-    if (claimant && !isExcludedClaimant(claimant, options)) {
-      return { state: "resolved", claimant, source: "lifecycle-claim" };
-    }
+    if (!prRef) return live;
+    const workRecordAgents = await readPrCorrelatedWorkRecords(client, row.id, prRef);
+    const eligible = [...workRecordAgents].filter((name) => !isExcludedClaimant(name, options));
+    if (eligible.length === 1) return { state: "resolved", claimant: eligible[0], source: "work-record" };
+    // Two distinct agents tied to the same PR is conflicting publication
+    // evidence: it parks for recovery instead of picking a representative.
+    if (eligible.length > 1) return { state: "ambiguous" };
     return live;
   } catch {
     return null;
@@ -320,6 +405,8 @@ export async function resolvePrFixClaimantFacts(
  * issue read returns "unavailable" — nothing is recorded, and a later
  * ingestion/recovery re-resolves it, so a transient database error can never
  * be stored as a provenance the row does not actually have.
+ * `prRef` carries the row's PR identity so the durable work-record fallback
+ * can correlate its evidence to the PR the row is about (#1844).
  */
 export async function resolveIngestionClaimant(
   client: ClaimantFactsClient,
@@ -328,9 +415,10 @@ export async function resolveIngestionClaimant(
   prAuthor: string | null | undefined,
   now: Date = new Date(),
   options?: ClaimantResolutionOptions,
+  prRef?: PrFixClaimRef | null,
 ): Promise<ClaimantResolution> {
   if (issueNumber !== null && issueNumber !== undefined) {
-    const resolved = await resolvePrFixClaimantFacts(client, repo, issueNumber, now, options);
+    const resolved = await resolvePrFixClaimantFacts(client, repo, issueNumber, now, options, prRef);
     if (resolved) return resolved;
     return { state: "unavailable" };
   }
@@ -364,7 +452,7 @@ export function prFixOwnershipEvidence(row: {
   if (claimant !== null) {
     const source = row.claimantSource;
     provenance =
-      source === "lease" || source === "agent-label" || source === "owner-label" || source === "lifecycle-claim" || source === "pr-author" || source === "operator"
+      source === "lease" || source === "agent-label" || source === "owner-label" || source === "work-record" || source === "pr-author" || source === "operator"
         ? source
         // A claimant with an unknown/absent source is still a recorded
         // identity; the honest provenance is "legacy" (pre-contract write).
@@ -404,8 +492,10 @@ export function ownershipAuthorizesHandout(evidence: PrFixOwnershipEvidence): bo
  * auto-offered to a connector pool that cannot own it.
  *
  * Sources that DO authenticate the identity through Dispatch's own API are
- * never classified human: a live `lease` holder and an `operator` stamp are
- * bearer-authenticated acts, so they are worker identities by construction.
+ * never classified human: a live `lease` holder, a `work-record` worker (a
+ * Lease/AgentWork row is written by an authenticated claim/start act), and an
+ * `operator` stamp are bearer-authenticated acts, so they are worker
+ * identities by construction.
  *
  * Fail-open by design: with NO worker identity space configured (an empty
  * set — `DISPATCH_PR_FIX_AGENTS` unset or empty), classification is
@@ -415,10 +505,6 @@ export function ownershipAuthorizesHandout(evidence: PrFixOwnershipEvidence): bo
 const UNAUTHENTICATED_CLAIMANT_SOURCES: ReadonlySet<string> = new Set([
   "agent-label",
   "owner-label",
-  // #1838: a claim event's agentName is the identity the claim was MADE as —
-  // a human board claim records that human's identity, so the lifecycle
-  // fallback must stay classifiable as human-owned exactly like agent-label.
-  "lifecycle-claim",
   "pr-author",
 ]);
 

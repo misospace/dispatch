@@ -104,16 +104,19 @@ findFirst: (args: any) => Promise<any>;
   // the linked issue is the strongest ownership record). Optional like the
   // other additive delegates: an absent surface resolves the claimant from
   // labels / the PR author only — it never fabricates a lease holder.
+  // #1838/#1844: `findMany` reads the issue's durable work records (any
+  // lease state) for the PR-correlated fallback; an absent surface resolves
+  // without it and never fabricates ownership.
   lease?: {
     findFirst: (args: any) => Promise<any>;
+    findMany?: (args: any) => Promise<any[]>;
   };
-  // #1838: durable claim-evidence read for the ORIGINAL CLAIMANT lifecycle
-  // fallback (the issue's most recent `claim` event survives ordinary claim
-  // release and label cleanup). Optional like the other additive delegates:
-  // an absent surface resolves without the durable fallback — it never
-  // fabricates claim history.
-  issueLifecycleEvent?: {
-    findFirst: (args: any) => Promise<any>;
+  // #1838/#1844: AgentWork run/report records — the same PR-correlated
+  // evidence family as the lease work records (the row's `prUrl` ties the
+  // authenticated worker to the PR). Optional like the other additive
+  // delegates: an absent surface resolves without it.
+  agentWork?: {
+    findMany: (args: any) => Promise<any[]>;
   };
   // The parent-classification authority read runs as a MODELED findFirst;
   // `findFirstLocked` (below) is the fence's serialization boundary and is

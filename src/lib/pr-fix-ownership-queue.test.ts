@@ -79,7 +79,12 @@ function makeClient(
     issueRow?: { id: string; labels: string[] } | null;
     leaseAgent?: string | null;
     issueThrows?: boolean;
-    claimEvents?: { agentName: string | null; occurredAt: string }[];
+    /** Durable lease work records (any lease state) for the PR-correlated fallback. */
+    leaseRecords?: { agentName: string | null; prUrl: string | null }[];
+    /** Durable AgentWork run/report records for the PR-correlated fallback. */
+    agentWorkRecords?: { agentName: string | null; prUrl: string | null }[];
+    /** Issue claim history — an inert observable: the resolver must never read it (#1844). */
+    claimHistory?: { agentName: string | null }[];
   } = {},
 ) {
   const history: any[] = [];
@@ -120,20 +125,23 @@ function makeClient(
     },
     lease: {
       findFirst: async () => (facts.leaseAgent ? { agentName: facts.leaseAgent } : null),
+      // #1838/#1844: durable work-record read for the PR-correlated fallback.
+      findMany: async () => facts.leaseRecords ?? [],
+    },
+    // #1838/#1844: AgentWork run/report records — same evidence family.
+    agentWork: {
+      findMany: async () => facts.agentWorkRecords ?? [],
     },
     $transaction: async (fn: any) => fn(client),
   };
-  // #1838: the durable claim-evidence surface is only present when the fixture
-  // declares claim events, so the pre-#1838 paths keep exercising the
-  // surface-absent posture.
-  if (facts.claimEvents !== undefined) {
+  // #1844: the resolver has no claim-history surface; the fake carries one
+  // when the fixture declares claim history so a regression that consults it
+  // is observable (the expectations then fail).
+  if (facts.claimHistory !== undefined) {
     client.issueLifecycleEvent = {
-      findFirst: async ({ where }: any) => {
-        const named = (facts.claimEvents ?? []).filter(
-          (event) => event.agentName !== null && (where?.kind === undefined || where.kind === "claim"),
-        );
-        const sorted = [...named].sort((a, b) => (a.occurredAt < b.occurredAt ? 1 : a.occurredAt > b.occurredAt ? -1 : 0));
-        return sorted[0] ? { agentName: sorted[0].agentName } : null;
+      findFirst: async () => {
+        const named = (facts.claimHistory ?? []).filter((event) => event.agentName !== null);
+        return named[0] ? { agentName: named[0].agentName } : null;
       },
     };
   }
@@ -680,50 +688,77 @@ describe("backfillPrFixClaimant (#1569)", () => {
   });
 });
 
-describe("#1838: durable ownership survives claim release", () => {
-  it("records the lifecycle claimant at ingestion when live assignment evidence is gone", async () => {
+describe("#1838/#1844: durable ownership survives claim release", () => {
+  const prUrl42 = "https://github.com/org/repo/pull/42";
+
+  it("records the work-record claimant at ingestion when live assignment evidence is gone", async () => {
     // The incident shape: Courier published a PR, the issue claim was
     // released (labels gone, lease gone), and the follow-up row is ingested
-    // afterwards. The durable claim record still names the owner.
+    // afterwards. The durable work record still ties the publisher to THIS PR.
     const client = makeClient(null, {
       issueRow: { id: "iss-1", labels: ["status/in-review"] },
       leaseAgent: null,
-      claimEvents: [{ agentName: "courier-x", occurredAt: "2026-01-02T00:00:00Z" }],
+      leaseRecords: [{ agentName: "courier-x", prUrl: prUrl42 }],
     });
     await enqueuePrFixItem(client, { ...ENQUEUE_INPUT, issue: 7 });
     expect(client.row.claimant).toBe("courier-x");
-    expect(client.row.claimantSource).toBe("lifecycle-claim");
+    expect(client.row.claimantSource).toBe("work-record");
   });
 
   it("keeps live evidence ahead of the durable fallback at ingestion", async () => {
     const client = makeClient(null, {
       issueRow: { id: "iss-1", labels: ["agent/courier-y"] },
       leaseAgent: null,
-      claimEvents: [{ agentName: "courier-x", occurredAt: "2026-01-02T00:00:00Z" }],
+      leaseRecords: [{ agentName: "courier-x", prUrl: prUrl42 }],
     });
     await enqueuePrFixItem(client, { ...ENQUEUE_INPUT, issue: 7 });
     expect(client.row.claimant).toBe("courier-y");
     expect(client.row.claimantSource).toBe("agent-label");
   });
 
-  it("recovers an orphaned row from claim history on first issuance contact", async () => {
+  it("never fabricates ownership from uncorrelated claim history (#1844)", async () => {
+    // A later unrelated claim (or a human board claim) names whoever claimed
+    // the ISSUE — with no work record tied to THIS PR the row records the
+    // honest missing state instead of an invented historical claimant.
+    const client = makeClient(null, {
+      issueRow: { id: "iss-1", labels: [] },
+      leaseAgent: null,
+      claimHistory: [{ agentName: "courier-a" }, { agentName: "human-board-claim" }],
+    });
+    await enqueuePrFixItem(client, { ...ENQUEUE_INPUT, issue: 7 });
+    expect(client.row.claimant).toBeNull();
+    expect(client.row.claimantSource).toBe("missing");
+  });
+
+  it("ignores a work record tied to a different PR at ingestion (#1844)", async () => {
+    const client = makeClient(null, {
+      issueRow: { id: "iss-1", labels: [] },
+      leaseAgent: null,
+      leaseRecords: [{ agentName: "courier-x", prUrl: "https://github.com/org/repo/pull/996" }],
+    });
+    await enqueuePrFixItem(client, { ...ENQUEUE_INPUT, issue: 7 });
+    expect(client.row.claimant).toBeNull();
+    expect(client.row.claimantSource).toBe("missing");
+  });
+
+  it("recovers an orphaned row from its PR's work record on first issuance contact", async () => {
     const row = makeQueueRow({ issue: 7, claimant: null, claimantSource: "missing" });
     const client = makeClient(row, {
       issueRow: { id: "iss-1", labels: [] },
       leaseAgent: null,
-      claimEvents: [{ agentName: "courier-x", occurredAt: "2026-01-02T00:00:00Z" }],
+      leaseRecords: [{ agentName: "courier-x", prUrl: prUrl42 }],
     });
     const result = await backfillPrFixClaimant(client, {
-      id: "item-1", repo: "org/repo", issue: 7, author: "bot", claimant: null, claimantSource: "missing",
+      id: "item-1", repo: "org/repo", pr: 42, issue: 7, author: "bot", claimant: null, claimantSource: "missing",
     });
-    expect(result).toEqual({ claimant: "courier-x", claimantSource: "lifecycle-claim" });
+    expect(result).toEqual({ claimant: "courier-x", claimantSource: "work-record" });
     expect(client.row.claimant).toBe("courier-x");
-    expect(client.row.claimantSource).toBe("lifecycle-claim");
+    expect(client.row.claimantSource).toBe("work-record");
     // The recovered row authorizes the hand-out in every mode.
     for (const mode of ["enforce", "audit", "off"] as const) {
       expect(
         evaluatePrFixHandoutOwnership(
-          { repo: "org/repo", pr: 42, claimant: "courier-x", claimantSource: "lifecycle-claim", lane: "NORMAL" },
+          { repo: "org/repo", pr: 42, claimant: "courier-x", claimantSource: "work-record", lane: "NORMAL" },
           mode,
           new Set(),
         ).decision,
@@ -731,54 +766,94 @@ describe("#1838: durable ownership survives claim release", () => {
     }
   });
 
-  it("re-resolves an unresolved claimant from claim history on operator requeue", async () => {
+  it("re-resolves an unresolved claimant from its PR's work record on operator requeue", async () => {
     const row = makeQueueRow({ status: "BLOCKED", lane: "NEEDS_HUMAN", issue: 7, claimant: null, claimantSource: "missing" });
     const client = makeClient(row, {
       issueRow: { id: "iss-1", labels: [] },
       leaseAgent: null,
-      claimEvents: [{ agentName: "courier-x", occurredAt: "2026-01-02T00:00:00Z" }],
+      leaseRecords: [{ agentName: "courier-x", prUrl: prUrl42 }],
     });
     await requeuePrFixItem(client, { repo: "org/repo", pr: 42 });
     expect(client.row.claimant).toBe("courier-x");
-    expect(client.row.claimantSource).toBe("lifecycle-claim");
+    expect(client.row.claimantSource).toBe("work-record");
   });
 
-  it("never re-derives a recorded lifecycle claimant on requeue", async () => {
+  it("never re-derives a recorded work-record claimant on requeue", async () => {
     const row = makeQueueRow({
       status: "BLOCKED", lane: "NEEDS_HUMAN", issue: 7,
-      claimant: "courier-x", claimantSource: "lifecycle-claim",
+      claimant: "courier-x", claimantSource: "work-record",
     });
     const client = makeClient(row, {
       issueRow: { id: "iss-1", labels: [] },
       leaseAgent: null,
-      claimEvents: [{ agentName: "someone-else", occurredAt: "2026-01-03T00:00:00Z" }],
+      leaseRecords: [{ agentName: "someone-else", prUrl: prUrl42 }],
     });
     await requeuePrFixItem(client, { repo: "org/repo", pr: 42 });
     expect(client.row.claimant).toBe("courier-x");
-    expect(client.row.claimantSource).toBe("lifecycle-claim");
+    expect(client.row.claimantSource).toBe("work-record");
   });
 
-  it("classifies a lifecycle-claim identity like every other label-sourced claimant (#1615 arms)", () => {
+  it("classifies a work-record identity as an authenticated worker, never human-owned (#1615 arms)", () => {
+    // The work record is written by an authenticated claim/start act, so it
+    // is a worker identity by construction: even outside the declared worker
+    // space it never takes the human-owned classification.
     const workers = new Set(["courier-x"]);
-    const outside = { repo: "org/repo", pr: 1, claimant: "smurf", claimantSource: "lifecycle-claim", lane: "NORMAL" };
+    const outside = { repo: "org/repo", pr: 1, claimant: "smurf", claimantSource: "work-record", lane: "NORMAL" };
     expect(evaluatePrFixHandoutOwnership(outside, "enforce", workers)).toEqual(
-      expect.objectContaining({ decision: "refuse", refusal: "human-owned" }),
-    );
-    const inside = { ...outside, claimant: "Courier-X" };
-    expect(evaluatePrFixHandoutOwnership(inside, "enforce", workers)).toEqual(
       expect.objectContaining({ decision: "eligible", refusal: null }),
     );
   });
 
-  it("lists a lifecycle-claim row human-owned when the identity is outside the worker space", async () => {
+  it("lists a work-record row as not human-owned even for an identity outside the worker space", async () => {
     process.env.DISPATCH_PR_FIX_AGENTS = "courier-x";
     try {
-      const human = makeQueueRow({ claimant: "smurf", claimantSource: "lifecycle-claim" });
-      const [listed] = await listQueuedPrFixItems(withListSurface(makeClient(human)), {});
-      expect(listed.humanOwned).toBe(true);
+      const row = makeQueueRow({ claimant: "smurf", claimantSource: "work-record" });
+      const [listed] = await listQueuedPrFixItems(withListSurface(makeClient(row)), {});
+      expect(listed.humanOwned).toBe(false);
     } finally {
       delete process.env.DISPATCH_PR_FIX_AGENTS;
     }
+  });
+});
+
+describe("#1844: wrong-parent repair on re-ingestion", () => {
+  it("corrects a demonstrated wrong parent and backfills the claimant from the corrected issue", async () => {
+    // The incident shape: the row was ingested against the wrong parent
+    // (Courier #1070 recorded 996); the corrected extraction now demonstrates
+    // 994. Re-ingestion repairs the issue column and — the claimant still
+    // NULL — backfills from the CORRECTED issue's evidence, not the wrong one.
+    const row = makeQueueRow({ issue: 996, claimant: null, claimantSource: "missing" });
+    const client = makeClient(row, {
+      issueRow: { id: "iss-994", labels: ["agent/courier-x"] },
+      leaseAgent: null,
+    });
+    await enqueuePrFixItem(client, { ...ENQUEUE_INPUT, issue: 994 });
+    expect(client.row.issue).toBe(994);
+    expect(client.row.claimant).toBe("courier-x");
+    expect(client.row.claimantSource).toBe("agent-label");
+  });
+
+  it("keeps a recorded claimant when the parent is corrected — no blind clears (#1569 fence)", async () => {
+    const row = makeQueueRow({ issue: 996, claimant: "courier-old", claimantSource: "agent-label" });
+    const client = makeClient(row, {
+      issueRow: { id: "iss-994", labels: ["agent/courier-new"] },
+      leaseAgent: null,
+    });
+    await enqueuePrFixItem(client, { ...ENQUEUE_INPUT, issue: 994 });
+    expect(client.row.issue).toBe(994);
+    expect(client.row.claimant).toBe("courier-old");
+    expect(client.row.claimantSource).toBe("agent-label");
+  });
+
+  it("does not clear or invent a parent when the corrected extraction is null (standalone shape)", async () => {
+    // A standalone maintenance PR (Renovate shape) has no authoritative
+    // parent: re-ingestion with issue null must neither invent one nor
+    // blind-clear a recorded association — the operator's explicit
+    // requeue/stamp is the recovery path.
+    const row = makeQueueRow({ issue: 751, claimant: null, claimantSource: "missing" });
+    const client = makeClient(row, {});
+    await enqueuePrFixItem(client, { ...ENQUEUE_INPUT, issue: null });
+    expect(client.row.issue).toBe(751);
   });
 });
 

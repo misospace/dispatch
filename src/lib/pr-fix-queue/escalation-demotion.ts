@@ -291,6 +291,9 @@ export async function demoteEscalatedIssueForOpenPr(
     // is non-REBASE, so the #1615 rebase-executor exclusion is identical across
     // them and the resolution keys only on the issue's live lease + labels. A
     // failed read defers the whole demotion rather than half-applying it.
+    // Deliberately issue-scoped (no PR ref): the set's rows carry different
+    // PRs, so the #1844 PR-correlated work-record fallback does not apply
+    // here — a missing live read keeps each row's recorded claimant.
     //
     // DECIDE FIRST, WRITE SECOND (#1713 review): the decision pass below performs
     // NO write, so a deferral found on ANY row — including a row whose effective
