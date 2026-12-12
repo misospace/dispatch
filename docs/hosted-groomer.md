@@ -105,8 +105,9 @@ plus 5s per KB, clamped to 300s, and `DISPATCH_GROOMER_MAX_ROUNDS` bounds the
 loop. Set `DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS` when your model needs more
 wall-clock time. A starved loop stops mid-investigation and reports fewer
 files, which shows up as `repository exploration hit its byte budget` in a
-run's `contextWarnings`. The resolved budget and which path produced it are
-recorded on every run under `contextSummary.exploration.budget`.
+run's `contextWarnings`. The resolved budget, which path produced its total
+byte budget, and which operator-set variables were applied are recorded on
+every run under `contextSummary.exploration.budget`.
 
 ## Stage model bindings (#1789)
 

@@ -162,7 +162,7 @@ export function getHostedGroomerConfig(): HostedGroomerConfig {
       maxRounds: 0,
       maxSearchResults: 0,
       maxDirEntries: 0,
-      exploration: { maxTotalBytes: 0, maxFileBytes: 0, timeoutMs: 0, source: "small", windowTokens: null },
+      exploration: { maxTotalBytes: 0, maxFileBytes: 0, timeoutMs: 0, source: "small", overrides: [], windowTokens: null },
       planWindow: resolveStageWindow({
         tokens: null,
         declaredBy: null,
