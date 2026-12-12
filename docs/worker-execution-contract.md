@@ -443,4 +443,6 @@ conflict for the requeue, and a requeue key is never replayed as a capacity
 handoff (that would skip the capacity cooldown). Auth mirrors the CI-park
 family: maintainer-tier bearer.
 `POST /api/pr-fix-queue/requeue` stays exactly as it was: unfenced operator
-reset, budget-resetting.
+reset, budget-resetting — except the #1840 release of a `QUEUED` row whose
+current generation was handed out, which requires an explicit
+`confirmWriterDead: true` and CAS-pins the hand-out arrays it observed.

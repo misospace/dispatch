@@ -119,15 +119,42 @@ describe("POST /api/pr-fix-queue/requeue", () => {
   it("delegates a QUEUED item to the lib instead of refusing it up front (#1840)", async () => {
     // #1840: the route does not pre-filter on status — the lib owns the state
     // decision, and it accepts a QUEUED row whose current generation was
-    // handed out (the stale acknowledged hand-out shape).
+    // handed out (the stale acknowledged hand-out shape) once the operator
+    // explicitly confirms the writer is dead.
+    mocks.parseRequeuePrFixInput.mockReturnValue({
+      repo: "org/repo",
+      pr: 42,
+      note: null,
+      isPrMergedOrClosed: false,
+      confirmWriterDead: true,
+    });
     mocks.requeuePrFixItem.mockResolvedValue({ id: "fix-1", status: "QUEUED", lane: "NORMAL", generation: 4 });
+
+    const res = await postRequest({ repo: "org/repo", pr: 42, confirmWriterDead: true });
+
+    expect(res.status).toBe(200);
+    expect(mocks.requeuePrFixItem).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ confirmWriterDead: true }),
+    );
+    const body = await res.json();
+    expect(body.item).toMatchObject({ status: "QUEUED", generation: 4 });
+  });
+
+  it("returns 400 with the confirmation contract when a handed-out release lacks confirmWriterDead (#1840)", async () => {
+    // The lib owns the confirmation gate; the route surfaces its refusal.
+    mocks.requeuePrFixItem.mockRejectedValue(
+      new Error(
+        "Cannot requeue: generation 3 was handed out held by worker@3; releasing a handed-out generation requires explicit confirmation that its writer is dead — send confirmWriterDead: true",
+      ),
+    );
 
     const res = await postRequest({ repo: "org/repo", pr: 42 });
 
-    expect(res.status).toBe(200);
-    expect(mocks.requeuePrFixItem).toHaveBeenCalled();
+    expect(res.status).toBe(400);
     const body = await res.json();
-    expect(body.item).toMatchObject({ status: "QUEUED", generation: 4 });
+    expect(body.error).toContain("requires explicit confirmation that its writer is dead");
+    expect(body.error).toContain("confirmWriterDead: true");
   });
 
   it("returns 400 when requeue is refused (e.g. upstream PR merged)", async () => {

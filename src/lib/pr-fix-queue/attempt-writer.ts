@@ -4,19 +4,26 @@ import { githubCallBudgetMs } from "../github-auth";
 
 /**
  * Writer state of ONE queue attempt, derived from ATTEMPT-SPECIFIC evidence
- * only (#1840).
+ * only (#1840). This is generation-level telemetry: it answers what the
+ * latest run stamped with `(item, generation)` did, NOT which receipt that
+ * run belonged to — `tasks/report` verifies the stamped pair's repo/PR and
+ * generation range, never the agent or hand-out token. It is therefore
+ * ADVISORY: it gates the operator release against observed-live and
+ * observed-settling attempts, and it must never authorize clearing a
+ * hand-out automatically. Automatic release of an acknowledged hand-out
+ * waits on settlement evidence tied to the CURRENT receipt (#1840).
  *
  * - `settled` — the attempt's execution ended AND its queue settlement is no
- *   longer in flight: a run row stamped with the attempt identity
- *   `(item, generation)` exists, is finished, and finished past the
- *   settlement grace. The attempt reported; it is not writing to the PR any
- *   more.
+ *   longer expected to land from that request: a run row stamped with the
+ *   attempt identity `(item, generation)` exists, is finished, and finished
+ *   past the settlement grace. The latest stamped run reported; its request
+ *   has left its bounded settlement window.
  * - `settling` — a run row stamped with the attempt identity exists and is
  *   finished, but the run is inside the settlement grace: `tasks/report`
  *   persists the run BEFORE it settles the queue row, so the report's
- *   terminal outcome may still be resolving. A recovery scan inside that
- *   window would reopen the generation and fence the in-flight settlement
- *   out as stale, so a settling attempt keeps its generation.
+ *   terminal outcome may still be resolving. Releasing the hand-out inside
+ *   that window would fence the in-flight settlement out as stale, so a
+ *   settling attempt keeps its generation.
  * - `live` — a run row for the same attempt identity exists and is NOT
  *   finished: a writer is still executing on that attempt.
  * - `unknown` — no attempt-scoped run evidence: the attempt's state cannot be

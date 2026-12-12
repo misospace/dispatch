@@ -64,21 +64,39 @@ export async function requeuePrFixItem(client: PrFixQueueClient, rawInput: Reque
           : `Cannot requeue: item is ${existing.status}, not BLOCKED, PARKED, or FIXED`,
       );
     }
-    // #1840 review: releasing a handed-out generation while its attempt is
-    // STILL EXECUTING would clear the live worker's hand-out and fence its
-    // later report out as a stale generation, so the release consults the same
-    // attempt-scoped classifier the automatic pass uses. A `live` attempt has
-    // a writer still running; a `settling` attempt's terminal report may still
-    // be resolving (tasks/report persists the run before it settles the row) —
-    // releasing now races that settlement and can skip a genuine hold or a
-    // done-like conclusion. Both are refused. A `readError` unknown is refused
-    // too — the ledger was unreadable, which is retryable, not evidence. An
-    // evidence-absent `unknown` releases: with no attempt-scoped run row the
-    // state cannot be established either way (the worker may have died before
-    // its run row landed, the ledger may have been pruned — or a worker may
-    // still be running and simply has not reported yet), and the operator
-    // confirms the worker is gone and acts on knowledge Dispatch does not
-    // have. `settled` releases normally.
+    // The hand-out records the release will clear, read once and pinned into
+    // the CAS below (#1840 review round 3).
+    const handoutReceipts: string[] = Array.isArray(existing.handoutReceipts) ? existing.handoutReceipts : [];
+    const agentHandouts: string[] = Array.isArray(existing.agentHandouts) ? existing.agentHandouts : [];
+    const handoutAcks: string[] = Array.isArray(existing.handoutAcks) ? existing.handoutAcks : [];
+    const handoutAckTimes: string[] = Array.isArray(existing.handoutAckTimes) ? existing.handoutAckTimes : [];
+    // #1840 review round 3: releasing a handed-out generation is an operator
+    // escape hatch, not a proven-safe transition. Dispatch cannot establish the
+    // CURRENT receipt writer's settlement from the run ledger: `tasks/report`
+    // stamps a run with the attempt identity `(item, generation)` after
+    // checking only repo/PR and the issued generation range — never the agent,
+    // the hand-out token, or a successful settlement — and a same-generation
+    // release/reclaim (#1256, #1340) rotates in a fresh receipt on that same
+    // generation. So an aged report from a former holder reads as evidence
+    // about a generation, not about the writer holding the acknowledgement
+    // right now. The release therefore requires the operator's explicit
+    // confirmation that the hand-out's writer is gone; without it the call
+    // changes nothing.
+    if (handedOutAtCurrentGeneration && !input.confirmWriterDead) {
+      const holders = agentHandouts.length > 0 ? ` held by ${agentHandouts.join(", ")}` : "";
+      throw new Error(
+        `Cannot requeue: generation ${existing.generation} was handed out${holders}; releasing a handed-out generation requires explicit confirmation that its writer is dead — send confirmWriterDead: true`,
+      );
+    }
+    // The attempt-scoped classifier stays as an ADVISORY floor under the
+    // confirmation: a `live` attempt (a stamped run with no finish stamp) has
+    // a writer still executing, and a `settling` attempt's terminal report may
+    // still be resolving (`tasks/report` persists the run before it settles
+    // the row) — either would have its later report fenced out as a stale
+    // generation, losing a real outcome. Both are refused even with
+    // confirmation, because confirmation about a dead writer cannot make an
+    // observed live/settling run dead. A `readError` unknown is refused too —
+    // an unreadable ledger is retryable, not evidence.
     if (handedOutAtCurrentGeneration) {
       const writer = await classifyPrFixAttemptWriter(tx, {
         itemId: existing.id,
@@ -191,10 +209,14 @@ export async function requeuePrFixItem(client: PrFixQueueClient, rawInput: Reque
       ...(handedOutAtCurrentGeneration ? { dispatchedGeneration: null, dispatchedAt: null } : {}),
     };
     // #1840: the release of a QUEUED handed-out row is pinned on the
-    // generation and the dispatch stamp it read, so a concurrent reclaim,
-    // settlement or hand-out that lands in the read→write gap no-ops the
-    // release instead of clobbering the row it just moved. The other
-    // statuses keep the historical unconditional write.
+    // generation, the dispatch stamp AND the exact hand-out arrays it read, so
+    // a concurrent reclaim, settlement, hand-out or same-generation receipt
+    // rotation that lands in the read→write gap no-ops the release instead of
+    // clobbering the row it just moved. The array pins are what keep a freshly
+    // rotated same-generation writer (a release/reclaim mints a new receipt on
+    // the SAME generation, #1256) out of reach: the release can only clear the
+    // hand-out records the operator confirmed dead. The other statuses keep the
+    // historical unconditional write.
     const updated = handedOutAtCurrentGeneration
       ? await (async () => {
           const { count } = await tx.prFixQueueItem.updateMany({
@@ -203,6 +225,10 @@ export async function requeuePrFixItem(client: PrFixQueueClient, rawInput: Reque
               generation: existing.generation,
               status: "QUEUED",
               dispatchedGeneration: existing.generation,
+              handoutReceipts: { equals: handoutReceipts },
+              agentHandouts: { equals: agentHandouts },
+              handoutAcks: { equals: handoutAcks },
+              handoutAckTimes: { equals: handoutAckTimes },
             },
             data: releaseData,
           });
@@ -229,7 +255,9 @@ export async function requeuePrFixItem(client: PrFixQueueClient, rawInput: Reque
             : reopenedFrom === "PARKED"
               ? " — operator release of a parked item"
               : reopenedFrom === "QUEUED"
-                ? " — operator release of a stale acknowledged hand-out (#1840)"
+                ? ` — operator release of the generation ${existing.generation} hand-out${
+                    agentHandouts.length > 0 ? ` (${agentHandouts.join(", ")})` : ""
+                  }, writer death explicitly confirmed (#1840)`
                 : ""),
       },
     });

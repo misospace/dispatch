@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { errorResponse } from "@/lib/api-errors";
 import { prisma, asPrFixQueueClient } from "@/lib/prisma";
-import { reconcileStalePrFixItems, reconcileForkPrFixItems, reconcileArchivedRepoPrFixItems, reconcileDeletedPrFixItems, reconcileExternalWaitTriggers, recoverSettledAcknowledgedPrFixGenerations } from "@/lib/pr-fix-queue";
+import { reconcileStalePrFixItems, reconcileForkPrFixItems, reconcileArchivedRepoPrFixItems, reconcileDeletedPrFixItems, reconcileExternalWaitTriggers } from "@/lib/pr-fix-queue";
 import { authorizeRequest, authErrorResponse } from "@/lib/auth";
 import { getTrackedRepos } from "@/lib/config";
 import { getGitHubToken, fetchPaginated, fetchPullRequests, fetchPullRequestMergeState, fetchFailedJobLogExcerpt, fetchClosedPullRequests, jobIdFromCheckRunUrl, type GithubPR as GithubPRBase } from "@/lib/github";
@@ -96,36 +96,6 @@ async function runDeletedPrFixReap(): Promise<{ checked: number; markedStale: nu
   }
 }
 
-/**
- * Settled-generation recovery (#1840): a PR-fix generation whose attempt
- * ENDED but whose acknowledgement still pins the row is reopened as one fresh
- * generation, so new actionable evidence reaches an eligible worker instead
- * of sitting on a stranded row.
- *
- * Item-driven (it reads queue rows, not a repo list), so it runs on both exit
- * paths — like the deleted-PR reap above. Best-effort: a failed pass must
- * never fail the sync; the next tick re-evaluates.
- */
-async function runSettledGenerationRecovery(): Promise<{
-  examined: number;
-  recovered: number;
-  errored: number;
-}> {
-  try {
-    const report = await recoverSettledAcknowledgedPrFixGenerations(asPrFixQueueClient(prisma));
-    if (report.errors.length > 0) {
-      console.warn(`[pr-followup] settled-generation recovery errored on ${report.errors.length} item(s) (#1840)`);
-    }
-    return { examined: report.examined, recovered: report.recovered, errored: report.errors.length };
-  } catch (error) {
-    console.warn(
-      "[pr-followup] settled-generation recovery failed (best-effort):",
-      error instanceof Error ? error.message : error,
-    );
-    return { examined: 0, recovered: 0, errored: 1 };
-  }
-}
-
 interface GithubCheckRun {
   id: number;
   name: string;
@@ -175,7 +145,6 @@ export async function POST(request: NextRequest) {
       if (deletedResult.errored > 0) {
         console.warn(`[pr-followup] deleted-PR reap errored on ${deletedResult.errored} item(s) (#1641)`);
       }
-      const settledResult = await runSettledGenerationRecovery();
       return NextResponse.json({
         message: "No tracked repos configured",
         enqueued: 0,
@@ -183,8 +152,6 @@ export async function POST(request: NextRequest) {
         deletedReapChecked: deletedResult.checked,
         deletedReaped: deletedResult.markedStale,
         deletedReapErrored: deletedResult.errored,
-        settledGenerationsExamined: settledResult.examined,
-        settledGenerationsRecovered: settledResult.recovered,
       });
     }
 
@@ -610,11 +577,6 @@ export async function POST(request: NextRequest) {
       ? { markedStale: 0 }
       : await reconcileForkPrFixItems(asPrFixQueueClient(prisma));
 
-    // #1840: a generation whose attempt ended but whose acknowledgement still
-    // pins the row is reopened as ONE fresh generation, so new actionable
-    // evidence reaches an eligible worker. Item-driven and best-effort.
-    const settledResult = await runSettledGenerationRecovery();
-
     if (reposFailed > 0) {
       console.warn(
         `[pr-followup] Sync completed with ${reposFailed} repo failure(s). ` +
@@ -636,9 +598,6 @@ export async function POST(request: NextRequest) {
       deletedReaped: deletedResult.markedStale,
       deletedReapErrored: deletedResult.errored,
       externalWaitRechecked: waitTriggerResult.reactivated,
-      settledGenerationsExamined: settledResult.examined,
-      settledGenerationsRecovered: settledResult.recovered,
-      settledGenerationsErrored: settledResult.errored,
       rateLimited,
     });
   } catch (error) {
