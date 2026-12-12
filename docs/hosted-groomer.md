@@ -19,7 +19,9 @@ The feature is disabled by default.
 | `DISPATCH_HOSTED_GROOMER_ENABLED` | `false` | Enables `POST /api/groomer/run` when set to `true` or `1`. |
 | `DISPATCH_LLM_BASE_URL` | required when enabled | OpenAI-compatible base URL, without `/chat/completions`. Must be a credential-free http(s) URL: userinfo (`user:pass@`) or a query string fails at config load (#1741). |
 | `DISPATCH_LLM_API_KEY` | required when enabled | LLM provider API key. |
-| `DISPATCH_GROOMER_MODEL` | required when enabled | Model sent to the chat completions API. Must be set explicitly when the hosted groomer is enabled. |
+| `DISPATCH_GROOMER_MODEL` | required when enabled | Model sent to the chat completions API. Must be set explicitly when the hosted groomer is enabled. Also the plan and repair stage's model (#1789). |
+| `DISPATCH_GROOMER_EXPLORE_MODEL` | unset | Optional model for the repository exploration stage only (#1789). Unset or empty means the exploration stage uses `DISPATCH_GROOMER_MODEL`; the plan and repair stages always use `DISPATCH_GROOMER_MODEL`. Both stages share the configured base URL and key. Binding a different model requires `DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS`; the config load fails without it. |
+| `DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS` | unset | The exploration model's real context window in tokens (#1789). When set, the exploration budget is derived from it instead of `DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS`, so a smaller exploration model never inherits an oversized budget. It is also the ceiling of the exploration tool output, and every exploration round's complete request is measured against it before it is sent. A set but malformed value fails at config load. |
 | `DISPATCH_GROOMER_TIMEOUT_MS` | Scaled | LLM request timeout. Defaults to `60s + 5s/KB of maxContextBytes`, clamped to 60s–300s. |
 | `DISPATCH_GROOMER_MAX_CONTEXT_BYTES` | `8192` | Budget for issue context sent to the model. |
 | `DISPATCH_GROOMER_DRY_RUN` | `true` | Keeps rollout safe by returning a mutation plan without writes. Legacy boolean view of `DISPATCH_GROOMER_MODE`. |
@@ -35,8 +37,8 @@ The feature is disabled by default.
 | `DISPATCH_GROOMER_MAX_SEARCH_RESULTS` | `10` | Maximum code-search results returned to the model per `search_code` call. |
 | `DISPATCH_GROOMER_MAX_DIR_ENTRIES` | `60` | Maximum directory entries returned to the model per `list_directory` call. |
 | `DISPATCH_GROOMER_CONTEXT_MODE` | `medium` | Exploration budget preset: `small`, `medium`, `large`. See below. |
-| `DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS` | unset | The model's real context window in tokens. When set, the exploration budget is derived from it and `DISPATCH_GROOMER_CONTEXT_MODE` is ignored. The derived budget has no fixed byte cap, and it never exceeds the share of the window reserved for exploration. |
-| `DISPATCH_GROOMER_EXPLORE_MAX_BYTES` | from mode | Overrides the exploration byte budget. |
+| `DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS` | unset | The plan model's real context window in tokens. When set, the exploration budget is derived from it and `DISPATCH_GROOMER_CONTEXT_MODE` is ignored. The derived budget has no fixed byte cap, and it never exceeds the share of the window reserved for exploration. When the exploration stage is explicitly bound, the same value also bounds the plan stage's complete request; alone, it keeps its legacy meaning and changes nothing for the plan stage. |
+| `DISPATCH_GROOMER_EXPLORE_MAX_BYTES` | from mode | Overrides the exploration byte budget. When an exploration window is declared, a value above that window's ceiling fails at config load. |
 | `DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES` | from mode | Overrides bytes per file returned to the model. Never exceeds the total budget. |
 | `DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS` | from mode | Overrides the wall-clock cap on the exploration loop. |
 | `DISPATCH_GROOMER_TOKEN` | unset | Optional bearer token for scheduled or admin groomer invocations. When set, `POST /api/groomer/run` accepts this token in addition to `DISPATCH_AGENT_TOKEN`. |
@@ -59,13 +61,22 @@ Operators can review pending replies in the Hosted Groomer page or use `GET /api
 ## Exploration budget
 
 Repository exploration is a multi-turn tool loop, so it needs a budget of its
-own rather than the single-call one. Three ways to size it, most specific first:
+own rather than the single-call one. Four ways to size it, most specific first:
 
 1. the individual `DISPATCH_GROOMER_EXPLORE_*` overrides,
-2. `DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS`, which derives the budget from the
+2. `DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS`, the exploration stage's own
+   model window (#1789), which wins over the plan model's window so a smaller
+   exploration model never inherits an oversized budget,
+3. `DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS`, which derives the budget from the
    model's real context window and reserves the rest for the system prompt, the
    issue context and the model's own output,
-3. `DISPATCH_GROOMER_CONTEXT_MODE`.
+4. `DISPATCH_GROOMER_CONTEXT_MODE`.
+
+When the exploration stage declares its own window, that window is the ceiling
+of the tool output. An explicit `DISPATCH_GROOMER_EXPLORE_MAX_BYTES` above the
+ceiling contradicts the window, so the config load fails and names both
+variables. Without a declared exploration window, an explicit byte budget
+still wins, as before.
 
 | Mode | Total bytes | Per file | Timeout |
 | --- | --- | --- | --- |
@@ -97,6 +108,106 @@ files, which shows up as `repository exploration hit its byte budget` in a
 run's `contextWarnings`. The resolved budget and which path produced it are
 recorded on every run under `contextSummary.exploration.budget`.
 
+## Stage model bindings (#1789)
+
+The hosted groomer keeps its single-model default: `DISPATCH_GROOMER_MODEL`
+serves both the repository exploration loop and the plan/repair stage, with
+one request sequence, budgeting, retry and output semantics as before.
+
+Operators who want to bind repository investigation and final planning to
+different models can set `DISPATCH_GROOMER_EXPLORE_MODEL`. The override is
+optional and stage-scoped:
+
+- The exploration tool loop sends `DISPATCH_GROOMER_EXPLORE_MODEL` (or
+  `DISPATCH_GROOMER_MODEL` when it is unset or empty).
+- The plan stage, its schema fallback, its bounded retries and its repair turn
+  always use `DISPATCH_GROOMER_MODEL`; the run row's `model` column keeps
+  recording it.
+- Both stages share the configured OpenAI-compatible base URL and key
+  (`DISPATCH_LLM_BASE_URL`, `DISPATCH_LLM_API_KEY`). There is no automatic
+  fallback to another provider and no dynamic router.
+
+Size the exploration budget for the exploration model by setting
+`DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS` to its real context window.
+It takes precedence over `DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS` for the
+exploration budget only, so a smaller exploration model derives a smaller
+budget instead of inheriting the plan model's oversized cap. A value that is
+set but not a whole number fails at config load, naming the variable, instead
+of silently sizing the loop for the wrong window.
+
+Binding a different model requires declaring that window: the config load
+fails without it, so the exploration stage can never silently run on the plan
+model's derived budget with unmeasured rounds. Binding the same model — or
+leaving the override unset — is no split and needs no window.
+
+The effective exploration binding is recorded on every run under
+`contextSummary.exploration.model`, so a run can be read back afterwards with
+the model each stage actually used. Do not infer the upstream backend identity
+from the requested alias.
+
+Because the two stages can now be different model histories, they never share
+one LiteLLM session pin: when the bindings differ, the exploration loop pins
+under `<run id>-explore` and the plan stage keeps the run's own id (see
+[Model session affinity](#model-session-affinity-1677)). When both stages
+share the model — the default — the run keeps its single pin unchanged.
+
+Rollback is unset-the-override: removing `DISPATCH_GROOMER_EXPLORE_MODEL`
+(and optionally `DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS`) restores the
+single-model behavior with no further change. Disabled hosted grooming stays
+disabled and ignores the overrides entirely.
+
+### Context boundary
+
+A stage that declares a window sizes its own inputs. Each stage reads its own
+issue context, and the plan stage checks its complete request before it sends
+it. The plan window is declared only once the operator has explicitly bound
+the exploration stage — `DISPATCH_GROOMER_EXPLORE_MODEL` or
+`DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS` is set — so
+`DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS` alone keeps its legacy single-model
+meaning: it derives the exploration budget and neither resizes the plan stage
+nor adds its preflight.
+
+The exploration window is the ceiling of the exploration tool output, as
+described above. It also sizes the exploration stage's issue context. The
+exploration stage takes a quarter of its window for the issue context. The
+plan stage takes 35 percent of its window. Both budgets stay at or below
+`DISPATCH_GROOMER_MAX_CONTEXT_BYTES`. When both stages have the same budget,
+they share one context, as before.
+
+The exploration stage measures every round's complete request — the system
+prompt, the tool definitions and the accumulated assistant and tool history —
+against the exploration window, plus a reserve for the round's own answer,
+before it sends it. When a round's request does not fit, the investigation
+ends there: everything gathered so far is kept, and the cut-short
+investigation is recorded through the existing budget-gap facts, so the plan
+stage sees what the investigation lost.
+
+Size the exploration window for that whole request too: the exploration
+system prompt and the tool definitions take about 7.8 KB on their own, so a
+window below about 6,500 tokens fails closed at round 1 — before any
+investigation happens — for a full default issue context.
+
+The plan stage checks its complete request against the plan window. The
+request carries the system prompt, the issue context, the findings block, the
+evidence catalog and the response schema. The repair turn adds the echoed
+answer. The check adds a reserve for the model's own answer, which is a
+quarter of the window.
+
+If the request does not fit, the run fails before the request is sent. The
+error names the window, the byte counts and the shortfall. Dispatch does not
+trim the request. The evidence catalog keeps its authority, because the plan
+is validated against it.
+
+These window calculations are byte-based estimates at 3.5 bytes per token —
+deliberately conservative, but not exact tokenizer limits. Size the plan
+window for the whole request, not for the issue body. The system prompt and
+the response schema take about 26 KB on their own, so a window below about
+16,000 tokens fails closed for a full-size issue context.
+
+A stage without a declared window keeps the legacy budgets, and Dispatch does
+not measure its requests. The effective windows are recorded on every run
+under `contextSummary.stages`.
+
 ## Model session affinity (#1677)
 
 One grooming run makes several model calls. The exploration loop makes one call
@@ -108,6 +219,12 @@ The groomer sends one session id on every model call of one run. It uses the
 header `x-litellm-session-id`, which the LiteLLM proxy reads natively. The
 proxy pins the session: the backend that serves the first request also serves
 the later ones, while that backend stays healthy.
+
+When the exploration stage is bound to a different model than the plan stage
+(#1789), the two are distinct model histories and must not share one pin, so
+the run sends two: the exploration loop pins under `<run id>-explore` and the
+plan stage keeps the run's own id. With the default single-model binding every
+call of the run carries the one id, unchanged.
 
 The id comes from the `GroomingRun` row. `groomerSessionId()`
 (`src/lib/groomer/session-affinity.ts`) returns the run id when it is already a

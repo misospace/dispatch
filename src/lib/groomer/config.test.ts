@@ -1,5 +1,6 @@
 import { describe, expect, it, beforeEach, afterAll, vi } from "vitest";
 import { getHostedGroomerConfig } from "./config";
+import { MAX_FINDINGS_BYTES } from "./stage-window";
 
 // The env keys this suite mutates. Cleared BEFORE each test and AFTER the
 // last one: this file runs in the shared `jsdom-shared` (vmThreads, non-
@@ -24,6 +25,9 @@ const MANAGED_ENV_KEYS = [
   "DISPATCH_GROOMER_TOKEN",
   "DISPATCH_GROOMER_TRUSTED_LOGINS",
   "DISPATCH_GROOMER_EXTERNAL_REPLIES",
+  "DISPATCH_GROOMER_EXPLORE_MODEL",
+  "DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS",
+  "DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS",
 ];
 
 function clearManagedEnv() {
@@ -450,5 +454,184 @@ describe("groomer config: DISPATCH_LLM_BASE_URL validation (#1741)", () => {
     const config = getHostedGroomerConfig();
     expect(config.enabled).toBe(false);
     expect(config.llmBaseUrl).toBeNull();
+  });
+});
+
+describe("groomer stage model bindings (#1789)", () => {
+  beforeEach(() => {
+    for (const key of MANAGED_ENV_KEYS) delete process.env[key];
+    process.env.DISPATCH_HOSTED_GROOMER_ENABLED = "true";
+    process.env.DISPATCH_LLM_BASE_URL = "https://llm.example.com";
+    process.env.DISPATCH_LLM_API_KEY = "test-key";
+    process.env.DISPATCH_GROOMER_MODEL = "planner-model";
+  });
+
+  afterAll(() => {
+    for (const key of MANAGED_ENV_KEYS) delete process.env[key];
+  });
+
+  it("binds both stages to DISPATCH_GROOMER_MODEL when the override is unset", () => {
+    const config = getHostedGroomerConfig();
+    expect(config.model).toBe("planner-model");
+    expect(config.exploreModel).toBe("planner-model");
+  });
+
+  it("treats an empty or whitespace override as unset", () => {
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL = "";
+    expect(getHostedGroomerConfig().exploreModel).toBe("planner-model");
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL = "   ";
+    expect(getHostedGroomerConfig().exploreModel).toBe("planner-model");
+  });
+
+  it("binds the exploration stage to the override and keeps the plan model", () => {
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL = "  explore-model  ";
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS = "8192";
+    const config = getHostedGroomerConfig();
+    expect(config.exploreModel).toBe("explore-model");
+    expect(config.model).toBe("planner-model");
+  });
+
+  it("fails clearly when a different exploration model is bound without its window", () => {
+    // #1789 review: without the declaration the exploration stage would
+    // inherit the plan model's derived budget with unmeasured rounds.
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL = "explore-model";
+    expect(() => getHostedGroomerConfig()).toThrow(
+      /DISPATCH_GROOMER_EXPLORE_MODEL binds a different model/,
+    );
+  });
+
+  it("allows a different exploration model once its window is declared", () => {
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL = "explore-model";
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS = "8192";
+    const config = getHostedGroomerConfig();
+    expect(config.exploreModel).toBe("explore-model");
+    expect(config.exploreWindow.tokens).toBe(8192);
+  });
+
+  it("treats binding the same model as no split and needs no window", () => {
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL = "planner-model";
+    const config = getHostedGroomerConfig();
+    expect(config.exploreModel).toBe("planner-model");
+    expect(config.exploreWindow.source).toBe("undeclared");
+  });
+
+  it("derives the exploration budget from the exploration stage's window", () => {
+    process.env.DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS = "262144";
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS = "8192";
+    const config = getHostedGroomerConfig();
+    expect(config.exploration.source).toBe("explore-derived");
+    expect(config.exploration.maxTotalBytes).toBe(Math.floor(8192 * 0.35 * 3.5));
+  });
+
+  it("keeps the legacy derivation when the exploration window is unset", () => {
+    process.env.DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS = "131072";
+    expect(getHostedGroomerConfig().exploration.source).toBe("derived");
+  });
+
+  it("fails clearly on a malformed exploration window at config load", () => {
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS = "not-a-number";
+    expect(() => getHostedGroomerConfig()).toThrow(
+      /DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS must be a whole number of tokens/,
+    );
+  });
+
+  it("a disabled groomer stays disabled and ignores a malformed exploration window", () => {
+    delete process.env.DISPATCH_HOSTED_GROOMER_ENABLED;
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS = "not-a-number";
+    const config = getHostedGroomerConfig();
+    expect(config.enabled).toBe(false);
+    expect(config.exploreModel).toBe("gpt-4o-mini");
+  });
+
+  it("exposes each stage's declared window", () => {
+    process.env.DISPATCH_GROOMER_MAX_CONTEXT_BYTES = "65536";
+    process.env.DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS = "32768";
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS = "8192";
+    const config = getHostedGroomerConfig();
+
+    // The plan stage's window caps the legacy context budget.
+    expect(config.planWindow.source).toBe("declared");
+    expect(config.planWindow.tokens).toBe(32768);
+    expect(config.planWindow.declaredBy).toBe("DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS");
+    expect(config.planWindow.maxContextBytes).toBe(
+      Math.floor(Math.floor(32768 * 3.5) * 0.35),
+    );
+    expect(config.planWindow.maxFindingsBytes).toBe(MAX_FINDINGS_BYTES);
+
+    // The exploration stage's window is its own, and it carries no findings.
+    expect(config.exploreWindow.source).toBe("declared");
+    expect(config.exploreWindow.tokens).toBe(8192);
+    expect(config.exploreWindow.declaredBy).toBe("DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS");
+    expect(config.exploreWindow.maxContextBytes).toBe(
+      Math.floor(Math.floor(8192 * 3.5) * 0.25),
+    );
+    expect(config.exploreWindow.maxFindingsBytes).toBeNull();
+  });
+
+  it("keeps the legacy budgets when no window is declared", () => {
+    process.env.DISPATCH_GROOMER_MAX_CONTEXT_BYTES = "65536";
+    const config = getHostedGroomerConfig();
+
+    expect(config.planWindow.source).toBe("undeclared");
+    expect(config.planWindow.tokens).toBeNull();
+    expect(config.planWindow.maxContextBytes).toBe(config.maxContextBytes);
+    expect(config.planWindow.maxFindingsBytes).toBe(MAX_FINDINGS_BYTES);
+    expect(config.exploreWindow.source).toBe("undeclared");
+    expect(config.exploreWindow.tokens).toBeNull();
+    expect(config.exploreWindow.maxContextBytes).toBe(config.maxContextBytes);
+    expect(config.exploreWindow.maxFindingsBytes).toBeNull();
+  });
+
+  it("leaves the plan window undeclared on a malformed token count", () => {
+    process.env.DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS = "not-a-number";
+    const config = getHostedGroomerConfig();
+    expect(config.planWindow.tokens).toBeNull();
+    expect(config.planWindow.source).toBe("undeclared");
+  });
+
+  it("keeps the plan window undeclared when only the legacy token knob is set", () => {
+    // #1789 review: DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS alone is the legacy
+    // single-model knob — it derives the exploration budget and must not
+    // resize the plan stage's context or add its request preflight.
+    process.env.DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS = "131072";
+    const config = getHostedGroomerConfig();
+    expect(config.planWindow.source).toBe("undeclared");
+    expect(config.planWindow.tokens).toBeNull();
+    expect(config.planWindow.maxContextBytes).toBe(config.maxContextBytes);
+    // The legacy derivation still applies to the exploration budget.
+    expect(config.exploration.source).toBe("derived");
+  });
+
+  it("declares the plan window once the exploration stage is explicitly bound", () => {
+    process.env.DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS = "131072";
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL = "explore-model";
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS = "8192";
+    const config = getHostedGroomerConfig();
+    expect(config.planWindow.source).toBe("declared");
+    expect(config.planWindow.tokens).toBe(131072);
+    expect(config.planWindow.declaredBy).toBe("DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS");
+  });
+
+  it("an explicitly same-model binding also opens the plan-window gate", () => {
+    process.env.DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS = "131072";
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL = "planner-model";
+    const config = getHostedGroomerConfig();
+    expect(config.planWindow.source).toBe("declared");
+    expect(config.planWindow.tokens).toBe(131072);
+  });
+
+  it("an exploration-window declaration also opens the plan-window gate", () => {
+    process.env.DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS = "131072";
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS = "8192";
+    const config = getHostedGroomerConfig();
+    expect(config.planWindow.source).toBe("declared");
+    expect(config.planWindow.tokens).toBe(131072);
+  });
+
+  it("treats a whitespace-only stage binding as unset for the plan-window gate", () => {
+    process.env.DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS = "131072";
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL = "   ";
+    const config = getHostedGroomerConfig();
+    expect(config.planWindow.source).toBe("undeclared");
   });
 });

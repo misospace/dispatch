@@ -56,6 +56,30 @@ describe("groomerSessionId", () => {
     const runId = "ckzq8t2v10000ab12cd34ef56";
     expect(groomerSessionId(`  ${runId}\n`)).toBe(runId);
   });
+
+  describe("exploration-stage pin (#1789)", () => {
+    it("derives a distinct header-safe pin for the exploration stage", () => {
+      // When the exploration stage runs a different model than the plan stage,
+      // run.ts pins it under `<run id>-explore`. A header-safe run id keeps the
+      // readable suffix; the result never equals the plan stage's pin.
+      const runId = "ckzq8t2v10000ab12cd34ef56";
+      const explorePin = groomerSessionId(`${runId}-explore`);
+      expect(explorePin).toMatch(HEADER_SAFE);
+      expect(explorePin).toBe(`${runId}-explore`);
+      expect(explorePin).not.toBe(groomerSessionId(runId));
+    });
+
+    it("derives by digest for an unusable run id, still distinct from the plan pin", () => {
+      // A run id a header cannot hold keeps the suffix through the digest
+      // branch: the explore pin stays header-safe and distinct.
+      const explorePin = groomerSessionId("run id-explore");
+      expect(explorePin).toMatch(HEADER_SAFE);
+      expect(explorePin).toBe(expectedDigest("run id-explore"));
+      expect(explorePin).not.toBe(groomerSessionId("run id"));
+      // Deterministic: every call site of one run agrees on the pin.
+      expect(explorePin).toBe(groomerSessionId("run id-explore"));
+    });
+  });
 });
 
 describe("litellmSessionHeaders", () => {

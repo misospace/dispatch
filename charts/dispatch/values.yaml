@@ -55,6 +55,10 @@ controllers:
           # DISPATCH_LLM_BASE_URL: http://litellm:4000/v1
           # DISPATCH_HOSTED_GROOMER_ENABLED: "true"
           # DISPATCH_GROOMER_MODEL: vision
+          # Optional stage bindings (#1789): separate exploration model and
+          # its context window; unset keeps the single-model default.
+          # DISPATCH_GROOMER_EXPLORE_MODEL: vision-explore
+          # DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS: "131072"
           # DISPATCH_SCHEDULER_ENABLED: "true"
           # DISPATCH_LANE_CONFIG_JSON: '{"lanes":[...]}'
           # DATABASE_URL: from a secretKeyRef, e.g.:

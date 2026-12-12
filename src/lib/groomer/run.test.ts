@@ -163,6 +163,13 @@ import { IssueMutationBusyError } from "@/lib/lease";
 import { setLaneConfig } from "@/lib/lane-config";
 import { computeGroomingIssueFingerprint } from "./freshness";
 import { groomerSessionId } from "./session-affinity";
+import {
+  EXPLORE_CONTEXT_SHARE,
+  MAX_FINDINGS_BYTES,
+  PLAN_CONTEXT_SHARE,
+  PLAN_FINDINGS_SHARE,
+  resolveStageWindow,
+} from "./stage-window";
 
 const mockCandidate: GroomingCandidate = {
   id: "issue-42",
@@ -267,6 +274,7 @@ const mockConfig: HostedGroomerConfig = {
   llmBaseUrl: "https://llm.example.com",
   apiKey: "sk-test",
   model: "gpt-4o-mini",
+  exploreModel: "gpt-4o-mini",
   responseFormat: true,
   timeoutMs: 60000,
   maxContextBytes: 8192,
@@ -282,7 +290,21 @@ const mockConfig: HostedGroomerConfig = {
   maxRounds: 12,
   maxSearchResults: 10,
   maxDirEntries: 60,
-  exploration: { maxTotalBytes: 24576, maxFileBytes: 8192, timeoutMs: 150000, source: "medium" },
+  exploration: { maxTotalBytes: 24576, maxFileBytes: 8192, timeoutMs: 150000, source: "medium", windowTokens: null },
+  planWindow: resolveStageWindow({
+    tokens: null,
+    declaredBy: null,
+    legacyContextBytes: 8192,
+    legacyFindingsBytes: MAX_FINDINGS_BYTES,
+    contextShare: PLAN_CONTEXT_SHARE,
+    findingsShare: PLAN_FINDINGS_SHARE,
+  }),
+  exploreWindow: resolveStageWindow({
+    tokens: null,
+    declaredBy: null,
+    legacyContextBytes: 8192,
+    contextShare: EXPLORE_CONTEXT_SHARE,
+  }),
 };
 
 const LOGIN_TS = "export function redirectAfterLogin(session: Session) {\n  return session.returnTo ?? \"/\";\n}\n";
@@ -963,6 +985,258 @@ describe("runHostedGroomer", () => {
       expect(mocks.exploreRepository).toHaveBeenCalledWith(expect.objectContaining({ sessionId: runId }));
       expect(mocks.callGroomerLLM.mock.calls.length).toBeGreaterThan(0);
       expect(mocks.callGroomerLLM.mock.calls.every(([llm]) => llm.sessionId === runId)).toBe(true);
+    });
+
+    describe("stage model bindings (#1789)", () => {
+      it("binds the exploration loop to the override and the plan stage to the run model", async () => {
+        mocks.getHostedGroomerConfig.mockReturnValue({
+          ...mockConfig,
+          dryRun: true,
+          toolLoopEnabled: true,
+          model: "planner-model",
+          exploreModel: "explore-model",
+        });
+        mocks.exploreRepository.mockResolvedValue(mockExploration);
+
+        const result = await runHostedGroomer();
+
+        expect(result).not.toBeNull();
+        expect(mocks.exploreRepository).toHaveBeenCalledWith(
+          expect.objectContaining({ model: "explore-model" }),
+        );
+        // The plan stage and every one of its calls (schema fallback, retry,
+        // repair turn included) keep the run model.
+        expect(mocks.callGroomerLLM.mock.calls.length).toBeGreaterThan(0);
+        expect(mocks.callGroomerLLM.mock.calls.every(([llm]) => llm.model === "planner-model")).toBe(true);
+      });
+
+      it("records the effective exploration binding on the run", async () => {
+        mocks.getHostedGroomerConfig.mockReturnValue({
+          ...mockConfig,
+          dryRun: true,
+          toolLoopEnabled: true,
+          model: "planner-model",
+          exploreModel: "explore-model",
+        });
+        mocks.exploreRepository.mockResolvedValue(mockExploration);
+
+        await runHostedGroomer();
+
+        const exploredCall = mocks.prisma.groomingRun.update.mock.calls.find(
+          (call) => call[0]?.data?.stage === "explored",
+        );
+        expect(exploredCall).toBeDefined();
+        expect(exploredCall![0].data.contextSummary.exploration.model).toBe("explore-model");
+        // The run row's model column stays the plan stage's model.
+        expect(mocks.prisma.groomingRun.create).toHaveBeenCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({ model: "planner-model" }),
+          }),
+        );
+      });
+
+      it("gives distinct stage models distinct LiteLLM pins", async () => {
+        mocks.getHostedGroomerConfig.mockReturnValue({
+          ...mockConfig,
+          dryRun: true,
+          toolLoopEnabled: true,
+          model: "planner-model",
+          exploreModel: "explore-model",
+        });
+        mocks.exploreRepository.mockResolvedValue(mockExploration);
+
+        await runHostedGroomer();
+
+        // The plan stage keeps the run's pin; the exploration loop gets its
+        // own, so the two model histories never share one deployment pin.
+        const planSessionId = groomerSessionId(mockGroomingRun.id);
+        const exploreSessionId = groomerSessionId(`${mockGroomingRun.id}-explore`);
+        expect(exploreSessionId).not.toBe(planSessionId);
+        expect(mocks.exploreRepository).toHaveBeenCalledWith(
+          expect.objectContaining({ sessionId: exploreSessionId }),
+        );
+        expect(mocks.callGroomerLLM.mock.calls.every(([llm]) => llm.sessionId === planSessionId)).toBe(true);
+      });
+
+      it("keeps the single run pin when both stages share the model", async () => {
+        // The default binding: one model, one pin, exactly the #1677 behavior.
+        mocks.getHostedGroomerConfig.mockReturnValue({
+          ...mockConfig,
+          dryRun: true,
+          toolLoopEnabled: true,
+          model: "planner-model",
+          exploreModel: "planner-model",
+        });
+        mocks.exploreRepository.mockResolvedValue(mockExploration);
+
+        await runHostedGroomer();
+
+        const sessionId = groomerSessionId(mockGroomingRun.id);
+        expect(mocks.exploreRepository).toHaveBeenCalledWith(expect.objectContaining({ sessionId }));
+        expect(mocks.callGroomerLLM.mock.calls.every(([llm]) => llm.sessionId === sessionId)).toBe(true);
+      });
+
+      it("fails the run clearly on a bad stage override before writing any row", async () => {
+        // A malformed exploration window must fail at config load, before the
+        // GroomingRun row exists: no partial run record, no writes.
+        mocks.getHostedGroomerConfig.mockImplementation(() => {
+          throw new Error("DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS must be a whole number of tokens");
+        });
+
+        await expect(runHostedGroomer()).rejects.toThrow(/DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS/);
+        expect(mocks.prisma.groomingRun.create).not.toHaveBeenCalled();
+        expect(mocks.updateIssueLabels).not.toHaveBeenCalled();
+        expect(mocks.addIssueComment).not.toHaveBeenCalled();
+      });
+
+      it("never calls the exploration loop when the tool loop is disabled, whatever the binding", async () => {
+        mocks.getHostedGroomerConfig.mockReturnValue({
+          ...mockConfig,
+          dryRun: true,
+          toolLoopEnabled: false,
+          model: "planner-model",
+          exploreModel: "explore-model",
+        });
+
+        const result = await runHostedGroomer();
+
+        expect(result).not.toBeNull();
+        expect(mocks.exploreRepository).not.toHaveBeenCalled();
+        expect(mocks.callGroomerLLM.mock.calls.every(([llm]) => llm.model === "planner-model")).toBe(true);
+      });
+
+      it("gives a smaller exploration model its own context", async () => {
+        // #1789: the exploration stage's window is smaller than the plan
+        // stage's, so the context the plan model gets is not the context the
+        // exploration model gets.
+        mocks.getHostedGroomerConfig.mockReturnValue({
+          ...mockConfig,
+          dryRun: true,
+          toolLoopEnabled: true,
+          exploreWindow: resolveStageWindow({
+            tokens: 8192,
+            declaredBy: "DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS",
+            legacyContextBytes: 8192,
+            contextShare: EXPLORE_CONTEXT_SHARE,
+          }),
+        });
+        mocks.buildIssueContext.mockImplementation(
+          async (input: { maxContextBytes?: number }) => `context for ${input.maxContextBytes}`,
+        );
+        mocks.exploreRepository.mockResolvedValue(mockExploration);
+
+        await runHostedGroomer();
+
+        const budgets = mocks.buildIssueContext.mock.calls.map(
+          (call) => (call[0] as { maxContextBytes?: number }).maxContextBytes,
+        );
+        expect(budgets).toEqual([8192, 7168]);
+        expect(mocks.exploreRepository).toHaveBeenCalledWith(
+          expect.objectContaining({ prompt: "context for 7168" }),
+        );
+        expect(mocks.callGroomerLLM).toHaveBeenCalledWith(
+          expect.objectContaining({ prompt: "context for 8192" }),
+        );
+      });
+
+      it("reuses one context when both stages carry the same budget", async () => {
+        mocks.getHostedGroomerConfig.mockReturnValue({
+          ...mockConfig,
+          dryRun: true,
+          toolLoopEnabled: true,
+        });
+        mocks.exploreRepository.mockResolvedValue(mockExploration);
+
+        await runHostedGroomer();
+
+        expect(mocks.buildIssueContext).toHaveBeenCalledTimes(1);
+        expect(mocks.exploreRepository).toHaveBeenCalledWith(
+          expect.objectContaining({ prompt: "test context" }),
+        );
+      });
+
+      it("passes the planner's declared window to the model stage", async () => {
+        mocks.getHostedGroomerConfig.mockReturnValue({
+          ...mockConfig,
+          dryRun: true,
+          planWindow: resolveStageWindow({
+            tokens: 4096,
+            declaredBy: "DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS",
+            legacyContextBytes: 8192,
+            legacyFindingsBytes: MAX_FINDINGS_BYTES,
+            contextShare: PLAN_CONTEXT_SHARE,
+            findingsShare: PLAN_FINDINGS_SHARE,
+          }),
+        });
+
+        await runHostedGroomer();
+
+        const llmOptions = mocks.callGroomerLLM.mock.calls[0][0] as {
+          stageWindow?: { tokens: number | null };
+          maxFindingsBytes?: number;
+        };
+        expect(llmOptions.stageWindow?.tokens).toBe(4096);
+        expect(llmOptions.maxFindingsBytes).toBe(2150);
+      });
+
+      it("passes the explorer's declared window to the exploration loop", async () => {
+        // #1789 review: the exploration window must reach the tool loop, or
+        // every round is sent unmeasured however small the window is.
+        const exploreWindow = resolveStageWindow({
+          tokens: 8192,
+          declaredBy: "DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS",
+          legacyContextBytes: 8192,
+          contextShare: EXPLORE_CONTEXT_SHARE,
+        });
+        mocks.getHostedGroomerConfig.mockReturnValue({
+          ...mockConfig,
+          dryRun: true,
+          toolLoopEnabled: true,
+          exploreWindow,
+        });
+        mocks.exploreRepository.mockResolvedValue(mockExploration);
+
+        await runHostedGroomer();
+
+        expect(mocks.exploreRepository).toHaveBeenCalledWith(
+          expect.objectContaining({ stageWindow: exploreWindow }),
+        );
+      });
+
+      it("records the effective stage bindings on the run", async () => {
+        mocks.getHostedGroomerConfig.mockReturnValue({
+          ...mockConfig,
+          dryRun: true,
+          toolLoopEnabled: true,
+          model: "planner-model",
+          exploreModel: "explore-model",
+          planWindow: resolveStageWindow({
+            tokens: 4096,
+            declaredBy: "DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS",
+            legacyContextBytes: 8192,
+            legacyFindingsBytes: MAX_FINDINGS_BYTES,
+            contextShare: PLAN_CONTEXT_SHARE,
+            findingsShare: PLAN_FINDINGS_SHARE,
+          }),
+          exploreWindow: resolveStageWindow({
+            tokens: 8192,
+            declaredBy: "DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS",
+            legacyContextBytes: 8192,
+            contextShare: EXPLORE_CONTEXT_SHARE,
+          }),
+        });
+        mocks.exploreRepository.mockResolvedValue(mockExploration);
+
+        await runHostedGroomer();
+
+        const exploredCall = mocks.prisma.groomingRun.update.mock.calls.find(
+          (call) => call[0]?.data?.stage === "explored",
+        );
+        expect(exploredCall![0].data.contextSummary.stages).toEqual({
+          explore: { model: "explore-model", windowTokens: 8192 },
+          plan: { model: "planner-model", windowTokens: 4096 },
+        });
+      });
     });
 
     it("evidence capture failure does not fail the run", async () => {

@@ -299,6 +299,14 @@ async function executeGroomerRun(
   // cold context on a fresh backend. Derived from the run row, so a run keeps
   // one id for its whole life and two runs never share a pin.
   const sessionId = groomerSessionId(groomingRun.id);
+  // #1789: when the exploration stage is bound to a different model than the
+  // plan stage, the two are distinct model histories and must not share one
+  // LiteLLM pin — a shared id would route both stages to one deployment's
+  // pin. The same model (the default) keeps today's single pin unchanged.
+  const exploreSessionId =
+    config.exploreModel === config.model
+      ? sessionId
+      : groomerSessionId(`${groomingRun.id}-explore`);
 
   // Inference usage attribution (#1790): what each stage of this run asked
   // for and what it spent. The bindings record the effective per-stage model
@@ -709,9 +717,21 @@ async function executeGroomerRun(
         maxSearches: config.maxSearches,
         maxFiles: config.maxContextFiles,
         maxFileBytes: config.maxFileBytes,
-        maxTotalBytes: Math.max(0, Math.floor(config.maxContextBytes * 0.4)),
+        // The repository context rides in both stages' issue context, so its
+        // byte budget follows the smaller of the two stages' context budgets.
+        maxTotalBytes: Math.max(
+          0,
+          Math.floor(Math.min(config.planWindow.maxContextBytes, config.exploreWindow.maxContextBytes) * 0.4),
+        ),
       },
     );
+
+    // The effective binding of each stage (#1789), recorded on the run so the
+    // window a stage actually ran under can be read back afterwards.
+    const stageBindings = {
+      explore: { model: config.exploreModel, windowTokens: config.exploreWindow.tokens },
+      plan: { model: config.model, windowTokens: config.planWindow.tokens },
+    };
 
     // Persist stage context_built with warnings and summary. Repository
     // evidence sources are folded into the snapshot before it is persisted so
@@ -726,13 +746,14 @@ async function executeGroomerRun(
         repositorySources: repositoryContext.sources,
         repositoryQueries: repositoryContext.queries,
         repositoryBytes: repositoryContext.bytes,
+        stages: stageBindings,
         evidence: summarizeEvidenceForPersistence(evidence),
       },
     });
     stage = "context_built";
 
     // Build context
-    const context = await deps.buildContext({
+    const contextInput = {
       number: candidate.number,
       title: analyzed.title,
       body: analyzed.body,
@@ -740,10 +761,26 @@ async function executeGroomerRun(
       labels: analyzed.labels,
       currentLane: candidate.currentLane,
       comments,
-      maxContextBytes: config.maxContextBytes,
       repositoryContext,
       untrustedAuthors,
+    };
+    const context = await deps.buildContext({
+      ...contextInput,
+      maxContextBytes: config.planWindow.maxContextBytes,
     });
+
+    // The exploration stage gets its own context when its window is smaller
+    // than the plan stage's (#1789): the plan stage's context is sized for the
+    // plan model and would overflow the exploration model's window. Equal
+    // budgets reuse the one string, so the legacy path still builds it once.
+    const exploreContext =
+      !config.toolLoopEnabled ||
+      config.exploreWindow.maxContextBytes === config.planWindow.maxContextBytes
+        ? context
+        : await deps.buildContext({
+            ...contextInput,
+            maxContextBytes: config.exploreWindow.maxContextBytes,
+          });
 
     // Let the groomer drive its own look at the repository. This is where it
     // finds the files the issue is actually about; the issue itself is usually
@@ -753,9 +790,11 @@ async function executeGroomerRun(
       ? await deps.exploreRepository({
           baseUrl: config.llmBaseUrl!,
           apiKey: config.apiKey!,
-          model: config.model,
+          // #1789: the exploration stage's own model binding; the plan stage
+          // below keeps `config.model`.
+          model: config.exploreModel,
           repoFullName: candidate.repoFullName,
-          prompt: context,
+          prompt: exploreContext,
           timeoutMs: config.exploration.timeoutMs,
           maxRounds: config.maxRounds,
           maxTotalBytes: config.exploration.maxTotalBytes,
@@ -763,7 +802,11 @@ async function executeGroomerRun(
           maxFileBytes: config.exploration.maxFileBytes,
           maxDirEntries: config.maxDirEntries,
           pinnedRef: evidence.headSha ?? undefined,
-          sessionId,
+          sessionId: exploreSessionId,
+          // #1789: the exploration stage's declared window bounds every
+          // round's complete request; undeclared means the legacy unmeasured
+          // path.
+          stageWindow: config.exploreWindow,
           report: reportInference,
         })
       : null;
@@ -797,8 +840,12 @@ async function executeGroomerRun(
           repositoryBytes: repositoryContext.bytes,
           relatedWorkQueries: exploration.relatedWorkQueries,
           relatedWorkRefs: exploration.relatedWorkRefs,
+          stages: stageBindings,
           evidence: summarizeEvidenceForPersistence(evidence),
           exploration: {
+            // The effective exploration-stage model binding (#1789); the plan
+            // stage's model stays the run row's `model` column.
+            model: config.exploreModel,
             budget: config.exploration,
             files: exploration.files,
             ask: exploration.ask,
@@ -842,6 +889,10 @@ async function executeGroomerRun(
         prompt: context,
         timeoutMs: config.timeoutMs,
         explorationFindings: exploration?.findings,
+        maxFindingsBytes: config.planWindow.maxFindingsBytes ?? undefined,
+        // #1789: the plan stage's declared window bounds its COMPLETE
+        // request; the repair turn carries it too.
+        stageWindow: config.planWindow,
         evidenceCatalog,
         sessionId,
         stage: "planning",
