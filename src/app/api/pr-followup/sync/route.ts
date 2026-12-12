@@ -223,7 +223,12 @@ export async function POST(request: NextRequest) {
         const checksUrl = `${githubApi}/repos/${owner}/${repo}/commits/${pr.head?.ref ?? ""}/check-runs?status=completed&per_page=100`;
         const [comments, reviews, reviewComments, checkRuns, mergeState] = await Promise.all([
           fetchPaginated<GithubComment>(commentsUrl, 100).catch(() => [] as GithubComment[]),
-          fetchPaginated<GithubReview>(reviewsUrl, 100).catch(() => [] as GithubReview[]),
+          // Paginate to the END: GitHub returns reviews oldest-first, so a
+          // record cap truncates the NEWEST reviews — exactly the ones review
+          // evidence ingestion and the #1817 restore-time reconciliation need
+          // (a superseding approval past a cap would read as absent). Same
+          // reason the `fetchPullRequestReviews` adapter paginates fully.
+          fetchPaginated<GithubReview>(reviewsUrl).catch(() => [] as GithubReview[]),
           fetchPaginated<GithubReviewComment>(reviewCommentsUrl, 100).catch(() => [] as GithubReviewComment[]),
           fetchPaginated<GithubCheckRun>(
             checksUrl,
@@ -484,6 +489,18 @@ export async function POST(request: NextRequest) {
               // the head the clearing was observed at, so a re-conflict at this
               // head still reads as a transition rather than a replay.
               headSha: prHeadSha,
+              // #1817 review: the restore-time reconciliation reads the PR's
+              // live reviews — the same read this sweep already made — so a
+              // restore re-reconciles the evidence against the forge instead
+              // of a historical ledger bit. A failed fetch yields [], which
+              // keeps every finding standing (conservative).
+              liveReviews: reviews.map((review) => ({
+                id: review.id == null ? "" : String(review.id),
+                actorLogin: review.user?.login ?? null,
+                state: review.state ?? null,
+                commitId: review.commit_id ?? null,
+                submittedAt: review.submitted_at ?? null,
+              })),
             });
           }
         }

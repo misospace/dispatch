@@ -14,7 +14,7 @@ export { getExplicitEscalationLane, linkedIssueEscalationClassified, linkedIssue
 export type { LinkedIssueEscalationClassification } from "./pr-fix-queue/escalation-lane";
 export { demoteEscalatedIssueForOpenPr, escalationDemotionAuditNote } from "./pr-fix-queue/escalation-demotion";
 export type { EscalationDemotionInput, EscalationDemotionResult } from "./pr-fix-queue/escalation-demotion";
-export { buildPrFixBlockedContext } from "./pr-fix-queue/evidence";
+export { buildPrFixBlockedContext, readReviewEvidenceRows, holdsActionableReviewEvidence } from "./pr-fix-queue/evidence";
 export type { EvidenceObservation } from "./pr-fix-queue/evidence";
 export { maxPrFixStagnation, attemptHeadAdvanced, externalWaitCooldownMs, reconcileExternalWaitTriggers } from "./pr-fix-queue/external-wait";
 export { ackPrFixHandout, reclaimStalePrFixHandouts } from "./pr-fix-queue/claim-handout";

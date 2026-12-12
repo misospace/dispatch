@@ -1,6 +1,7 @@
 import { extractUrlsFromText } from "../pr-fix-surfacing";
 import { fetchPullRequestHeadSha } from "../github-prs";
 import { isPrFixEvidenceKind, ledgerRowsToPostDispatchEntries, normalizeEvidenceContentSignature } from "../pr-fix-evidence";
+import { isReviewEvidenceKind, type ReviewEvidenceLedgerIdentity } from "./review-reconciliation";
 import { type PrFixQueueClient } from "./client";
 import { laneLabel, parseEvidenceObservedAt } from "./shared";
 import { type EnqueuePrFixInput } from "./inputs";
@@ -72,6 +73,48 @@ export async function readEvidenceLedgerView(
     repeatedSignature = (matches ?? []).some((row: any) => row.identity !== input.evidenceKey);
   }
   return { records: true, prior: prior ?? null, repeatedSignature };
+}
+
+/**
+ * The item's durable REVIEW evidence (#1817): the recorded review /
+ * review_comment identities and their CURRENT actionability.
+ *
+ * The ledger is the authority for "does this row still hold review work": a
+ * finding's actionability is its recorded version's flag, never the prose the
+ * row carries. The kind filter is applied HERE as well as in the query, so a
+ * client that ignores the `in` predicate can never turn a merge-conflict
+ * baseline into a review finding.
+ */
+export async function readReviewEvidenceRows(
+  tx: PrFixQueueClient,
+  itemId: string,
+): Promise<ReviewEvidenceLedgerIdentity[]> {
+  if (!tx.prFixEvidence) return [];
+  const rows = await tx.prFixEvidence.findMany({
+    where: { itemId, kind: { in: ["review", "review_comment"] } },
+  });
+  return (rows ?? [])
+    .filter((row: any) => isReviewEvidenceKind(row.kind))
+    .map((row: any) => ({
+      identity: String(row.identity),
+      kind: String(row.kind ?? ""),
+      // Only an explicit false clears: a missing flag reads as actionable.
+      actionable: row.actionable !== false,
+    }));
+}
+
+/**
+ * Whether the item's durable ledger still holds at least one ACTIONABLE
+ * review / review_comment identity (#1817) — the premise for routing a
+ * conflicted review row's prerequisite through the mechanical lane, and for
+ * restoring it afterwards.
+ */
+export async function holdsActionableReviewEvidence(
+  tx: PrFixQueueClient,
+  itemId: string,
+): Promise<boolean> {
+  const rows = await readReviewEvidenceRows(tx, itemId);
+  return rows.some((row) => row.actionable);
 }
 
 /**

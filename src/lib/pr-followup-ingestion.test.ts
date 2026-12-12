@@ -2410,10 +2410,37 @@ describe("durable evidence fields (#1249)", () => {
 // all, so this is the smallest ledger-capable fake: lookup by (repo, pr) plus
 // the pinned counter claim the record-only path makes.
 
+function sameValue(a: unknown, b: unknown): boolean {
+  if (a instanceof Date && b instanceof Date) return a.getTime() === b.getTime();
+  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+}
+
+function matchesWhere(row: any, where: any): boolean {
+  for (const [key, cond] of Object.entries(where ?? {})) {
+    const value = row[key];
+    if (cond !== null && typeof cond === "object" && !(cond instanceof Date) && !Array.isArray(cond)) {
+      const ops = cond as Record<string, unknown>;
+      for (const [op, operand] of Object.entries(ops)) {
+        if (op === "equals") {
+          if (!sameValue(value, operand)) return false;
+        } else if (op === "in") {
+          if (!(operand as unknown[]).includes(value)) return false;
+        } else {
+          throw new Error(`test fake: unsupported where operator ${key}.${op}`);
+        }
+      }
+      continue;
+    }
+    if (!sameValue(value, cond)) return false;
+  }
+  return true;
+}
+
 function makeLedgerClient() {
   const items: any[] = [];
   const ledger: any[] = [];
   const history: any[] = [];
+  const runs: any[] = [];
   let seq = 0;
   const applyData = (row: any, data: any) => {
     for (const [key, value] of Object.entries(data ?? {})) {
@@ -2428,6 +2455,29 @@ function makeLedgerClient() {
     items,
     ledger,
     history,
+    runs,
+    // #1817 review: the attempt-writer run ledger (#1840). Rows are seeded
+    // per test with the attempt identity `(prFixQueueItemId, prFixGeneration)`
+    // `tasks/report` would stamp; the classifier's live check reads
+    // `finishedAt: null`, its settled check orders the finished runs newest
+    // first. An empty surface reads every attempt `unknown` — fail closed.
+    agentRun: {
+      findFirst: async ({ where }: any) => {
+        const hits = runs.filter(
+          (run) =>
+            run.prFixQueueItemId === where.prFixQueueItemId &&
+            run.prFixGeneration === where.prFixGeneration &&
+            (where.finishedAt === undefined ||
+              (where.finishedAt === null ? run.finishedAt == null : run.finishedAt === where.finishedAt)),
+        );
+        if (where.orderBy?.finishedAt === "desc") {
+          return (
+            [...hits].sort((a, b) => (b.finishedAt?.getTime?.() ?? 0) - (a.finishedAt?.getTime?.() ?? 0))[0] ?? null
+          );
+        }
+        return hits[0] ?? null;
+      },
+    },
     issue: { findFirst: async () => null },
     prFixQueueItem: {
       findUnique: async ({ where }: any) =>
@@ -2444,6 +2494,13 @@ function makeLedgerClient() {
           feedback: [],
           evidenceKeys: [],
           postDispatchEvidenceKeys: [],
+          // Schema defaults (PrFixQueueItem): the hand-out record columns
+          // exist on every row — a CAS pin's `equals: []` must match an
+          // untouched row, exactly as Postgres materializes the default.
+          agentHandouts: [],
+          handoutAcks: [],
+          handoutAckTimes: [],
+          handoutReceipts: [],
           ...data,
         };
         items.push(row);
@@ -2456,11 +2513,11 @@ function makeLedgerClient() {
         return row;
       },
       updateMany: async ({ where, data }: any) => {
-        const hit = items.filter(
-          (r) =>
-            r.id === where.id &&
-            (where.evidenceSequence === undefined || r.evidenceSequence === where.evidenceSequence),
-        );
+        // #1817 review: enforce the full CAS predicate, the way Postgres
+        // re-checks the UPDATE — a restore or settle pinned on the dispatch /
+        // receipt / evidence-sequence identity it read misses when a
+        // concurrent write moved any of them.
+        const hit = items.filter((r) => matchesWhere(r, where));
         for (const row of hit) applyData(row, data);
         return { count: hit.length };
       },
@@ -2995,6 +3052,394 @@ describe("clearResolvedConflictItems ledger baseline (#1276 review)", () => {
 
     expect(cleared).toBe(true);
     expect(item.status).toBe("FIXED");
+  });
+});
+
+// ─── Review-lane restore after the rebase prerequisite clears (#1817) ────────
+//
+// A REBASE row that carries the live CONFLICTING marker is a REVIEW row
+// routed through the mechanical lane (the prerequisite flip): the conflict
+// clearing is its PREREQUISITE's success, not the review work's — the
+// remaining review fixes must become eligible again under the ORIGINAL
+// ownership/classification. A row that holds no actionable review evidence is
+// a pure rebase row: the marker is cleared and the row's status/type are left
+// alone (the next sweep settles it through the ordinary conflict-resolved
+// path).
+
+describe("review-lane restore after the rebase prerequisite clears (#1817)", () => {
+  beforeEach(() => {
+    process.env.PR_FOLLOWUP_BOT_IDENTITIES = "itsmiso-ai";
+    evidenceEnqueueInputs.length = 0;
+  });
+
+  afterEach(() => {
+    delete process.env.PR_FOLLOWUP_BOT_IDENTITIES;
+  });
+
+  const CONFLICT = {
+    repoFullName: "org/repo",
+    headRepoFullName: "org/repo",
+    prNumber: 42,
+    branch: "fix/test",
+    url: "https://github.com/org/repo/pull/42",
+    title: "Fix test",
+    author: "itsmiso-ai",
+    mergeable: "CONFLICTING",
+    headSha: "head-1",
+    source: "sync",
+  } as const;
+
+  /**
+   * A REBASE row in the prerequisite state: the live conflict marker plus a
+   * review finding in the durable ledger. The ledger's actionability is what
+   * distinguishes a review row from a pure rebase row.
+   *
+   * #1817 review: the row carries dispatch evidence (a hand-out record) AND
+   * its settlement proof — the attempt-writer run ledger holds a FINISHED run
+   * stamped with the attempt identity, finished past the settlement grace. A
+   * synthetic QUEUED row with receipts alone is not proof of settlement: the
+   * writer gate defers on it. `options.runFinishedAt` overrides the run's
+   * finish time for the live/settling/unknown-writer tests.
+   */
+  async function prerequisiteRow(
+    client: any,
+    options: { actionable?: boolean; dispatched?: boolean; runFinishedAt?: Date | null } = {},
+  ) {
+    await ingestMergeConflict(client, CONFLICT);
+    const item = client.items[0];
+    item.conflictState = "CONFLICTING";
+    item.conflictHeadSha = "head-1";
+    item.conflictFlaggedAt = new Date(Date.UTC(2026, 10, 8, 13, 0, 0));
+    item.lane = "ESCALATED";
+    item.claimant = "pr-author-bot";
+    item.claimantSource = "pr-author";
+    item.reason = "Review feedback needs fixes";
+    item.feedback = ["rename the helper"];
+    item.attemptType = "REBASE";
+    if (options.dispatched !== false) {
+      item.dispatchedGeneration = item.generation;
+      item.dispatchedAt = new Date(Date.UTC(2026, 10, 8, 12, 0, 0));
+      item.agentHandouts = ["alpha@1"];
+      item.handoutReceipts = ["receipt-1"];
+      item.handoutAcks = ["alpha@1"];
+      // Advisory telemetry only (#1842): a finished run stamped with the
+      // attempt identity, an hour old — past the settlement grace, so the
+      // writer classifies `settled`. It never authorizes a restore: the
+      // dispatch evidence above is what the gate defers on.
+      client.runs.push({
+        id: `run-${item.id}`,
+        prFixQueueItemId: item.id,
+        prFixGeneration: item.generation,
+        finishedAt: options.runFinishedAt === undefined ? new Date(Date.now() - 3_600_000) : options.runFinishedAt,
+      });
+    }
+    client.ledger.push({
+      itemId: item.id,
+      identity: "review:org/repo#42:r1",
+      kind: "review",
+      version: "state=changes_requested|commit=abc123",
+      sequence: 1,
+      actionable: options.actionable ?? true,
+    });
+    return item;
+  }
+
+  const CLEARED = {
+    repoFullName: CONFLICT.repoFullName,
+    prNumber: CONFLICT.prNumber,
+    mergeable: "MERGEABLE",
+    headSha: "head-2",
+  } as const;
+
+  it("re-queues a verified undispatched prerequisite row onto the review lane when the conflict clears", async () => {
+    const client = makeLedgerClient();
+    const item = await prerequisiteRow(client, { dispatched: false });
+
+    const cleared = await clearResolvedConflictItems(client, CLEARED);
+
+    expect(cleared).toBe(true);
+    expect(item.type, "the remaining review fixes become eligible again").toBe("REVIEW_FEEDBACK");
+    expect(item.status).toBe("QUEUED");
+    expect(item.generation, "a fresh attempt").toBe(2);
+    expect(item.attemptType ?? null, "the per-attempt lane stamp is cleared").toBeNull();
+    expect(item.agentHandouts, "no hand-out records ride into the fresh attempt").toEqual([]);
+    expect(item.attemptHeadSha, "the attempt baseline is refreshed to the observed head").toBe("head-2");
+    expect(item.conflictState ?? null, "the marker is cleared in the same fenced write").toBeNull();
+    expect(item.conflictHeadSha ?? null).toBeNull();
+    expect(item.conflictFlaggedAt ?? null).toBeNull();
+    expect(item.claimant, "the original ownership is preserved").toBe("pr-author-bot");
+    expect(item.lane, "the original classification is preserved").toBe("ESCALATED");
+    expect(item.reason, "the review reason is kept").toBe("Review feedback needs fixes");
+    expect(item.feedback).toEqual(["rename the helper"]);
+  });
+
+  it("clears the marker and leaves a pure rebase row's state alone", async () => {
+    const client = makeLedgerClient();
+    await ingestMergeConflict(client, CONFLICT);
+    const item = client.items[0];
+    item.conflictState = "CONFLICTING";
+    item.conflictHeadSha = "head-1";
+    item.conflictFlaggedAt = new Date(Date.UTC(2026, 10, 8, 13, 0, 0));
+
+    const cleared = await clearResolvedConflictItems(client, CLEARED);
+
+    expect(cleared).toBe(true);
+    expect(item.type, "a pure rebase row is not re-routed").toBe("REBASE");
+    expect(item.status, "the row's status is left alone").toBe("QUEUED");
+    expect(item.generation).toBe(1);
+    expect(item.conflictState ?? null).toBeNull();
+  });
+
+  it("reopens a FIXED prerequisite row: the rebase finished, the review work did not", async () => {
+    const client = makeLedgerClient();
+    const item = await prerequisiteRow(client);
+    // The rebase executor's success report settles the row FIXED — the
+    // PREREQUISITE is done, the review work is not.
+    item.status = "FIXED";
+    item.generation = 2;
+    item.attemptType = "REBASE";
+
+    const cleared = await clearResolvedConflictItems(client, CLEARED);
+
+    expect(cleared).toBe(true);
+    expect(item.type, "the remaining review fixes become eligible again").toBe("REVIEW_FEEDBACK");
+    expect(item.status).toBe("QUEUED");
+    expect(item.generation, "a fresh attempt").toBe(3);
+    expect(item.conflictState ?? null).toBeNull();
+    expect(item.claimant, "the original ownership is preserved").toBe("pr-author-bot");
+    expect(item.feedback).toEqual(["rename the helper"]);
+  });
+
+  it("does not re-queue a row whose review evidence is cleared", async () => {
+    const client = makeLedgerClient();
+    const item = await prerequisiteRow(client, { actionable: false });
+
+    const cleared = await clearResolvedConflictItems(client, CLEARED);
+
+    expect(cleared).toBe(true);
+    expect(item.type, "the findings no longer stand — nothing to restore").toBe("REBASE");
+    expect(item.status).toBe("QUEUED");
+    expect(item.generation, "no fresh attempt is minted").toBe(1);
+    expect(item.conflictState ?? null).toBeNull();
+  });
+
+  // ─── #1817 review: the restore never races a writer ─────────────────────
+  //
+  // The restore opens a fresh attempt and erases the per-generation hand-out
+  // records, so a mergeability observation alone is never enough: a QUEUED
+  // row restores only when verified UNDISPATCHED at the current generation,
+  // a FIXED row's settlement landed by definition, and ANY current dispatch
+  // evidence defers — generation-level attempt-writer telemetry is advisory
+  // only (#1842) and must never authorize clearing a hand-out. The write is
+  // pinned on the dispatch / receipt / evidence-sequence identity the
+  // decision read.
+
+  it("holds the restore against a live acknowledged writer: the marker stays", async () => {
+    const client = makeLedgerClient();
+    const item = await prerequisiteRow(client, { runFinishedAt: null });
+    // The run row is UNFINISHED: the writer is still executing on this
+    // attempt. A QUEUED row with a live writer is exactly what the old
+    // mergeability-only restore erased.
+
+    const cleared = await clearResolvedConflictItems(client, CLEARED);
+
+    expect(cleared, "a live writer's attempt is never erased by a mergeability read").toBe(false);
+    expect(item.type).toBe("REBASE");
+    expect(item.status).toBe("QUEUED");
+    expect(item.generation, "no fresh attempt minted").toBe(1);
+    expect(item.agentHandouts).toEqual(["alpha@1"]);
+    expect(item.handoutReceipts).toEqual(["receipt-1"]);
+    expect(item.conflictState, "the marker is preserved while waiting").toBe("CONFLICTING");
+  });
+
+  it("holds the restore against a settling writer: the report's settlement may still land", async () => {
+    const client = makeLedgerClient();
+    const item = await prerequisiteRow(client, { runFinishedAt: new Date() });
+    // Finished INSIDE the settlement grace: tasks/report persists the run
+    // before it settles the row, so the terminal outcome may still resolve.
+    // Restoring now would fence the in-flight settlement out as stale.
+
+    const cleared = await clearResolvedConflictItems(client, CLEARED);
+
+    expect(cleared).toBe(false);
+    expect(item.type).toBe("REBASE");
+    expect(item.generation, "no fresh attempt minted").toBe(1);
+    expect(item.conflictState, "the marker is preserved while waiting").toBe("CONFLICTING");
+  });
+
+  it("holds the restore against an unknown writer with dispatch evidence", async () => {
+    const client = makeLedgerClient();
+    const item = await prerequisiteRow(client);
+    client.runs.length = 0; // no attempt-scoped evidence at all
+    // The writer may still be running without having reported (or the run
+    // rows were pruned). Fail CLOSED: dispatch evidence is present, so the
+    // attempt's state cannot be established and the restore defers.
+
+    const cleared = await clearResolvedConflictItems(client, CLEARED);
+
+    expect(cleared).toBe(false);
+    expect(item.type).toBe("REBASE");
+    expect(item.generation, "no fresh attempt minted").toBe(1);
+    expect(item.handoutReceipts).toEqual(["receipt-1"]);
+    expect(item.conflictState, "the marker is preserved while waiting").toBe("CONFLICTING");
+  });
+
+  it("restores a verified undispatched row: no writer exists to fence", async () => {
+    const client = makeLedgerClient();
+    const item = await prerequisiteRow(client, { dispatched: false });
+    // Never handed out: no dispatch stamp, no hand-out records, no runs —
+    // there is no writer for the restore to race.
+
+    const cleared = await clearResolvedConflictItems(client, CLEARED);
+
+    expect(cleared).toBe(true);
+    expect(item.type).toBe("REVIEW_FEEDBACK");
+    expect(item.status).toBe("QUEUED");
+    expect(item.generation, "a fresh attempt").toBe(2);
+    expect(item.conflictState ?? null).toBeNull();
+  });
+
+  it("a concurrent hand-out that lands mid-sweep misses the restore's CAS pin", async () => {
+    const client = makeLedgerClient();
+    // Undispatched at the decision read: the gate passes, and the rendezvous
+    // below lands the hand-out in the read→write gap — the CAS pins the EXACT
+    // undispatched identity the decision read, so the append misses them.
+    const item = await prerequisiteRow(client, { dispatched: false });
+
+    // Materialized reads: the clear's `existing` is a snapshot, not a live
+    // pointer a concurrent write mutates in place.
+    const originalFindUnique = client.prFixQueueItem.findUnique;
+    client.prFixQueueItem.findUnique = async (args: any) => {
+      const row = await originalFindUnique(args);
+      return row ? structuredClone(row) : null;
+    };
+    // Rendezvous: the hand-out lands just before the clear's write, the way
+    // a committed concurrent transaction lands before Postgres re-checks the
+    // UPDATE predicate. The restore's dispatch/receipt pins miss it.
+    let interleaved = false;
+    const originalUpdateMany = client.prFixQueueItem.updateMany;
+    client.prFixQueueItem.updateMany = async (args: any) => {
+      if (!interleaved) {
+        interleaved = true;
+        item.dispatchedGeneration = item.generation;
+        item.dispatchedAt = new Date();
+        item.agentHandouts = ["alpha@1", "beta@2"];
+        item.handoutAcks = ["alpha@1", "beta@2"];
+        item.handoutReceipts = ["receipt-1", "receipt-2"];
+      }
+      return originalUpdateMany(args);
+    };
+
+    const cleared = await clearResolvedConflictItems(client, CLEARED);
+
+    expect(interleaved).toBe(true);
+    expect(cleared, "the stale restore must miss the newer hand-out's pin").toBe(false);
+    expect(item.type, "the newer writer keeps the row").toBe("REBASE");
+    expect(item.status).toBe("QUEUED");
+    expect(item.generation, "no fresh attempt minted under the new writer").toBe(1);
+    expect(item.handoutReceipts).toEqual(["receipt-1", "receipt-2"]);
+    expect(item.conflictState, "the marker survives a given-up restore").toBe("CONFLICTING");
+  });
+
+  it("holds the restore on settled telemetry while a current receipt stands (#1842)", async () => {
+    const client = makeLedgerClient();
+    const item = await prerequisiteRow(client);
+    // The success report's run is stamped and finished past the grace
+    // (settled), but the row STILL carries its hand-out receipt: the
+    // classifier is generation-level ADVISORY telemetry — an old finished
+    // report says nothing about receipt rotation, and a new receipt in the
+    // same generation may belong to a writer the gate cannot see. Telemetry
+    // never authorizes clearing a hand-out: the marker and the receipt
+    // stay, and normal settlement or the operator's explicit release (#1842)
+    // moves the row.
+
+    const cleared = await clearResolvedConflictItems(client, CLEARED);
+
+    expect(cleared, "aged telemetry is not affirmative authorization").toBe(false);
+    expect(item.type).toBe("REBASE");
+    expect(item.status).toBe("QUEUED");
+    expect(item.generation, "no fresh attempt minted").toBe(1);
+    expect(item.handoutReceipts, "the current receipt is preserved").toEqual(["receipt-1"]);
+    expect(item.agentHandouts).toEqual(["alpha@1"]);
+    expect(item.conflictState, "the marker is preserved while waiting").toBe("CONFLICTING");
+  });
+
+  it("defers the whole clear on an UNKNOWN mergeability observation", async () => {
+    const client = makeLedgerClient();
+    const item = await prerequisiteRow(client);
+
+    const cleared = await clearResolvedConflictItems(client, { ...CLEARED, mergeable: "UNKNOWN" });
+
+    expect(cleared, "an unverified read never settles the prerequisite").toBe(false);
+    expect(item.type).toBe("REBASE");
+    expect(item.status).toBe("QUEUED");
+    expect(item.generation).toBe(1);
+    expect(item.conflictState, "the marker survives the unverified observation").toBe("CONFLICTING");
+  });
+
+  // ─── #1817 review: the restore re-reconciles, not a historical bit ──────
+
+  it("re-reconciles at restore: the reviewer's own later review at the observed head clears the finding", async () => {
+    const client = makeLedgerClient();
+    const item = await prerequisiteRow(client);
+
+    const cleared = await clearResolvedConflictItems(client, {
+      ...CLEARED,
+      // The forge's live reviews: the original CHANGES_REQUESTED, then the
+      // SAME reviewer's own APPROVED review written against the observed
+      // head — an affirmative disposition that withdraws the earlier request.
+      liveReviews: [
+        {
+          id: "r1",
+          actorLogin: "octocat",
+          state: "CHANGES_REQUESTED",
+          commitId: "abc123",
+          submittedAt: "2026-10-01T10:00:00Z",
+        },
+        {
+          id: "r2",
+          actorLogin: "octocat",
+          state: "APPROVED",
+          commitId: "head-2",
+          submittedAt: "2026-10-02T10:00:00Z",
+        },
+      ],
+    });
+
+    expect(cleared).toBe(true);
+    expect(item.type, "the finding is superseded — nothing to restore").toBe("REBASE");
+    expect(item.status).toBe("QUEUED");
+    expect(item.generation, "no fresh attempt minted").toBe(1);
+    expect(item.conflictState ?? null).toBeNull();
+  });
+
+  it("re-reconciles at restore: a PENDING or COMMENTED later review never clears a standing finding", async () => {
+    for (const later of [
+      { id: "r2", actorLogin: "octocat", state: "PENDING", commitId: "head-2", submittedAt: "2026-10-02T10:00:00Z" },
+      { id: "r3", actorLogin: "octocat", state: "COMMENTED", commitId: "head-2", submittedAt: "2026-10-02T10:00:00Z" },
+    ]) {
+      const client = makeLedgerClient();
+      const item = await prerequisiteRow(client, { dispatched: false });
+
+      const cleared = await clearResolvedConflictItems(client, {
+        ...CLEARED,
+        liveReviews: [
+          {
+            id: "r1",
+            actorLogin: "octocat",
+            state: "CHANGES_REQUESTED",
+            commitId: "abc123",
+            submittedAt: "2026-10-01T10:00:00Z",
+          },
+          later,
+        ],
+      });
+
+      expect(cleared).toBe(true);
+      expect(item.type, `a ${later.state} review is not an affirmative disposition`).toBe("REVIEW_FEEDBACK");
+      expect(item.status).toBe("QUEUED");
+      expect(item.generation, "the restore re-queues the standing work").toBe(2);
+    }
   });
 });
 

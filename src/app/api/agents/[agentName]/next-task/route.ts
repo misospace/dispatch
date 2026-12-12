@@ -1176,11 +1176,35 @@ export async function GET(
             (confirmed.attemptType ?? dispatchedLane) === "REVIEW_FEEDBACK"
               ? confirmed.mergeConflict
               : null;
+          // #1817: the canonical mechanical wall is the REBASE lane's worker
+          // contract, composed at the HAND-OUT boundary. A prerequisite-flipped
+          // row preserves the review work's reason/feedback (the restore needs
+          // them), so its hand-out carries no persisted wall: ship the canonical
+          // rebase work item instead of the review text, so the rebase executor
+          // receives the #1327 contract — including the structured-refusal
+          // instruction the model phase depends on — instead of review findings
+          // it must not act on. The review evidence stays durable on the row and
+          // the ledger and returns with the restore. Pure rebase rows carry the
+          // persisted wall and ship untouched; the model-assist path keeps its
+          // own composition.
+          const rebaseHandout = !modelAssist && (confirmed.attemptType ?? dispatchedLane) === "REBASE";
+          // Every persisted REBASE row's reason IS the mechanical work item
+          // (all creators compose it from `rebaseWorkItem`); a prerequisite-
+          // flipped row keeps the review work's reason instead. The reason is
+          // the lane's identity signal, so it — not a feedback substring —
+          // decides whether a persisted wall ships untouched.
+          const persistedMechanicalWall =
+            rebaseHandout &&
+            typeof confirmed.reason === "string" &&
+            confirmed.reason.startsWith("Mechanical rebase");
+          const canonicalRebaseWorkItem = rebaseWorkItem("CONFLICTING");
           const taskReasons = modelAssist
             ? [confirmed.reason, ...rebaseModelAssistFeedback()]
-            : reviewConflict
-              ? [...reasons, reviewFeedbackRebaseInstruction(reviewConflict.observedHeadSha)]
-              : reasons;
+            : rebaseHandout && !persistedMechanicalWall
+              ? [canonicalRebaseWorkItem.reason, canonicalRebaseWorkItem.feedback]
+              : reviewConflict
+                ? [...reasons, reviewFeedbackRebaseInstruction(reviewConflict.observedHeadSha)]
+                : reasons;
           return createFollowupPrTask({
             agentName,
             lane: confirmed.lane ?? undefined,

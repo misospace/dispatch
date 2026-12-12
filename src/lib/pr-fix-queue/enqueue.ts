@@ -2,6 +2,7 @@ import { Prisma } from "@prisma/client";
 import { normalizePrFixLane, normalizePrFixOutcome, normalizePrFixType, PrFixDecisionContext, PrFixLane, PrFixOutcome, PrFixStatus } from "@/types";
 import { type PrFixUnblockOutcome, surfacePrFixBlocked, surfacePrFixParked, surfacePrFixUnblocked } from "../pr-fix-surfacing";
 import { isPrFixEvidenceKind, type PrFixEvidenceKind } from "../pr-fix-evidence";
+import { fetchPullRequestReviews } from "../github-prs";
 import { parseStoredExternalWait } from "../pr-fix-external-wait";
 import { evaluateRecovery, recoveryCooldownMs, type RecoveryDecision } from "../pr-fix-recovery";
 import { ingestionClaimantPatch, resolveIngestionClaimant } from "../pr-fix-ownership";
@@ -11,9 +12,10 @@ import { rebaseExecutorClaimantExclusion } from "./lane-admission";
 import { rebaseEpisodeIdentity } from "./rebase-transfer";
 import { type CreateLinkedPrFixInput, type EnqueuePrFixInput } from "./inputs";
 import { linkedIssueEscalationClassified, linkedIssueEscalationClassifiedLocked, type LinkedIssueEscalationClassification } from "./escalation-lane";
-import { appendPostDispatchEvidenceEntry, buildPrFixBlockedContext, carriesLedgerFields, encodePostDispatchEvidenceKey, readEvidenceLedgerView, recordEvidenceTransition, type EvidenceLedgerView, type EvidenceObservation } from "./evidence";
+import { appendPostDispatchEvidenceEntry, buildPrFixBlockedContext, carriesLedgerFields, encodePostDispatchEvidenceKey, readEvidenceLedgerView, readReviewEvidenceRows, recordEvidenceTransition, type EvidenceLedgerView, type EvidenceObservation } from "./evidence";
 import { attemptHeadAdvanced, maxPrFixStagnation } from "./external-wait";
 import { freshAttemptGeneration } from "./handout";
+import { reconcileReviewEvidence, type ReviewEvidenceLiveReview, type ReviewEvidenceReconciliation } from "./review-reconciliation";
 
 /**
  * A GitHub Actions run/job URL: what the pre-#1098 ingestion stored as an
@@ -66,6 +68,70 @@ async function recordDemotionAuditNote(
   });
 }
 
+/**
+ * The PR's live reviews, read ONCE per REBASE observation (#1817). A failed
+ * or truncated read returns null: the reconciliation then keeps every finding
+ * standing, so an unreadable forge can never clear review evidence.
+ */
+async function readLiveReviews(repo: string, pr: number): Promise<ReviewEvidenceLiveReview[] | null> {
+  try {
+    const reviews = await fetchPullRequestReviews(repo, pr);
+    if (!reviews) return null;
+    return reviews.map((review) => ({
+      id: review.id == null ? "" : String(review.id),
+      actorLogin: review.user,
+      state: review.state,
+      commitId: review.commitId,
+      submittedAt: review.submittedAt,
+    }));
+  } catch (error) {
+    console.warn(
+      `[pr-fix-queue] live reviews unavailable for ${repo}#${pr}: ${error instanceof Error ? error.message : error}`,
+    );
+    return null;
+  }
+}
+
+/**
+ * The row's review-evidence state, read INSIDE the transaction so the routing
+ * decision commits against the rows it read (#1817).
+ *
+ * Two facts come out of ONE ledger read: the reconciliation verdict (the
+ * review findings reconciled against the forge — a ROUTING input only: it
+ * never touches status, generation, outcome, claimant, or the ledger rows)
+ * and whether the ledger still holds at least one ACTIONABLE review identity
+ * (the prerequisite-state premise).
+ */
+async function readReviewEvidenceState(
+  tx: PrFixQueueClient,
+  itemId: string,
+  inputHeadSha: string | null | undefined,
+  liveReviews: readonly ReviewEvidenceLiveReview[] | null,
+  reconcile: boolean,
+): Promise<{ reconciliation: ReviewEvidenceReconciliation | null; actionableReviewEvidence: boolean }> {
+  if (!tx.prFixEvidence) return { reconciliation: null, actionableReviewEvidence: false };
+  const ledger = await readReviewEvidenceRows(tx, itemId);
+  return {
+    // Only a REBASE observation reconciles: the verdict exists to route a
+    // CONFLICTING observation, and the reconciliation is the only decision
+    // that needs the forge's live reviews.
+    reconciliation: reconcile
+      ? reconcileReviewEvidence({
+          // #1817 review: the OBSERVED current head is what a reviewer's
+          // later review must name — the attempt baseline (`attemptHeadSha`)
+          // is an immutable older head a newer review would never match. An
+          // unobserved head defers: `null` authorizes no supersession, so
+          // every finding stays standing (a head move alone never withdraws
+          // a request).
+          headSha: inputHeadSha ?? null,
+          ledger,
+          liveReviews,
+        })
+      : null,
+    actionableReviewEvidence: ledger.some((row) => row.actionable),
+  };
+}
+
 export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: EnqueuePrFixInput) {
   // Fold the repo before any read or write: `(repo, pr)` is the ownership key
   // and must not depend on the caller's casing (#1145).
@@ -114,6 +180,23 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
     rebaseExecutorClaimantExclusion(type),
   );
   const claimantPatch = ingestionClaimantPatch(claimantResolution);
+
+  // #1817: the review-evidence reconciliation needs the PR's live reviews, and
+  // ONLY a REBASE observation on an EXISTING row can change a row's routing —
+  // a brand-new conflict has no review evidence to reconcile. So the read is
+  // skipped for every other observation AND for a new row (one unique-index
+  // existence probe first; the hot path pays no forge call). It runs BEFORE
+  // the transaction: no network call may run inside the pinned-write loop
+  // (#1124), and a failed read fails open to null (an unreadable forge never
+  // clears a finding). A row created between probe and transaction reads the
+  // same null fail-open: #1689 precedence keeps, the next sweep re-decides.
+  const rowMayExist =
+    type === "REBASE" &&
+    (await client.prFixQueueItem.findUnique({
+      where: { repo_pr: { repo: input.repo, pr: input.pr } },
+      select: { id: true },
+    })) !== null;
+  const liveReviews = rowMayExist ? await readLiveReviews(input.repo, input.pr) : null;
 
   let previousStatus: PrFixStatus | undefined;
   const item = await client.$transaction(async (tx) => {
@@ -202,7 +285,12 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
       // write and the history row depend on is derived from ONE row snapshot,
       // so the #1134 pinned-write loop below can re-derive it from a fresh
       // read instead of replaying a stale decision.
-      const buildUpdate = (snapshot: any, ledgerView: EvidenceLedgerView) => {
+      const buildUpdate = (
+        snapshot: any,
+        ledgerView: EvidenceLedgerView,
+        reviewReconciliation: ReviewEvidenceReconciliation | null,
+        actionableReviewEvidence: boolean,
+      ) => {
         // Evidence this item has already recorded must not move it back to
         // QUEUED. The sync re-reads every open PR each sweep, so an event that
         // never goes away — an undismissed CHANGES_REQUESTED review, a comment
@@ -351,10 +439,82 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // mechanical lane, #1575); a terminal row is sticky and inert.
         const isNonTerminalStatus =
           snapshot.status === "QUEUED" || isDispositionedStatus;
+        // A dispatch stamp naming the CURRENT generation means a writer holds
+        // the attempt right now: no routing arm retypes a row under a live
+        // writer — the flip below defers on it, and so does the collapse lift
+        // (the row keeps the #1689 collapse and its marker; the next
+        // observation after the writer settles re-decides).
+        const dispatchedThisGeneration =
+          snapshot.dispatchedGeneration != null && snapshot.dispatchedGeneration === snapshot.generation;
+        // #1817: the collapse is lifted ONLY when the row's review evidence is
+        // verifiably CLEARED and the row is dispatchable. A held row
+        // (BLOCKED/PARKED/WAITING_EXTERNAL) keeps the collapse exactly as
+        // before: no human hold, security hold, or external prerequisite is
+        // auto-cleared or re-routed by a routing input, and its reason stays
+        // visible. An `actionable` or `unknown` verdict keeps the #1689
+        // precedence — genuinely outstanding review feedback still wins over
+        // the mechanical lane. A row a writer holds at the current generation
+        // is not retyped mid-attempt either (#1817 review): the lift waits
+        // for the writer to settle.
+        const reviewEvidenceCleared = reviewReconciliation?.verdict === "cleared";
+        const reviewFeedbackCollapseLifted =
+          reviewEvidenceCleared && snapshot.status === "QUEUED" && !dispatchedThisGeneration;
         const reviewFeedbackConflictCollapse =
           type === "REBASE" &&
           snapshot.type === "REVIEW_FEEDBACK" &&
-          isNonTerminalStatus;
+          isNonTerminalStatus &&
+          !reviewFeedbackCollapseLifted;
+
+        // #1817: THE PREREQUISITE FLIP. A row that holds STANDING review
+        // feedback AND a verified merge conflict is stranded on the review
+        // lane: the conflict is what blocks the review work, so the
+        // PREREQUISITE rebase must run on the dedicated mechanical lane (the
+        // pool / capability / concurrency gates and the bounded model phase
+        // live there) while the review findings stay durable and become
+        // eligible again once the conflict clears.
+        //
+        // The flip needs an EXACT SETTLED PREREQUISITE, not generic
+        // stagnation: the findings STILL STAND (the reconciliation says
+        // `actionable` — an `unknown` verdict is no proof), the row already
+        // burned a settled attempt without proven progress (#1543 stagnation;
+        // 0 means no attempt has settled without progress yet), AND the row
+        // is IDLE at the current generation — a dispatch stamp naming this
+        // generation means a writer holds the attempt RIGHT NOW, and retyping
+        // it mid-hand-out would swap the work under a live writer on a stale
+        // stagnation count. A held row is never re-routed, and the flip is a
+        // ROUTING input only: status, generation, outcome, lane, claimant,
+        // attempt counters and the ledger rows stay untouched.
+        const reviewPrerequisiteFlip =
+          type === "REBASE" &&
+          snapshot.type === "REVIEW_FEEDBACK" &&
+          snapshot.status === "QUEUED" &&
+          reviewReconciliation?.verdict === "actionable" &&
+          (snapshot.stagnationCount ?? 0) >= 1 &&
+          !dispatchedThisGeneration;
+
+        // #1817: the row ALREADY carries the prerequisite state — a review row
+        // routed through the rebase lane: REBASE-typed, a live CONFLICTING
+        // marker, and durable review evidence that still stands. A repeat
+        // CONFLICTING observation must keep the row there (it must not
+        // overwrite the review work's reason/feedback with the conflict's),
+        // and a later observation of any other kind must not flip the row
+        // back onto the review lane: the sync re-reads every review (and every
+        // failing check) on every sweep, so the row would oscillate every
+        // sweep and the prerequisite would never run.
+        const reviewPrerequisiteState =
+          snapshot.type === "REBASE" &&
+          snapshot.conflictState === "CONFLICTING" &&
+          actionableReviewEvidence;
+        // The flip-back suppression: an observation on a row in the
+        // prerequisite state keeps the row on the mechanical lane. Only a
+        // REBASE observation may re-decide the row's lane, and the CONFLICTING
+        // one is handled by the arm below.
+        const reviewPrerequisiteFlipBack = type !== "REBASE" && reviewPrerequisiteState;
+        // A CONFLICTING observation on a row already in the prerequisite
+        // state: the conflict's own reason/feedback are NOT appended (the
+        // review work's stay), but the conflict marker is refreshed — the row
+        // is still a conflicted PR.
+        const reviewPrerequisiteConflictObservation = type === "REBASE" && reviewPrerequisiteState;
 
         // #1253: fresh actionable evidence = a NEW ledger transition that is
         // actionable by kind. `isKnownEvidence` already covers
@@ -508,8 +668,6 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // Evidence arriving before hand-out (dispatchedGeneration !==
         // generation, or never dispatched) still joins the same attempt, as
         // before.
-        const dispatchedThisGeneration =
-          snapshot.dispatchedGeneration != null && snapshot.dispatchedGeneration === snapshot.generation;
         const isPostDispatchNewEvidence =
           !isTerminalStatus &&
           !isKnownEvidence &&
@@ -533,8 +691,18 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           // so without this the enqueue's own lane argument would silently
           // move a live ESCALATED review row to the ordinary lane — the same
           // "no lane flip" the type/reason/feedback suppression guarantees.
+          // #1817: the LIFTED collapse keeps the stored lane for the same
+          // reason — the reconciliation is a routing input, never a lane edit.
+          // #1817: the prerequisite routing (the flip, its repeat
+          // observations, and the flip-back suppression) keeps the stored lane
+          // too: routing the work between the two lanes never re-classifies
+          // it.
           lane:
-            reviewFeedbackConflictCollapse && !recovery
+            (reviewFeedbackConflictCollapse ||
+              reviewFeedbackCollapseLifted ||
+              reviewPrerequisiteFlipBack ||
+              reviewPrerequisiteConflictObservation) &&
+            !recovery
               ? (snapshot.lane ?? resolvedLane)
               : resolvedLane,
           // #1675: when the observed conflict is the SAME episode already
@@ -546,16 +714,42 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           // fix-lane attempt would hand the next fix hand-out mechanical
           // rebase instructions). Any other type/reason/feedback write
           // (non-REBASE observations, new episodes) is unchanged.
-          ...(transferredEpisodeReobserved || reviewFeedbackConflictCollapse ? {} : { type }),
+          // #1817: the PREREQUISITE FLIP is the one collapse that DOES write
+          // the type — the row is routed onto the mechanical lane on purpose.
+          // The flip-back suppression keeps the row there when a later
+          // REVIEW_FEEDBACK observation re-reads the review that is still
+          // standing.
+          ...(transferredEpisodeReobserved ||
+          (reviewFeedbackConflictCollapse && !reviewPrerequisiteFlip) ||
+          reviewPrerequisiteFlipBack
+            ? {}
+            : { type }),
           status: resolvedStatus,
+          // #1817: the review work's reason/feedback are PRESERVED while the
+          // row waits on its prerequisite — the review work is not done, it
+          // only waits. The conflict observation's own reason/feedback are
+          // therefore not appended, and an observation that lands on a row in
+          // the prerequisite state keeps the review reason (the observation's
+          // own feedback is still appended below).
           reason:
-            transferredEpisodeReobserved || reviewFeedbackConflictCollapse
+            transferredEpisodeReobserved ||
+            reviewFeedbackConflictCollapse ||
+            reviewPrerequisiteConflictObservation ||
+            reviewPrerequisiteFlipBack
               ? snapshot.reason ?? input.reason
               : input.reason,
+          // #1817: with the collapse LIFTED the row's remaining work IS the
+          // rebase — the reviewer's findings are verifiably done — so the row
+          // carries the REBASE observation's feedback alone. A retained review
+          // body would hand the rebase worker findings that no longer stand.
           feedback:
-            transferredEpisodeReobserved || reviewFeedbackConflictCollapse
+            transferredEpisodeReobserved ||
+            reviewFeedbackConflictCollapse ||
+            reviewPrerequisiteConflictObservation
               ? snapshot.feedback ?? []
-              : uniqueAppend(snapshot.feedback ?? [], input.feedback, 12),
+              : reviewFeedbackCollapseLifted
+                ? [input.feedback]
+                : uniqueAppend(snapshot.feedback ?? [], input.feedback, 12),
           evidenceKeys: nextEvidenceKeys,
           // #1098: the item URL is identity — write-once. Backfill it only
           // while empty; never overwrite an existing URL with a re-enqueue's
@@ -663,7 +857,11 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           // #1689: the collapse records the structured conflict marker on the
           // review row. A non-actionable conflict version never stamps (the
           // clear-side sweep retires the marker, not the ledger baseline).
-          ...(reviewFeedbackConflictCollapse && input.evidenceActionable !== false
+          // #1817: a repeat CONFLICTING observation on a row already routed
+          // through the rebase lane refreshes the marker too — the row is
+          // still a conflicted PR, and the marker is what the restore reads.
+          ...((reviewFeedbackConflictCollapse || reviewPrerequisiteConflictObservation) &&
+          input.evidenceActionable !== false
             ? {
                 conflictState: "CONFLICTING",
                 conflictHeadSha: input.headSha ?? null,
@@ -688,6 +886,20 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           observedRebaseEpisodeId,
           // #1689: audit-only — the conflict collapsed into the review row.
           reviewFeedbackConflictCollapse,
+          // #1817: audit-only — the collapse was LIFTED (the row's review
+          // evidence is verifiably cleared), so the conflict observation
+          // routed the row onto the mechanical REBASE lane.
+          reviewFeedbackCollapseLifted,
+          // #1817: audit-only — the PREREQUISITE FLIP routed the row onto the
+          // mechanical lane as the review work's prerequisite.
+          reviewPrerequisiteFlip,
+          // #1817: audit-only — the flip-back suppression kept a row in the
+          // prerequisite state on the mechanical lane.
+          reviewPrerequisiteFlipBack,
+          // #1817: audit-only — a repeat CONFLICTING observation on a row
+          // already routed through the rebase lane.
+          reviewPrerequisiteConflictObservation,
+          reviewReconciliation,
           // #1134: the append above is computed from THIS snapshot's key list,
           // so the write must be pinned on exactly that list. The
           // isFreshAttempt reset-to-[] is mutually exclusive with the append
@@ -739,7 +951,30 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
       const maxPinnedEnqueueWrites = 3;
       let snapshot = existing;
       let ledgerView = await readEvidenceLedgerView(tx, existing.id, input);
-      let decided = buildUpdate(snapshot, ledgerView);
+      // #1817: the row's review evidence, read from the durable ledger INSIDE
+      // the transaction. The read is only issued when it can change the
+      // decision: a REBASE observation always reconciles, and any other
+      // observation only needs the prerequisite-state detection (a
+      // REBASE-typed row carrying a live conflict marker). Every other
+      // observation pays nothing.
+      const readReviewState = async (rowSnapshot: any) => {
+        const prerequisiteCandidate =
+          rowSnapshot.type === "REBASE" && rowSnapshot.conflictState === "CONFLICTING";
+        if (type !== "REBASE" && !prerequisiteCandidate) {
+          return { reconciliation: null, actionableReviewEvidence: false };
+        }
+        return readReviewEvidenceState(
+          tx,
+          existing.id,
+          input.headSha,
+          liveReviews,
+          type === "REBASE",
+        );
+      };
+      const initialReviewState = await readReviewState(snapshot);
+      let reviewReconciliation = initialReviewState.reconciliation;
+      let actionableReviewEvidence = initialReviewState.actionableReviewEvidence;
+      let decided = buildUpdate(snapshot, ledgerView, reviewReconciliation, actionableReviewEvidence);
       let updated: any;
       // True when the exhausted-loop fallback below wrote the item without its
       // pins; suppresses the ledger record for that write (see there).
@@ -797,7 +1032,13 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           // transition that landed in the gap re-decides known/version
           // instead of replaying the stale ledger snapshot's decision.
           ledgerView = await readEvidenceLedgerView(tx, existing.id, input);
-          decided = buildUpdate(fresh, ledgerView);
+          // #1817: re-read the review evidence alongside the fresh row, so a
+          // concurrent transition that landed in the gap re-decides the
+          // routing instead of replaying the stale ledger view's verdict.
+          const freshReviewState = await readReviewState(fresh);
+          reviewReconciliation = freshReviewState.reconciliation;
+          actionableReviewEvidence = freshReviewState.actionableReviewEvidence;
+          decided = buildUpdate(fresh, ledgerView, reviewReconciliation, actionableReviewEvidence);
           // Pin the retry against the key list / counter value / generation
           // the NEW write was computed from, so a further gap write no-ops it
           // the same way.
@@ -895,8 +1136,21 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // (re-)entered — otherwise a repeat observation looks like it
         // silently ignored the mechanical lane.
         historyData.note = `Repeat observation of conflict episode ${decided.observedRebaseEpisodeId ?? "unknown"}: the episode is already transferred onto the fix lane, so the REBASE type write was suppressed (#1675).`;
+      } else if (decided.reviewPrerequisiteFlip) {
+        // #1817: the audit trail must say WHY the row left the review lane
+        // while its review findings are still standing.
+        historyData.note = `CONFLICTING observation routed the row onto the mechanical REBASE lane as the review work's PREREQUISITE (#1817): the review findings still stand (${decided.reviewReconciliation?.reason ?? "no standing findings"}) and the row already burned an attempt without proven progress. The review reason/feedback stay on the row and become eligible again once the conflict clears.`;
+      } else if (decided.reviewPrerequisiteFlipBack) {
+        // #1817: the audit trail must say WHY the row did not return to the
+        // review lane.
+        historyData.note = `Observation kept the row on the mechanical REBASE lane (#1817): the row is waiting on its conflict prerequisite and the review findings still stand.`;
+      } else if (decided.reviewPrerequisiteConflictObservation) {
+        historyData.note = `Repeat CONFLICTING observation kept the row on the mechanical REBASE lane (#1817): the row's review work waits on this conflict prerequisite, and the conflict marker records head ${input.headSha ?? "unknown"}.`;
       } else if (decided.reviewFeedbackConflictCollapse) {
         historyData.note = `CONFLICTING observation collapsed into the live REVIEW_FEEDBACK row (#1689): the row keeps its review type and instruction wall, and the conflict marker records head ${input.headSha ?? "unknown"}.`;
+      } else if (decided.reviewFeedbackCollapseLifted) {
+        // #1817: the audit trail must say WHY the row left the review lane.
+        historyData.note = `CONFLICTING observation routed the row onto the mechanical REBASE lane (#1817): the row's review evidence is verifiably cleared (${decided.reviewReconciliation?.reason ?? "no standing findings"}).`;
       } else if (decided.reopenFixStale) {
         historyData.note = `Reopened: PR head SHA unchanged since FIXED (${snapshot.headSha}); re-detected evidence on a no-progress tombstone (#940).`;
       } else if (decided.statusNote && decided.recoveryNote) {

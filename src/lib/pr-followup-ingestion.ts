@@ -8,7 +8,8 @@
  * (real-time GitHub event reception). Both paths converge on the same ingestion logic.
  */
 
-import { EnqueuePrFixInput, enqueuePrFixItem, normalizeQueueRepo, recordPrFixEvidenceBaseline, PrFixQueueClient, demoteEscalatedIssueForOpenPr, escalationDemotionAuditNote, type EscalationDemotionInput } from "@/lib/pr-fix-queue";
+import { EnqueuePrFixInput, enqueuePrFixItem, freshAttemptGeneration, normalizeQueueRepo, recordPrFixEvidenceBaseline, PrFixQueueClient, classifyPrFixAttemptWriter, readReviewEvidenceRows, demoteEscalatedIssueForOpenPr, escalationDemotionAuditNote, type EscalationDemotionInput } from "@/lib/pr-fix-queue";
+import { reconcileReviewEvidence, type ReviewEvidenceLiveReview } from "@/lib/pr-fix-queue/review-reconciliation";
 import { CONFLICTING_STATUSES, FAILURE_CONCLUSIONS } from "@/lib/linked-pr-health";
 import { rebaseWorkItem } from "@/lib/pr-fix-rebase";
 import { extractFailureMarker, extractFailureWorkflow, isScanFailure } from "@/lib/ci-failure-ingestion";
@@ -1257,6 +1258,182 @@ export async function ingestMergeConflict(
 }
 
 /**
+ * #1817 review: whether a row's dispatch records name a writer at its CURRENT
+ * generation. A stale `dispatchedGeneration` (older than `generation`) died
+ * with its generation — every fresh-attempt writer clears the hand-out records
+ * alongside the stamp — so only a current-generation stamp or live hand-out
+ * records count as dispatch evidence of a writer that may still be running.
+ */
+function hasCurrentGenerationDispatch(row: {
+  generation: number;
+  dispatchedGeneration?: number | null;
+  agentHandouts?: unknown;
+  handoutAcks?: unknown;
+  handoutReceipts?: unknown;
+}): boolean {
+  return (
+    (row.dispatchedGeneration != null && row.dispatchedGeneration === row.generation) ||
+    (Array.isArray(row.handoutReceipts) && row.handoutReceipts.length > 0) ||
+    (Array.isArray(row.agentHandouts) && row.agentHandouts.length > 0) ||
+    (Array.isArray(row.handoutAcks) && row.handoutAcks.length > 0)
+  );
+}
+
+/**
+ * #1817 review: the restore's writer gate. A restore opens a fresh attempt and
+ * erases the per-generation hand-out records, so it must never race a writer:
+ *
+ * - a FIXED row's attempt settled by definition — the settlement landed, that
+ *   is what FIXED records — and the restore write's CAS pins (generation,
+ *   dispatch stamp, receipts, evidence sequence) fence any concurrent re-open;
+ * - a QUEUED row restores only when it is verified UNDISPATCHED at the current
+ *   generation (no dispatch stamp, no hand-out, no receipt, no ack — there is
+ *   no writer to fence).
+ *
+ * ANY current dispatch evidence defers: the conflict marker stays and the next
+ * sweep re-decides. Generation-level attempt-writer telemetry is advisory only
+ * (#1842) and must never authorize clearing a hand-out: a finished old run
+ * alongside a CURRENT receipt in the same generation still leaves a rotated
+ * writer the gate cannot see, and the CAS pins fence rotations AFTER the read,
+ * not an already-rotated writer. The row waits for its normal settlement (a
+ * landed report reopens a FIXED row through the branch above) or the operator's
+ * explicit dead-writer release (#1842); the classifier survives only as the
+ * live/settling advisory veto.
+ */
+async function restoreWriterMayProceed(
+  client: PrFixQueueClient,
+  row: { id: string; status: string; generation: number; attemptHeadSha?: string | null },
+  headSha: string | null | undefined,
+): Promise<boolean> {
+  if (row.status === "FIXED") return true;
+  const evidence = await classifyPrFixAttemptWriter(client, {
+    itemId: row.id,
+    generation: row.generation,
+    headSha: headSha ?? null,
+    attemptHeadSha: row.attemptHeadSha ?? null,
+  });
+  if (evidence.state === "live" || evidence.state === "settling") return false;
+  return !hasCurrentGenerationDispatch(row);
+}
+
+/**
+ * #1817 review: the CAS pins every restore write carries, on top of the
+ * branch-specific ones (the marker identity in the prerequisite branch). The
+ * restore bumps the generation and erases the per-generation hand-out
+ * records, so the write is pinned on the EXACT dispatch/receipt identity and
+ * evidence sequence the restore decision read: an intervening hand-out, ack,
+ * model-phase transfer, evidence transition, or settlement moves one of these
+ * and the restore misses the pin — nothing is written, the marker stays (or
+ * the row stays settled), and the next sweep re-decides against the fresh
+ * row. A delayed settlement that lands after the restore misses the
+ * generation pin here and is fenced out as stale.
+ */
+function restoreCasPins(existing: {
+  generation: number;
+  dispatchedGeneration?: number | null;
+  agentHandouts?: unknown;
+  handoutAcks?: unknown;
+  handoutReceipts?: unknown;
+  postDispatchEvidenceKeys?: unknown;
+  evidenceSequence?: number | null;
+}) {
+  return {
+    generation: existing.generation,
+    dispatchedGeneration: existing.dispatchedGeneration ?? null,
+    agentHandouts: {
+      equals: Array.isArray(existing.agentHandouts) ? existing.agentHandouts : [],
+    },
+    handoutAcks: { equals: Array.isArray(existing.handoutAcks) ? existing.handoutAcks : [] },
+    handoutReceipts: {
+      equals: Array.isArray(existing.handoutReceipts) ? existing.handoutReceipts : [],
+    },
+    postDispatchEvidenceKeys: {
+      equals: Array.isArray(existing.postDispatchEvidenceKeys) ? existing.postDispatchEvidenceKeys : [],
+    },
+    evidenceSequence: existing.evidenceSequence ?? null,
+  };
+}
+
+/**
+ * #1817: THE RESTORE — the remaining review fixes become eligible again under
+ * the ORIGINAL ownership/classification (the claimant and lane are untouched)
+ * as a FRESH attempt: the generation bump, the per-attempt hand-out records
+ * cleared (the same reset set every fresh-attempt writer uses), and the
+ * attempt baseline refreshed to the observed head. The review reason and
+ * feedback are kept — the review work is not done, it only waited for its
+ * prerequisite.
+ */
+function restoreReviewLaneWrite(
+  existing: { headSha?: string | null },
+  observedHeadSha: string | null | undefined,
+) {
+  return {
+    type: "REVIEW_FEEDBACK",
+    status: "QUEUED",
+    ...freshAttemptGeneration(),
+    postDispatchEvidenceKeys: [],
+    agentHandouts: [],
+    externalWaitBy: null,
+    handoutAcks: [],
+    handoutAckTimes: [],
+    handoutReceipts: [],
+    staleDisposition: false,
+    disposedAt: null,
+    disposedEvidence: null,
+    attemptHeadSha: observedHeadSha ?? existing.headSha ?? null,
+  };
+}
+
+/**
+ * #1276 review: settle nothing before the ledger says the condition cleared.
+ * The `merge_conflict:<repo>#<pr>` row is otherwise left at its last
+ * `mergeable=conflicting` version with `actionable: true` — a baseline that
+ * contradicts the PR, which is why the clearing is recorded here rather than
+ * only in the bounded cache. ORDER MATTERS: recording first means a crash
+ * between the two leaves a stale QUEUED item (safe — the next sync re-runs
+ * idempotently) rather than a settled item whose baseline still says
+ * "conflicting" (unsafe — the contradiction outlives the settle).
+ * `evidenceActionable: false` is literal because the guard above already
+ * proved the PR is not CONFLICTING; the cleared write never re-derives
+ * actionability from a second read.
+ *
+ * Best-effort with respect to the write that follows: the conflict really did
+ * clear, so leaving the item QUEUED on a ledger write error would strand work
+ * that no longer exists. The worst case is a stale actionable row on an
+ * already-settled item, which contradicts the PR but enqueues nothing:
+ * condition kinds are not actionable post-dispatch evidence today
+ * (`hasActionablePostDispatchEvidence` reads only review/comment/check_run).
+ */
+async function recordClearedConflictBaselineBestEffort(
+  client: PrFixQueueClient,
+  opts: { repoFullName: string; prNumber: number; mergeable: string; headSha?: string | null },
+): Promise<void> {
+  try {
+    await recordPrFixEvidenceBaseline(client, {
+      repo: opts.repoFullName,
+      pr: opts.prNumber,
+      evidenceKey: conditionEvidenceKey("merge_conflict", opts.repoFullName, opts.prNumber),
+      evidenceKind: "merge_conflict",
+      evidenceVersion: computeEvidenceVersion("merge_conflict", {
+        mergeable: opts.mergeable,
+        headSha: opts.headSha ?? null,
+      }),
+      evidenceContentSignature: null,
+      evidenceObservedAt: null,
+      evidenceActionable: false,
+      evidenceHeadSha: opts.headSha ?? null,
+      evidenceSource: "sync",
+    });
+  } catch (error) {
+    console.warn("[pr-followup-ingestion] cleared merge-conflict ledger record failed", {
+      repo: opts.repoFullName,
+      pr: opts.prNumber,
+      errorType: error instanceof Error ? error.name : typeof error,
+    });
+  }
+}
+
+/**
  * Clear merge conflict items for PRs that are no longer conflicting.
  * This handles idempotent cleanup — items are marked FIXED when the PR
  * becomes mergeable or is closed.
@@ -1266,17 +1443,35 @@ export async function clearResolvedConflictItems(
   opts: {
     repoFullName: string;
     prNumber: number;
-    mergeable: string; // "MERGEABLE", "CONFLICTING", "UNKNOWN"
+    /**
+     * The observed mergeability. ONLY a verified `MERGEABLE` clears:
+     * `CONFLICTING` is the conflict itself, and `UNKNOWN` (GitHub still
+     * computing, or a failed read) proves nothing — clearing or restoring on
+     * it would settle the prerequisite on an unverified observation (#1817
+     * review). Anything unverified defers; the next sweep retries.
+     */
+    mergeable: string; // "MERGEABLE" clears; "CONFLICTING" / "UNKNOWN" defer
     /**
      * PR head SHA at observation time. Drives the cleared condition's version
      * (`mergeable=<state>|head=<sha>`), so a re-conflict at the same head is
-     * still a transition rather than a replay of the cleared version.
+     * still a transition rather than a replay of the cleared version. Also
+     * the head the restore-time reconciliation names: a reviewer's later
+     * review must be written against it to supersede a finding.
      */
     headSha?: string | null;
+    /**
+     * #1817 review: the PR's live reviews, for the restore-time reconciliation
+     * (the same read the sync already made for this PR). Absent/null means
+     * "not read": the reconciliation keeps every finding standing — a restore
+     * never clears review evidence on an unreadable forge.
+     */
+    liveReviews?: readonly ReviewEvidenceLiveReview[] | null;
   },
 ): Promise<boolean> {
-  // Only clear when PR is no longer conflicting
-  if (opts.mergeable.toUpperCase() === "CONFLICTING") return false;
+  // Only a VERIFIED mergeable observation clears anything. CONFLICTING is the
+  // conflict; UNKNOWN is an unverified read (defer — #1817 review).
+  const observedMergeable = (opts.mergeable ?? "").trim().toUpperCase();
+  if (observedMergeable !== "MERGEABLE") return false;
 
   const existing = await client.prFixQueueItem.findUnique({
     where: { repo_pr: { repo: normalizeQueueRepo(opts.repoFullName), pr: opts.prNumber } },
@@ -1289,19 +1484,31 @@ export async function clearResolvedConflictItems(
   // columns and leaves the row (its type, status and review instruction)
   // exactly as it was.
   //
+  // #1817: a REBASE row that carries the marker is a REVIEW row routed
+  // through the mechanical lane (the prerequisite flip): the conflict
+  // clearing is its PREREQUISITE's success, not the review work's — the
+  // remaining review fixes must become eligible again under the ORIGINAL
+  // ownership/classification, so the marker clear restores the row onto the
+  // review lane as a fresh attempt. A REBASE row that holds no actionable
+  // review evidence is a pure rebase row: the marker is cleared and the row's
+  // status/type are left alone.
+  //
   // The clear runs as ONE fenced transaction, not a read → ledger → clear
   // sequence: a CONFLICTING ingestion can commit a NEWER marker (new head,
   // new stamp, actionable ledger baseline) in that gap, and an unfenced clear
   // would erase it and mark the conflict evidence cleared under a live
   // conflict — exactly the #1689 refresh/clear inversion. The marker clear is
-  // pinned on the exact marker identity this observation saw (and the review
+  // pinned on the exact marker identity this observation saw (and the row's
   // type); a re-stamp in the gap misses the pin and the whole write is given
   // up, so the next sweep re-decides from the fresh row. The cleared ledger
   // baseline rides the same transaction: a ledger failure aborts the clear
   // (the marker stays and the next sweep retries) instead of leaving a
   // cleared marker over an actionable baseline, and the item-before-ledger
   // order matches the enqueue writer's lock order.
-  if (existing.type === "REVIEW_FEEDBACK") {
+  const isReviewMarkerRow = existing.type === "REVIEW_FEEDBACK";
+  const isPrerequisiteRebaseRow =
+    existing.type === "REBASE" && existing.conflictState === "CONFLICTING";
+  if (isReviewMarkerRow || isPrerequisiteRebaseRow) {
     if (
       existing.conflictState == null &&
       existing.conflictHeadSha == null &&
@@ -1311,15 +1518,69 @@ export async function clearResolvedConflictItems(
     }
     try {
       return await client.$transaction(async (tx) => {
+        // #1817: the restore's premise — the row's review findings still stand
+        // — is RE-RECONCILED against the forge inside the transaction, not
+        // read as a historical ledger actionable bit (#1817 review): a finding
+        // the reviewer's own later review at the observed head superseded is
+        // done, and restoring it would re-dispatch resolved work. An unreadable
+        // forge (`liveReviews` absent) keeps every finding standing — the
+        // restore defers to the durable evidence, never clears on it. Only the
+        // prerequisite row (a REBASE row carrying a live CONFLICTING marker) is
+        // a restore candidate; the REVIEW_FEEDBACK marker row is not re-routed.
+        //
+        // A held row (BLOCKED / PARKED / WAITING_EXTERNAL) is never re-routed:
+        // the marker clear leaves its status and type alone.
+        //
+        // A FIXED row restores too: the rebase prerequisite COMPLETES the
+        // rebase, and the row settles FIXED on that report — but the review
+        // work it carried is NOT done (the findings still stand), so the
+        // tombstone is reopened onto the review lane. The #940 net deliberately
+        // does not reopen a FIXED row whose head moved; this reopen is explicit
+        // and bounded — the live conflict marker plus standing review evidence
+        // are the proof that only the PREREQUISITE finished.
+        //
+        // And the restore never races a writer (#1817 review): a QUEUED row
+        // restores only when verified undispatched — any current dispatch
+        // evidence defers, telemetry included (#1842) — see
+        // `restoreWriterMayProceed`.
+        const ledger = isPrerequisiteRebaseRow ? await readReviewEvidenceRows(tx, existing.id) : [];
+        const reconciliation = reconcileReviewEvidence({
+          headSha: opts.headSha ?? null,
+          ledger,
+          liveReviews: opts.liveReviews ?? null,
+        });
+        const reviewWorkStands = ledger.length > 0 && reconciliation.verdict !== "cleared";
+        const restoreCandidate =
+          isPrerequisiteRebaseRow &&
+          (existing.status === "QUEUED" || existing.status === "FIXED") &&
+          reviewWorkStands;
+        // #1817 review: on a restore candidate the marker clear and the
+        // restore are ONE decision — when the writer gate defers, BOTH defer.
+        // The marker stays while the row waits for its attempt to settle (or
+        // the dispatch evidence to drain), and the next sweep re-decides. A
+        // non-candidate row (no standing review work, or a held row) keeps the
+        // plain marker clear.
+        if (restoreCandidate && !(await restoreWriterMayProceed(tx, existing, opts.headSha))) return false;
+        const restoreReviewLane = restoreCandidate;
         const { count } = await tx.prFixQueueItem.updateMany({
           where: {
             id: existing.id,
-            type: "REVIEW_FEEDBACK",
+            type: existing.type,
+            // The restore re-queues the row, so a concurrent settlement (the
+            // status moved off the one this observation saw) must miss the
+            // pin: a restore never resurrects a settled attempt. The dispatch
+            // pins fence an intervening hand-out/ack/transfer (#1817 review).
+            ...(restoreReviewLane ? { status: existing.status, ...restoreCasPins(existing) } : {}),
             conflictState: existing.conflictState,
             conflictHeadSha: existing.conflictHeadSha,
             conflictFlaggedAt: existing.conflictFlaggedAt,
           },
-          data: { conflictState: null, conflictHeadSha: null, conflictFlaggedAt: null },
+          data: {
+            conflictState: null,
+            conflictHeadSha: null,
+            conflictFlaggedAt: null,
+            ...(restoreReviewLane ? restoreReviewLaneWrite(existing, opts.headSha) : {}),
+          },
         });
         // Stale observation: a newer conflict stamped the marker under us (or
         // the row left the review lane). Write nothing — ledger included.
@@ -1359,8 +1620,12 @@ export async function clearResolvedConflictItems(
           data: {
             itemId: existing.id,
             action: "mark",
-            status: existing.status,
-            note: `PR is now ${opts.mergeable} — review-feedback conflict flag cleared (#1689).`,
+            status: restoreReviewLane ? "QUEUED" : existing.status,
+            note: restoreReviewLane
+              ? `PR is now ${opts.mergeable} — the review work is restored to the review lane after its rebase prerequisite cleared (#1817).`
+              : isPrerequisiteRebaseRow
+                ? `PR is now ${opts.mergeable} — the rebase prerequisite's conflict flag cleared; the row keeps its state (#1817).`
+                : `PR is now ${opts.mergeable} — review-feedback conflict flag cleared (#1689).`,
           },
         });
         return true;
@@ -1394,46 +1659,47 @@ export async function clearResolvedConflictItems(
   }
   if (existing.status !== "QUEUED") return false;
 
-  // #1276 review: settle nothing before the ledger says the condition cleared.
-  // The `merge_conflict:<repo>#<pr>` row is otherwise left at its last
-  // `mergeable=conflicting` version with `actionable: true` — a baseline that
-  // contradicts the PR, which is why the clearing is recorded here rather than
-  // only in the bounded cache. ORDER MATTERS: recording first means a crash
-  // between the two leaves a stale QUEUED item (safe — the next sync re-runs
-  // idempotently) rather than a settled item whose baseline still says
-  // "conflicting" (unsafe — the contradiction outlives the settle).
-  // `evidenceActionable: false` is literal because the guard above already
-  // proved the PR is not CONFLICTING; the cleared write never re-derives
-  // actionability from a second read.
-  try {
-    await recordPrFixEvidenceBaseline(client, {
-      repo: opts.repoFullName,
-      pr: opts.prNumber,
-      evidenceKey: conditionEvidenceKey("merge_conflict", opts.repoFullName, opts.prNumber),
-      evidenceKind: "merge_conflict",
-      evidenceVersion: computeEvidenceVersion("merge_conflict", {
-        mergeable: opts.mergeable,
-        headSha: opts.headSha ?? null,
-      }),
-      evidenceContentSignature: null,
-      evidenceObservedAt: null,
-      evidenceActionable: false,
-      evidenceHeadSha: opts.headSha ?? null,
-      evidenceSource: "sync",
+  // #1817 review: the conflict clearing must not settle a row whose review
+  // evidence still stands. A transferred repair row (#1675) that began as a
+  // prerequisite-flipped review row keeps the review findings in the durable
+  // ledger, and the old FIXED path below used to bypass the restore above —
+  // the remaining review work was lost at conflict clearing. Re-reconcile the
+  // evidence: while any finding stands (or the forge is unreadable), the row
+  // restores onto the review lane as a fresh attempt under the same writer
+  // fence and CAS pins; only when the findings are verifiably done does the
+  // settle run.
+  const ledger = await readReviewEvidenceRows(client, existing.id);
+  const reconciliation =
+    ledger.length > 0
+      ? reconcileReviewEvidence({
+          headSha: opts.headSha ?? null,
+          ledger,
+          liveReviews: opts.liveReviews ?? null,
+        })
+      : null;
+  if (reconciliation && reconciliation.verdict !== "cleared") {
+    if (!(await restoreWriterMayProceed(client, existing, opts.headSha))) return false;
+    await recordClearedConflictBaselineBestEffort(client, opts);
+    const { count } = await client.prFixQueueItem.updateMany({
+      where: { id: existing.id, status: "QUEUED", ...restoreCasPins(existing) },
+      data: restoreReviewLaneWrite(existing, opts.headSha),
     });
-  } catch (error) {
-    // Best-effort with respect to the settle: the conflict really did clear,
-    // so leaving the item QUEUED on a ledger write error would strand work
-    // that no longer exists. The worst case is a stale actionable row on an
-    // already-settled item, which contradicts the PR but enqueues nothing:
-    // condition kinds are not actionable post-dispatch evidence today
-    // (`hasActionablePostDispatchEvidence` reads only review/comment/check_run).
-    console.warn("[pr-followup-ingestion] cleared merge-conflict ledger record failed", {
-      repo: opts.repoFullName,
-      pr: opts.prNumber,
-      errorType: error instanceof Error ? error.name : typeof error,
+    // A concurrent settlement or hand-out moved the row under the decision:
+    // write nothing, settle nothing — the next sweep re-decides.
+    if (count !== 1) return false;
+    await client.prFixHistory.create({
+      data: {
+        itemId: existing.id,
+        action: "mark",
+        status: "QUEUED",
+        note: `PR is now ${opts.mergeable} — the review evidence still stands; the row returns to the review lane as a fresh attempt instead of settling with the cleared conflict (#1817).`,
+      },
     });
+    return true;
   }
+
+  // #1276 review: settle nothing before the ledger says the condition cleared.
+  await recordClearedConflictBaselineBestEffort(client, opts);
 
   await client.prFixQueueItem.update({
     where: { id: existing.id },
