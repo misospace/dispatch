@@ -141,13 +141,23 @@ describe("POST /api/groomer/applications/[applicationKey]/undo", () => {
     expect((await response.json()).outcome).toBe("already_undone");
   });
 
-  it.each(["partial", "failed"] as const)("returns 500 for a %s undo", async (outcome) => {
-    mocks.undoGroomingApplication.mockResolvedValue(completed(outcome));
+  it("returns 409 for a partial undo, not a retryable 500 (#1738 review)", async () => {
+    mocks.undoGroomingApplication.mockResolvedValue(completed("partial"));
+    const response = await POST(request(), context);
+    expect(response.status).toBe(409);
+    const body = await response.json();
+    expect(body.error).toBe("Undo partially applied");
+    expect(body.outcome).toBe("partial");
+    expect(body.applicationKey).toBe("abc123");
+  });
+
+  it("returns 500 for a nothing-landed failed undo", async () => {
+    mocks.undoGroomingApplication.mockResolvedValue(completed("failed"));
     const response = await POST(request(), context);
     expect(response.status).toBe(500);
     const body = await response.json();
     expect(body.error).toBe("Undo did not complete");
-    expect(body.outcome).toBe(outcome);
+    expect(body.outcome).toBe("failed");
     expect(body.applicationKey).toBe("abc123");
   });
 

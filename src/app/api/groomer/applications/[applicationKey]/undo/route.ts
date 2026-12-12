@@ -94,6 +94,14 @@ export async function POST(
     if (result.outcome === "complete" || result.outcome === "already_undone") {
       return NextResponse.json(body);
     }
+    // #1738 review: a partial undo landed part of the inverse, so it is not a
+    // transient server failure to retry blindly — it is the same "current state
+    // prevents completion" class as the refusal table. The steps list says what
+    // landed; a retry recomputes from the live state and converges or drifts to
+    // a refusal, never compounding. Only a nothing-landed failure stays 500.
+    if (result.outcome === "partial") {
+      return NextResponse.json({ error: "Undo partially applied", ...body }, { status: 409 });
+    }
     return NextResponse.json({ error: "Undo did not complete", ...body }, { status: 500 });
   } catch (error) {
     console.error("Failed to undo groomer application:", error);
