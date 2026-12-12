@@ -8,6 +8,9 @@
  *   is refused instead of silently overwritten, and the outcome says partial;
  * - the undo runs under the issue's mutation guard, so a concurrent claim is
  *   busy while the undo writes and an in-flight claim refuses the undo;
+ * - the undo's GitHub label writes run inside the guard's fenced remote-write
+ *   region: an anchor taken over mid-undo is detected, the forge function
+ *   never runs, and nothing lands;
  * - the application-key lock release is fenced to the undo's own attempt
  *   version, so a successor that claimed the key in the meantime keeps its
  *   state;
@@ -15,7 +18,8 @@
  * - an application that landed decomposition or closure is refused from its
  *   own recorded steps;
  * - the already-undone reconciliation is durable: an at-target state with no
- *   recorded undo receipt leaves one, and a repeat does not duplicate it.
+ *   recorded undo receipt leaves one, and a repeat does not duplicate it —
+ *   however many older undo audit rows the issue has accumulated.
  *
  * Opt-in via RUN_DB_INTEGRATION=1 (the database-integration CI job), like
  * undo-snapshots.integration.test.ts.
@@ -23,7 +27,7 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
-import { withIssueMutationGuard } from "@/lib/issue-mutation-guard";
+import { GUARD_OVERRIDE_MIN_AGE_MS, withIssueMutationGuard } from "@/lib/issue-mutation-guard";
 import { makePrismaApplicationStore } from "./mutation-applier";
 import { makeUndoStore, undoMutationGuard } from "./undo-store";
 import { undoGroomingApplication, type UndoGitHub } from "./undo";
@@ -40,6 +44,8 @@ interface FakeGithubOptions {
   postWriteLabels?: string[];
   onRemoveLabel?: (label: string) => Promise<void>;
   onAddLabel?: (label: string) => Promise<void>;
+  /** Awaited before every label read; the concurrency tests block the first one. */
+  onFetchLabels?: () => Promise<void>;
 }
 
 function fakeGitHub(options: FakeGithubOptions = {}): { github: UndoGitHub; calls: string[] } {
@@ -47,6 +53,7 @@ function fakeGitHub(options: FakeGithubOptions = {}): { github: UndoGitHub; call
   let wrote = false;
   const github: UndoGitHub = {
     fetchLabels: async () => {
+      await options.onFetchLabels?.();
       if (wrote) return options.postWriteLabels ?? options.labels ?? [];
       return options.labels ?? [];
     },
@@ -304,24 +311,27 @@ suite("undo concurrency against a real PostgreSQL", () => {
     const row = await issue(5, { currentLane: "normal" });
     await seedLandedMutation(row);
 
-    // (a) The undo blocks inside its GitHub phase; a claim that arrives while
-    // the guard is held is busy, not a race.
-    let releaseLabelWrite: () => void = () => {};
+    // (a) The undo blocks in its GitHub read phase with the guard held; a
+    // claim that arrives while the guard is held is busy, not a race. The
+    // block is on the read, not inside the fenced label-write region: a claim
+    // there would also wait on the region's guard-row lock (correct
+    // serialization, but this test would deadlock against its own block).
+    let releaseLabelRead: () => void = () => {};
     const blocked = new Promise<void>((resolve) => {
-      releaseLabelWrite = resolve;
+      releaseLabelRead = resolve;
     });
-    let labelWriteEntered = false;
+    let labelReadEntered = false;
     const { github } = fakeGitHub({
       labels: ["status/ready"],
       postWriteLabels: ["status/backlog"],
-      onRemoveLabel: async () => {
-        labelWriteEntered = true;
+      onFetchLabels: async () => {
+        labelReadEntered = true;
         await blocked;
       },
     });
     const undoPromise = undoGroomingApplication(deps(github), { applicationKey: KEY, actor: "operator" });
-    // Wait until the undo is inside the label write (the guard is held).
-    await vi.waitFor(() => expect(labelWriteEntered).toBe(true));
+    // Wait until the undo is inside its GitHub phase (the guard is held).
+    await vi.waitFor(() => expect(labelReadEntered).toBe(true));
     let entered = false;
     const claimProbe = withIssueMutationGuard({ issueId: row.id, operation: "claim", agentName: "worker" }, async () => {
       entered = true;
@@ -333,7 +343,7 @@ suite("undo concurrency against a real PostgreSQL", () => {
     const guardRow = await prisma.issueMutationGuard.findUnique({ where: { issueId: row.id } });
     expect(guardRow?.operation).toBe("groom-undo");
 
-    releaseLabelWrite();
+    releaseLabelRead();
     const undo = await undoPromise;
     expect(undo.status).toBe("completed");
     // The completed undo released its guard: a claim can now take it.
@@ -466,5 +476,133 @@ suite("undo concurrency against a real PostgreSQL", () => {
     expect(second.auditLogId).toBeNull();
     const audits = await prisma.auditLog.findMany({ where: { action: "groomer_undo", repoFullName: REPO } });
     expect(audits).toHaveLength(1);
+  });
+
+  it("detects an anchor taken over mid-undo: the fenced label writes never run and nothing lands (#1738 review)", async () => {
+    const row = await issue(9, { currentLane: "normal" });
+    await seedLandedMutation(row);
+    // The undo blocks in its GitHub read phase; meanwhile the guard is made
+    // silent and an operator override steals it through the production path.
+    // The undo's fenced label writes then match no guard row: the forge
+    // function never runs, no label is written, and the local restore does
+    // not follow an undo the issue no longer belongs to.
+    let releaseLabelRead: () => void = () => {};
+    const blocked = new Promise<void>((resolve) => {
+      releaseLabelRead = resolve;
+    });
+    let labelReadEntered = false;
+    const { github, calls } = fakeGitHub({
+      labels: ["status/ready"],
+      postWriteLabels: ["status/backlog"],
+      onFetchLabels: async () => {
+        labelReadEntered = true;
+        await blocked;
+      },
+    });
+    const undoPromise = undoGroomingApplication(deps(github), { applicationKey: KEY, actor: "operator" });
+    await vi.waitFor(() => expect(labelReadEntered).toBe(true));
+
+    // Make the undo's guard look silent, then steal it (the force-claim path).
+    await prisma.$executeRaw`
+      UPDATE "IssueMutationGuard"
+      SET "updatedAt" = ${new Date(Date.now() - 2 * GUARD_OVERRIDE_MIN_AGE_MS)}
+      WHERE "issueId" = ${row.id}
+    `;
+    const override = await withIssueMutationGuard(
+      { issueId: row.id, operation: "claim", agentName: "override", override: true },
+      async () => ({ complete: true, value: null }),
+    );
+    expect(override.status).toBe("completed");
+
+    releaseLabelRead();
+    const undo = await undoPromise;
+    expect(undo.status).toBe("completed");
+    if (undo.status !== "completed") return;
+    // Nothing landed: the fence never issued the label writes, and the local
+    // restore did not follow.
+    expect(calls).toEqual([]);
+    expect(undo.outcome).toBe("failed");
+    const after = await prisma.issue.findUnique({ where: { id: row.id }, select: { currentLane: true } });
+    expect(after?.currentLane).toBe("normal");
+    const audit = await prisma.auditLog.findFirst({ where: { action: "groomer_undo", repoFullName: REPO } });
+    expect(audit?.success).toBe(false);
+  });
+
+  it("finds the undo receipt however many older audit rows the issue has (#1738 review)", async () => {
+    const row = await issue(10, { currentLane: "backlog" });
+    await makeApplication(row);
+    await makeLandedRun(row, "run-1", T0, KEY);
+    await prisma.groomingUndoSnapshot.createMany({
+      data: [
+        {
+          applicationKey: KEY,
+          groomingRunId: "run-1",
+          issueId: row.id,
+          repoFullName: REPO,
+          issueNumber: row.number,
+          stepName: "labels",
+          outcome: "applied",
+          labelsBefore: ["status/backlog"],
+          labelsAfter: ["status/ready"],
+        },
+        {
+          applicationKey: KEY,
+          groomingRunId: "run-1",
+          issueId: row.id,
+          repoFullName: REPO,
+          issueNumber: row.number,
+          stepName: "lane",
+          outcome: "applied",
+          laneBefore: "backlog",
+          laneAfter: "normal",
+        },
+      ],
+    });
+    // The key's receipt, then 51 newer undo audits for OTHER keys: a scan
+    // bounded to the issue's newest rows would miss the receipt and reconcile
+    // it a second time. The keyed scan finds it regardless of the pile.
+    await prisma.auditLog.create({
+      data: {
+        actor: "operator",
+        action: "groomer_undo",
+        repoFullName: REPO,
+        issueNumber: row.number,
+        issueId: row.id,
+        beforeLabels: [],
+        afterLabels: [],
+        success: true,
+        errorMessage: null,
+        notes: JSON.stringify({ applicationKey: KEY, outcome: "complete" }),
+        createdAt: new Date(T0),
+      },
+    });
+    for (let i = 0; i < 51; i += 1) {
+      await prisma.auditLog.create({
+        data: {
+          actor: "operator",
+          action: "groomer_undo",
+          repoFullName: REPO,
+          issueNumber: row.number,
+          issueId: row.id,
+          beforeLabels: [],
+          afterLabels: [],
+          success: true,
+          errorMessage: null,
+          notes: JSON.stringify({ applicationKey: `other-key-${i}`, outcome: "complete" }),
+          createdAt: new Date(T0 + 1_000 + i),
+        },
+      });
+    }
+    const { github, calls } = fakeGitHub({ labels: ["status/backlog"] });
+
+    const result = await undoGroomingApplication(deps(github), { applicationKey: KEY, actor: "operator" });
+    expect(result.status).toBe("completed");
+    if (result.status !== "completed") return;
+    // The receipt was found under the pile: no duplicate reconciliation row.
+    expect(result.outcome).toBe("already_undone");
+    expect(result.auditLogId).toBeNull();
+    expect(calls).toEqual([]);
+    const audits = await prisma.auditLog.findMany({ where: { action: "groomer_undo", repoFullName: REPO } });
+    expect(audits).toHaveLength(52);
   });
 });

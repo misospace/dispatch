@@ -9,10 +9,13 @@
  *
  * The undo serializes against every other writer of the issue: it runs under
  * the issue's mutation guard (the coordination claims, lease writes and
- * assignments take), the local restore writes behind a row lock that
- * revalidates the touched columns and the landing receipt, and the application
- * key's lock release is fenced to the undo's own attempt version (#1738
- * review). No database transaction is held across a GitHub call.
+ * assignments take), the GitHub label writes run inside the guard's fenced
+ * remote-write region so the guard row's lock is held across them and a
+ * taken-over anchor is detected, the local restore writes behind a row lock
+ * that revalidates the touched columns and the landing receipt, and the
+ * application key's lock release is fenced to the undo's own attempt version
+ * (#1738 review). No database transaction other than the fenced region is
+ * held across a GitHub call.
  *
  * This module is pure: the ports below are its only way out, so the plan and
  * the execution are testable without a database or a network.
@@ -128,23 +131,48 @@ export interface UndoStore {
   readIssue(issueId: string): Promise<UndoIssueState | null>;
   restoreIssue(restore: UndoIssueRestore): Promise<UndoIssueRestoreResult>;
   createAuditLog(entry: UndoAuditEntry): Promise<string>;
-  /** The notes of the issue's recent `groomer_undo` audit rows, newest first. */
-  listUndoAuditNotes(issueId: string): Promise<Array<string | null>>;
+  /**
+   * The notes of the issue's `groomer_undo` audit rows that name this
+   * application key, newest first. The scan is keyed to the application, not
+   * bounded to the issue's newest rows: a receipt older than a recency window
+   * would otherwise be missed and reconciled a second time (#1738 review).
+   */
+  listUndoAuditNotes(issueId: string, applicationKey: string): Promise<Array<string | null>>;
   findActiveLeases(issueId: string): Promise<Array<{ agentName?: string | null }>>;
+}
+
+/**
+ * The outcome of a fenced remote write: the writes happened while the guard
+ * row's lock was held, or the guard was lost and the forge function was never
+ * called.
+ */
+export type UndoFenceResult<T> = { status: "written"; value: T } | { status: "guard-lost" };
+
+/**
+ * The guard's fenced remote write, as the undo needs it (#1738 review): the
+ * undo's GitHub label writes run inside it, so the guard row's lock is held
+ * across the calls and an anchor taken over mid-write is detected — when the
+ * guard is gone the forge function is never called. `callCount` is the number
+ * of mutating forge calls the region carries, so the implementation can size
+ * the transaction budget to dominate them.
+ */
+export interface UndoFence {
+  run<T>(fn: () => Promise<T>, callCount: number): Promise<UndoFenceResult<T>>;
 }
 
 /**
  * The issue mutation guard, as the undo needs it (#1738 review): the existing
  * issue-level coordination point that claims, lease writes, assignments and
  * releases all take. `withGuard` runs `fn` while the undo holds the issue's
- * guard; `busy` means another mutation writer holds it, and the undo refuses
- * rather than racing.
+ * guard, handing it the fenced remote write the guard's label writes must
+ * run through; `busy` means another mutation writer holds it, and the undo
+ * refuses rather than racing.
  */
 export interface UndoMutationGuard {
   withGuard<T>(
     issueId: string,
     operation: string,
-    fn: () => Promise<T>,
+    fn: (fence: UndoFence) => Promise<T>,
   ): Promise<{ status: "completed"; value: T } | { status: "busy" }>;
 }
 
@@ -275,10 +303,11 @@ export function hasLandedStructuralStep(steps: unknown): boolean {
 }
 
 /**
- * Whether any of the issue's recent `groomer_undo` audit rows names this
- * application key — a completed undo's durable receipt. The notes column is
- * free text, so each row's JSON is parsed and anything unreadable fails
- * closed (it never counts as a receipt).
+ * Whether any of the issue's `groomer_undo` audit rows naming this
+ * application key carries its receipt — a completed undo's durable record.
+ * The store's scan is keyed to the application (never a recency window), the
+ * notes column is free text, so each row's JSON is parsed and anything
+ * unreadable fails closed (it never counts as a receipt).
  */
 export function undoAuditReceiptExists(notes: Array<string | null>, applicationKey: string): boolean {
   return notes.some((entry) => {
@@ -382,6 +411,8 @@ export interface UndoExecutionInput {
   plan: UndoPlan;
   github: UndoGitHub;
   store: UndoStore;
+  /** The guard's fenced remote write the GitHub label writes run through (#1738 review). */
+  fence: UndoFence;
   applicationKey: string;
   repoFullName: string;
   issueNumber: number;
@@ -404,14 +435,17 @@ export interface UndoExecutionInput {
 }
 
 /**
- * Apply the plan: labels on GitHub first, then the local lane/reason columns
- * behind the Issue row lock. The first failing step stops the rest, and the
- * outcome says exactly how far the undo got — GitHub and Postgres are not in
- * one transaction, and no database transaction is held across a network
- * call, so a partial undo is reported, never claimed as complete. When the
- * locked restore refuses after GitHub writes already landed (a concurrent
- * writer moved a restored column, or the landing receipt advanced), the
- * outcome is partial: the label state stands, the local columns do not.
+ * Apply the plan: labels on GitHub first — inside the guard's fenced remote
+ * write, so the guard row's lock is held across the calls and an anchor taken
+ * over mid-write is detected (the forge function is never called when the
+ * guard is gone) — then the local lane/reason columns behind the Issue row
+ * lock. The first failing step stops the rest, and the outcome says exactly
+ * how far the undo got — GitHub and Postgres are not in one transaction, and
+ * no database transaction other than the fenced region is held across a
+ * network call, so a partial undo is reported, never claimed as complete.
+ * When the locked restore refuses after GitHub writes already landed (a
+ * concurrent writer moved a restored column, or the landing receipt advanced),
+ * the outcome is partial: the label state stands, the local columns do not.
  */
 export async function applyUndo(input: UndoExecutionInput): Promise<UndoExecution> {
   const { plan, github, store } = input;
@@ -429,20 +463,36 @@ export async function applyUndo(input: UndoExecutionInput): Promise<UndoExecutio
     if (labels.state === "at-target") {
       results.set("labels", { step: "labels", status: "noop", detail: "labels already restored" });
     } else {
+      // The label writes run inside the guard's fenced region (#1738 review):
+      // the guard row's lock is held across the GitHub calls, so an anchor
+      // taken over mid-write is detected — when the guard is gone the forge
+      // function never runs and no label is written. The budget covers every
+      // call the region carries.
       try {
-        for (const label of labels.removals) {
-          await github.removeLabel(input.repoFullName, input.issueNumber, label);
-          wroteAnything = true;
+        const written = await input.fence.run(async () => {
+          for (const label of labels.removals) {
+            await github.removeLabel(input.repoFullName, input.issueNumber, label);
+            wroteAnything = true;
+          }
+          for (const label of labels.additions) {
+            await github.addLabel(input.repoFullName, input.issueNumber, label);
+            wroteAnything = true;
+          }
+        }, labels.removals.length + labels.additions.length);
+        if (written.status === "guard-lost") {
+          // The anchor moved on before the writes could start: nothing landed,
+          // and the local restore must not follow an undo the issue no longer
+          // belongs to.
+          failed = true;
+          firstError = "the issue anchor was taken over before the label writes";
+          results.set("labels", { step: "labels", status: "failed", detail: firstError });
+        } else {
+          results.set("labels", {
+            step: "labels",
+            status: "applied",
+            detail: `removed ${labels.removals.length}, restored ${labels.additions.length}`,
+          });
         }
-        for (const label of labels.additions) {
-          await github.addLabel(input.repoFullName, input.issueNumber, label);
-          wroteAnything = true;
-        }
-        results.set("labels", {
-          step: "labels",
-          status: "applied",
-          detail: `removed ${labels.removals.length}, restored ${labels.additions.length}`,
-        });
       } catch (error) {
         failed = true;
         firstError = errorMessage(error);
@@ -596,14 +646,16 @@ function refused(reason: UndoRefusalReason, message: string): UndoServiceResult 
  *
  * The undo runs under the issue's mutation guard — the same coordination
  * claims, lease writes, assignments and releases take — so a concurrent issue
- * mutation either holds the guard (the undo refuses) or waits behind it, and
- * the locked restore revalidates the touched columns and the landing receipt
- * at the write itself. The application key's own compare-and-swap is taken on
- * top of that: the key is held `in_progress` while the undo writes, so a
- * concurrent grooming attempt on the same key reads it as busy and refuses.
- * The lock is always released fenced to the attempt version this undo took,
- * with the key's pre-undo status: the undo is recorded in the audit log, and
- * the application keeps its replay semantics.
+ * mutation either holds the guard (the undo refuses) or waits behind it, its
+ * GitHub label writes run inside the guard's fenced remote-write region (an
+ * anchor taken over mid-write is detected, and no label is written after the
+ * takeover), and the locked restore revalidates the touched columns and the
+ * landing receipt at the write itself. The application key's own
+ * compare-and-swap is taken on top of that: the key is held `in_progress`
+ * while the undo writes, so a concurrent grooming attempt on the same key
+ * reads it as busy and refuses. The lock is always released fenced to the
+ * attempt version this undo took, with the key's pre-undo status: the undo is
+ * recorded in the audit log, and the application keeps its replay semantics.
  */
 export async function undoGroomingApplication(
   deps: UndoServiceDeps,
@@ -631,8 +683,8 @@ export async function undoGroomingApplication(
     );
   }
 
-  const guarded = await deps.mutationGuard.withGuard(record.issueId, "groom-undo", () =>
-    undoUnderGuard(deps, record, input),
+  const guarded = await deps.mutationGuard.withGuard(record.issueId, "groom-undo", (fence) =>
+    undoUnderGuard(deps, record, input, fence),
   );
   if (guarded.status === "busy") {
     return refused("busy", "Another issue mutation holds this issue");
@@ -644,6 +696,7 @@ async function undoUnderGuard(
   deps: UndoServiceDeps,
   record: UndoApplicationRecord,
   input: UndoServiceInput,
+  fence: UndoFence,
 ): Promise<UndoServiceResult> {
   const leases = await deps.store.findActiveLeases(record.issueId);
   // Any active lease — a worker's or the groomer's own — excludes the undo:
@@ -703,6 +756,7 @@ async function undoUnderGuard(
       plan,
       github: deps.github,
       store: deps.store,
+      fence,
       applicationKey: input.applicationKey,
       repoFullName: record.repoFullName,
       issueNumber: record.issueNumber,
@@ -743,7 +797,7 @@ async function reconcileAlreadyUndone(
   liveLabels: string[],
   input: UndoServiceInput,
 ): Promise<UndoServiceResult> {
-  const notes = await deps.store.listUndoAuditNotes(record.issueId);
+  const notes = await deps.store.listUndoAuditNotes(record.issueId, input.applicationKey);
   if (undoAuditReceiptExists(notes, input.applicationKey)) {
     return {
       status: "completed",

@@ -5,14 +5,11 @@
  */
 
 import { fetchIssueLabels, addIssueLabel, removeIssueLabel } from "@/lib/github";
-import { withIssueMutationGuard } from "@/lib/issue-mutation-guard";
+import { fencedWriteTimeoutForCalls, withIssueMutationGuard } from "@/lib/issue-mutation-guard";
 import { findActiveLeasesForIssue } from "@/lib/lease";
 import { prisma } from "@/lib/prisma";
 import { makePrismaApplicationStore, resolveLatestLandingRunId } from "./mutation-applier";
 import type { UndoGitHub, UndoIssueRestoreResult, UndoMutationGuard, UndoStore } from "./undo";
-
-/** The bound of the already-undone receipt search: the issue's newest undo rows. */
-const UNDO_AUDIT_NOTE_SCAN = 50;
 
 export function makeUndoStore(client: typeof prisma): UndoStore {
   return {
@@ -113,11 +110,14 @@ export function makeUndoStore(client: typeof prisma): UndoStore {
       const row = await client.auditLog.create({ data: { ...entry } });
       return row.id;
     },
-    async listUndoAuditNotes(issueId) {
+    async listUndoAuditNotes(issueId, applicationKey) {
+      // Keyed to the application, not bounded to a recency window (#1738
+      // review): the key's receipt stays findable however many other undo
+      // rows the issue has accumulated. The substring filter only narrows
+      // candidates — the caller parses each row and compares the key exactly.
       const rows = await client.auditLog.findMany({
-        where: { action: "groomer_undo", issueId },
+        where: { action: "groomer_undo", issueId, notes: { contains: applicationKey } },
         orderBy: { createdAt: "desc" },
-        take: UNDO_AUDIT_NOTE_SCAN,
         select: { notes: true },
       });
       return rows.map((row) => row.notes);
@@ -141,14 +141,22 @@ export function makeUndoGitHub(): UndoGitHub {
  * The issue mutation guard port (#1738 review): the undo takes the same
  * per-issue coordination point claims, lease writes, assignments and
  * releases take, so it neither races a live mutation nor lets one start
- * underneath it. A leaked throw propagates — the guard's fail-closed posture
- * deletes the anchor for an operation without a resume branch.
+ * underneath it. Its GitHub label writes additionally run inside the
+ * guard's fenced remote-write region, so the guard row's lock is held
+ * across them and a taken-over anchor is detected. A leaked throw
+ * propagates — the guard's fail-closed posture deletes the anchor for an
+ * operation without a resume branch.
  */
 export const undoMutationGuard: UndoMutationGuard = {
   withGuard: async (issueId, operation, fn) => {
-    const guarded = await withIssueMutationGuard({ issueId, operation }, async () => ({
+    const guarded = await withIssueMutationGuard({ issueId, operation }, async (_tx, context) => ({
       complete: true,
-      value: await fn(),
+      value: await fn({
+        run: (write, callCount) =>
+          // The region's budget must dominate every mutating forge call it
+          // carries: the undo's label writes are one call per label.
+          context.runFencedRemoteWrite(write, { timeoutMs: fencedWriteTimeoutForCalls(callCount) }),
+      }),
     }));
     if (guarded.status === "busy") return { status: "busy" };
     return { status: "completed", value: guarded.value };

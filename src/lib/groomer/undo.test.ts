@@ -9,6 +9,8 @@ import {
   undoGroomingApplication,
   type UndoApplicationRecord,
   type UndoAuditEntry,
+  type UndoFence,
+  type UndoFenceResult,
   type UndoGitHub,
   type UndoIssueRestoreResult,
   type UndoIssueState,
@@ -200,14 +202,32 @@ function fakeApplicationStore(initial: { status: string; attempts: number }) {
   };
 }
 
-function fakeMutationGuard(options: { busy?: boolean } = {}): UndoMutationGuard & { operations: string[] } {
+function fakeFence(options: { guardLost?: boolean } = {}): UndoFence & { regions: number } {
+  const fence = {
+    regions: 0,
+    run: async <T>(fn: () => Promise<T>, _callCount: number): Promise<UndoFenceResult<T>> => {
+      // The real fence never calls the forge function when the guard is lost.
+      if (options.guardLost) return { status: "guard-lost" };
+      fence.regions += 1;
+      return { status: "written", value: await fn() };
+    },
+  };
+  return fence;
+}
+
+function fakeMutationGuard(options: { busy?: boolean; guardLost?: boolean } = {}): UndoMutationGuard & {
+  operations: string[];
+  fence: UndoFence & { regions: number };
+} {
   const operations: string[] = [];
+  const fence = fakeFence({ guardLost: options.guardLost });
   return {
     operations,
+    fence,
     withGuard: async (_issueId, operation, fn) => {
       operations.push(operation);
       if (options.busy) return { status: "busy" };
-      return { status: "completed", value: await fn() };
+      return { status: "completed", value: await fn(fence) };
     },
   };
 }
@@ -331,6 +351,7 @@ describe("applyUndo", () => {
       plan,
       github,
       store,
+      fence: fakeFence(),
       applicationKey: KEY,
       repoFullName: "org/repo",
       issueNumber: 42,
@@ -392,6 +413,7 @@ describe("applyUndo", () => {
       plan,
       github,
       store,
+      fence: fakeFence(),
       applicationKey: KEY,
       repoFullName: "org/repo",
       issueNumber: 42,
@@ -423,6 +445,7 @@ describe("applyUndo", () => {
       plan,
       github,
       store,
+      fence: fakeFence(),
       applicationKey: KEY,
       repoFullName: "org/repo",
       issueNumber: 42,
@@ -461,6 +484,7 @@ describe("applyUndo", () => {
       plan,
       github,
       store,
+      fence: fakeFence(),
       applicationKey: KEY,
       repoFullName: "org/repo",
       issueNumber: 42,
@@ -473,6 +497,42 @@ describe("applyUndo", () => {
 
     expect(execution.outcome).toBe("failed");
     expect(audits[0].success).toBe(false);
+  });
+
+  it("reports failed and writes nothing when the fence reports the guard lost (#1738 review)", async () => {
+    const { store, audits, restores } = fakeStore();
+    const { github, calls } = fakeGitHub({ postWriteLabels: ["status/backlog"] });
+    const plan = planUndo({
+      snapshots: [LABELS_ROW, LANE_ROW],
+      liveLabels: ["status/ready"],
+      liveIssue: LIVE_ISSUE,
+    });
+
+    const execution = await applyUndo({
+      plan,
+      github,
+      store,
+      fence: fakeFence({ guardLost: true }),
+      applicationKey: KEY,
+      repoFullName: "org/repo",
+      issueNumber: 42,
+      issueId: "issue-1",
+      actor: "operator",
+      snapshots: [LABELS_ROW, LANE_ROW],
+      observedLabelsBefore: ["status/ready"],
+      landingRunId: RUN_ID,
+    });
+
+    // The anchor moved on before the writes could start: the forge function
+    // never ran, no label was written, and the local restore did not follow.
+    expect(calls).toEqual([]);
+    expect(execution.outcome).toBe("failed");
+    expect(execution.steps.map((step) => [step.step, step.status])).toEqual([["labels", "failed"]]);
+    expect(execution.steps[0].detail).toContain("taken over");
+    expect(restores).toEqual([]);
+    expect(audits).toHaveLength(1);
+    expect(audits[0].success).toBe(false);
+    expect(audits[0].errorMessage).toContain("taken over");
   });
 
   it("reports partial when the locked restore refuses after the labels landed", async () => {
@@ -488,6 +548,7 @@ describe("applyUndo", () => {
       plan,
       github,
       store,
+      fence: fakeFence(),
       applicationKey: KEY,
       repoFullName: "org/repo",
       issueNumber: 42,
@@ -522,6 +583,7 @@ describe("applyUndo", () => {
       plan,
       github,
       store,
+      fence: fakeFence(),
       applicationKey: KEY,
       repoFullName: "org/repo",
       issueNumber: 42,
@@ -555,6 +617,7 @@ describe("applyUndo", () => {
       plan,
       github,
       store,
+      fence: fakeFence(),
       applicationKey: KEY,
       repoFullName: "org/repo",
       issueNumber: 42,
@@ -587,6 +650,7 @@ describe("applyUndo", () => {
       plan,
       github,
       store,
+      fence: fakeFence(),
       applicationKey: KEY,
       repoFullName: "org/repo",
       issueNumber: 42,
@@ -619,6 +683,7 @@ describe("applyUndo", () => {
       plan,
       github,
       store,
+      fence: fakeFence(),
       applicationKey: KEY,
       repoFullName: "org/repo",
       issueNumber: 42,
@@ -966,6 +1031,30 @@ describe("undoGroomingApplication", () => {
     expect(audits[0].success).toBe(false);
     const notes = JSON.parse(audits[0].notes) as { outcome: string };
     expect(notes.outcome).toBe("partial");
+  });
+
+  it("reports failed and releases the key when the anchor is taken over mid-undo (#1738 review)", async () => {
+    const { store, audits, restores } = fakeStore();
+    const { github, calls } = fakeGitHub({ postWriteLabels: ["status/backlog"] });
+    const application = fakeApplicationStore({ status: "applied", attempts: 1 });
+    const guard = fakeMutationGuard({ guardLost: true });
+
+    const result = await undoGroomingApplication(
+      { store: store, github: github, applicationStore: application.store, mutationGuard: guard },
+      { applicationKey: KEY, actor: "operator" },
+    );
+
+    expect(result.status).toBe("completed");
+    if (result.status !== "completed") return;
+    // The fenced region never issued the label writes; the local restore did
+    // not follow; the key lock was still released fenced to this attempt.
+    expect(calls).toEqual([]);
+    expect(guard.fence.regions).toBe(0);
+    expect(result.outcome).toBe("failed");
+    expect(restores).toEqual([]);
+    expect(application.released).toEqual(["applied"]);
+    expect(application.state.status).toBe("applied");
+    expect(audits[0].success).toBe(false);
   });
 
   it("never reaches GitHub when the issue row is gone", async () => {
