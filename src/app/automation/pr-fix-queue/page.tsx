@@ -40,11 +40,21 @@ interface PrFixItem {
   // re-ingestion, an operator requeue, or a maintainer claimant repair
   // resolves it. Shown as blocked-with-reason on an otherwise-QUEUED row.
   claimantAmbiguous?: boolean;
+  // #1849/#1840: dispatch stamp vs current generation; a QUEUED row whose stamp
+  // names its current generation is the operator-releasable hand-out shape.
+  generation?: number;
+  dispatchedGeneration?: number | null;
 }
 
 // #1849: the API's confirmation refusal for a handed-out generation names this
 // clause; matching it turns the refusal into a confirm-and-retry prompt.
 const CONFIRMATION_REFUSAL_CLAUSE = "requires explicit confirmation that its writer is dead";
+
+// #1849 review: mirrors the API's #1840 gate — only a QUEUED row stamped at its
+// current generation can produce the writer-death refusal; the API stays the enforcement point.
+function handedOutAtCurrentGeneration(item: PrFixItem): boolean {
+  return item.status === "QUEUED" && item.dispatchedGeneration != null && item.dispatchedGeneration === item.generation;
+}
 
 const PARKED_OUTCOME_LABELS: Record<string, string> = {
   no_progress: "no progress",
@@ -134,7 +144,8 @@ export default function PrFixQueuePage() {
           repo: item.repo,
           pr: item.pr,
           isPrMergedOrClosed,
-          note: "requeue from queue page",
+          // #1849 review: a distinct note keeps the confirmed release identifiable in the queue history.
+          note: confirmWriterDead ? "writer-death confirmed release from queue page" : "requeue from queue page",
           // #1849: only the operator-confirmed retry carries the field; a
           // plain requeue never pre-arms the release.
           ...(confirmWriterDead ? { confirmWriterDead: true } : {}),
@@ -426,6 +437,17 @@ export default function PrFixQueuePage() {
                 {queued.map((item) => (
                   <TableRow key={item.id}>
                     <TableCell>
+                      {handedOutAtCurrentGeneration(item) && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => requeue(item)}
+                          disabled={requeueingKey === `${item.repo}#${item.pr}`}
+                          className="mb-1"
+                        >
+                          {requeueingKey === `${item.repo}#${item.pr}` ? "Requeueing…" : "Requeue"}
+                        </Button>
+                      )}
                       <div className="font-medium text-sm">{prTitle(item)}</div>
                       <div className="text-xs text-muted-foreground">{item.repo}</div>
                     </TableCell>

@@ -154,6 +154,9 @@ describe("PR Fix Queue page", () => {
       expect(requeueBodies[1].confirmWriterDead).toBe(true);
       expect(requeueBodies[1].repo).toBe("org/repo");
       expect(requeueBodies[1].pr).toBe(42);
+      // #1849 review: the distinct note separates the confirmed release in the queue history.
+      expect(requeueBodies[0].note).toBe("requeue from queue page");
+      expect(requeueBodies[1].note).toBe("writer-death confirmed release from queue page");
       await waitFor(() => expect(screen.queryByText(WRITER_DEATH_REFUSAL)).not.toBeInTheDocument());
     });
 
@@ -204,6 +207,52 @@ describe("PR Fix Queue page", () => {
       );
       expect(screen.queryByText(/Requeue needs confirmation/i)).not.toBeInTheDocument();
       expect(requeueBodies).toHaveLength(1);
+    });
+  });
+
+  describe("QUEUED handed-out row Requeue affordance (#1849 review)", () => {
+    const handedOutQueued = {
+      id: "q1", repo: "org/repo", pr: 60, status: "QUEUED", lane: "NORMAL",
+      reason: "ci failure", title: "Queued fix", url: null, queuedAt: "2026-01-01T00:00:00Z",
+      generation: 7, dispatchedGeneration: 7,
+    };
+    const neverHandedOutQueued = { ...handedOutQueued, id: "q2", pr: 61, title: "Fresh queue", dispatchedGeneration: null };
+    const staleStampQueued = { ...handedOutQueued, id: "q3", pr: 62, title: "Stale stamp", generation: 8, dispatchedGeneration: 7 };
+
+    it("offers Requeue only on QUEUED rows stamped at the current generation", async () => {
+      mockAuthedFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => [handedOutQueued, neverHandedOutQueued, staleStampQueued],
+      });
+
+      render(<PrFixQueuePage />);
+      await waitFor(() => expect(screen.getByText("Queued fix")).toBeInTheDocument());
+
+      expect(screen.getAllByRole("button", { name: "Requeue" })).toHaveLength(1);
+    });
+
+    it("reaches the writer-death prompt from the QUEUED row and retries with a distinct note", async () => {
+      const requeueBodies: Array<Record<string, unknown>> = [];
+      mockAuthedFetch.mockImplementation(async (url: string, init?: { body?: string }) => {
+        if (url.startsWith("/api/pr-fix-queue/queued")) return { ok: true, json: async () => [handedOutQueued] };
+        if (url.startsWith("/api/github/prs/")) return { ok: true, json: async () => ({ state: "open" }) };
+        requeueBodies.push(JSON.parse(init?.body ?? "{}"));
+        return requeueBodies.length === 1
+          ? { ok: false, json: async () => ({ error: WRITER_DEATH_REFUSAL }) }
+          : { ok: true, json: async () => ({ item: handedOutQueued }) };
+      });
+
+      render(<PrFixQueuePage />);
+      await waitFor(() => expect(screen.getByText("Queued fix")).toBeInTheDocument());
+
+      fireEvent.click(screen.getByRole("button", { name: "Requeue" }));
+      await waitFor(() => expect(screen.getByText(WRITER_DEATH_REFUSAL)).toBeInTheDocument());
+
+      fireEvent.click(screen.getByRole("button", { name: /confirm writer is dead/i }));
+
+      await waitFor(() => expect(requeueBodies).toHaveLength(2));
+      expect(requeueBodies[1].confirmWriterDead).toBe(true);
+      expect(requeueBodies[1].note).toBe("writer-death confirmed release from queue page");
     });
   });
 });
