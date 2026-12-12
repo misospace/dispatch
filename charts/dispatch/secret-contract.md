@@ -53,6 +53,8 @@ Create that Secret yourself. The chart never creates or manages it.
 | `DISPATCH_LLM_BASE_URL` | OpenAI-compatible LLM base URL for the hosted groomer |
 | `DISPATCH_LLM_API_KEY` | API key for the LLM provider |
 | `DISPATCH_GROOMER_MODEL` | Model the hosted groomer sends to the completions API |
+| `DISPATCH_GROOMER_EXPLORE_MODEL` | Optional model for the hosted groomer's repository exploration stage (#1789); unset keeps the single-model default |
+| `DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS` | Optional exploration model's real context window (tokens); required when `DISPATCH_GROOMER_EXPLORE_MODEL` binds a different model — config load fails without it |
 | `DISPATCH_OIDC_ISSUER` | OIDC issuer URL when `DISPATCH_AUTH_MODE: oidc` |
 | `DISPATCH_OIDC_CLIENT_ID` | OIDC client ID |
 | `DISPATCH_OIDC_CLIENT_SECRET` | OIDC client secret |

@@ -1,5 +1,18 @@
-import { resolveExplorationBudget, type ExplorationBudget } from "./exploration-budget";
+import {
+  parseContextTokens,
+  parseExploreContextTokens,
+  resolveExplorationBudget,
+  type ExplorationBudget,
+} from "./exploration-budget";
 import { resolveGroomerMode, type GroomerMode } from "./observe";
+import {
+  EXPLORE_CONTEXT_SHARE,
+  MAX_FINDINGS_BYTES,
+  PLAN_CONTEXT_SHARE,
+  PLAN_FINDINGS_SHARE,
+  resolveStageWindow,
+  type StageWindow,
+} from "./stage-window";
 
 export interface HostedGroomerConfig {
   enabled: boolean;
@@ -14,6 +27,14 @@ export interface HostedGroomerConfig {
   llmBaseUrl: string | null;
   apiKey: string | null;
   model: string;
+  /**
+   * The model bound to the repository exploration stage (#1789). Resolved at
+   * config load: `DISPATCH_GROOMER_EXPLORE_MODEL` when set, otherwise
+   * `model`. The plan and repair stage always use `model`; this binding only
+   * steers the exploration tool loop, and both stages share one OpenAI-compatible
+   * base URL and key.
+   */
+  exploreModel: string;
   responseFormat: boolean;
   timeoutMs: number;
   maxContextBytes: number;
@@ -28,6 +49,16 @@ export interface HostedGroomerConfig {
   maxSearchResults: number;
   maxDirEntries: number;
   exploration: ExplorationBudget;
+  /**
+   * The plan stage's declared context window (#1789). Undeclared means the
+   * legacy budgets apply and no request is measured against a window.
+   */
+  planWindow: StageWindow;
+  /**
+   * The exploration stage's declared context window (#1789). Undeclared means
+   * the legacy budgets apply and no request is measured against a window.
+   */
+  exploreWindow: StageWindow;
   /** Optional for legacy harness configs; getHostedGroomerConfig always populates it. */
   trustedLogins?: string[];
   /** Optional for legacy harness configs; getHostedGroomerConfig always populates it. */
@@ -123,6 +154,7 @@ export function getHostedGroomerConfig(): HostedGroomerConfig {
       apiKey: null,
       responseFormat: true,
       model: "gpt-4o-mini",
+      exploreModel: "gpt-4o-mini",
       timeoutMs: 60000,
       maxContextBytes: 8192,
       repoContextEnabled: false,
@@ -130,7 +162,21 @@ export function getHostedGroomerConfig(): HostedGroomerConfig {
       maxRounds: 0,
       maxSearchResults: 0,
       maxDirEntries: 0,
-      exploration: { maxTotalBytes: 0, maxFileBytes: 0, timeoutMs: 0, source: "small" },
+      exploration: { maxTotalBytes: 0, maxFileBytes: 0, timeoutMs: 0, source: "small", windowTokens: null },
+      planWindow: resolveStageWindow({
+        tokens: null,
+        declaredBy: null,
+        legacyContextBytes: 8192,
+        legacyFindingsBytes: MAX_FINDINGS_BYTES,
+        contextShare: PLAN_CONTEXT_SHARE,
+        findingsShare: PLAN_FINDINGS_SHARE,
+      }),
+      exploreWindow: resolveStageWindow({
+        tokens: null,
+        declaredBy: null,
+        legacyContextBytes: 8192,
+        contextShare: EXPLORE_CONTEXT_SHARE,
+      }),
       maxContextFiles: 5,
       maxSearches: 3,
       maxFileBytes: 4096,
@@ -144,6 +190,10 @@ export function getHostedGroomerConfig(): HostedGroomerConfig {
   const baseUrl = process.env.DISPATCH_LLM_BASE_URL?.trim() || null;
   const apiKey = process.env.DISPATCH_LLM_API_KEY?.trim() || null;
   const model = process.env.DISPATCH_GROOMER_MODEL?.trim() || "";
+  // #1789: optional exploration-stage model binding. Unset or empty means
+  // "no override" and the exploration stage uses `model`; the plan/repair
+  // stage always uses `model`.
+  const exploreModel = process.env.DISPATCH_GROOMER_EXPLORE_MODEL?.trim() || "";
 
   if (!baseUrl) {
     throw new Error("DISPATCH_HOSTED_GROOMER_ENABLED requires DISPATCH_LLM_BASE_URL");
@@ -179,6 +229,7 @@ export function getHostedGroomerConfig(): HostedGroomerConfig {
     llmBaseUrl: baseUrl,
     apiKey,
     model,
+    exploreModel: exploreModel || model,
     responseFormat: parseBool(process.env.DISPATCH_LLM_RESPONSE_FORMAT, true),
     timeoutMs: 0, // computed below after maxContextBytes is resolved
     maxContextBytes: process.env.DISPATCH_GROOMER_MAX_CONTEXT_BYTES ? parseInt(process.env.DISPATCH_GROOMER_MAX_CONTEXT_BYTES, 10) : 8192,
@@ -205,5 +256,49 @@ export function getHostedGroomerConfig(): HostedGroomerConfig {
     ? parseInt(process.env.DISPATCH_GROOMER_TIMEOUT_MS, 10)
     : computeDefaultTimeoutMs(config.maxContextBytes);
 
-  return config;
+  // #1789: each stage's own declared window. The plan stage's declaration is
+  // parsed leniently (legacy semantics: an unusable value leaves the window
+  // undeclared), the exploration stage's strictly (a malformed value fails
+  // the config load). An undeclared window keeps the legacy budgets.
+  //
+  // #1789 review: DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS alone is the legacy
+  // single-model knob — it derives the exploration budget and nothing else.
+  // Declaring the plan window from it would resize the plan stage's context
+  // and add a request preflight for operators who never opted into the stage
+  // split. The plan window is declared only once the operator has explicitly
+  // bound the exploration stage — its model or its own window.
+  const stageBindingDeclared =
+    Boolean(process.env.DISPATCH_GROOMER_EXPLORE_MODEL?.trim()) ||
+    Boolean(process.env.DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS?.trim());
+  const planWindow = resolveStageWindow({
+    tokens: stageBindingDeclared
+      ? parseContextTokens(process.env.DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS)
+      : null,
+    declaredBy: "DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS",
+    legacyContextBytes: config.maxContextBytes,
+    legacyFindingsBytes: MAX_FINDINGS_BYTES,
+    contextShare: PLAN_CONTEXT_SHARE,
+    findingsShare: PLAN_FINDINGS_SHARE,
+  });
+  const exploreWindow = resolveStageWindow({
+    tokens: parseExploreContextTokens(process.env.DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS),
+    declaredBy: "DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS",
+    legacyContextBytes: config.maxContextBytes,
+    contextShare: EXPLORE_CONTEXT_SHARE,
+  });
+
+  // #1789 review: binding a different exploration model without declaring
+  // its window would leave the exploration stage on the plan model's
+  // derived budget with unmeasured rounds — the oversized-cap inheritance
+  // for a smaller override that #1789 exists to avoid. Fail closed and
+  // name the variables.
+  if (config.exploreModel !== config.model && exploreWindow.tokens === null) {
+    throw new Error(
+      "DISPATCH_GROOMER_EXPLORE_MODEL binds a different model than DISPATCH_GROOMER_MODEL: " +
+        "set DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS to the exploration model's real " +
+        "context window so the exploration stage is sized for its own model, or bind the same model.",
+    );
+  }
+
+  return { ...config, planWindow, exploreWindow };
 }
