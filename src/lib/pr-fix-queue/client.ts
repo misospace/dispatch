@@ -118,6 +118,16 @@ findFirst: (args: any) => Promise<any>;
   agentWork?: {
     findMany: (args: any) => Promise<any[]>;
   };
+  // #1838/#1844: AgentExecution execution observations — the record
+  // production that carries the PR association (`workRefUrl` /
+  // `pullRequestNumber`) for the durable work-record fallback; `Lease.prUrl`
+  // is only stamped by the operator-reassign carry-over and `AgentWork.prUrl`
+  // is never written, so without this surface the fallback has no evidence in
+  // production. PR-scoped (no issue FK). Optional like the other additive
+  // delegates: an absent surface resolves without it.
+  agentExecution?: {
+    findMany?: (args: any) => Promise<any[]>;
+  };
   // The parent-classification authority read runs as a MODELED findFirst;
   // `findFirstLocked` (below) is the fence's serialization boundary and is
   // only issued inside a transaction.

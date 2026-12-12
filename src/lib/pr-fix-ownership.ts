@@ -20,13 +20,17 @@
  * 2. "agent-label"     — exactly one distinct `agent/<name>` label on the issue.
  * 3. "owner-label"     — exactly one distinct `owner/<name>` label on the issue.
  * 4. "work-record"     — #1838/#1844 durable fallback: a Lease or AgentWork
- *    work record on the linked issue whose `prUrl` is THIS PR names its
+ *    work record on the linked issue whose `prUrl` is THIS PR, or an
+ *    AgentExecution observation whose `workRefUrl` is THIS PR, names its
  *    authenticated worker. The record ties the identity to the PR itself, so
  *    an ordinary claim release cannot strand the row and a later unrelated
  *    claim by another agent cannot transfer it. Uncorrelated claim history
  *    (the issue's lifecycle `claim` events) is NOT ownership evidence and
  *    never resolves (#1844 review): it names who claimed the ISSUE, not who
- *    published THIS PR. Fires ONLY on a definitive no-live-evidence result
+ *    published THIS PR. Execution observations are retention-bounded (terminal
+ *    rows prune per DISPATCH_AGENT_EXECUTION_RETENTION_MS); a pruned record
+ *    leaves the fallback without it and the row stays recoverable by the
+ *    operator. Fires ONLY on a definitive no-live-evidence result
  *    ("missing") — conflicting evidence still parks — and honors the #1615
  *    exclusions.
  * 5. "pr-author"       — no linked issue: the PR author login is the fallback
@@ -255,6 +259,15 @@ export interface ClaimantFactsClient {
   agentWork?: {
     findMany?(args?: any): Promise<Array<{ agentName: string | null; prUrl: string | null }> | null | undefined>;
   };
+  // #1838/#1844: AgentExecution execution observations — the record
+  // production that actually carries the PR association (`workRefUrl` /
+  // `pullRequestNumber`; `Lease.prUrl` is only stamped by the operator
+  // reassign carry-over and `AgentWork.prUrl` is never written). PR-scoped:
+  // the model carries no issue FK. Optional like the other additive
+  // delegates: an absent surface never fabricates ownership.
+  agentExecution?: {
+    findMany?(args?: any): Promise<Array<{ agentName: string | null; workRefUrl: string | null }> | null | undefined>;
+  };
 }
 
 /** The PR a claimant resolution must be correlated to (the queue row's identity). */
@@ -288,11 +301,17 @@ function prUrlMatchesRef(prUrl: string | null | undefined, repo: string, prNumbe
 }
 
 /**
- * The distinct agent identities of the durable work records (Lease, AgentWork)
- * on one issue whose `prUrl` is the referenced PR. A release deletes the lease
- * row and an expiry tombstone retains it — either way a record that survives
- * was written by an authenticated act, so it stays evidence for the PR it
- * names. A malformed or absent URL is not evidence.
+ * The distinct agent identities of the durable work records tied to the
+ * referenced PR: Lease and AgentWork rows on the issue whose `prUrl` is the
+ * PR, plus AgentExecution observations whose `workRefUrl` is the PR (the
+ * execution reports are PR-scoped — the model carries no issue FK, and the
+ * PR number alone is not repo-correlated evidence, so an execution row only
+ * counts when its URL verifies against THIS repo and number). A release
+ * deletes the lease row and an expiry tombstone retains it — either way a
+ * record that survives was written by an authenticated act, so it stays
+ * evidence for the PR it names. A malformed or absent URL is not evidence.
+ * Execution rows are retention-bounded: terminal observations prune per
+ * DISPATCH_AGENT_EXECUTION_RETENTION_MS.
  */
 async function readPrCorrelatedWorkRecords(
   client: ClaimantFactsClient,
@@ -320,6 +339,18 @@ async function readPrCorrelatedWorkRecords(
         where: { issueId, prUrl: { not: null } },
         select: { agentName: true, prUrl: true },
       }),
+    );
+  }
+  if (client.agentExecution?.findMany) {
+    const executions = await client.agentExecution.findMany({
+      where: { pullRequestNumber: prRef.number, workRefUrl: { not: null } },
+      select: { agentName: true, workRefUrl: true },
+    });
+    collect(
+      (executions ?? []).map((execution) => ({
+        agentName: execution.agentName,
+        prUrl: execution.workRefUrl,
+      })),
     );
   }
   return agents;
@@ -375,8 +406,9 @@ export async function resolvePrFixClaimantFacts(
     // an ordinary claim release removes it, and #1695 invalidation clears the
     // agent-label-derived claimant with it, stranding the row unresolved. The
     // durable fallback is the PR-correlated work record: a Lease or AgentWork
-    // row on the issue whose `prUrl` is THIS PR names the authenticated worker
-    // who published/ran it, and the tie to the PR is what makes it ownership
+    // row on the issue whose `prUrl` is THIS PR, or an execution observation
+    // whose `workRefUrl` is THIS PR, names the authenticated worker who
+    // published/ran it, and the tie to the PR is what makes it ownership
     // evidence — a later unrelated claim by another agent (or a human board
     // claim) never transfers it, and an ordinary release cannot strand it.
     // The issue's lifecycle `claim` events are NOT consulted: they name who

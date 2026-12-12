@@ -27,22 +27,27 @@ function fakeFactsClient(opts: {
   leaseRecords?: { agentName: string | null; prUrl: string | null }[];
   /** Durable AgentWork run/report records for the PR-correlated fallback. */
   agentWorkRecords?: { agentName: string | null; prUrl: string | null }[];
+  /** AgentExecution execution observations for the PR-correlated fallback. */
+  executionRecords?: { agentName: string | null; workRefUrl: string | null }[];
   /** Issue claim history — the resolver must NEVER consult it (#1844). */
   claimHistory?: { agentName: string | null }[];
   throw?: string;
   throwWorkRecords?: string;
+  throwExecutions?: string;
 }): {
   client: ClaimantFactsClient;
   leaseWhere: { issueId: string | null; expiredAt: { gt: Date } | null };
   workRecords: { reads: number };
+  executionReads: { reads: number; where: unknown };
 } {
   const leaseWhere: { issueId: string | null; expiredAt: { gt: Date } | null } = { issueId: null, expiredAt: null };
   const workRecords = { reads: 0 };
+  const executionReads = { reads: 0, where: null as unknown };
   if (opts.throw !== undefined) {
     const fail = () => {
       throw new Error(opts.throw);
     };
-    return { client: { issue: { findFirst: fail }, lease: { findFirst: fail } }, leaseWhere, workRecords };
+    return { client: { issue: { findFirst: fail }, lease: { findFirst: fail } }, leaseWhere, workRecords, executionReads };
   }
   const client: ClaimantFactsClient = {};
   if (opts.issue !== undefined) {
@@ -71,6 +76,16 @@ function fakeFactsClient(opts: {
       },
     };
   }
+  if (opts.executionRecords !== undefined || opts.throwExecutions !== undefined) {
+    client.agentExecution = {
+      findMany: (query: { where?: unknown }) => {
+        executionReads.reads += 1;
+        executionReads.where = query.where;
+        if (opts.throwExecutions !== undefined) throw new Error(opts.throwExecutions);
+        return Promise.resolve(opts.executionRecords ?? []);
+      },
+    };
+  }
   if (opts.claimHistory !== undefined) {
     // The resolver has no claim-history surface (#1844); the fake carries one
     // anyway so a regression that consults it is observable. Typed loosely
@@ -82,7 +97,7 @@ function fakeFactsClient(opts: {
       },
     };
   }
-  return { client, leaseWhere, workRecords };
+  return { client, leaseWhere, workRecords, executionReads };
 }
 
 describe("resolveClaimantFromIssueFacts", () => {
@@ -437,6 +452,109 @@ describe("#1838/#1844: durable PR-correlated work-record fallback", () => {
     });
   });
 
+  it("reads AgentExecution observations as the same evidence family (#1844 review)", async () => {
+    // The production shape of the #1838 stranding: Lease.prUrl is only stamped
+    // by the operator-reassign carry-over and AgentWork.prUrl is never
+    // written, so the execution observation — the record production that
+    // carries the PR tie (workRefUrl / pullRequestNumber) — is the durable
+    // evidence. The read is PR-scoped (no issue FK) and filtered to this PR's
+    // number with a non-null URL.
+    const { client, executionReads } = fakeFactsClient({
+      issue: { id: "row-1", labels: [] },
+      lease: null,
+      executionRecords: [{ agentName: "courier-x", workRefUrl: prUrl }],
+    });
+
+    await expect(resolvePrFixClaimantFacts(client, "org/repo", 42, undefined, undefined, PR)).resolves.toEqual({
+      state: "resolved",
+      claimant: "courier-x",
+      source: "work-record",
+    });
+    expect(executionReads.where).toEqual({ pullRequestNumber: PR.number, workRefUrl: { not: null } });
+  });
+
+  it("ignores an execution observation tied to a different PR", async () => {
+    const { client } = fakeFactsClient({
+      issue: { id: "row-1", labels: [] },
+      lease: null,
+      executionRecords: [{ agentName: "courier-x", workRefUrl: "https://github.com/org/repo/pull/996" }],
+    });
+
+    await expect(resolvePrFixClaimantFacts(client, "org/repo", 42, undefined, undefined, PR)).resolves.toEqual({
+      state: "missing",
+    });
+  });
+
+  it("ignores an execution observation for another repository's PR", async () => {
+    const { client } = fakeFactsClient({
+      issue: { id: "row-1", labels: [] },
+      lease: null,
+      executionRecords: [{ agentName: "courier-x", workRefUrl: "https://github.com/other/repo/pull/1070" }],
+    });
+
+    await expect(resolvePrFixClaimantFacts(client, "org/repo", 42, undefined, undefined, PR)).resolves.toEqual({
+      state: "missing",
+    });
+  });
+
+  it("does not consult the execution fallback when live evidence resolves", async () => {
+    const { client, executionReads } = fakeFactsClient({
+      issue: { id: "row-1", labels: ["agent/courier-y"] },
+      lease: null,
+      executionRecords: [{ agentName: "courier-x", workRefUrl: prUrl }],
+    });
+
+    await expect(resolvePrFixClaimantFacts(client, "org/repo", 42, undefined, undefined, PR)).resolves.toEqual({
+      state: "resolved",
+      claimant: "courier-y",
+      source: "agent-label",
+    });
+    expect(executionReads.reads).toBe(0);
+  });
+
+  it("parks as ambiguous when two distinct execution agents are tied to the same PR", async () => {
+    const { client } = fakeFactsClient({
+      issue: { id: "row-1", labels: [] },
+      lease: null,
+      executionRecords: [
+        { agentName: "courier-x", workRefUrl: prUrl },
+        { agentName: "courier-y", workRefUrl: prUrl },
+      ],
+    });
+
+    await expect(
+      resolvePrFixClaimantFacts(client, "org/repo", 42, undefined, undefined, PR),
+    ).resolves.toEqual({ state: "ambiguous" });
+  });
+
+  it("keeps an excluded rebase-executor name out of the execution evidence", async () => {
+    const { client } = fakeFactsClient({
+      issue: { id: "row-1", labels: [] },
+      lease: null,
+      executionRecords: [{ agentName: "courier-rebase", workRefUrl: prUrl }],
+    });
+
+    await expect(
+      resolvePrFixClaimantFacts(
+        client,
+        "org/repo",
+        42,
+        new Date("2026-01-03T00:00:00Z"),
+        { excludeClaimantNames: new Set(["courier-rebase"]) },
+        PR,
+      ),
+    ).resolves.toEqual({ state: "missing" });
+  });
+
+  it("reports unavailable when the execution read fails, recording nothing", async () => {
+    const { client } = fakeFactsClient({
+      issue: { id: "row-1", labels: [] },
+      throwExecutions: "db down",
+    });
+
+    await expect(resolvePrFixClaimantFacts(client, "org/repo", 42, undefined, undefined, PR)).resolves.toBeNull();
+  });
+
   it("parks as ambiguous when two distinct agents are tied to the same PR", async () => {
     const { client } = fakeFactsClient({
       issue: { id: "row-1", labels: [] },
@@ -582,6 +700,24 @@ describe("resolveIngestionClaimant", () => {
       issue: { id: "row-1", labels: [] },
       lease: null,
       leaseRecords: [{ agentName: "courier-x", prUrl: "https://github.com/org/repo/pull/7" }],
+    });
+
+    await expect(
+      resolveIngestionClaimant(client, "org/repo", 7, "bot", undefined, undefined, {
+        repo: "org/repo",
+        number: 7,
+      }),
+    ).resolves.toEqual({
+      state: "resolved",
+      claimant: "courier-x",
+      source: "work-record",
+    });
+  });
+
+  it("applies the execution-observation fallback through the ingestion entry point", async () => {
+    const { client } = fakeFactsClient({
+      issue: { id: "row-1", labels: [] },
+      executionRecords: [{ agentName: "courier-x", workRefUrl: "https://github.com/org/repo/pull/7" }],
     });
 
     await expect(

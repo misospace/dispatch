@@ -83,6 +83,8 @@ function makeClient(
     leaseRecords?: { agentName: string | null; prUrl: string | null }[];
     /** Durable AgentWork run/report records for the PR-correlated fallback. */
     agentWorkRecords?: { agentName: string | null; prUrl: string | null }[];
+    /** AgentExecution execution observations for the PR-correlated fallback. */
+    executionRecords?: { agentName: string | null; workRefUrl: string | null }[];
     /** Issue claim history — an inert observable: the resolver must never read it (#1844). */
     claimHistory?: { agentName: string | null }[];
   } = {},
@@ -131,6 +133,11 @@ function makeClient(
     // #1838/#1844: AgentWork run/report records — same evidence family.
     agentWork: {
       findMany: async () => facts.agentWorkRecords ?? [],
+    },
+    // #1838/#1844: AgentExecution execution observations — the record
+    // production that carries the PR association.
+    agentExecution: {
+      findMany: async () => facts.executionRecords ?? [],
     },
     $transaction: async (fn: any) => fn(client),
   };
@@ -705,6 +712,22 @@ describe("#1838/#1844: durable ownership survives claim release", () => {
     expect(client.row.claimantSource).toBe("work-record");
   });
 
+  it("records the claimant from a PR-correlated execution observation at ingestion (#1844 review)", async () => {
+    // The production shape of the #1838 stranding: no lease or AgentWork row
+    // carries the PR association (Lease.prUrl is only stamped by the
+    // operator-reassign carry-over, AgentWork.prUrl is never written), so the
+    // execution observation — the record production that carries the PR tie —
+    // is the only durable evidence.
+    const client = makeClient(null, {
+      issueRow: { id: "iss-1", labels: ["status/in-review"] },
+      leaseAgent: null,
+      executionRecords: [{ agentName: "courier-x", workRefUrl: prUrl42 }],
+    });
+    await enqueuePrFixItem(client, { ...ENQUEUE_INPUT, issue: 7 });
+    expect(client.row.claimant).toBe("courier-x");
+    expect(client.row.claimantSource).toBe("work-record");
+  });
+
   it("keeps live evidence ahead of the durable fallback at ingestion", async () => {
     const client = makeClient(null, {
       issueRow: { id: "iss-1", labels: ["agent/courier-y"] },
@@ -764,6 +787,21 @@ describe("#1838/#1844: durable ownership survives claim release", () => {
         ).decision,
       ).toBe("eligible");
     }
+  });
+
+  it("backfills an orphaned row from its PR's execution observation on first issuance contact (#1844 review)", async () => {
+    const row = makeQueueRow({ issue: 7, claimant: null, claimantSource: "missing" });
+    const client = makeClient(row, {
+      issueRow: { id: "iss-1", labels: [] },
+      leaseAgent: null,
+      executionRecords: [{ agentName: "courier-x", workRefUrl: prUrl42 }],
+    });
+    const result = await backfillPrFixClaimant(client, {
+      id: "item-1", repo: "org/repo", pr: 42, issue: 7, author: "bot", claimant: null, claimantSource: "missing",
+    });
+    expect(result).toEqual({ claimant: "courier-x", claimantSource: "work-record" });
+    expect(client.row.claimant).toBe("courier-x");
+    expect(client.row.claimantSource).toBe("work-record");
   });
 
   it("re-resolves an unresolved claimant from its PR's work record on operator requeue", async () => {
