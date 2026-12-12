@@ -76,6 +76,12 @@ function prTitle(item: PrFixItem): string {
   return item.title ?? `${item.repo}#${item.pr}`;
 }
 
+// #1849 review: the per-row identity used for the in-flight requeue guard and
+// its "Requeueing…" affordance, so concurrent requeues never share state.
+function requeueKey(item: PrFixItem): string {
+  return `${item.repo}#${item.pr}`;
+}
+
 function parkedReason(item: PrFixItem): string {
   const outcome = PARKED_OUTCOME_LABELS[item.outcome ?? ""] ?? item.outcome ?? "no progress";
   const attempts = typeof item.fixAttempts === "number" ? item.fixAttempts : null;
@@ -93,7 +99,8 @@ export default function PrFixQueuePage() {
   const [items, setItems] = useState<PrFixItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [requeueingKey, setRequeueingKey] = useState<string | null>(null);
+  // #1849 review: per-key in-flight state so concurrent requeues of different rows keep their own "Requeueing…".
+  const [requeueingKeys, setRequeueingKeys] = useState<Set<string>>(new Set());
   const [requeueError, setRequeueError] = useState("");
   // #1849: the item whose requeue the API refused with the writer-confirmation
   // refusal, plus the refusal text shown verbatim in the confirm prompt.
@@ -125,10 +132,10 @@ export default function PrFixQueuePage() {
   }, [fetchData]);
 
   const postRequeue = useCallback(async (item: PrFixItem, confirmWriterDead: boolean) => {
-    const key = `${item.repo}#${item.pr}`;
+    const key = requeueKey(item);
     if (requeueInFlight.current.has(key)) return;
     requeueInFlight.current.add(key);
-    setRequeueingKey(key);
+    setRequeueingKeys((prev) => new Set(prev).add(key));
     setRequeueError("");
     setRequeueConfirm(null);
     try {
@@ -171,7 +178,11 @@ export default function PrFixQueuePage() {
       }
     } finally {
       requeueInFlight.current.delete(key);
-      setRequeueingKey(null);
+      setRequeueingKeys((prev) => {
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
     }
   }, [fetchData]);
 
@@ -279,10 +290,10 @@ export default function PrFixQueuePage() {
                         size="sm"
                         variant="outline"
                         onClick={() => requeue(item)}
-                        disabled={requeueingKey === `${item.repo}#${item.pr}`}
+                        disabled={requeueingKeys.has(requeueKey(item))}
                         className="mb-1"
                       >
-                        {requeueingKey === `${item.repo}#${item.pr}` ? "Requeueing…" : "Requeue"}
+                        {requeueingKeys.has(requeueKey(item)) ? "Requeueing…" : "Requeue"}
                       </Button>
                       <div className="font-medium text-sm">{prTitle(item)}</div>
                       <div className="text-xs text-muted-foreground">{item.repo}</div>
@@ -351,10 +362,10 @@ export default function PrFixQueuePage() {
                         size="sm"
                         variant="outline"
                         onClick={() => requeue(item)}
-                        disabled={requeueingKey === `${item.repo}#${item.pr}`}
+                        disabled={requeueingKeys.has(requeueKey(item))}
                         className="mb-1"
                       >
-                        {requeueingKey === `${item.repo}#${item.pr}` ? "Requeueing…" : "Requeue"}
+                        {requeueingKeys.has(requeueKey(item)) ? "Requeueing…" : "Requeue"}
                       </Button>
                       <div className="font-medium text-sm">{prTitle(item)}</div>
                       <div className="text-xs text-muted-foreground">{item.repo}</div>
@@ -449,10 +460,10 @@ export default function PrFixQueuePage() {
                           size="sm"
                           variant="outline"
                           onClick={() => requeue(item)}
-                          disabled={requeueingKey === `${item.repo}#${item.pr}`}
+                          disabled={requeueingKeys.has(requeueKey(item))}
                           className="mb-1"
                         >
-                          {requeueingKey === `${item.repo}#${item.pr}` ? "Requeueing…" : "Requeue"}
+                          {requeueingKeys.has(requeueKey(item)) ? "Requeueing…" : "Requeue"}
                         </Button>
                       )}
                       <div className="font-medium text-sm">{prTitle(item)}</div>

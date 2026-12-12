@@ -297,4 +297,51 @@ describe("PR Fix Queue page", () => {
       expect(requeueBodies[1].note).toBe("writer-death confirmed release from queue page");
     });
   });
+
+  describe("per-key in-flight requeue state (#1849 review)", () => {
+    const rowA = {
+      id: "a", repo: "org/repo", pr: 70, status: "BLOCKED", lane: "NEEDS_HUMAN",
+      reason: "conflict a", title: "Fix A", url: null, queuedAt: "2026-01-01T00:00:00Z",
+    };
+    const rowB = { ...rowA, id: "b", pr: 71, reason: "conflict b", title: "Fix B" };
+
+    it("keeps each row's Requeueing state while a different row's requeue is in flight", async () => {
+      let releaseA: () => void = () => {};
+      let releaseB: () => void = () => {};
+      const gateA = new Promise<void>((resolve) => { releaseA = resolve; });
+      const gateB = new Promise<void>((resolve) => { releaseB = resolve; });
+      mockAuthedFetch.mockImplementation(async (url: string, init?: { body?: string }) => {
+        if (url.startsWith("/api/pr-fix-queue/queued")) return { ok: true, json: async () => [rowA, rowB] };
+        if (url.startsWith("/api/github/prs/")) return { ok: true, json: async () => ({ state: "open" }) };
+        const body = JSON.parse(init?.body ?? "{}");
+        if (body.pr === 70) await gateA;
+        if (body.pr === 71) await gateB;
+        return { ok: true, json: async () => ({}) };
+      });
+
+      render(<PrFixQueuePage />);
+      await waitFor(() => expect(screen.getByText("Fix A")).toBeInTheDocument());
+
+      const buttons = screen.getAllByRole("button", { name: "Requeue" });
+      fireEvent.click(buttons[0]);
+      fireEvent.click(buttons[1]);
+
+      // Both rows show their own in-flight state; neither completion can clear
+      // the other because the state is keyed per row.
+      expect(await screen.findAllByText("Requeueing…")).toHaveLength(2);
+      expect(buttons[0]).toBeDisabled();
+      expect(buttons[1]).toBeDisabled();
+
+      releaseA();
+      await waitFor(() => {
+        expect(screen.getAllByText("Requeueing…")).toHaveLength(1);
+        const [aButton, bButton] = screen.getAllByRole("button", { name: /requeue/i });
+        expect(aButton).toBeEnabled();
+        expect(bButton).toBeDisabled();
+      });
+
+      releaseB();
+      await waitFor(() => expect(screen.queryByText("Requeueing…")).not.toBeInTheDocument());
+    });
+  });
 });
