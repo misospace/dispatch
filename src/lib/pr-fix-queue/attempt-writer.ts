@@ -46,6 +46,14 @@ export function prFixSettlementGraceMs(): number {
 
 export interface PrFixAttemptWriterEvidence {
   state: PrFixAttemptWriterState;
+  /**
+   * True only when `unknown` came from an UNREADABLE ledger rather than absent
+   * evidence. Both never authorize the automatic recovery, but an operator
+   * release distinguishes them: absent evidence is the escape hatch (the
+   * operator knows the worker is dead), a transient read error is retryable
+   * and must not release a possibly-live attempt.
+   */
+  readError?: boolean;
   /** The attempt-scoped run row that decided the state (audit only). */
   runId: string | null;
   /** When the attempt's execution ended (`settled`/`settling`). */
@@ -128,6 +136,6 @@ export async function classifyPrFixAttemptWriter(
       `[pr-fix-queue] attempt writer classification failed for ${params.itemId} generation ${params.generation}; treating the attempt as unknown:`,
       error instanceof Error ? error.message : error,
     );
-    return unknown;
+    return { ...unknown, readError: true };
   }
 }

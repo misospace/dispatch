@@ -7,6 +7,7 @@ import { rebaseExecutorClaimantExclusion } from "./lane-admission";
 import { type RequeuePrFixInput } from "./inputs";
 import { linkedIssueEscalationClassified, releaseLaneFromParentClass } from "./escalation-lane";
 import { freshAttemptGeneration } from "./handout";
+import { classifyPrFixAttemptWriter } from "./attempt-writer";
 
 /**
  * Return a BLOCKED pr-fix item to QUEUED with its attempt counter reset, so
@@ -42,8 +43,9 @@ export async function requeuePrFixItem(client: PrFixQueueClient, rawInput: Reque
     // too: the release mints a FRESH generation, so the item becomes
     // dispatchable to an eligible worker again instead of waiting on an
     // acknowledgement that never settles. A QUEUED row that was never handed
-    // out stays refused: it needs no release, and releasing it would consume
-    // an attempt for work that was never dispatched.
+    // out stays refused (it needs no release, and releasing it would consume
+    // an attempt for work that was never dispatched), and so does one whose
+    // stamp names an OLDER generation — that stamp died with its generation.
     const handedOutAtCurrentGeneration =
       existing.status === "QUEUED" &&
       existing.dispatchedGeneration != null &&
@@ -56,9 +58,53 @@ export async function requeuePrFixItem(client: PrFixQueueClient, rawInput: Reque
     ) {
       throw new Error(
         existing.status === "QUEUED"
-          ? "Cannot requeue: item is QUEUED and was never handed out; it needs no release"
+          ? existing.dispatchedGeneration == null
+            ? "Cannot requeue: item is QUEUED and was never handed out; it needs no release"
+            : `Cannot requeue: item is QUEUED and its dispatch stamp names generation ${existing.dispatchedGeneration}, not the current ${existing.generation}; the stamp died with its generation and needs no release`
           : `Cannot requeue: item is ${existing.status}, not BLOCKED, PARKED, or FIXED`,
       );
+    }
+    // #1840 review: releasing a handed-out generation while its attempt is
+    // STILL EXECUTING would clear the live worker's hand-out and fence its
+    // later report out as a stale generation, so the release consults the same
+    // attempt-scoped classifier the automatic pass uses. A `live` attempt has
+    // a writer still running; a `settling` attempt's terminal report may still
+    // be resolving (tasks/report persists the run before it settles the row) —
+    // releasing now races that settlement and can skip a genuine hold or a
+    // done-like conclusion. Both are refused. A `readError` unknown is refused
+    // too — the ledger was unreadable, which is retryable, not evidence. An
+    // evidence-absent `unknown` releases: with no attempt-scoped run row the
+    // state cannot be established either way (the worker may have died before
+    // its run row landed, the ledger may have been pruned — or a worker may
+    // still be running and simply has not reported yet), and the operator
+    // confirms the worker is gone and acts on knowledge Dispatch does not
+    // have. `settled` releases normally.
+    if (handedOutAtCurrentGeneration) {
+      const writer = await classifyPrFixAttemptWriter(tx, {
+        itemId: existing.id,
+        generation: existing.generation,
+        headSha: existing.headSha ?? null,
+        attemptHeadSha: existing.attemptHeadSha ?? null,
+      });
+      if (writer.readError) {
+        throw new Error(
+          `Cannot requeue: generation ${existing.generation}'s run ledger could not be read; retry the release`,
+        );
+      }
+      if (writer.state === "live") {
+        throw new Error(
+          `Cannot requeue: generation ${existing.generation} has a live writer${
+            writer.runId ? ` (run ${writer.runId})` : ""
+          }; releasing now would fence that worker's report out as a stale generation`,
+        );
+      }
+      if (writer.state === "settling") {
+        throw new Error(
+          `Cannot requeue: generation ${existing.generation}'s report may still be settling${
+            writer.runId ? ` (run ${writer.runId} finished inside the settlement grace)` : ""
+          }; retry after the settlement grace elapses`,
+        );
+      }
     }
     const reopenedFrom = existing.status;
     // #1503: an operator requeue returns the work to the dispatchable loop,
@@ -183,7 +229,7 @@ export async function requeuePrFixItem(client: PrFixQueueClient, rawInput: Reque
             : reopenedFrom === "PARKED"
               ? " — operator release of a parked item"
               : reopenedFrom === "QUEUED"
-                ? " — operator release of a settled acknowledged hand-out (#1840)"
+                ? " — operator release of a stale acknowledged hand-out (#1840)"
                 : ""),
       },
     });

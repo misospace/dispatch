@@ -657,13 +657,107 @@ describe("operator release of a QUEUED handed-out row (#1840)", () => {
     expect(row.generation).toBe(3);
   });
 
-  it("still refuses a QUEUED row whose stamp names an older generation", async () => {
+  it("refuses a QUEUED row whose stamp names an older generation, with a distinct reason", async () => {
     const row = stuckRow({ dispatchedGeneration: 2 });
     const client = makeClient({ items: [row], runs: [] });
 
+    // Distinct from the never-handed-out refusal: this row WAS handed out, at
+    // a generation that no longer exists.
     await expect(
       requeuePrFixItem(client as any, { repo: REPO, pr: PR, note: null, isPrMergedOrClosed: false }),
-    ).rejects.toThrow(/never handed out/);
+    ).rejects.toThrow(/dispatch stamp names generation 2, not the current 3; the stamp died with its generation/);
+    expect(row.generation).toBe(3);
+  });
+
+  it("refuses to release while the handed-out attempt has a live writer", async () => {
+    const row = stuckRow();
+    const client = makeClient({ items: [row], runs: [settledRun({ finishedAt: null })] });
+
+    // Releasing now would clear the running worker's hand-out and fence its
+    // later report out as a stale generation.
+    await expect(
+      requeuePrFixItem(client as any, { repo: REPO, pr: PR, note: null, isPrMergedOrClosed: false }),
+    ).rejects.toThrow(/has a live writer/);
+    expect(row.generation).toBe(3);
+    expect(row.dispatchedGeneration).toBe(3);
+    expect(client.history).toHaveLength(0);
+  });
+
+  it("refuses to release while the attempt's report may still be settling", async () => {
+    const row = stuckRow();
+    // A run that just finished is inside the settlement grace: its terminal
+    // outcome may still be resolving, and a release would race that write.
+    const client = makeClient({ items: [row], runs: [settledRun({ finishedAt: new Date() })] });
+
+    await expect(
+      requeuePrFixItem(client as any, { repo: REPO, pr: PR, note: null, isPrMergedOrClosed: false }),
+    ).rejects.toThrow(/may still be settling/);
+    expect(row.generation).toBe(3);
+    expect(row.dispatchedGeneration).toBe(3);
+    expect(client.history).toHaveLength(0);
+  });
+
+  it("releases once the attempt is settled (the finished run is past the settlement grace)", async () => {
+    const row = stuckRow();
+    // The default settledRun finished long ago — past the grace.
+    const client = makeClient({ items: [row], runs: [settledRun()] });
+
+    const updated = await requeuePrFixItem(client as any, { repo: REPO, pr: PR, note: null, isPrMergedOrClosed: false });
+
+    expect(updated).not.toBeNull();
+    expect(row.generation).toBe(4);
+    expect(row.dispatchedGeneration).toBeNull();
+  });
+
+  it("releases when the attempt state is unknown (the operator escape hatch)", async () => {
+    const row = stuckRow();
+    const client = makeClient({ items: [row], runs: [] });
+
+    // No attempt-scoped run evidence: the automatic pass cannot prove this
+    // settled, so the operator release must stay available.
+    const updated = await requeuePrFixItem(client as any, { repo: REPO, pr: PR, note: null, isPrMergedOrClosed: false });
+
+    expect(updated).not.toBeNull();
+    expect(row.generation).toBe(4);
+    expect(row.dispatchedGeneration).toBeNull();
+  });
+
+  it("releases when the only attempt-scoped runs belong to another generation", async () => {
+    const row = stuckRow();
+    // Runs for generation 2 prove nothing about the current generation 3:
+    // the classification stays evidence-absent unknown and the release stands.
+    const client = makeClient({ items: [row], runs: [{ ...settledRun({ finishedAt: null }), generation: 2 }] });
+
+    const updated = await requeuePrFixItem(client as any, { repo: REPO, pr: PR, note: null, isPrMergedOrClosed: false });
+
+    expect(updated).not.toBeNull();
+    expect(row.generation).toBe(4);
+  });
+
+  it("does not consult the gate for a BLOCKED release even with a live attempt run", async () => {
+    const row = stuckRow({ status: "BLOCKED" });
+    const client = makeClient({ items: [row], runs: [settledRun({ finishedAt: null })] });
+
+    // The human-decision release path is unchanged by the #1840 gate.
+    const updated = await requeuePrFixItem(client as any, { repo: REPO, pr: PR, note: null, isPrMergedOrClosed: false });
+
+    expect(updated).not.toBeNull();
+    expect(row.status).toBe("QUEUED");
+    expect(row.generation).toBe(4);
+  });
+
+  it("refuses the release while the run ledger cannot be read (retryable, not evidence)", async () => {
+    const row = stuckRow();
+    const client = makeClient({ items: [row], runs: [] });
+    client.agentRun.findFirst = async () => {
+      throw new Error("ledger unavailable");
+    };
+
+    // A read error must not be conflated with absent evidence: releasing here
+    // could fence a still-live worker's report out as stale.
+    await expect(
+      requeuePrFixItem(client as any, { repo: REPO, pr: PR, note: null, isPrMergedOrClosed: false }),
+    ).rejects.toThrow(/run ledger could not be read; retry/);
     expect(row.generation).toBe(3);
   });
 

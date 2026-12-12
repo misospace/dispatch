@@ -581,11 +581,25 @@ What the recovery does not do:
 - it adds no scheduler, queue, service or model. The pass is item-driven and
   bounded, and it runs on the existing sync cadence.
 
-The operator release covers the cases the automatic pass cannot prove. A
-`QUEUED` row whose current generation was handed out is accepted by
-`POST /api/pr-fix-queue/requeue`, and the release mints a fresh generation
-with the hand-out state and the dispatch stamp cleared. A `QUEUED` row that
-was never handed out stays refused, because it needs no release. A
+The operator release covers the cases the automatic pass cannot prove — and
+only those. A `QUEUED` row whose current generation was handed out is accepted
+by `POST /api/pr-fix-queue/requeue`, and the release mints a fresh generation
+with the hand-out state and the dispatch stamp cleared. Before releasing, the
+release consults the same attempt-scoped classifier: a `live` attempt (a run
+row with no finish stamp) and a `settling` attempt (a finished run inside the
+settlement grace) are refused, because clearing a still-running or
+still-settling hand-out would fence that worker's later report out as a stale
+generation and lose its terminal outcome. A `settled` attempt releases
+normally, and so does an evidence-absent `unknown` one — with no
+attempt-scoped run row the state cannot be established either way (a worker
+that died before its run row landed, a pruned ledger, or a worker still
+running that has not reported), and the operator confirms the worker is gone
+and acts on knowledge Dispatch does not have. An `unknown` caused by an
+unreadable ledger is refused — that is retryable, not evidence. The gate is
+scoped to the handed-out release: `BLOCKED`, `PARKED` and `FIXED` releases do
+not consult it. A `QUEUED` row that was never handed out stays refused, because it needs
+no release; a `QUEUED` row whose stamp names an older generation is refused
+with its own reason — that stamp died with its generation. A
 `QUEUED`-to-`QUEUED` mark is not a release: `markPrFixItem` keeps the
 generation, the acknowledgement and the dispatch stamp as they are.
 
@@ -605,7 +619,7 @@ next reactivation or operator requeue).
 | Control | Effect |
 |---------|--------|
 | `POST /api/pr-fix-queue/requeue` | Release `BLOCKED`, `PARKED`, or `FIXED`; fresh generation; reset attempt and reclaim budgets. |
-| `POST /api/pr-fix-queue/requeue` for a `QUEUED` row whose current generation was handed out (#1840) | Release a generation that was handed out and never settled (the stale acknowledged hand-out shape); fresh generation; the hand-out state and the dispatch stamp are cleared. A `QUEUED` row that was never handed out stays refused, and so does a `QUEUED` row whose dispatch stamp names an older generation. |
+| `POST /api/pr-fix-queue/requeue` for a `QUEUED` row whose current generation was handed out (#1840) | Release a generation that was handed out and never settled (the stale acknowledged hand-out shape); fresh generation; the hand-out state and the dispatch stamp are cleared. Refused while the attempt classifies as `live` or `settling` (releasing would fence the in-flight or still-settling report out as stale) and while the run ledger is unreadable (retryable); `settled` and evidence-absent `unknown` release. A `QUEUED` row that was never handed out stays refused, and so does a `QUEUED` row whose dispatch stamp names an older generation — each with its own reason. |
 | Mark to `QUEUED` (maintainer tier) | Release a sticky settlement including `STALE`/`IGNORED`; fresh generation; +1 attempt. A `QUEUED` to `QUEUED` mark is NOT a release: it leaves the generation, the acknowledgement and the dispatch stamp as they are. |
 | `POST /api/pr-fix-queue/requeue` for `WAITING_EXTERNAL` (**Proposed**) | Explicitly end an external wait early; today `requeue` rejects it (`src/lib/pr-fix-queue/requeue.ts:38`). |
 | Maintainer hold (**Proposed**) | Explicit hold that evidence cannot override; cleared only by an operator. |
