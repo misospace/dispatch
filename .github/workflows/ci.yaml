@@ -386,6 +386,36 @@ jobs:
           npx prisma db execute --file scripts/revert-add-grooming-undo-snapshot-migration.sql
           npm run db:deploy
           npx prisma db execute --file scripts/verify-add-grooming-undo-snapshot-migration.sql
+      # The #1859 index-reconciliation migration against a COPY OF THE
+      # PRODUCTION SCHEMA: the database already carries the production schema
+      # and production-shaped AgentRun/Lease rows, rewound to the
+      # pre-migration state, so the migration is exercised the way a
+      # production instance would run it — real rows in the indexed tables,
+      # not an empty database. The verification proves the five indexes the
+      # schema declares landed with the exact columns declared, and that the
+      # pre-existing rows survived with their values intact. The migration is
+      # additive only (five CREATE INDEX, no drops or type changes), so the
+      # rewind is just the migration record: the exercise removes it and the
+      # next deploy runs the migration for the first time against the seeded
+      # rows.
+      - name: Create the production copy for the indexes migration
+        run: echo 'CREATE DATABASE dispatch_production_copy_indexes;' | npx prisma db execute --stdin
+      - name: Verify the indexes migration on a copy of the production schema
+        env:
+          DATABASE_URL: "postgresql://test:test@localhost:5432/dispatch_production_copy_indexes"
+        run: |
+          # Mark the indexes migration as applied WITHOUT running it: the
+          # deploy below then applies every OTHER migration and leaves the
+          # five indexes absent. The migration itself runs later, for the
+          # FIRST time, against the seeded production-shaped rows. This
+          # requires the indexes migration to be the LAST migration in the
+          # set: no later migration may depend on the indexes it skips.
+          npx prisma migrate resolve --applied 20261213120000_reconcile_agent_run_lease_indexes
+          npm run db:deploy
+          npx prisma db execute --file scripts/seed-production-copy-agent-run-lease.sql
+          npx prisma db execute --file scripts/revert-reconcile-agent-run-lease-indexes-migration.sql
+          npm run db:deploy
+          npx prisma db execute --file scripts/verify-reconcile-agent-run-lease-indexes-migration.sql
 
   database-integration:
     name: Database integration
