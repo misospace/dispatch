@@ -46,15 +46,15 @@ interface PrFixItem {
   dispatchedGeneration?: number | null;
 }
 
-// #1849 review: matched on the request FIELD NAME the API must name in its
-// confirmation refusal to make the refusal actionable. It is the only requeue
-// refusal mentioning it (verified against the #1842 `requeuePrFixItem` refusals)
-// and survives any prose or `: true`/`=true` formatting reword. If a future
-// server drops the field name entirely, the flow degrades to the plain refusal
-// banner showing the verbatim server message — visible to the operator, who can
-// still act through the API; the client never releases without the operator's
-// explicit confirm click.
-const CONFIRMATION_REFUSAL_TOKEN = "confirmWriterDead";
+// #1849 review: the confirmation prompt keys on the API's structured
+// `confirmSnapshot` response field — the opaque hand-out snapshot fingerprint
+// the refusal names — not on the refusal's prose. The fingerprint pins the
+// confirm retry to the exact generation and hand-out arrays the operator saw;
+// the server refuses a stale one and re-issues a fresh fingerprint, so a
+// prompt can never release a hand-out that rotated underneath it. A server
+// that stops sending the field degrades the flow to the plain refusal banner
+// (visible to the operator, who can still act through the API); the client
+// never releases without the operator's explicit confirm click.
 
 // #1849 review: mirrors the API's #1840 gate — only a QUEUED row stamped at its
 // current generation can produce the writer-death refusal; the API stays the enforcement point.
@@ -118,8 +118,9 @@ export default function PrFixQueuePage() {
   // #1849 review: per-row failure banners (requeueKey), so one row's refusal never clears or overwrites another row's.
   const [requeueErrors, setRequeueErrors] = useState<Record<string, string>>({});
   // #1849 review: pending writer-death confirmations keyed per row (requeueKey),
-  // so one row's requeue never clears another row's pending confirmation.
-  const [requeueConfirms, setRequeueConfirms] = useState<Record<string, { item: PrFixItem; message: string }>>({});
+  // so one row's requeue never clears another row's pending confirmation. The
+  // snapshot token pins the confirm retry to the hand-out state this prompt named.
+  const [requeueConfirms, setRequeueConfirms] = useState<Record<string, { item: PrFixItem; message: string; snapshotToken: string }>>({});
   // #1849 review: synchronous per-key in-flight guard — a fast double activation
   // can reach the handler twice before React re-renders, and the second call must
   // not fire a second release of the same row.
@@ -157,62 +158,72 @@ export default function PrFixQueuePage() {
     [],
   );
 
-  const postRequeue = useCallback(async (item: PrFixItem, confirmWriterDead: boolean) => {
-    const key = requeueKey(item);
-    if (requeueInFlight.current.has(key)) return;
-    requeueInFlight.current.add(key);
-    setRequeueingKeys((prev) => new Set(prev).add(key));
-    setRequeueErrors((prev) => withoutKey(prev, key));
-    dismissRequeueConfirm(key);
-    try {
-      // Fetch the current PR state so we can refuse requeue when the upstream
-      // PR is already merged or closed (consistent with classify_pr_lifecycle
-      // treating those as nothing-left-to-fix).
-      const prRes = await authedFetch(`/api/github/prs/${item.repo}/${item.pr}`).catch(() => null);
-      let isPrMergedOrClosed = false;
-      if (prRes && prRes.ok) {
-        const pr = await prRes.json().catch(() => null);
-        if (pr && (pr.state === "closed" || pr.merged === true || pr.state === "merged")) {
-          isPrMergedOrClosed = true;
+  const postRequeue = useCallback(
+    async (item: PrFixItem, confirmation?: { snapshotToken: string }) => {
+      const key = requeueKey(item);
+      if (requeueInFlight.current.has(key)) return;
+      requeueInFlight.current.add(key);
+      setRequeueingKeys((prev) => new Set(prev).add(key));
+      setRequeueErrors((prev) => withoutKey(prev, key));
+      dismissRequeueConfirm(key);
+      try {
+        // Fetch the current PR state so we can refuse requeue when the upstream
+        // PR is already merged or closed (consistent with classify_pr_lifecycle
+        // treating those as nothing-left-to-fix).
+        const prRes = await authedFetch(`/api/github/prs/${item.repo}/${item.pr}`).catch(() => null);
+        let isPrMergedOrClosed = false;
+        if (prRes && prRes.ok) {
+          const pr = await prRes.json().catch(() => null);
+          if (pr && (pr.state === "closed" || pr.merged === true || pr.state === "merged")) {
+            isPrMergedOrClosed = true;
+          }
         }
-      }
-      const res = await authedFetch("/api/pr-fix-queue/requeue", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          repo: item.repo,
-          pr: item.pr,
-          isPrMergedOrClosed,
-          // #1849 review: a distinct note keeps the confirmed release identifiable in the queue history.
-          note: confirmWriterDead ? "writer-death confirmed release from queue page" : "requeue from queue page",
-          // #1849: only the operator-confirmed retry carries the field; a
-          // plain requeue never pre-arms the release.
-          ...(confirmWriterDead ? { confirmWriterDead: true } : {}),
-        }),
-      });
-      const data = await res.json().catch(() => null);
-      if (!res.ok) {
-        throw new Error(data?.error || "Failed to requeue");
-      }
-      await fetchData();
-    } catch (err) {
-      const message = err instanceof Error ? err.message : "Failed to requeue";
-      if (!confirmWriterDead && message.includes(CONFIRMATION_REFUSAL_TOKEN)) {
-        setRequeueConfirms((prev) => ({ ...prev, [key]: { item, message } }));
-      } else {
+        const res = await authedFetch("/api/pr-fix-queue/requeue", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            repo: item.repo,
+            pr: item.pr,
+            isPrMergedOrClosed,
+            // #1849 review: a distinct note keeps the confirmed release identifiable in the queue history.
+            note: confirmation ? "writer-death confirmed release from queue page" : "requeue from queue page",
+            // #1849: only the operator-confirmed retry carries the field; a
+            // plain requeue never pre-arms the release. The echoed snapshot
+            // token binds the release to the hand-out state the prompt named.
+            ...(confirmation ? { confirmWriterDead: true, snapshotToken: confirmation.snapshotToken } : {}),
+          }),
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok) {
+          const confirmSnapshot = typeof data?.confirmSnapshot === "string" && data.confirmSnapshot !== "" ? data.confirmSnapshot : null;
+          const message = data?.error || "Failed to requeue";
+          if (confirmSnapshot) {
+            // #1849 review: a confirmation refusal (initial or stale-snapshot)
+            // re-parks this row's prompt with the snapshot the server just
+            // named; anything else is a plain per-row failure banner.
+            setRequeueConfirms((prev) => ({ ...prev, [key]: { item, message, snapshotToken: confirmSnapshot } }));
+          } else {
+            throw new Error(message);
+          }
+        } else {
+          await fetchData();
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Failed to requeue";
         setRequeueErrors((prev) => ({ ...prev, [key]: message }));
+      } finally {
+        requeueInFlight.current.delete(key);
+        setRequeueingKeys((prev) => {
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
       }
-    } finally {
-      requeueInFlight.current.delete(key);
-      setRequeueingKeys((prev) => {
-        const next = new Set(prev);
-        next.delete(key);
-        return next;
-      });
-    }
-  }, [fetchData, dismissRequeueConfirm]);
+    },
+    [fetchData, dismissRequeueConfirm],
+  );
 
-  const requeue = useCallback((item: PrFixItem) => postRequeue(item, false), [postRequeue]);
+  const requeue = useCallback((item: PrFixItem) => postRequeue(item), [postRequeue]);
 
   const blocked = items.filter((i) => i.status === "BLOCKED");
   const parked = items.filter((i) => i.status === "PARKED");
@@ -276,7 +287,7 @@ export default function PrFixQueuePage() {
               as a stale generation.
             </p>
             <div className="flex gap-2">
-              <Button size="sm" onClick={() => postRequeue(confirm.item, true)}>
+              <Button size="sm" onClick={() => postRequeue(confirm.item, { snapshotToken: confirm.snapshotToken })}>
                 Confirm writer is dead — release
               </Button>
               <Button size="sm" variant="outline" onClick={() => dismissRequeueConfirm(confirmKey)}>

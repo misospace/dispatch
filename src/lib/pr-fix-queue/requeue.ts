@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { PrFixLane } from "@/types";
 import { surfacePrFixRequeued } from "../pr-fix-surfacing";
 import { resolveIngestionClaimant } from "../pr-fix-ownership";
@@ -8,6 +9,54 @@ import { type RequeuePrFixInput } from "./inputs";
 import { linkedIssueEscalationClassified, releaseLaneFromParentClass } from "./escalation-lane";
 import { freshAttemptGeneration } from "./handout";
 import { classifyPrFixAttemptWriter } from "./attempt-writer";
+
+/**
+ * #1849 review: opaque snapshot fingerprint of the hand-out state a
+ * confirmation refusal named — generation, dispatch stamp and the exact
+ * hand-out/receipt/ack arrays. The confirm-then-retry flow echoes it back so
+ * a release can only ever act on the state the operator actually saw: a
+ * generation change or a same-generation receipt rotation between the refusal
+ * and the confirmation fails the comparison instead of releasing the NEW
+ * holder on the OLD confirmation. Digest only — raw receipt tokens are never
+ * exposed through it.
+ */
+export function prFixHandoutSnapshotToken(row: {
+  generation: number;
+  dispatchedGeneration: number | null;
+  handoutReceipts: string[];
+  agentHandouts: string[];
+  handoutAcks: string[];
+  handoutAckTimes: string[];
+}): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        generation: row.generation,
+        dispatchedGeneration: row.dispatchedGeneration,
+        handoutReceipts: row.handoutReceipts,
+        agentHandouts: row.agentHandouts,
+        handoutAcks: row.handoutAcks,
+        handoutAckTimes: row.handoutAckTimes,
+      }),
+    )
+    .digest("hex");
+}
+
+/**
+ * #1849 review: the confirmation refusal carries the snapshot fingerprint the
+ * operator's confirm retry must echo. The requeue route surfaces it as the
+ * structured `confirmSnapshot` response field (detected by the `snapshotToken`
+ * property here), so the client never has to parse the refusal prose.
+ */
+export class PrFixRequeueConfirmationRequiredError extends Error {
+  readonly snapshotToken: string;
+
+  constructor(message: string, snapshotToken: string) {
+    super(message);
+    this.name = "PrFixRequeueConfirmationRequiredError";
+    this.snapshotToken = snapshotToken;
+  }
+}
 
 /**
  * Return a BLOCKED pr-fix item to QUEUED with its attempt counter reset, so
@@ -82,11 +131,37 @@ export async function requeuePrFixItem(client: PrFixQueueClient, rawInput: Reque
     // right now. The release therefore requires the operator's explicit
     // confirmation that the hand-out's writer is gone; without it the call
     // changes nothing.
+    const handoutSnapshot = {
+      generation: existing.generation,
+      dispatchedGeneration: existing.dispatchedGeneration,
+      handoutReceipts,
+      agentHandouts,
+      handoutAcks,
+      handoutAckTimes,
+    };
     if (handedOutAtCurrentGeneration && !input.confirmWriterDead) {
       const holders = agentHandouts.length > 0 ? ` held by ${agentHandouts.join(", ")}` : "";
-      throw new Error(
+      throw new PrFixRequeueConfirmationRequiredError(
         `Cannot requeue: generation ${existing.generation} was handed out${holders}; releasing a handed-out generation requires explicit confirmation that its writer is dead — send confirmWriterDead: true`,
+        prFixHandoutSnapshotToken(handoutSnapshot),
       );
+    }
+    // #1849 review: the CAS below pins the arrays THIS request read; it cannot
+    // cover a hand-out that rotated between the refusal and the confirmation.
+    // The echoed snapshot closes that gap: a confirm retry whose fingerprint
+    // no longer matches the row's current hand-out refuses and re-issues a
+    // fresh fingerprint, so the operator confirms the CURRENT holders. A
+    // caller that sends no snapshot keeps the explicit API/MCP operator path
+    // (the confirmation is the operator's own deliberate act, unmediated by a
+    // prompt naming a snapshot).
+    if (handedOutAtCurrentGeneration && input.snapshotToken) {
+      const current = prFixHandoutSnapshotToken(handoutSnapshot);
+      if (input.snapshotToken !== current) {
+        throw new PrFixRequeueConfirmationRequiredError(
+          `Cannot requeue: the item's hand-out changed since the confirmation prompt named it; confirm the current holders again to release generation ${existing.generation}`,
+          current,
+        );
+      }
     }
     // The attempt-scoped classifier stays as an ADVISORY floor under the
     // confirmation: a `live` attempt (a stamped run with no finish stamp) has

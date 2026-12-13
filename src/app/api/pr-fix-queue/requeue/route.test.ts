@@ -155,6 +155,50 @@ describe("POST /api/pr-fix-queue/requeue", () => {
     const body = await res.json();
     expect(body.error).toContain("requires explicit confirmation that its writer is dead");
     expect(body.error).toContain("confirmWriterDead: true");
+    expect(body).not.toHaveProperty("confirmSnapshot");
+  });
+
+  it("surfaces the confirmation refusal's snapshot fingerprint as a structured field (#1849)", async () => {
+    // #1849 review: the lib's confirmation refusal carries the hand-out
+    // snapshot fingerprint; the route must expose it as `confirmSnapshot` so
+    // the queue page can echo it instead of parsing the refusal prose.
+    const snapshot = "0123456789abcdef".repeat(4);
+    mocks.requeuePrFixItem.mockRejectedValue(
+      Object.assign(
+        new Error(
+          "Cannot requeue: generation 3 was handed out held by worker@3; releasing a handed-out generation requires explicit confirmation that its writer is dead — send confirmWriterDead: true",
+        ),
+        { snapshotToken: snapshot },
+      ),
+    );
+
+    const res = await postRequest({ repo: "org/repo", pr: 42 });
+
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    expect(body.error).toContain("requires explicit confirmation that its writer is dead");
+    expect(body.confirmSnapshot).toBe(snapshot);
+  });
+
+  it("passes an echoed snapshotToken through to the lib (#1849)", async () => {
+    const snapshot = "fedcba9876543210".repeat(4);
+    mocks.parseRequeuePrFixInput.mockReturnValue({
+      repo: "org/repo",
+      pr: 42,
+      note: null,
+      isPrMergedOrClosed: false,
+      confirmWriterDead: true,
+      snapshotToken: snapshot,
+    });
+    mocks.requeuePrFixItem.mockResolvedValue({ id: "fix-1", status: "QUEUED", lane: "NORMAL", generation: 4 });
+
+    const res = await postRequest({ repo: "org/repo", pr: 42, confirmWriterDead: true, snapshotToken: snapshot });
+
+    expect(res.status).toBe(200);
+    expect(mocks.requeuePrFixItem).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ confirmWriterDead: true, snapshotToken: snapshot }),
+    );
   });
 
   it("returns 400 when requeue is refused (e.g. upstream PR merged)", async () => {

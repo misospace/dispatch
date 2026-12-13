@@ -11,9 +11,14 @@ vi.mock("@/lib/client-auth", () => ({
 }));
 
 // #1849: the API's refusal for releasing a handed-out generation without
-// `confirmWriterDead`, verbatim from `requeuePrFixItem` (#1840 branch).
+// `confirmWriterDead`, verbatim from `requeuePrFixItem` (#1840 branch), plus
+// the structured hand-out snapshot fingerprint the refusal names (#1849 review).
 const WRITER_DEATH_REFUSAL =
   "Cannot requeue: generation 7 was handed out held by agent/alpha; releasing a handed-out generation requires explicit confirmation that its writer is dead — send confirmWriterDead: true";
+const REFUSAL_SNAPSHOT = "0123456789abcdef".repeat(4);
+const ROTATED_SNAPSHOT = "fedcba9876543210".repeat(4);
+const STALE_SNAPSHOT_REFUSAL =
+  "Cannot requeue: the item's hand-out changed since the confirmation prompt named it; confirm the current holders again to release generation 7";
 
 describe("PR Fix Queue page", () => {
   beforeEach(() => {
@@ -122,20 +127,26 @@ describe("PR Fix Queue page", () => {
       reason: "merge conflict", title: "Fix auth", url: null, queuedAt: "2026-01-01T00:00:00Z",
     };
 
-    function mockFlow(requeueResponses: Array<{ ok: boolean; error?: string }>) {
+    function mockFlow(requeueResponses: Array<{ ok: boolean; error?: string; confirmSnapshot?: string }>) {
       const requeueBodies: Array<Record<string, unknown>> = [];
       mockAuthedFetch.mockImplementation(async (url: string, init?: { body?: string }) => {
         if (url.startsWith("/api/pr-fix-queue/queued")) return { ok: true, json: async () => [item] };
         if (url.startsWith("/api/github/prs/")) return { ok: true, json: async () => ({ state: "open" }) };
         requeueBodies.push(JSON.parse(init?.body ?? "{}"));
         const response = requeueResponses[requeueBodies.length - 1] ?? { ok: true };
-        return { ok: response.ok, json: async () => (response.error ? { error: response.error } : { item }) };
+        return {
+          ok: response.ok,
+          json: async () => (response.error ? { error: response.error, ...(response.confirmSnapshot ? { confirmSnapshot: response.confirmSnapshot } : {}) } : { item }),
+        };
       });
       return requeueBodies;
     }
 
-    it("prompts with the verbatim refusal and retries once with confirmWriterDead on confirm", async () => {
-      const requeueBodies = mockFlow([{ ok: false, error: WRITER_DEATH_REFUSAL }, { ok: true }]);
+    it("prompts with the verbatim refusal and retries once with confirmWriterDead and the echoed snapshot on confirm", async () => {
+      const requeueBodies = mockFlow([
+        { ok: false, error: WRITER_DEATH_REFUSAL, confirmSnapshot: REFUSAL_SNAPSHOT },
+        { ok: true },
+      ]);
 
       render(<PrFixQueuePage />);
       await waitFor(() => expect(screen.getByText("Fix auth")).toBeInTheDocument());
@@ -152,12 +163,47 @@ describe("PR Fix Queue page", () => {
 
       await waitFor(() => expect(requeueBodies).toHaveLength(2));
       expect(requeueBodies[1].confirmWriterDead).toBe(true);
+      // #1849 review: the confirm retry echoes the refusal's snapshot fingerprint
+      // so the server can prove the hand-out did not rotate under the prompt.
+      expect(requeueBodies[1].snapshotToken).toBe(REFUSAL_SNAPSHOT);
       expect(requeueBodies[1].repo).toBe("org/repo");
       expect(requeueBodies[1].pr).toBe(42);
       // #1849 review: the distinct note separates the confirmed release in the queue history.
       expect(requeueBodies[0].note).toBe("requeue from queue page");
       expect(requeueBodies[1].note).toBe("writer-death confirmed release from queue page");
       await waitFor(() => expect(screen.queryByText(WRITER_DEATH_REFUSAL)).not.toBeInTheDocument());
+    });
+
+    it("re-prompts with the fresh snapshot when the confirmed retry reports a stale-snapshot mismatch", async () => {
+      // #1849 review: the hand-out rotated between the refusal and the confirm
+      // click. The server refuses the stale token and names a fresh snapshot;
+      // the page must re-park the prompt (never release on the old one) and the
+      // next confirm must echo the FRESH token.
+      const requeueBodies = mockFlow([
+        { ok: false, error: WRITER_DEATH_REFUSAL, confirmSnapshot: REFUSAL_SNAPSHOT },
+        { ok: false, error: STALE_SNAPSHOT_REFUSAL, confirmSnapshot: ROTATED_SNAPSHOT },
+        { ok: true },
+      ]);
+
+      render(<PrFixQueuePage />);
+      await waitFor(() => expect(screen.getByText("Fix auth")).toBeInTheDocument());
+
+      fireEvent.click(screen.getByRole("button", { name: "Requeue" }));
+      await waitFor(() => expect(screen.getByText(WRITER_DEATH_REFUSAL)).toBeInTheDocument());
+
+      fireEvent.click(screen.getByRole("button", { name: /confirm writer is dead/i }));
+
+      // The mismatch refusal re-parks the prompt with its own message and the
+      // fresh snapshot — no release happened on the stale token.
+      await waitFor(() => expect(screen.getByText(STALE_SNAPSHOT_REFUSAL)).toBeInTheDocument());
+      expect(requeueBodies).toHaveLength(2);
+      expect(requeueBodies[1].snapshotToken).toBe(REFUSAL_SNAPSHOT);
+
+      fireEvent.click(screen.getByRole("button", { name: /confirm writer is dead/i }));
+
+      await waitFor(() => expect(requeueBodies).toHaveLength(3));
+      expect(requeueBodies[2].confirmWriterDead).toBe(true);
+      expect(requeueBodies[2].snapshotToken).toBe(ROTATED_SNAPSHOT);
     });
 
     it("drops a second confirm activation while the confirmed release is in flight", async () => {
@@ -168,7 +214,9 @@ describe("PR Fix Queue page", () => {
         if (url.startsWith("/api/pr-fix-queue/queued")) return { ok: true, json: async () => [item] };
         if (url.startsWith("/api/github/prs/")) return { ok: true, json: async () => ({ state: "open" }) };
         requeueBodies.push(JSON.parse(init?.body ?? "{}"));
-        if (requeueBodies.length === 1) return { ok: false, json: async () => ({ error: WRITER_DEATH_REFUSAL }) };
+        if (requeueBodies.length === 1) {
+          return { ok: false, json: async () => ({ error: WRITER_DEATH_REFUSAL, confirmSnapshot: REFUSAL_SNAPSHOT }) };
+        }
         await retryInFlight;
         return { ok: true, json: async () => ({ item }) };
       });
@@ -203,7 +251,7 @@ describe("PR Fix Queue page", () => {
     });
 
     it("cancel dismisses the prompt without a second attempt", async () => {
-      const requeueBodies = mockFlow([{ ok: false, error: WRITER_DEATH_REFUSAL }]);
+      const requeueBodies = mockFlow([{ ok: false, error: WRITER_DEATH_REFUSAL, confirmSnapshot: REFUSAL_SNAPSHOT }]);
 
       render(<PrFixQueuePage />);
       await waitFor(() => expect(screen.getByText("Fix auth")).toBeInTheDocument());
@@ -220,7 +268,10 @@ describe("PR Fix Queue page", () => {
     it("shows the error banner, not a second prompt, when the confirmed retry is refused again", async () => {
       const liveWriterRefusal =
         "Cannot requeue: generation 7 has a live writer (run 42); releasing now would fence that worker's report out as a stale generation";
-      const requeueBodies = mockFlow([{ ok: false, error: WRITER_DEATH_REFUSAL }, { ok: false, error: liveWriterRefusal }]);
+      const requeueBodies = mockFlow([
+        { ok: false, error: WRITER_DEATH_REFUSAL, confirmSnapshot: REFUSAL_SNAPSHOT },
+        { ok: false, error: liveWriterRefusal },
+      ]);
 
       render(<PrFixQueuePage />);
       await waitFor(() => expect(screen.getByText("Fix auth")).toBeInTheDocument());
@@ -251,14 +302,15 @@ describe("PR Fix Queue page", () => {
       expect(requeueBodies).toHaveLength(1);
     });
 
-    it("still prompts when the refusal prose is reworded but the confirmation field is named", async () => {
-      // #1849 review: the prompt keys on the `confirmWriterDead` field name the
-      // API names in the refusal, not the refusal's English prose.
-      // #1849 review round 2: the match keys on the field NAME alone, so even a
-      // reformatting of the sent value (`=true` instead of `: true`) still prompts.
+    it("keys the prompt on the structured confirmSnapshot field, not the refusal prose", async () => {
+      // #1849 review: the prompt triggers on the API's structured
+      // `confirmSnapshot` field, so any reword of the refusal sentence keeps
+      // the flow intact. A refusal that names `confirmWriterDead` in prose but
+      // carries no structured snapshot degrades to the plain error banner —
+      // the client never releases without the server's snapshot contract.
       const rewordedRefusal =
         "Cannot requeue: generation 7 is held by agent/alpha; send confirmWriterDead=true to release it";
-      const requeueBodies = mockFlow([{ ok: false, error: rewordedRefusal }, { ok: true }]);
+      const requeueBodies = mockFlow([{ ok: false, error: rewordedRefusal, confirmSnapshot: REFUSAL_SNAPSHOT }, { ok: true }]);
 
       render(<PrFixQueuePage />);
       await waitFor(() => expect(screen.getByText("Fix auth")).toBeInTheDocument());
@@ -271,6 +323,27 @@ describe("PR Fix Queue page", () => {
       fireEvent.click(screen.getByRole("button", { name: /confirm writer is dead/i }));
       await waitFor(() => expect(requeueBodies).toHaveLength(2));
       expect(requeueBodies[1].confirmWriterDead).toBe(true);
+      expect(requeueBodies[1].snapshotToken).toBe(REFUSAL_SNAPSHOT);
+    });
+
+    it("degrades to the plain error banner when the refusal carries no structured snapshot", async () => {
+      // #1849 review: without the `confirmSnapshot` field there is no snapshot
+      // to echo, so the flow must not offer a confirm path — the verbatim
+      // refusal stays visible as a banner and the operator can act via the API.
+      const proseOnlyRefusal =
+        "Cannot requeue: generation 7 is held by agent/alpha; send confirmWriterDead=true to release it";
+      const requeueBodies = mockFlow([{ ok: false, error: proseOnlyRefusal }]);
+
+      render(<PrFixQueuePage />);
+      await waitFor(() => expect(screen.getByText("Fix auth")).toBeInTheDocument());
+
+      fireEvent.click(screen.getByRole("button", { name: "Requeue" }));
+
+      await waitFor(() =>
+        expect(screen.getByText(/Requeue failed: Cannot requeue: generation 7 is held by agent\/alpha/)).toBeInTheDocument(),
+      );
+      expect(screen.queryByText(/Requeue needs confirmation/i)).not.toBeInTheDocument();
+      expect(requeueBodies).toHaveLength(1);
     });
   });
 
@@ -302,7 +375,7 @@ describe("PR Fix Queue page", () => {
         if (url.startsWith("/api/github/prs/")) return { ok: true, json: async () => ({ state: "open" }) };
         requeueBodies.push(JSON.parse(init?.body ?? "{}"));
         return requeueBodies.length === 1
-          ? { ok: false, json: async () => ({ error: WRITER_DEATH_REFUSAL }) }
+          ? { ok: false, json: async () => ({ error: WRITER_DEATH_REFUSAL, confirmSnapshot: REFUSAL_SNAPSHOT }) }
           : { ok: true, json: async () => ({ item: handedOutQueued }) };
       });
 
@@ -316,6 +389,7 @@ describe("PR Fix Queue page", () => {
 
       await waitFor(() => expect(requeueBodies).toHaveLength(2));
       expect(requeueBodies[1].confirmWriterDead).toBe(true);
+      expect(requeueBodies[1].snapshotToken).toBe(REFUSAL_SNAPSHOT);
       expect(requeueBodies[1].note).toBe("writer-death confirmed release from queue page");
     });
   });
@@ -382,7 +456,7 @@ describe("PR Fix Queue page", () => {
         const body = JSON.parse(init?.body ?? "{}");
         requeueBodies.push(body);
         if (body.pr === 70 && requeueBodies.length === 1) {
-          return { ok: false, json: async () => ({ error: WRITER_DEATH_REFUSAL }) };
+          return { ok: false, json: async () => ({ error: WRITER_DEATH_REFUSAL, confirmSnapshot: REFUSAL_SNAPSHOT }) };
         }
         if (body.pr === 71) {
           return { ok: false, json: async () => ({ error: "Cannot requeue: upstream PR is merged or closed" }) };
@@ -409,10 +483,11 @@ describe("PR Fix Queue page", () => {
       expect(requeueBodies).toHaveLength(2);
       expect(requeueBodies[1]).not.toHaveProperty("confirmWriterDead");
 
-      // Confirming row A still releases only row A.
+      // Confirming row A still releases only row A, with row A's own snapshot.
       fireEvent.click(screen.getByRole("button", { name: /confirm writer is dead/i }));
       await waitFor(() => expect(requeueBodies).toHaveLength(3));
       expect(requeueBodies[2].confirmWriterDead).toBe(true);
+      expect(requeueBodies[2].snapshotToken).toBe(REFUSAL_SNAPSHOT);
       expect(requeueBodies[2].pr).toBe(70);
     });
   });
