@@ -126,6 +126,7 @@ jobs:
           npx prisma db execute --file scripts/seed-applied-current-lane-migration.sql
           npm run db:deploy
           npx prisma db execute --file scripts/verify-current-lane-indexes.sql
+          npx prisma db execute --file scripts/verify-audit-undo-receipt-index.sql
       # The #1459 rotation migration against a COPY OF THE PRODUCTION SCHEMA:
       # a database that already carries the production schema and
       # production-shaped rows, rewound to the pre-migration state, so the
