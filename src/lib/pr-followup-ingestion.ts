@@ -23,6 +23,12 @@ import {
   type EvidenceVersionFields,
   type PrFixEvidenceKind,
 } from "@/lib/pr-fix-evidence";
+import {
+  classifyReviewerObservation,
+  classifyReviewCheckFailure,
+  reviewerIntakeVersionToken,
+  type ReviewerObservation,
+} from "@/lib/reviewer-observation";
 import { parseFollowupIdentityScopes, type FollowupIdentityScope } from "@/lib/config-parsers";
 
 // The mechanical rebase contract lives in its own module (#1327) so the
@@ -477,6 +483,50 @@ export function reviewLane(body: string): "NORMAL" | "NEEDS_HUMAN" {
   return body && body.trim() ? "NORMAL" : "NEEDS_HUMAN";
 }
 
+// ─── Reviewer-observation intake decision (#1833) ───────────────────────────
+
+/**
+ * The one classification every review-surface event passes through, so the
+ * work gate, the record-only branch, and the ledger `actionable` stamp can
+ * never disagree (the invariant the #1276 review established for state).
+ * A current-head machine envelope from a configured reviewer decides;
+ * everything else falls back to the pre-#1833 predicate unchanged, so
+ * malformed, foreign, or stale metadata suppresses nothing.
+ */
+function reviewObservation(event: PrFollowupEvent): ReviewerObservation {
+  return classifyReviewerObservation({
+    actorLogin: event.actorLogin,
+    body: event.body,
+    currentHeadSha: event.headSha,
+  });
+}
+
+function reviewEventActionable(event: PrFollowupEvent): boolean {
+  // #1833: native state is authoritative for review validity. A DISMISSED
+  // review is a withdrawal to record and a PENDING review is not published
+  // yet, so neither may be flipped actionable by a body envelope — sync
+  // deliberately re-reads dismissed reviews, and the envelope's old findings
+  // would recreate the withdrawn work.
+  const state = (event.state ?? "").trim().toLowerCase();
+  if (state === "dismissed" || state === "pending") return false;
+  const observation = reviewObservation(event);
+  if (observation.authority === "current") return observation.actionable;
+  return isActionableEvidenceVersion("review", { state: event.state });
+}
+
+/**
+ * A failed check under a configured reviewer-job name is NOT generic
+ * CI_FAILURE work when the evidence shows a provider/tool/publication failure
+ * or cannot show anything at all: reviewer recovery owns that, and guessing
+ * burns a coder. A PR-caused workflow/config failure stays implementation
+ * work; a check outside the configured reviewer names keeps the generic gate.
+ */
+function checkRunEventActionable(event: PrFollowupEvent): boolean {
+  if (!FAILURE_CONCLUSIONS.has((event.conclusion ?? "").toLowerCase())) return false;
+  const failureClass = classifyReviewCheckFailure(event.checkName, event.body);
+  return failureClass === null || failureClass === "pr_config";
+}
+
 
 const INGEST_DESCRIPTORS: Record<PrFollowupEvent["eventType"], IngestDescriptor> = {
   comment: {
@@ -496,9 +546,29 @@ const INGEST_DESCRIPTORS: Record<PrFollowupEvent["eventType"], IngestDescriptor>
     // Marker-matching alone loses this race: INFORMATIONAL_COMMENT_MARKERS was
     // extended once already for a size-diff table (llmkube-images#114) and the
     // next bot's format walked straight through it.
-    gate: (event) =>
-      !isInformationalComment(event.body) &&
-      (mentionsBotIdentity(event.body) || classifyFeedback(event.body ?? "") === "actionable"),
+    //
+    // #1833: a comment from a configured reviewer publisher is decided by the
+    // shared machine-surface classification BEFORE the prose gate. A current
+    // zero-item envelope (abstention, withheld approval, misleading verdict)
+    // never reaches the generic actionable regexes; genuine findings do.
+    gate: (event) => {
+      const observation = reviewObservation(event);
+      if (observation.authority === "current") return observation.actionable;
+      return (
+        !isInformationalComment(event.body) &&
+        (mentionsBotIdentity(event.body) || classifyFeedback(event.body ?? "") === "actionable")
+      );
+    },
+    // #1833: a configured reviewer's current-head hold envelope is an
+    // authoritative clearing observation — record it against the comment's
+    // existing identity so a pre-rollout actionable copy receives its
+    // non-actionable ledger transition (and settlement supersedes its cached
+    // copy). Comments the machine surface does not decide keep pre-#1833
+    // behavior: ignored, unrecorded.
+    recordOnly: (event) => {
+      const observation = reviewObservation(event);
+      return observation.authority === "current" && !observation.actionable;
+    },
     filterTerminalPr: false,
     sourceId: (event) => event.id,
     workItem: (event) => ({
@@ -514,21 +584,28 @@ const INGEST_DESCRIPTORS: Record<PrFollowupEvent["eventType"], IngestDescriptor>
     // COMMENTED). Both predicates below read the ledger's own actionability
     // decision rather than string literals, so the work gate, the record-only
     // branch, and the `actionable` stamp the row is written with can never
-    // disagree about the same state (#1276 review).
-    gate: (event) => isActionableEvidenceVersion("review", { state: event.state }),
+    // disagree about the same state (#1276 review). #1833: for a configured
+    // reviewer publisher a current-head machine envelope overrides the bare
+    // native state in BOTH directions — a zero-item CHANGES_REQUESTED records
+    // a hold instead of enqueueing, and a COMMENTED review carrying genuine
+    // findings delivers them instead of dying record-only.
+    gate: (event) => reviewEventActionable(event),
     // Every OTHER review state is a record-only observation of the same
     // identity (#1276). The sync used to drop APPROVED/COMMENTED/DISMISSED
     // reviews on the way in, so a review leaving CHANGES_REQUESTED never
     // reached the ledger and the item kept a stale actionable baseline forever.
     // Recording the transition is what makes the dismissal visible; enqueueing
     // from it is exactly what must not happen.
-    recordOnly: (event) => Boolean(event.state) && !isActionableEvidenceVersion("review", { state: event.state }),
+    recordOnly: (event) => Boolean(event.state) && !reviewEventActionable(event),
     filterTerminalPr: true,
     sourceId: (event) => event.id,
     workItem: (event) => ({
       lane: reviewLane(event.body ?? ""),
       type: "REVIEW_FEEDBACK",
-      reason: `PR review: CHANGES_REQUESTED`,
+      reason:
+        (event.state ?? "").toUpperCase() === "CHANGES_REQUESTED"
+          ? "PR review: CHANGES_REQUESTED"
+          : "PR review: findings carried without a blocking verdict",
       feedback: event.body ?? "",
     }),
   },
@@ -561,8 +638,17 @@ const INGEST_DESCRIPTORS: Record<PrFollowupEvent["eventType"], IngestDescriptor>
   },
   check_run: {
     isIngestible: (event) => Boolean(event.conclusion && event.id),
-    // Only failing checks trigger PR-fix work
-    gate: (event) => FAILURE_CONCLUSIONS.has((event.conclusion ?? "").toLowerCase()),
+    // Only failing checks trigger PR-fix work. #1833: a failing check under a
+    // configured reviewer-job name is work only when the evidence shows an
+    // actual PR-caused workflow/config failure; provider/tool/publication
+    // failures and evidence-free ones are recorded, never enqueued.
+    gate: (event) => checkRunEventActionable(event),
+    // A deferred reviewer-job failure is a record-only observation of the
+    // check identity: the ledger sees the operational failure with
+    // `actionable: false`, so durable evidence-driven recovery cannot
+    // re-mint it as coding work behind this filter.
+    recordOnly: (event) =>
+      FAILURE_CONCLUSIONS.has((event.conclusion ?? "").toLowerCase()) && !checkRunEventActionable(event),
     filterTerminalPr: false,
     sourceId: (event) => event.id,
     workItem: (event) => {
@@ -690,9 +776,23 @@ function evidenceFieldsFor(event: PrFollowupEvent) {
     checkStatus: event.checkStatus ?? null,
     conclusion: event.conclusion ?? null,
     mergeStateStatus: event.mergeStateStatus ?? null,
+    // #1833: the machine-surface decision rides the version so a re-observation
+    // restamps a pre-#1833 ledger row to the authoritative actionability.
+    // Both the review and the conversation-comment surfaces carry the token.
+    reviewerIntake:
+      kind === "review" || kind === "comment"
+        ? reviewerIntakeVersionToken(reviewObservation(event))
+        : null,
+    reviewCheckClass:
+      kind === "check_run" ? classifyReviewCheckFailure(event.checkName, event.body) : null,
   };
   const evidenceVersion = computeEvidenceVersion(kind, fields);
-  const evidenceActionable = isActionableEvidenceVersion(kind, fields);
+  const evidenceActionable =
+    kind === "review"
+      ? reviewEventActionable(event)
+      : kind === "check_run"
+        ? checkRunEventActionable(event)
+        : isActionableEvidenceVersion(kind, fields);
   const hasBody = kind === "review" || kind === "comment" || kind === "review_comment";
   const evidenceContentSignature = hasBody
     ? computeEvidenceContentSignature({

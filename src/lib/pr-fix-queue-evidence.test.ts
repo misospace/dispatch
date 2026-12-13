@@ -437,6 +437,122 @@ describe("attempt-snapshot freshness at settlement (#1249)", () => {
   });
 });
 
+describe("ledger-superseded cached evidence at settlement (#1833)", () => {
+  // The bounded cache is append-only and kind-based: a review/comment key
+  // stays actionable forever. When the durable ledger's LATEST row for an
+  // identity is non-actionable (a dismissed review, a held managed comment),
+  // it supersedes the stale cached copies of that identity — the known-cleared
+  // observation must not mint a successor coding generation.
+  it("a known-cleared identity's stale cached key cannot mint a successor generation", async () => {
+    const client = makeFake();
+    await seedReviewItem(client); // r1@aaa1 actionable, seq 1
+    dispatchStamp(client, 1);
+    // The actionable observation re-lands post-dispatch: the cache key is
+    // appended (the pre-#1833 reopen driver).
+    await seedReviewItem(client, {
+      ...reviewEvidence("r1", { evidenceVersion: "state=changes_requested|commit=ccc3" }),
+      headSha: "ccc3",
+      evidenceHeadSha: "ccc3",
+    });
+    expect(client.items[0].postDispatchEvidenceKeys).toEqual(["review:acme/widgets#7:r1@ccc3"]);
+    // The machine surface then holds the same identity. The record-only path
+    // never touches the cache — only the ledger learns of the clearing (the
+    // identity's single row restamps to the held version).
+    await recordPrFixEvidenceBaseline(client, {
+      repo: "acme/widgets",
+      pr: 7,
+      ...reviewEvidence("r1", {
+        evidenceVersion: "state=changes_requested|commit=ccc3|ri=hold",
+        evidenceActionable: false,
+        evidenceHeadSha: "ccc3",
+      }),
+    });
+    expect(client.ledger[0]).toMatchObject({
+      identity: "review:acme/widgets#7:r1",
+      sequence: 3,
+      actionable: false,
+    });
+
+    const result = await settleFixed(client);
+    expect(result.status).toBe("FIXED");
+    expect(result.generation).toBe(1); // no successor generation
+    expect(result.postDispatchEvidenceKeys).toEqual([]);
+  });
+
+  it("mixed real feedback survives: clearing one identity does not silence another", async () => {
+    const client = makeFake();
+    await seedReviewItem(client); // r1, seq 1
+    dispatchStamp(client, 1);
+    await seedReviewItem(client, {
+      ...reviewEvidence("r1", { evidenceVersion: "state=changes_requested|commit=ccc3" }),
+      headSha: "ccc3",
+      evidenceHeadSha: "ccc3",
+    });
+    // A second, genuine findings identity lands post-dispatch.
+    await seedReviewItem(client, {
+      ...reviewEvidence("r2", { evidenceVersion: "state=changes_requested|commit=ddd4" }),
+      headSha: "ddd4",
+      evidenceHeadSha: "ddd4",
+    });
+    // r1 is cleared; r2 keeps its genuine findings.
+    await recordPrFixEvidenceBaseline(client, {
+      repo: "acme/widgets",
+      pr: 7,
+      ...reviewEvidence("r1", {
+        evidenceVersion: "state=changes_requested|commit=ccc3|ri=hold",
+        evidenceActionable: false,
+        evidenceHeadSha: "ccc3",
+      }),
+    });
+
+    const result = await settleFixed(client);
+    expect(result.status).toBe("QUEUED"); // reopened by r2's genuine findings
+    expect(result.generation).toBe(2);
+    expect(result.fixAttempts).toBe(2);
+  });
+
+  it("a later actionable observation un-supersedes a cleared identity", async () => {
+    const client = makeFake();
+    await seedReviewItem(client); // r1, seq 1
+    dispatchStamp(client, 1);
+    // r1 cleared after dispatch…
+    await recordPrFixEvidenceBaseline(client, {
+      repo: "acme/widgets",
+      pr: 7,
+      ...reviewEvidence("r1", {
+        evidenceVersion: "state=changes_requested|commit=ccc3|ri=hold",
+        evidenceActionable: false,
+        evidenceHeadSha: "ccc3",
+      }),
+    });
+    // …then genuinely re-flagged on a newer version: the LATEST ledger row
+    // for the identity is actionable again, so settlement must reopen.
+    await seedReviewItem(client, {
+      ...reviewEvidence("r1", { evidenceVersion: "state=changes_requested|commit=ddd4" }),
+      headSha: "ddd4",
+      evidenceHeadSha: "ddd4",
+    });
+
+    const result = await settleFixed(client);
+    expect(result.status).toBe("QUEUED");
+    expect(result.generation).toBe(2);
+  });
+
+  it("an identity the ledger never recorded keeps the legacy kind-based decision", async () => {
+    const client = makeFake();
+    await seedReviewItem(client); // r1, seq 1
+    dispatchStamp(client, 1);
+    // A cache-only entry whose identity has NO ledger rows (pre-#1249 rows,
+    // lost stamps): the supersede fallback exists for exactly these, so the
+    // legacy reopen stands.
+    client.items[0].postDispatchEvidenceKeys = ["review:acme/widgets#7:ghost@aaa1"];
+
+    const result = await settleFixed(client);
+    expect(result.status).toBe("QUEUED");
+    expect(result.generation).toBe(2);
+  });
+});
+
 describe("anti-repetition and #940 precedence (#1249)", () => {
   it("repeated text under a new identity stays a no-op at FIXED, but is audited (controls 3/7)", async () => {
     const client = makeFake();

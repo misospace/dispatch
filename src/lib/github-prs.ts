@@ -1,4 +1,5 @@
 import type { CheckFailure, PrHealthInput } from "./linked-pr-health";
+import { classifyReviewerObservation, hasReviewerIdentitiesConfigured, isReviewerIdentity } from "./reviewer-observation";
 import { GITHUB_API, getHeadersAsync, getNextLink, fetchPaginated, fetchWithRetry } from "./github-auth";
 
 /**
@@ -766,6 +767,63 @@ export async function fetchPullRequestCheckFailures(repoFullName: string, ref: s
   }
 }
 
+/**
+ * #1833: authoritative reviewer observation for a CHANGES_REQUESTED decision.
+ * The hold fires only when EVERY pending changes-requested review (the same
+ * per-user latest rule `deriveReviewDecision` uses) belongs to a configured
+ * reviewer identity AND carries a valid envelope bound to the exact current
+ * head with no PR-owned signal. A pending human changes-requested review, an
+ * unbound/stale/refused reviewer envelope, or any reviewer envelope with
+ * findings never suppresses the signal — provenance is the forge-reported
+ * author, never the body content alone.
+ */
+async function fetchReviewerHealthObservation(
+  repoFullName: string,
+  prNumber: number,
+  headSha: string,
+): Promise<{ actionable: boolean } | null> {
+  try {
+    const reviews = await fetchPaginated<{
+      user?: { login?: string } | null;
+      state?: string;
+      body?: string | null;
+      submitted_at?: string;
+    }>(`${GITHUB_API}/repos/${repoFullName}/pulls/${prNumber}/reviews?per_page=100`);
+    const latestByUser = new Map<string, { state: string; submittedAt: number; body: string }>();
+    for (const review of reviews) {
+      const login = review.user?.login;
+      const state = review.state?.toUpperCase();
+      if (!login || !state) continue;
+      if (state !== "APPROVED" && state !== "CHANGES_REQUESTED") continue;
+      const submittedAt = review.submitted_at ? Date.parse(review.submitted_at) : 0;
+      const prev = latestByUser.get(login);
+      if (!prev || submittedAt >= prev.submittedAt) {
+        latestByUser.set(login, { state, submittedAt, body: review.body ?? "" });
+      }
+    }
+    let sawReviewerHold = false;
+    for (const [login, review] of latestByUser) {
+      if (review.state !== "CHANGES_REQUESTED") continue;
+      if (!isReviewerIdentity(login)) return null; // a human is requesting changes
+      const observation = classifyReviewerObservation({
+        actorLogin: login,
+        body: review.body,
+        currentHeadSha: headSha,
+      });
+      if (observation.authority !== "current") return null;
+      if (observation.actionable) return { actionable: true };
+      sawReviewerHold = true;
+    }
+    return sawReviewerHold ? { actionable: false } : null;
+  } catch (error) {
+    console.warn(
+      `[github-prs] reviewer observation unavailable for ${repoFullName}#${prNumber}:`,
+      error instanceof Error ? error.message : error,
+    );
+    return null;
+  }
+}
+
 export async function fetchLinkedPrHealthInput(repoFullName: string, pr: GithubPR): Promise<PrHealthInput> {
   const [signals, checkFailures] = await Promise.all([
     fetchPullRequestHealthSignals(repoFullName, pr.number),
@@ -773,6 +831,23 @@ export async function fetchLinkedPrHealthInput(repoFullName: string, pr: GithubP
   ]);
 
   const state: PrHealthInput["state"] = pr.merged_at ? "merged" : pr.state === "closed" ? "closed" : "open";
+
+  // #1833: only a CHANGES_REQUESTED aggregate can be withheld, and only with
+  // an authoritative current-head envelope, so the extra review read (and the
+  // reviewer-identity config check guarding it) stays off every healthy PR.
+  const currentHead = pr.head?.sha ?? "";
+  const reviewerObservation =
+    signals.reviewDecision === "CHANGES_REQUESTED" &&
+    currentHead &&
+    hasReviewerIdentitiesConfigured()
+      ? await fetchReviewerHealthObservation(repoFullName, pr.number, currentHead)
+      : null;
+  if (reviewerObservation && !reviewerObservation.actionable) {
+    console.warn(
+      `[github-prs] withholding changes_requested follow-up for ${repoFullName}#${pr.number}: ` +
+        "configured reviewer envelope on the current head carries no PR-owned finding (#1833)",
+    );
+  }
 
   return {
     url: pr.url,
@@ -783,6 +858,7 @@ export async function fetchLinkedPrHealthInput(repoFullName: string, pr: GithubP
     mergeStateStatus: signals.mergeStateStatus,
     reviewDecision: signals.reviewDecision,
     checkFailures,
+    reviewerObservation,
   };
 }
 

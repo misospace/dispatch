@@ -38,6 +38,8 @@ Configuration:
 | `PR_FOLLOWUP_BOT_IDENTITIES` | Comma-separated GitHub logins whose PRs are eligible | `github-actions[bot]` |
 | `PR_FOLLOWUP_BOT_IDENTITY_SCOPES` | JSON object narrowing a configured login to PRs whose head repository is the base repository AND whose head branch starts with one of its prefixes, e.g. `{"renovate[bot]": ["renovate/"]}`. Fail closed when the head repo or branch is missing. Unscoped logins in `PR_FOLLOWUP_BOT_IDENTITIES` keep the legacy behavior. | Unset (no scopes) |
 | `PR_FOLLOWUP_BRANCH_OWNERS` | Comma-separated repo owners allowed for queueing | All (opt-in safety) |
+| `PR_REVIEWER_IDENTITIES` | Comma-separated logins of automated reviewer publishers. Only their bodies carry machine authority. No built-in default. See "Reviewer-observation intake (#1833)". | Unset (no reviewer holds; intake unchanged) |
+| `PR_REVIEW_CHECK_NAMES` | Comma-separated check-run names produced by the reviewer workflow, e.g. `review`. A failed check under one of these names is decided by failure evidence instead of the generic CI gate. | Unset (every failed check keeps the generic intake) |
 
 ### Real-time webhooks
 
@@ -136,6 +138,63 @@ Incoming feedback is classified as **actionable** or **needs_human**:
 - **Insufficient information or operational failure** → do not classify as a human decision solely for being vague or security-sensitive; bounded no-progress, infrastructure/auth, and security failures park as `PARKED` in the `NORMAL` lane
 
 Items in the `NEEDS_HUMAN` lane receive `BLOCKED` status and are excluded from the normal agent queue unless `include_blocked=true`.
+
+## Reviewer-observation intake (#1833)
+
+A missing reviewer approval is not evidence that a PR needs code changes. When
+a reviewer abstains, Dispatch must not create coding work. The shared
+classifier lives in `src/lib/reviewer-observation.ts`.
+
+It reads the published `review-handoff/v1` block in the reviewer's managed
+body. Trust starts with provenance: the forge-reported author must be in
+`PR_REVIEWER_IDENTITIES`. The marker alone never proves ownership, because any
+reader of a repository can post a look-alike block. The envelope also names
+the exact head it reviewed. Dispatch acts on it only when that head is still
+the current PR head.
+
+The classifier decides a valid, current-head envelope in one of two ways:
+
+- It carries findings, or a proven-unmet review obligation: the review is
+  delivered as `REVIEW_FEEDBACK` work. This includes a `COMMENTED` review
+  that carries genuine findings, and a proven-unmet obligation, which is a
+  requirement the PR proved false. That is PR-owned work.
+- It carries no PR-owned signal: the observation is a hold. This covers an
+  INCOMPLETE review without findings, a partial or approved review that only
+  carries reviewer-owned coverage gaps, and a NO-VERDICT or model-unavailable
+  run with an empty handoff. A hold never creates, reopens, requeues, or
+  advances stagnation of a coding attempt. It holds even when the native
+  state is `CHANGES_REQUESTED` or the verdict field says `request_changes`
+  over zero items.
+
+When the envelope is absent, malformed, stale, or from an unconfigured
+publisher, the machine surface decides nothing. Intake then falls back to the
+pre-#1833 rules: native review state for reviews, and the actionable-comment
+gate for comments. A malformed or foreign envelope never suppresses genuine
+feedback, and it never certifies an approval.
+
+Coverage statements never create work. `derived_obligation_state`, unresolved
+requirement ids, and unresolved required-check ids explain why the reviewer
+withheld approval. They are reviewer-owned investigation gaps. The reviewer
+workflow and its retry policy own them, not a coding attempt.
+
+A failed check under a `PR_REVIEW_CHECK_NAMES` name is coding work only when
+the fetched job log names an actual PR-caused workflow or config failure, for
+example an invalid workflow file. Provider, tool, quota, network, and
+publication failures belong to reviewer recovery. No evidence is no decision:
+the failure is recorded with `actionable: false` and enqueues nothing. Checks
+under any other name keep the generic CI_FAILURE intake.
+
+The same decision governs every path that could create or re-create work: the
+pull-based sync and the webhook, the durable evidence ledger, the evidence
+reopen set at settlement, and the linked-PR health materialization. The review
+and check-run ledger versions carry the intake token, so a re-observation
+after rollout restamps an old ledger row to the authoritative actionability.
+Materialization drops a named reviewer-job check from `failing_checks`, and a
+`CHANGES_REQUESTED` decision whose pending requests are all reviewer holds
+drops `changes_requested`. Human changes-requested always survive. The
+explicit `/dispatch-fix` operator handoff, genuine inline review comments,
+rebase work, merge blocking, and required checks are unchanged. Dispatch
+invents no approval.
 
 ## Ownership evidence (#1569)
 

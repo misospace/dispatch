@@ -6,7 +6,7 @@ import { type PrFixQueueClient } from "./client";
 import { MAX_EVIDENCE_LENGTH, normalizeQueueRepo, resolvePrFixOutcome } from "./shared";
 import { alreadyAddressedHistoryNote, type MarkPrFixInput } from "./inputs";
 import { linkedIssueEscalationClassified, preserveEscalationLane, releaseLaneFromParentClass } from "./escalation-lane";
-import { buildPrFixBlockedContext, hasActionablePostDispatchEvidence, listDurablePostDispatchEntries } from "./evidence";
+import { buildPrFixBlockedContext, dropLedgerSupersededEntries, hasActionablePostDispatchEvidence, listDurablePostDispatchEntries } from "./evidence";
 import { attemptHeadAdvanced, externalWaitCooldownMs, maxPrFixStagnation } from "./external-wait";
 import { retractNeedsHuman } from "./enqueue";
 import { assertPrHeadMovedForFix } from "./queue-read";
@@ -402,9 +402,15 @@ export async function markPrFixItem(
   const durablePostDispatchEntries = reopenEligible
     ? await listDurablePostDispatchEntries(client, existing)
     : [];
-  const settleEvidenceEntries = Array.from(
-    new Set([...(existing.postDispatchEvidenceKeys ?? []), ...durablePostDispatchEntries]),
-  );
+  // #1833: ledger-superseded entries drop before the reopen decision — a
+  // known-cleared identity's cached copy must not mint a successor generation.
+  const settleEvidenceEntries = reopenEligible
+    ? await dropLedgerSupersededEntries(
+        client,
+        existing.id,
+        Array.from(new Set([...(existing.postDispatchEvidenceKeys ?? []), ...durablePostDispatchEntries])),
+      )
+    : [];
   const reopenOnPostDispatch =
     reopenEligible &&
     (await hasActionablePostDispatchEvidence(settleEvidenceEntries, input.repo, input.pr));
@@ -771,7 +777,13 @@ export async function markPrFixItem(
     // possibly evicted from the 20-entry cache) must reopen here too, not be
     // absorbed by the clear below.
     const freshDurableEntries = reopenEligible ? await listDurablePostDispatchEntries(client, fresh) : [];
-    const freshEntries = Array.from(new Set([...freshCacheKeys, ...freshDurableEntries]));
+    const freshEntries = reopenEligible
+      ? await dropLedgerSupersededEntries(
+          client,
+          fresh.id,
+          Array.from(new Set([...freshCacheKeys, ...freshDurableEntries])),
+        )
+      : [];
     // #1218 sticky settlement: a BLOCKED/PARKED settle must absorb the keys
     // (cleared below) rather than reopen. Only FIXED settlements can be
     // auto-released by fresh evidence; the head fetch is skipped for the
