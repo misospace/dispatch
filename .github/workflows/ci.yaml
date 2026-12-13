@@ -332,6 +332,38 @@ jobs:
           npm run db:deploy
           npx prisma db execute --file scripts/verify-add-pr-fix-semantic-conflict-migration.sql
           npx prisma db execute --file scripts/verify-pr-fix-queue-item-structure-semantic-conflict.sql
+      # The #1797 demotion-deferral migration against a COPY OF THE
+      # PRODUCTION SCHEMA: the database already carries the production schema
+      # and production-shaped PrFixQueueItem rows, rewound to the
+      # pre-migration state, so the migration is exercised the way a
+      # production instance would run it — real rows in the table, not an
+      # empty database. The verification proves the three additive columns
+      # landed, the pre-existing rows survived with their values intact, and
+      # the stamp back-fills nothing: a pre-existing row keeps a NULL
+      # demotionDeferredReason/demotionDeferredAt/demotionDeferredIssue,
+      # because the stamp records an OBSERVED demotion deferral and a
+      # back-filled value would hand every legacy PR-fix row a deferral that
+      # was never observed.
+      #
+      # Scope: the migration touches PrFixQueueItem only, so the structural
+      # comparison covers that table only.
+      #
+      # Ordering: this migration is the LAST one that touches PrFixQueueItem,
+      # so it can be marked applied on its own.
+      - name: Create the production copy for the demotion-deferral migration
+        run: echo 'CREATE DATABASE dispatch_production_copy_prfix_demotion;' | npx prisma db execute --stdin
+      - name: Verify the demotion-deferral migration on a copy of the production schema
+        env:
+          DATABASE_URL: "postgresql://test:test@localhost:5432/dispatch_production_copy_prfix_demotion"
+        run: |
+          npx prisma migrate resolve --applied 20261212000000_add_pr_fix_demotion_deferral
+          npm run db:deploy
+          npx prisma db execute --file scripts/seed-production-copy-pr-fix-queue.sql
+          npx prisma db execute --file scripts/snapshot-pr-fix-queue-item-structure-demotion-deferral.sql
+          npx prisma db execute --file scripts/revert-add-pr-fix-demotion-deferral-migration.sql
+          npm run db:deploy
+          npx prisma db execute --file scripts/verify-add-pr-fix-demotion-deferral-migration.sql
+          npx prisma db execute --file scripts/verify-pr-fix-queue-item-structure-demotion-deferral.sql
       # The #1736 grooming-undo-snapshot migration against a COPY OF THE
       # PRODUCTION SCHEMA, including the #1770 review migration that adds the
       # durable invalidation column and landing receipt. Both migrations are

@@ -30,6 +30,11 @@ interface DemoItem {
   agentHandouts: string[];
   claimant: string | null;
   claimantSource: string | null;
+  /** #1797 deferral marker; absent until a deferral stamps it. */
+  demotionDeferredReason?: string | null;
+  demotionDeferredAt?: Date | null;
+  /** #1797: the issue the deferral was holding. */
+  demotionDeferredIssue?: number | null;
 }
 interface DemoStore {
   issue: DemoIssue | null;
@@ -43,6 +48,8 @@ interface DemoOptions {
   issueLane?: string | null;
   issueLabels?: string[];
   leaseAgent?: string | null;
+  /** The linked issue's number (the fixture's default is 5). */
+  issueNumber?: number;
   existingRow?: Partial<DemoItem> | null;
   /** Force the issue-lane CAS to lose (simulates a concurrent operator write). */
   forceIssueCasMiss?: boolean;
@@ -96,7 +103,7 @@ function makeDemoClient(opts: DemoOptions = {}) {
   const store: DemoStore = {
     issue: {
       id: "iss-1",
-      number: 5,
+      number: opts.issueNumber ?? 5,
       fullName: repo,
       currentLane: opts.issueLane === undefined ? "frontier" : opts.issueLane,
       labels: opts.issueLabels ?? [],
@@ -954,7 +961,105 @@ describe("demoteEscalatedIssueForOpenPr — sibling linked PRs (#1713 review)", 
     }
   });
 
-  it("defers the whole demotion when only a SIBLING row lacks a claimant (atomic, zero writes)", async () => {
+  it("stamps the row that holds the demotion, for the operator-facing signal (#1797)", async () => {
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      issueLabels: [],
+      existingRow: { pr: 42, claimant: null, claimantSource: "missing" },
+    });
+    expect((await demoteEscalatedIssueForOpenPr(client, settledInput())).reason).toBe("claimant-unresolved");
+
+    const row = client.store.items[0];
+    expect(row.demotionDeferredReason).toBe("claimant-unresolved");
+    expect(row.demotionDeferredAt).toBeInstanceOf(Date);
+    // The stamp names the issue the demotion was holding, so the projection can
+    // join the stall to it even when the row's stored `issue` is null.
+    expect(row.demotionDeferredIssue).toBe(5);
+    // First stamp wins: a later follow-up must not reset the age of a stall that
+    // has been holding the whole time.
+    const firstStamp = row.demotionDeferredAt;
+    expect((await demoteEscalatedIssueForOpenPr(client, settledInput())).reason).toBe("claimant-unresolved");
+    expect(client.store.items[0].demotionDeferredAt?.getTime()).toBe(firstStamp?.getTime());
+    // Stamping is observation only: the deferral still writes no lane change and
+    // no audit trail, and the issue keeps its escalation classification.
+    expect(row.lane).toBe("ESCALATED");
+    expect(client.store.issue?.currentLane).toBe("frontier");
+    expect(client.store.history).toHaveLength(0);
+    expect(client.store.issueLanes).toHaveLength(0);
+  });
+
+  it("re-stamps the row when the held issue changes, so a re-pointed row cannot keep surfacing the earlier issue (#1797 review)", async () => {
+    // A queued row's linked issue CAN be re-pointed: the enqueue refreshes
+    // `issue` from the PR's currently extracted linked issue, which the PR
+    // title/body (or a commit message) can change. The row carries a stamp for
+    // issue 5; the next settled follow-up holds issue 6 instead.
+    const earlierStamp = new Date("2020-01-01T00:00:00.000Z");
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      issueLabels: [],
+      issueNumber: 6,
+      existingRow: {
+        pr: 42,
+        issue: 5,
+        claimant: null,
+        claimantSource: "missing",
+        demotionDeferredReason: "claimant-unresolved",
+        demotionDeferredAt: earlierStamp,
+        demotionDeferredIssue: 5,
+      },
+    });
+    expect((await demoteEscalatedIssueForOpenPr(client, settledInput({ linkedIssue: 6 }))).reason).toBe(
+      "claimant-unresolved",
+    );
+
+    const row = client.store.items[0];
+    // The stamp follows the held issue: left naming issue 5, it would keep
+    // surfacing the earlier issue and hide the newly held one.
+    expect(row.demotionDeferredIssue).toBe(6);
+    // A different held issue is a different stall, so its age starts now.
+    expect(row.demotionDeferredAt!.getTime()).toBeGreaterThan(earlierStamp.getTime());
+    // Stamping is still observation only.
+    expect(row.lane).toBe("ESCALATED");
+    expect(client.store.issue?.currentLane).toBe("frontier");
+    expect(client.store.history).toHaveLength(0);
+    expect(client.store.issueLanes).toHaveLength(0);
+  });
+
+  it("stamps only the row that lacks a claimant, not its sibling (#1797)", async () => {
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      issueLabels: [],
+      existingRow: { pr: 42, claimant: "esc-agent", claimantSource: "agent-label" },
+      extraRows: [{ pr: 43, id: "row-sibling-1", claimant: null, claimantSource: "missing" }],
+    });
+    expect((await demoteEscalatedIssueForOpenPr(client, settledInput())).reason).toBe("claimant-unresolved");
+
+    const [observed, sibling] = client.store.items;
+    expect(observed.demotionDeferredReason).toBeUndefined();
+    expect(sibling.demotionDeferredReason).toBe("claimant-unresolved");
+  });
+
+  it("clears the deferral stamp when the retry transfers the row (#1797)", async () => {
+    const client = makeDemoClient({
+      issueLane: "frontier",
+      issueLabels: [],
+      existingRow: { pr: 42, claimant: null, claimantSource: "missing" },
+    });
+    expect((await demoteEscalatedIssueForOpenPr(client, settledInput())).reason).toBe("claimant-unresolved");
+    expect(client.store.items[0].demotionDeferredReason).toBe("claimant-unresolved");
+    expect(client.store.items[0].demotionDeferredIssue).toBe(5);
+
+    // Ownership resolves, the demotion lands, and the stale stamp goes with it —
+    // otherwise the Needs Attention view would keep reporting a settled stall.
+    client.store.issue!.labels = ["owner/default-owner"];
+    expect((await demoteEscalatedIssueForOpenPr(client, settledInput())).demoted).toBe(true);
+    expect(client.store.items[0].lane).toBe("NORMAL");
+    expect(client.store.items[0].demotionDeferredReason).toBeNull();
+    expect(client.store.items[0].demotionDeferredAt).toBeNull();
+    expect(client.store.items[0].demotionDeferredIssue).toBeNull();
+  });
+
+  it("defers the whole demotion when only a SIBLING row lacks a claimant (atomic, stamp only)", async () => {
     const client = makeDemoClient({
       issueLane: "frontier",
       issueLabels: [],
@@ -964,11 +1069,19 @@ describe("demoteEscalatedIssueForOpenPr — sibling linked PRs (#1713 review)", 
     const result = await demoteEscalatedIssueForOpenPr(client, settledInput());
 
     expect(result).toEqual({ demoted: false, rowPresent: false, reason: "claimant-unresolved" });
-    // The decision pass writes nothing, so the observed row is untouched too:
-    // no half-applied lane split, and no audit trail for a demotion that did not run.
+    // The decision pass writes no routing change, so the observed row is untouched
+    // too: no half-applied lane split, and no audit trail for a demotion that did
+    // not run.
     expect(client.store.items.map((row: { lane: string }) => row.lane)).toEqual(["ESCALATED", "ESCALATED"]);
     expect(client.store.issue?.currentLane).toBe("frontier");
     expect(client.store.history).toHaveLength(0);
+    // The only write is the observation stamp, and it lands on the claimant-less
+    // sibling (the row that holds the demotion), not on the observed row.
+    const [observed, sibling] = client.store.items;
+    expect(observed.demotionDeferredReason).toBeUndefined();
+    expect(observed.demotionDeferredIssue).toBeUndefined();
+    expect(sibling.demotionDeferredReason).toBe("claimant-unresolved");
+    expect(sibling.demotionDeferredIssue).toBe(5);
   });
 
   it("transfers a claimant-less row once the records resolve, and the later retry demotes everything", async () => {

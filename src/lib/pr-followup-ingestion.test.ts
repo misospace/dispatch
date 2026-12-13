@@ -3,6 +3,7 @@ import { buildFailureMarker } from "./ci-failure-ingestion";
 import { resetLaneConfig, setLaneConfig } from "./lane-config";
 import {
   extractLinkedIssue,
+  linkedIssueNeedsCommitMessages,
   classifyFeedback,
   parseAiReviewerFindings,
   isInformationalComment,
@@ -2145,6 +2146,245 @@ describe("extractLinkedIssue commit fallback", () => {
       extractLinkedIssue({ title: "t", body: "b", commitMessages: [null, undefined, ""] }),
     ).toBeNull();
   });
+
+  it("prefers a closing-keyword declaration over an earlier bare reference", () => {
+    expect(
+      extractLinkedIssue({
+        title: "t",
+        body: "see #2 for context\n\nCloses #742",
+      }),
+    ).toBe(742);
+  });
+
+  it("lets a keyword in the title win over a bare reference in the body", () => {
+    expect(
+      extractLinkedIssue({
+        title: "fix: x (Fixes #1)",
+        body: "context #9",
+      }),
+    ).toBe(1);
+  });
+
+  it("does not treat an HTML-entity-escaped reference as an issue link", () => {
+    expect(
+      extractLinkedIssue({
+        title: "chore(deps): bump eslint",
+        body: "autofix ([#&#8203;21358](https://redirect.github.com/eslint/eslint/pull/21358))",
+      }),
+    ).toBeNull();
+  });
+
+  it("does not treat a changelog anchor fragment as an issue link", () => {
+    expect(
+      extractLinkedIssue({
+        title: "chore(deps): bump astro",
+        body: "### [`v7.5.1`](https://redirect.github.com/withastro/astro/blob/HEAD/packages/astro/CHANGELOG.md#751)",
+      }),
+    ).toBeNull();
+  });
+
+  it("does not fabricate a parent from a Renovate-style release body", () => {
+    expect(
+      extractLinkedIssue({
+        title: "chore(deps): update dependency astro to v7.5.1",
+        body: [
+          "Bumps [astro](https://github.com/withastro/astro) from 7.5.0 to 7.5.1.",
+          "<details>",
+          "<summary>Release notes</summary>",
+          "<blockquote>",
+          "<h2>v7.5.1</h2>",
+          "<ul>",
+          "<li>fix: typo in CLI help ([#&#8203;21358](https://redirect.github.com/withastro/astro/pull/21358))</li>",
+          "</ul>",
+          "<h3><a href=\"https://github.com/withastro/astro/blob/HEAD/packages/astro/CHANGELOG.md#751\">7.5.1</a> (2026-11-20)</h3>",
+          "</blockquote>",
+          "</details>",
+        ].join("\n"),
+      }),
+    ).toBeNull();
+  });
+
+  it("does not treat a plain markdown link to another repo as a bare reference", () => {
+    expect(
+      extractLinkedIssue({
+        title: "chore(deps): bump eslint",
+        body: "autofix ([#21358](https://github.com/eslint/eslint/pull/21358))",
+      }),
+    ).toBeNull();
+  });
+
+  it("ignores a reference inside markdown link text when a real one follows", () => {
+    expect(
+      extractLinkedIssue({
+        title: "t",
+        body: "upstream quoted [#21358](https://github.com/other/repo/pull/21358) and [see #7](https://example.com)\n\nCloses #742",
+      }),
+    ).toBe(742);
+  });
+
+  it("still links a legitimate bare reference with no keyword anywhere", () => {
+    expect(extractLinkedIssue({ title: "t", body: "see #42 for context" })).toBe(42);
+  });
+
+  it("keeps a bare reference next to an unrelated markdown link", () => {
+    expect(
+      extractLinkedIssue({
+        title: "t",
+        body: "Bumps [astro](https://github.com/withastro/astro) — see #42 for context",
+      }),
+    ).toBe(42);
+  });
+
+  it("links a bare reference at the start of the text", () => {
+    expect(extractLinkedIssue({ title: "t", body: "#42 does the thing" })).toBe(42);
+  });
+});
+
+describe("extractLinkedIssue #1844 review hardening", () => {
+  it("does not treat a URL fragment preceded by a slash as an issue reference", () => {
+    expect(
+      extractLinkedIssue({
+        title: "chore: docs",
+        body: "see https://example.com/docs/page/#42 for context",
+      }),
+    ).toBeNull();
+  });
+
+  it("still links a bare reference in a parenthesis", () => {
+    expect(extractLinkedIssue({ title: "t", body: "context (#42) and notes" })).toBe(42);
+  });
+
+  it("resolves the corroborated repo-scoped branch convention over an incidental bare reference (#1070 shape)", () => {
+    expect(
+      extractLinkedIssue({
+        title: "fix: carry forward",
+        body: "That work is issue #996 and stays out of this change.",
+        headBranch: "courier/misospace/courier/issue-994",
+        baseRepoFullName: "misospace/courier",
+      }),
+    ).toBe(994);
+  });
+
+  it("matches the convention's org/repo case-insensitively", () => {
+    expect(
+      extractLinkedIssue({
+        title: "t",
+        body: "b",
+        headBranch: "courier/MISOSPACE/Courier/issue-994",
+        baseRepoFullName: "misospace/courier",
+      }),
+    ).toBe(994);
+  });
+
+  it("ignores the convention when the org/repo does not match the base repo", () => {
+    expect(
+      extractLinkedIssue({
+        title: "t",
+        body: "see #996",
+        headBranch: "courier/misospace/courier/issue-994",
+        baseRepoFullName: "misospace/dispatch",
+      }),
+    ).toBe(996);
+  });
+
+  it("ignores off-convention branch shapes", () => {
+    expect(
+      extractLinkedIssue({ title: "t", body: "b", headBranch: "courier/misospace/courier/feature-994", baseRepoFullName: "misospace/courier" }),
+    ).toBeNull();
+    expect(extractLinkedIssue({ title: "t", body: "b", headBranch: "courier/issue-994", baseRepoFullName: "misospace/courier" })).toBeNull();
+    expect(extractLinkedIssue({ title: "t", body: "b", headBranch: "issue-994", baseRepoFullName: "misospace/courier" })).toBeNull();
+  });
+
+  it("keeps an explicit declaration ahead of the branch convention", () => {
+    expect(
+      extractLinkedIssue({
+        title: "t",
+        body: "Closes #742",
+        headBranch: "courier/misospace/courier/issue-994",
+        baseRepoFullName: "misospace/courier",
+      }),
+    ).toBe(742);
+  });
+
+  it("keeps the branch convention ahead of a commit declaration", () => {
+    expect(
+      extractLinkedIssue({
+        title: "t",
+        body: "see #996",
+        headBranch: "courier/misospace/courier/issue-994",
+        baseRepoFullName: "misospace/courier",
+        commitMessages: ["Fixes #1000"],
+      }),
+    ).toBe(994);
+  });
+
+  it("prefers a commit's closing declaration over an incidental bare reference", () => {
+    expect(
+      extractLinkedIssue({
+        title: "t",
+        body: "note #7",
+        commitMessages: ["Fixes #99"],
+      }),
+    ).toBe(99);
+  });
+
+  it("defers ambiguous bare references instead of guessing the first", () => {
+    expect(extractLinkedIssue({ title: "t", body: "see #7 and also #9" })).toBeNull();
+  });
+
+  it("links a repeated identical bare reference", () => {
+    expect(extractLinkedIssue({ title: "t", body: "#42 does the thing, see #42" })).toBe(42);
+  });
+
+  it("skips bare references when allowBareReference is false", () => {
+    expect(extractLinkedIssue({ title: "t", body: "see #42" }, { allowBareReference: false })).toBeNull();
+    expect(extractLinkedIssue({ title: "t", body: "Closes #42" }, { allowBareReference: false })).toBe(42);
+    expect(
+      extractLinkedIssue(
+        { title: "t", body: "b", headBranch: "courier/misospace/courier/issue-994", baseRepoFullName: "misospace/courier" },
+        { allowBareReference: false },
+      ),
+    ).toBe(994);
+  });
+});
+
+describe("linkedIssueNeedsCommitMessages (#1844 review)", () => {
+  it("does not spend a commit fetch when a declaration already decides the link", () => {
+    expect(linkedIssueNeedsCommitMessages({ title: "t", body: "Closes #42" })).toBe(false);
+  });
+
+  it("does not spend a commit fetch when the branch convention decides the link", () => {
+    expect(
+      linkedIssueNeedsCommitMessages({
+        title: "t",
+        body: "see #996",
+        headBranch: "courier/misospace/courier/issue-994",
+        baseRepoFullName: "misospace/courier",
+      }),
+    ).toBe(false);
+  });
+
+  it("does not spend a commit fetch when the title/body name exactly one issue", () => {
+    expect(linkedIssueNeedsCommitMessages({ title: "t", body: "note #7" })).toBe(false);
+    expect(linkedIssueNeedsCommitMessages({ title: "t", body: "note #7 and #7 again" })).toBe(false);
+  });
+
+  it("spends a commit fetch when the title/body name no issue", () => {
+    expect(linkedIssueNeedsCommitMessages({ title: "t", body: "no reference here" })).toBe(true);
+  });
+
+  it("spends a commit fetch when the title/body name several issues", () => {
+    expect(linkedIssueNeedsCommitMessages({ title: "t", body: "note #7 and also #8" })).toBe(true);
+  });
+
+  it("counts only real references, not markdown links or fragments", () => {
+    expect(
+      linkedIssueNeedsCommitMessages({
+        title: "t",
+        body: "autofix ([#21358](https://github.com/eslint/eslint/pull/21358)) and https://example.com/page/#42",
+      }),
+    ).toBe(true);
+  });
 });
 
 // ─── Durable Evidence Fields (#1249) ─────────────────────────────────────────
@@ -2410,10 +2650,37 @@ describe("durable evidence fields (#1249)", () => {
 // all, so this is the smallest ledger-capable fake: lookup by (repo, pr) plus
 // the pinned counter claim the record-only path makes.
 
+function sameValue(a: unknown, b: unknown): boolean {
+  if (a instanceof Date && b instanceof Date) return a.getTime() === b.getTime();
+  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+}
+
+function matchesWhere(row: any, where: any): boolean {
+  for (const [key, cond] of Object.entries(where ?? {})) {
+    const value = row[key];
+    if (cond !== null && typeof cond === "object" && !(cond instanceof Date) && !Array.isArray(cond)) {
+      const ops = cond as Record<string, unknown>;
+      for (const [op, operand] of Object.entries(ops)) {
+        if (op === "equals") {
+          if (!sameValue(value, operand)) return false;
+        } else if (op === "in") {
+          if (!(operand as unknown[]).includes(value)) return false;
+        } else {
+          throw new Error(`test fake: unsupported where operator ${key}.${op}`);
+        }
+      }
+      continue;
+    }
+    if (!sameValue(value, cond)) return false;
+  }
+  return true;
+}
+
 function makeLedgerClient() {
   const items: any[] = [];
   const ledger: any[] = [];
   const history: any[] = [];
+  const runs: any[] = [];
   let seq = 0;
   const applyData = (row: any, data: any) => {
     for (const [key, value] of Object.entries(data ?? {})) {
@@ -2428,6 +2695,29 @@ function makeLedgerClient() {
     items,
     ledger,
     history,
+    runs,
+    // #1817 review: the attempt-writer run ledger (#1840). Rows are seeded
+    // per test with the attempt identity `(prFixQueueItemId, prFixGeneration)`
+    // `tasks/report` would stamp; the classifier's live check reads
+    // `finishedAt: null`, its settled check orders the finished runs newest
+    // first. An empty surface reads every attempt `unknown` — fail closed.
+    agentRun: {
+      findFirst: async ({ where }: any) => {
+        const hits = runs.filter(
+          (run) =>
+            run.prFixQueueItemId === where.prFixQueueItemId &&
+            run.prFixGeneration === where.prFixGeneration &&
+            (where.finishedAt === undefined ||
+              (where.finishedAt === null ? run.finishedAt == null : run.finishedAt === where.finishedAt)),
+        );
+        if (where.orderBy?.finishedAt === "desc") {
+          return (
+            [...hits].sort((a, b) => (b.finishedAt?.getTime?.() ?? 0) - (a.finishedAt?.getTime?.() ?? 0))[0] ?? null
+          );
+        }
+        return hits[0] ?? null;
+      },
+    },
     issue: { findFirst: async () => null },
     prFixQueueItem: {
       findUnique: async ({ where }: any) =>
@@ -2444,6 +2734,13 @@ function makeLedgerClient() {
           feedback: [],
           evidenceKeys: [],
           postDispatchEvidenceKeys: [],
+          // Schema defaults (PrFixQueueItem): the hand-out record columns
+          // exist on every row — a CAS pin's `equals: []` must match an
+          // untouched row, exactly as Postgres materializes the default.
+          agentHandouts: [],
+          handoutAcks: [],
+          handoutAckTimes: [],
+          handoutReceipts: [],
           ...data,
         };
         items.push(row);
@@ -2456,11 +2753,11 @@ function makeLedgerClient() {
         return row;
       },
       updateMany: async ({ where, data }: any) => {
-        const hit = items.filter(
-          (r) =>
-            r.id === where.id &&
-            (where.evidenceSequence === undefined || r.evidenceSequence === where.evidenceSequence),
-        );
+        // #1817 review: enforce the full CAS predicate, the way Postgres
+        // re-checks the UPDATE — a restore or settle pinned on the dispatch /
+        // receipt / evidence-sequence identity it read misses when a
+        // concurrent write moved any of them.
+        const hit = items.filter((r) => matchesWhere(r, where));
         for (const row of hit) applyData(row, data);
         return { count: hit.length };
       },
@@ -2998,6 +3295,394 @@ describe("clearResolvedConflictItems ledger baseline (#1276 review)", () => {
   });
 });
 
+// ─── Review-lane restore after the rebase prerequisite clears (#1817) ────────
+//
+// A REBASE row that carries the live CONFLICTING marker is a REVIEW row
+// routed through the mechanical lane (the prerequisite flip): the conflict
+// clearing is its PREREQUISITE's success, not the review work's — the
+// remaining review fixes must become eligible again under the ORIGINAL
+// ownership/classification. A row that holds no actionable review evidence is
+// a pure rebase row: the marker is cleared and the row's status/type are left
+// alone (the next sweep settles it through the ordinary conflict-resolved
+// path).
+
+describe("review-lane restore after the rebase prerequisite clears (#1817)", () => {
+  beforeEach(() => {
+    process.env.PR_FOLLOWUP_BOT_IDENTITIES = "itsmiso-ai";
+    evidenceEnqueueInputs.length = 0;
+  });
+
+  afterEach(() => {
+    delete process.env.PR_FOLLOWUP_BOT_IDENTITIES;
+  });
+
+  const CONFLICT = {
+    repoFullName: "org/repo",
+    headRepoFullName: "org/repo",
+    prNumber: 42,
+    branch: "fix/test",
+    url: "https://github.com/org/repo/pull/42",
+    title: "Fix test",
+    author: "itsmiso-ai",
+    mergeable: "CONFLICTING",
+    headSha: "head-1",
+    source: "sync",
+  } as const;
+
+  /**
+   * A REBASE row in the prerequisite state: the live conflict marker plus a
+   * review finding in the durable ledger. The ledger's actionability is what
+   * distinguishes a review row from a pure rebase row.
+   *
+   * #1817 review: the row carries dispatch evidence (a hand-out record) AND
+   * its settlement proof — the attempt-writer run ledger holds a FINISHED run
+   * stamped with the attempt identity, finished past the settlement grace. A
+   * synthetic QUEUED row with receipts alone is not proof of settlement: the
+   * writer gate defers on it. `options.runFinishedAt` overrides the run's
+   * finish time for the live/settling/unknown-writer tests.
+   */
+  async function prerequisiteRow(
+    client: any,
+    options: { actionable?: boolean; dispatched?: boolean; runFinishedAt?: Date | null } = {},
+  ) {
+    await ingestMergeConflict(client, CONFLICT);
+    const item = client.items[0];
+    item.conflictState = "CONFLICTING";
+    item.conflictHeadSha = "head-1";
+    item.conflictFlaggedAt = new Date(Date.UTC(2026, 10, 8, 13, 0, 0));
+    item.lane = "ESCALATED";
+    item.claimant = "pr-author-bot";
+    item.claimantSource = "pr-author";
+    item.reason = "Review feedback needs fixes";
+    item.feedback = ["rename the helper"];
+    item.attemptType = "REBASE";
+    if (options.dispatched !== false) {
+      item.dispatchedGeneration = item.generation;
+      item.dispatchedAt = new Date(Date.UTC(2026, 10, 8, 12, 0, 0));
+      item.agentHandouts = ["alpha@1"];
+      item.handoutReceipts = ["receipt-1"];
+      item.handoutAcks = ["alpha@1"];
+      // Advisory telemetry only (#1842): a finished run stamped with the
+      // attempt identity, an hour old — past the settlement grace, so the
+      // writer classifies `settled`. It never authorizes a restore: the
+      // dispatch evidence above is what the gate defers on.
+      client.runs.push({
+        id: `run-${item.id}`,
+        prFixQueueItemId: item.id,
+        prFixGeneration: item.generation,
+        finishedAt: options.runFinishedAt === undefined ? new Date(Date.now() - 3_600_000) : options.runFinishedAt,
+      });
+    }
+    client.ledger.push({
+      itemId: item.id,
+      identity: "review:org/repo#42:r1",
+      kind: "review",
+      version: "state=changes_requested|commit=abc123",
+      sequence: 1,
+      actionable: options.actionable ?? true,
+    });
+    return item;
+  }
+
+  const CLEARED = {
+    repoFullName: CONFLICT.repoFullName,
+    prNumber: CONFLICT.prNumber,
+    mergeable: "MERGEABLE",
+    headSha: "head-2",
+  } as const;
+
+  it("re-queues a verified undispatched prerequisite row onto the review lane when the conflict clears", async () => {
+    const client = makeLedgerClient();
+    const item = await prerequisiteRow(client, { dispatched: false });
+
+    const cleared = await clearResolvedConflictItems(client, CLEARED);
+
+    expect(cleared).toBe(true);
+    expect(item.type, "the remaining review fixes become eligible again").toBe("REVIEW_FEEDBACK");
+    expect(item.status).toBe("QUEUED");
+    expect(item.generation, "a fresh attempt").toBe(2);
+    expect(item.attemptType ?? null, "the per-attempt lane stamp is cleared").toBeNull();
+    expect(item.agentHandouts, "no hand-out records ride into the fresh attempt").toEqual([]);
+    expect(item.attemptHeadSha, "the attempt baseline is refreshed to the observed head").toBe("head-2");
+    expect(item.conflictState ?? null, "the marker is cleared in the same fenced write").toBeNull();
+    expect(item.conflictHeadSha ?? null).toBeNull();
+    expect(item.conflictFlaggedAt ?? null).toBeNull();
+    expect(item.claimant, "the original ownership is preserved").toBe("pr-author-bot");
+    expect(item.lane, "the original classification is preserved").toBe("ESCALATED");
+    expect(item.reason, "the review reason is kept").toBe("Review feedback needs fixes");
+    expect(item.feedback).toEqual(["rename the helper"]);
+  });
+
+  it("clears the marker and leaves a pure rebase row's state alone", async () => {
+    const client = makeLedgerClient();
+    await ingestMergeConflict(client, CONFLICT);
+    const item = client.items[0];
+    item.conflictState = "CONFLICTING";
+    item.conflictHeadSha = "head-1";
+    item.conflictFlaggedAt = new Date(Date.UTC(2026, 10, 8, 13, 0, 0));
+
+    const cleared = await clearResolvedConflictItems(client, CLEARED);
+
+    expect(cleared).toBe(true);
+    expect(item.type, "a pure rebase row is not re-routed").toBe("REBASE");
+    expect(item.status, "the row's status is left alone").toBe("QUEUED");
+    expect(item.generation).toBe(1);
+    expect(item.conflictState ?? null).toBeNull();
+  });
+
+  it("reopens a FIXED prerequisite row: the rebase finished, the review work did not", async () => {
+    const client = makeLedgerClient();
+    const item = await prerequisiteRow(client);
+    // The rebase executor's success report settles the row FIXED — the
+    // PREREQUISITE is done, the review work is not.
+    item.status = "FIXED";
+    item.generation = 2;
+    item.attemptType = "REBASE";
+
+    const cleared = await clearResolvedConflictItems(client, CLEARED);
+
+    expect(cleared).toBe(true);
+    expect(item.type, "the remaining review fixes become eligible again").toBe("REVIEW_FEEDBACK");
+    expect(item.status).toBe("QUEUED");
+    expect(item.generation, "a fresh attempt").toBe(3);
+    expect(item.conflictState ?? null).toBeNull();
+    expect(item.claimant, "the original ownership is preserved").toBe("pr-author-bot");
+    expect(item.feedback).toEqual(["rename the helper"]);
+  });
+
+  it("does not re-queue a row whose review evidence is cleared", async () => {
+    const client = makeLedgerClient();
+    const item = await prerequisiteRow(client, { actionable: false });
+
+    const cleared = await clearResolvedConflictItems(client, CLEARED);
+
+    expect(cleared).toBe(true);
+    expect(item.type, "the findings no longer stand — nothing to restore").toBe("REBASE");
+    expect(item.status).toBe("QUEUED");
+    expect(item.generation, "no fresh attempt is minted").toBe(1);
+    expect(item.conflictState ?? null).toBeNull();
+  });
+
+  // ─── #1817 review: the restore never races a writer ─────────────────────
+  //
+  // The restore opens a fresh attempt and erases the per-generation hand-out
+  // records, so a mergeability observation alone is never enough: a QUEUED
+  // row restores only when verified UNDISPATCHED at the current generation,
+  // a FIXED row's settlement landed by definition, and ANY current dispatch
+  // evidence defers — generation-level attempt-writer telemetry is advisory
+  // only (#1842) and must never authorize clearing a hand-out. The write is
+  // pinned on the dispatch / receipt / evidence-sequence identity the
+  // decision read.
+
+  it("holds the restore against a live acknowledged writer: the marker stays", async () => {
+    const client = makeLedgerClient();
+    const item = await prerequisiteRow(client, { runFinishedAt: null });
+    // The run row is UNFINISHED: the writer is still executing on this
+    // attempt. A QUEUED row with a live writer is exactly what the old
+    // mergeability-only restore erased.
+
+    const cleared = await clearResolvedConflictItems(client, CLEARED);
+
+    expect(cleared, "a live writer's attempt is never erased by a mergeability read").toBe(false);
+    expect(item.type).toBe("REBASE");
+    expect(item.status).toBe("QUEUED");
+    expect(item.generation, "no fresh attempt minted").toBe(1);
+    expect(item.agentHandouts).toEqual(["alpha@1"]);
+    expect(item.handoutReceipts).toEqual(["receipt-1"]);
+    expect(item.conflictState, "the marker is preserved while waiting").toBe("CONFLICTING");
+  });
+
+  it("holds the restore against a settling writer: the report's settlement may still land", async () => {
+    const client = makeLedgerClient();
+    const item = await prerequisiteRow(client, { runFinishedAt: new Date() });
+    // Finished INSIDE the settlement grace: tasks/report persists the run
+    // before it settles the row, so the terminal outcome may still resolve.
+    // Restoring now would fence the in-flight settlement out as stale.
+
+    const cleared = await clearResolvedConflictItems(client, CLEARED);
+
+    expect(cleared).toBe(false);
+    expect(item.type).toBe("REBASE");
+    expect(item.generation, "no fresh attempt minted").toBe(1);
+    expect(item.conflictState, "the marker is preserved while waiting").toBe("CONFLICTING");
+  });
+
+  it("holds the restore against an unknown writer with dispatch evidence", async () => {
+    const client = makeLedgerClient();
+    const item = await prerequisiteRow(client);
+    client.runs.length = 0; // no attempt-scoped evidence at all
+    // The writer may still be running without having reported (or the run
+    // rows were pruned). Fail CLOSED: dispatch evidence is present, so the
+    // attempt's state cannot be established and the restore defers.
+
+    const cleared = await clearResolvedConflictItems(client, CLEARED);
+
+    expect(cleared).toBe(false);
+    expect(item.type).toBe("REBASE");
+    expect(item.generation, "no fresh attempt minted").toBe(1);
+    expect(item.handoutReceipts).toEqual(["receipt-1"]);
+    expect(item.conflictState, "the marker is preserved while waiting").toBe("CONFLICTING");
+  });
+
+  it("restores a verified undispatched row: no writer exists to fence", async () => {
+    const client = makeLedgerClient();
+    const item = await prerequisiteRow(client, { dispatched: false });
+    // Never handed out: no dispatch stamp, no hand-out records, no runs —
+    // there is no writer for the restore to race.
+
+    const cleared = await clearResolvedConflictItems(client, CLEARED);
+
+    expect(cleared).toBe(true);
+    expect(item.type).toBe("REVIEW_FEEDBACK");
+    expect(item.status).toBe("QUEUED");
+    expect(item.generation, "a fresh attempt").toBe(2);
+    expect(item.conflictState ?? null).toBeNull();
+  });
+
+  it("a concurrent hand-out that lands mid-sweep misses the restore's CAS pin", async () => {
+    const client = makeLedgerClient();
+    // Undispatched at the decision read: the gate passes, and the rendezvous
+    // below lands the hand-out in the read→write gap — the CAS pins the EXACT
+    // undispatched identity the decision read, so the append misses them.
+    const item = await prerequisiteRow(client, { dispatched: false });
+
+    // Materialized reads: the clear's `existing` is a snapshot, not a live
+    // pointer a concurrent write mutates in place.
+    const originalFindUnique = client.prFixQueueItem.findUnique;
+    client.prFixQueueItem.findUnique = async (args: any) => {
+      const row = await originalFindUnique(args);
+      return row ? structuredClone(row) : null;
+    };
+    // Rendezvous: the hand-out lands just before the clear's write, the way
+    // a committed concurrent transaction lands before Postgres re-checks the
+    // UPDATE predicate. The restore's dispatch/receipt pins miss it.
+    let interleaved = false;
+    const originalUpdateMany = client.prFixQueueItem.updateMany;
+    client.prFixQueueItem.updateMany = async (args: any) => {
+      if (!interleaved) {
+        interleaved = true;
+        item.dispatchedGeneration = item.generation;
+        item.dispatchedAt = new Date();
+        item.agentHandouts = ["alpha@1", "beta@2"];
+        item.handoutAcks = ["alpha@1", "beta@2"];
+        item.handoutReceipts = ["receipt-1", "receipt-2"];
+      }
+      return originalUpdateMany(args);
+    };
+
+    const cleared = await clearResolvedConflictItems(client, CLEARED);
+
+    expect(interleaved).toBe(true);
+    expect(cleared, "the stale restore must miss the newer hand-out's pin").toBe(false);
+    expect(item.type, "the newer writer keeps the row").toBe("REBASE");
+    expect(item.status).toBe("QUEUED");
+    expect(item.generation, "no fresh attempt minted under the new writer").toBe(1);
+    expect(item.handoutReceipts).toEqual(["receipt-1", "receipt-2"]);
+    expect(item.conflictState, "the marker survives a given-up restore").toBe("CONFLICTING");
+  });
+
+  it("holds the restore on settled telemetry while a current receipt stands (#1842)", async () => {
+    const client = makeLedgerClient();
+    const item = await prerequisiteRow(client);
+    // The success report's run is stamped and finished past the grace
+    // (settled), but the row STILL carries its hand-out receipt: the
+    // classifier is generation-level ADVISORY telemetry — an old finished
+    // report says nothing about receipt rotation, and a new receipt in the
+    // same generation may belong to a writer the gate cannot see. Telemetry
+    // never authorizes clearing a hand-out: the marker and the receipt
+    // stay, and normal settlement or the operator's explicit release (#1842)
+    // moves the row.
+
+    const cleared = await clearResolvedConflictItems(client, CLEARED);
+
+    expect(cleared, "aged telemetry is not affirmative authorization").toBe(false);
+    expect(item.type).toBe("REBASE");
+    expect(item.status).toBe("QUEUED");
+    expect(item.generation, "no fresh attempt minted").toBe(1);
+    expect(item.handoutReceipts, "the current receipt is preserved").toEqual(["receipt-1"]);
+    expect(item.agentHandouts).toEqual(["alpha@1"]);
+    expect(item.conflictState, "the marker is preserved while waiting").toBe("CONFLICTING");
+  });
+
+  it("defers the whole clear on an UNKNOWN mergeability observation", async () => {
+    const client = makeLedgerClient();
+    const item = await prerequisiteRow(client);
+
+    const cleared = await clearResolvedConflictItems(client, { ...CLEARED, mergeable: "UNKNOWN" });
+
+    expect(cleared, "an unverified read never settles the prerequisite").toBe(false);
+    expect(item.type).toBe("REBASE");
+    expect(item.status).toBe("QUEUED");
+    expect(item.generation).toBe(1);
+    expect(item.conflictState, "the marker survives the unverified observation").toBe("CONFLICTING");
+  });
+
+  // ─── #1817 review: the restore re-reconciles, not a historical bit ──────
+
+  it("re-reconciles at restore: the reviewer's own later review at the observed head clears the finding", async () => {
+    const client = makeLedgerClient();
+    const item = await prerequisiteRow(client);
+
+    const cleared = await clearResolvedConflictItems(client, {
+      ...CLEARED,
+      // The forge's live reviews: the original CHANGES_REQUESTED, then the
+      // SAME reviewer's own APPROVED review written against the observed
+      // head — an affirmative disposition that withdraws the earlier request.
+      liveReviews: [
+        {
+          id: "r1",
+          actorLogin: "octocat",
+          state: "CHANGES_REQUESTED",
+          commitId: "abc123",
+          submittedAt: "2026-10-01T10:00:00Z",
+        },
+        {
+          id: "r2",
+          actorLogin: "octocat",
+          state: "APPROVED",
+          commitId: "head-2",
+          submittedAt: "2026-10-02T10:00:00Z",
+        },
+      ],
+    });
+
+    expect(cleared).toBe(true);
+    expect(item.type, "the finding is superseded — nothing to restore").toBe("REBASE");
+    expect(item.status).toBe("QUEUED");
+    expect(item.generation, "no fresh attempt minted").toBe(1);
+    expect(item.conflictState ?? null).toBeNull();
+  });
+
+  it("re-reconciles at restore: a PENDING or COMMENTED later review never clears a standing finding", async () => {
+    for (const later of [
+      { id: "r2", actorLogin: "octocat", state: "PENDING", commitId: "head-2", submittedAt: "2026-10-02T10:00:00Z" },
+      { id: "r3", actorLogin: "octocat", state: "COMMENTED", commitId: "head-2", submittedAt: "2026-10-02T10:00:00Z" },
+    ]) {
+      const client = makeLedgerClient();
+      const item = await prerequisiteRow(client, { dispatched: false });
+
+      const cleared = await clearResolvedConflictItems(client, {
+        ...CLEARED,
+        liveReviews: [
+          {
+            id: "r1",
+            actorLogin: "octocat",
+            state: "CHANGES_REQUESTED",
+            commitId: "abc123",
+            submittedAt: "2026-10-01T10:00:00Z",
+          },
+          later,
+        ],
+      });
+
+      expect(cleared).toBe(true);
+      expect(item.type, `a ${later.state} review is not an affirmative disposition`).toBe("REVIEW_FEEDBACK");
+      expect(item.status).toBe("QUEUED");
+      expect(item.generation, "the restore re-queues the standing work").toBe(2);
+    }
+  });
+});
+
 describe("isHeadRepoOfBaseRepo (#1637 shared predicate)", () => {
   it("accepts an exact head/base match", () => {
     expect(isHeadRepoOfBaseRepo("org/repo", "org/repo")).toBe(true);
@@ -3332,5 +4017,422 @@ describe("escalation demotion at ingestion (#1713)", () => {
     expect(items).toHaveLength(1);
     expect(items[0].lane).toBe("ESCALATED");
     expect(history.filter((h) => String(h.note ?? "").includes("#1713 demotion"))).toHaveLength(0);
+  });
+});
+
+// ─── Reviewer-observation intake (#1833) ────────────────────────────────────
+const R_HEAD = "a".repeat(40);
+const R_OTHER = "b".repeat(40);
+
+function rHandoffBlock(doc: Record<string, unknown>): string {
+  return `<!-- ai-pr-reviewer-handoff:v1 -->\n\`\`\`json\n${JSON.stringify(doc)}\n\`\`\``;
+}
+
+function rHandoffDoc(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    schema: "review-handoff/v1",
+    review_id: "9f3c2a1b7d04e5c6",
+    head_sha: R_HEAD,
+    verdict: "request_changes",
+    review_result: "issues",
+    required_checks: "complete",
+    items: [],
+    items_total: 0,
+    items_truncated: false,
+    unresolved_requirement_ids: [],
+    unresolved_required_checks: [],
+    unresolved_review_obligations: [],
+    derived_obligation_state: "complete",
+    ...overrides,
+  };
+}
+
+const R_FINDINGS = [
+  { id: "f".repeat(64), severity: "major", category: "bug", path: "src/a.ts", line: 3, message: "swallowed error" },
+];
+
+describe("reviewer-observation intake (#1833)", () => {
+  beforeEach(() => {
+    process.env.PR_FOLLOWUP_BOT_IDENTITIES = "itsmiso-ai";
+    process.env.PR_REVIEWER_IDENTITIES = "saffron[bot]";
+    process.env.PR_REVIEW_CHECK_NAMES = "review,ai pr review";
+    evidenceEnqueueInputs.length = 0;
+  });
+
+  afterEach(() => {
+    delete process.env.PR_FOLLOWUP_BOT_IDENTITIES;
+    delete process.env.PR_REVIEWER_IDENTITIES;
+    delete process.env.PR_REVIEW_CHECK_NAMES;
+  });
+
+  function reviewOpts(overrides: Partial<Parameters<typeof ingestReviewEvent>[1]> = {}) {
+    return {
+      repoFullName: "org/repo",
+      headRepoFullName: "org/repo",
+      prNumber: 42,
+      branch: "fix/test",
+      url: "https://github.com/org/repo/pull/42",
+      title: "Fix test",
+      author: "itsmiso-ai",
+      reviewBody: "human prose default",
+      reviewId: "r1",
+      reviewState: "CHANGES_REQUESTED",
+      actorLogin: "saffron[bot]",
+      commitId: R_HEAD,
+      submittedAt: "2026-12-01T10:00:00Z",
+      headSha: R_HEAD,
+      source: "sync" as const,
+      ...overrides,
+    };
+  }
+
+  it("holds a reviewer CHANGES_REQUESTED whose current envelope carries zero findings", async () => {
+    const client = makeClient();
+    const key = await ingestReviewEvent(client, reviewOpts({
+      reviewBody: `**Review unavailable**\n\nrequest-error; fallback model failed.\n\n${rHandoffBlock(
+        rHandoffDoc({ review_result: "partial", required_checks: "incomplete", derived_obligation_state: "unavailable" }),
+      )}`,
+    }));
+    expect(key).toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(0);
+    expect(client.items).toHaveLength(0);
+  });
+
+  it("delivers a reviewer CHANGES_REQUESTED whose envelope carries findings", async () => {
+    const client = makeClient();
+    const key = await ingestReviewEvent(client, reviewOpts({
+      reviewBody: rHandoffBlock(rHandoffDoc({ items: R_FINDINGS, items_total: 1 })),
+    }));
+    expect(key).not.toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(1);
+    const input = evidenceEnqueueInputs[0];
+    expect(input.lane).toBe("NORMAL");
+    expect(input.type).toBe("REVIEW_FEEDBACK");
+    expect(input.evidenceActionable).toBe(true);
+    expect(input.evidenceVersion).toBe(`state=changes_requested|commit=${R_HEAD}|ri=findings`);
+  });
+
+  it("delivers findings carried on a COMMENTED review (INCOMPLETE with findings)", async () => {
+    const client = makeClient();
+    const key = await ingestReviewEvent(client, reviewOpts({
+      reviewState: "COMMENTED",
+      reviewBody: `**Approval withheld by incomplete review coverage**\n\n${rHandoffBlock(
+        rHandoffDoc({ review_result: "partial", items: R_FINDINGS, items_total: 1 }),
+      )}`,
+    }));
+    expect(key).not.toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(1);
+    const input = evidenceEnqueueInputs[0];
+    expect(input.type).toBe("REVIEW_FEEDBACK");
+    expect(input.reason).toBe("PR review: findings carried without a blocking verdict");
+    expect(input.evidenceVersion).toBe(`state=commented|commit=${R_HEAD}|ri=findings`);
+  });
+
+  it("holds a COMMENTED abstention and records it (no work, no stagnation)", async () => {
+    const client = makeClient();
+    const key = await ingestReviewEvent(client, reviewOpts({
+      reviewState: "COMMENTED",
+      reviewBody: rHandoffBlock(rHandoffDoc({ review_result: "partial" })),
+    }));
+    expect(key).toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(0);
+  });
+
+  it("stale reviewer envelope does not suppress: legacy CHANGES_REQUESTED intake still fires", async () => {
+    const client = makeClient();
+    const key = await ingestReviewEvent(client, reviewOpts({
+      reviewBody: rHandoffBlock(rHandoffDoc({ head_sha: R_OTHER, items: R_FINDINGS, items_total: 1 })),
+    }));
+    expect(key).not.toBeNull();
+    expect(evidenceEnqueueInputs[0].evidenceVersion).toBe(`state=changes_requested|commit=${R_HEAD}`);
+  });
+
+  it("malformed reviewer envelope does not suppress", async () => {
+    const client = makeClient();
+    const key = await ingestReviewEvent(client, reviewOpts({
+      reviewBody: `body\n${rHandoffBlock(rHandoffDoc({ items: R_FINDINGS, items_total: 9 }))}`,
+    }));
+    expect(key).not.toBeNull();
+  });
+
+  it("a foreign publisher's look-alike zero-item envelope decides nothing", async () => {
+    const client = makeClient();
+    const key = await ingestReviewEvent(client, reviewOpts({
+      actorLogin: "passing-stranger",
+      reviewBody: rHandoffBlock(rHandoffDoc()),
+    }));
+    expect(key).not.toBeNull(); // native CHANGES_REQUESTED behavior, unchanged
+  });
+
+  it("human CHANGES_REQUESTED intake is unchanged with reviewers configured", async () => {
+    const client = makeClient();
+    const key = await ingestReviewEvent(client, reviewOpts({
+      actorLogin: "octocat",
+      reviewBody: "Please guard the null case in parseHeader.",
+    }));
+    expect(key).not.toBeNull();
+  });
+
+  it("holds a reviewer NO-VERDICT comment whose prose matches the actionable regexes", async () => {
+    const client = makeClient();
+    const body =
+      "**Review unavailable**\n\nThe collector crashed. Error: coverage collector unavailable, CI check failed to run.\n\n" +
+      rHandoffBlock(rHandoffDoc({ review_result: "partial" }));
+    const key = await ingestCommentEvent(client, {
+      repoFullName: "org/repo",
+      headRepoFullName: "org/repo",
+      prNumber: 42,
+      branch: "fix/test",
+      url: "https://github.com/org/repo/pull/42",
+      title: "Fix test",
+      author: "itsmiso-ai",
+      commentBody: body,
+      commentId: "c1",
+      actorLogin: "saffron[bot]",
+      updatedAt: "2026-12-01T10:00:00Z",
+      headSha: R_HEAD,
+      source: "sync",
+    });
+    expect(key).toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(0);
+  });
+
+  it("the same leak-shaped body from a non-reviewer keeps its legacy intake", async () => {
+    const client = makeClient();
+    const body = "Error: the endpoint returns 500, fix before merge.";
+    const key = await ingestCommentEvent(client, {
+      repoFullName: "org/repo",
+      headRepoFullName: "org/repo",
+      prNumber: 42,
+      branch: "fix/test",
+      url: "https://github.com/org/repo/pull/42",
+      title: "Fix test",
+      author: "itsmiso-ai",
+      commentBody: body,
+      commentId: "c2",
+      actorLogin: "octocat",
+      updatedAt: "2026-12-01T10:00:00Z",
+      headSha: R_HEAD,
+      source: "sync",
+    });
+    expect(key).not.toBeNull();
+  });
+
+  it("reviewer comment with a current findings envelope is delivered", async () => {
+    const client = makeClient();
+    const key = await ingestCommentEvent(client, {
+      repoFullName: "org/repo",
+      headRepoFullName: "org/repo",
+      prNumber: 42,
+      branch: "fix/test",
+      url: "https://github.com/org/repo/pull/42",
+      title: "Fix test",
+      author: "itsmiso-ai",
+      commentBody: rHandoffBlock(rHandoffDoc({ items: R_FINDINGS, items_total: 1 })),
+      commentId: "c3",
+      actorLogin: "saffron[bot]",
+      updatedAt: "2026-12-01T10:00:00Z",
+      headSha: R_HEAD,
+      source: "sync",
+    });
+    expect(key).not.toBeNull();
+  });
+
+  it("a DISMISSED review is not re-admitted by a current findings envelope (no item)", async () => {
+    // Sync deliberately re-reads dismissed reviews: the original findings
+    // body is still attached, but the native state is a withdrawal. The
+    // envelope must not flip it back into work.
+    const client = makeLedgerClient();
+    const key = await ingestReviewEvent(client, reviewOpts({
+      reviewState: "DISMISSED",
+      reviewBody: rHandoffBlock(rHandoffDoc({ items: R_FINDINGS, items_total: 1 })),
+    }));
+    expect(key).toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(0);
+    expect(client.items).toHaveLength(0);
+    expect(client.ledger).toHaveLength(0);
+  });
+
+  it("a DISMISSED re-read withdraws an existing actionable review to a non-actionable transition", async () => {
+    const client = makeLedgerClient();
+    // The findings review opens the item first.
+    const first = await ingestReviewEvent(client, reviewOpts({
+      reviewBody: rHandoffBlock(rHandoffDoc({ items: R_FINDINGS, items_total: 1 })),
+    }));
+    expect(first).not.toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(1);
+    expect(client.items).toHaveLength(1);
+
+    // The forge dismisses the review; sync re-reads it with the same
+    // findings body. Zero enqueue, and the identity's ledger row restamps
+    // to the withdrawal as a NON-actionable transition.
+    const second = await ingestReviewEvent(client, reviewOpts({
+      reviewState: "DISMISSED",
+      reviewBody: rHandoffBlock(rHandoffDoc({ items: R_FINDINGS, items_total: 1 })),
+    }));
+    expect(second).toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(1);
+    expect(client.items).toHaveLength(1);
+    expect(client.ledger).toHaveLength(1);
+    expect(client.ledger[0]).toMatchObject({
+      identity: "review:org/repo#42:r1",
+      kind: "review",
+      actionable: false,
+    });
+    expect(client.ledger[0].version).toContain("state=dismissed");
+  });
+
+  it("a PENDING review is not admitted even with a current findings envelope", async () => {
+    const client = makeLedgerClient();
+    const key = await ingestReviewEvent(client, reviewOpts({
+      reviewState: "PENDING",
+      reviewBody: rHandoffBlock(rHandoffDoc({ items: R_FINDINGS, items_total: 1 })),
+    }));
+    expect(key).toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(0);
+    expect(client.items).toHaveLength(0);
+  });
+
+  it("a held managed comment records a non-actionable transition against its existing identity", async () => {
+    const client = makeLedgerClient();
+    // A genuine findings comment delivers first.
+    const first = await ingestCommentEvent(client, {
+      repoFullName: "org/repo",
+      headRepoFullName: "org/repo",
+      prNumber: 42,
+      branch: "fix/test",
+      url: "https://github.com/org/repo/pull/42",
+      title: "Fix test",
+      author: "itsmiso-ai",
+      commentBody: rHandoffBlock(rHandoffDoc({ items: R_FINDINGS, items_total: 1 })),
+      commentId: "c4",
+      actorLogin: "saffron[bot]",
+      updatedAt: "2026-12-01T10:00:00Z",
+      headSha: R_HEAD,
+      source: "sync",
+    });
+    expect(first).not.toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(1);
+
+    // The reviewer's current-head hold envelope re-observes the SAME
+    // comment: the identity's ledger row restamps to the clearing
+    // transition — recorded, never work.
+    const second = await ingestCommentEvent(client, {
+      repoFullName: "org/repo",
+      headRepoFullName: "org/repo",
+      prNumber: 42,
+      branch: "fix/test",
+      url: "https://github.com/org/repo/pull/42",
+      title: "Fix test",
+      author: "itsmiso-ai",
+      commentBody: rHandoffBlock(
+        rHandoffDoc({ review_result: "partial", required_checks: "incomplete", derived_obligation_state: "unavailable" }),
+      ),
+      commentId: "c4",
+      actorLogin: "saffron[bot]",
+      updatedAt: "2026-12-01T11:00:00Z",
+      headSha: R_HEAD,
+      source: "sync",
+    });
+    expect(second).toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(1);
+    expect(client.ledger).toHaveLength(1);
+    expect(client.ledger[0]).toMatchObject({
+      identity: "comment:org/repo#42:c4",
+      kind: "comment",
+      actionable: false,
+    });
+    expect(client.ledger[0].version).toContain("|ri=hold");
+  });
+
+  it("a reviewer-job check failure from provider evidence is not CI_FAILURE work", async () => {
+    const client = makeClient();
+    const key = await ingestCheckRunEvent(client, {
+      repoFullName: "org/repo",
+      headRepoFullName: "org/repo",
+      prNumber: 42,
+      branch: "fix/test",
+      url: "https://github.com/org/repo/pull/42",
+      title: "review",
+      author: "itsmiso-ai",
+      checkName: "review",
+      conclusion: "failure",
+      checkRunId: "chk-1",
+      checkDetails: "request-error from provider; fallback model failed",
+      linkedIssue: 7,
+      headSha: R_HEAD,
+      source: "sync",
+    });
+    expect(key).toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(0);
+  });
+
+  it("an evidence-free reviewer-job failure defers instead of guessing", async () => {
+    const client = makeClient();
+    const key = await ingestCheckRunEvent(client, {
+      repoFullName: "org/repo",
+      headRepoFullName: "org/repo",
+      prNumber: 42,
+      branch: "fix/test",
+      url: "https://github.com/org/repo/pull/42",
+      title: "review",
+      author: "itsmiso-ai",
+      checkName: "review",
+      conclusion: "failure",
+      checkRunId: "chk-2",
+      checkDetails: "",
+      linkedIssue: 7,
+      headSha: R_HEAD,
+      source: "sync",
+    });
+    expect(key).toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(0);
+  });
+
+  it("a PR-caused reviewer-workflow config failure stays implementation work", async () => {
+    const client = makeClient();
+    const key = await ingestCheckRunEvent(client, {
+      repoFullName: "org/repo",
+      headRepoFullName: "org/repo",
+      prNumber: 42,
+      branch: "fix/test",
+      url: "https://github.com/org/repo/pull/42",
+      title: "review",
+      author: "itsmiso-ai",
+      checkName: "review",
+      conclusion: "failure",
+      checkRunId: "chk-3",
+      checkDetails: "Invalid workflow file: .github/workflows/ai-pr-review.yaml is not parseable",
+      linkedIssue: 7,
+      headSha: R_HEAD,
+      source: "sync",
+    });
+    expect(key).not.toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(1);
+    expect(evidenceEnqueueInputs[0].type).toBe("CI_FAILURE");
+    expect(evidenceEnqueueInputs[0].evidenceVersion).toContain("|rj=pr_config");
+    expect(evidenceEnqueueInputs[0].evidenceActionable).toBe(true);
+  });
+
+  it("non-reviewer checks keep the generic CI_FAILURE gate untouched", async () => {
+    const client = makeClient();
+    const key = await ingestCheckRunEvent(client, {
+      repoFullName: "org/repo",
+      headRepoFullName: "org/repo",
+      prNumber: 42,
+      branch: "fix/test",
+      url: "https://github.com/org/repo/pull/42",
+      title: "test",
+      author: "itsmiso-ai",
+      checkName: "test",
+      conclusion: "failure",
+      checkRunId: "chk-4",
+      checkDetails: "request-error from provider; fallback model failed",
+      linkedIssue: 7,
+      headSha: R_HEAD,
+      source: "sync",
+    });
+    expect(key).not.toBeNull();
+    expect(evidenceEnqueueInputs[0].evidenceVersion).not.toContain("|rj=");
   });
 });

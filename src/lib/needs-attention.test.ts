@@ -5,6 +5,7 @@ import {
   type NoPrConclusionAttentionRow,
   type OwnershipIntentAttentionRow,
   type PrFixAttentionRow,
+  type UnownedEscalationAttentionRow,
 } from "./needs-attention";
 
 const NOW = new Date("2026-11-04T12:00:00Z");
@@ -66,11 +67,33 @@ function noPr(overrides: Partial<NoPrConclusionAttentionRow> = {}): NoPrConclusi
   };
 }
 
+function escalationHold(
+  overrides: Partial<UnownedEscalationAttentionRow> = {},
+): UnownedEscalationAttentionRow {
+  return {
+    id: "hold1",
+    repo: "org/repo",
+    pr: 7,
+    claimant: null,
+    claimantSource: "missing",
+    deferredAt: "2026-11-04T06:00:00Z",
+    issue: {
+      number: 42,
+      repoFullName: "org/repo",
+      title: "Design the API",
+      url: "https://github.com/org/repo/issues/42",
+    },
+    ...overrides,
+  };
+}
+
 function compute(overrides: {
   prFixItems?: PrFixAttentionRow[];
   agentExecutions?: AgentExecutionAttentionRow[];
   ownershipIntents?: OwnershipIntentAttentionRow[];
   noPrConclusions?: NoPrConclusionAttentionRow[];
+  unownedEscalations?: UnownedEscalationAttentionRow[];
+  workerAgents?: ReadonlySet<string>;
 } = {}) {
   return computeNeedsAttention({
     now: NOW,
@@ -78,6 +101,7 @@ function compute(overrides: {
     agentExecutions: [],
     ownershipIntents: [],
     noPrConclusions: [],
+    unownedEscalations: [],
     ...overrides,
   });
 }
@@ -214,6 +238,113 @@ describe("computeNeedsAttention", () => {
     expect(items[0].issueNumber).toBe(11);
     expect(items[0].url).toBe("https://github.com/org/repo/issues/11");
     expect(items[0].reason).toContain("agent beta reported no_changes_needed");
+  });
+
+  it("surfaces an issue held escalation-classified by a claimant-less escalation row (#1797)", () => {
+    const { items } = compute({ unownedEscalations: [escalationHold()] });
+    expect(items.map((i) => i.category)).toEqual(["unowned_escalation"]);
+    const item = items[0];
+    expect(item.id).toBe("unowned_escalation:hold1");
+    // The SUBJECT is the held issue, not the blocking PR row: identity and link
+    // point at the issue, while the guidance names the row that holds it.
+    expect(item.title).toBe("Design the API");
+    expect(item.repo).toBe("org/repo");
+    expect(item.issueNumber).toBe(42);
+    expect(item.prNumber).toBeNull();
+    expect(item.url).toBe("https://github.com/org/repo/issues/42");
+    expect(item.reason).toContain("org/repo#7");
+    expect(item.ageStartedAt).toBe("2026-11-04T06:00:00.000Z");
+    expect(item.urgency).toBe(2);
+  });
+
+  it("carries read-only ownership-repair and lane-demotion guidance (#1797)", () => {
+    // The view writes nothing: the item names the blocking row and the steps
+    // that repair the row's ownership and end the hold on the issue's lane.
+    const { items } = compute({ unownedEscalations: [escalationHold()] });
+    const escalation = items[0].unownedEscalation!;
+    expect(escalation.repo).toBe("org/repo");
+    expect(escalation.pr).toBe(7);
+    expect(escalation.ownershipRepair).toEqual([
+      "Give the linked issue a dispatchable owner: label it with exactly one agent/<worker> label that names a declared PR-fix worker, or let a live lease on the issue name its holder.",
+      "Re-ingest the PR-fix row or requeue it, so it resolves the claimant again from the issue's live lease or labels.",
+      'If the row\'s recorded claimant names someone outside the declared PR-fix worker space, clear it with POST /api/pr-fix-queue/claimant and action "clear".',
+      "Stamping or transferring a claimant makes the row dispatchable, but it does not demote the issue: #1713 refuses to move a row with an operator-owned claimant.",
+    ]);
+    expect(escalation.laneDemotion).toEqual([
+      "The issue stays escalation-classified until the demotion lands.",
+      "The demotion lands on the next settled PR follow-up, once the row's claimant resolves to a dispatchable worker. The item then disappears.",
+    ]);
+  });
+
+  it("treats a legacy or ambiguous provenance with no claimant as unowned (#1797)", () => {
+    for (const claimantSource of ["missing", "ambiguous", null]) {
+      const { items } = compute({ unownedEscalations: [escalationHold({ claimantSource })] });
+      expect(items.map((i) => i.id)).toEqual(["unowned_escalation:hold1"]);
+    }
+  });
+
+  it("does not surface a row whose claimant is a declared PR-fix worker (#1797)", () => {
+    // The row is dispatchable as-is, so nothing is held and no operator action
+    // is missing: the demotion would transfer it with that claimant.
+    const { items } = compute({
+      unownedEscalations: [escalationHold({ claimant: "alpha", claimantSource: "agent-label" })],
+      workerAgents: new Set(["alpha"]),
+    });
+    expect(items).toEqual([]);
+  });
+
+  it("does not surface a row an operator deliberately stamped, even outside the worker space (#1797)", () => {
+    // #1695: an operator decision is permanent until the operator acts. Relabeling
+    // it as a missing claimant would tell the operator to undo their own call.
+    const { items } = compute({
+      unownedEscalations: [escalationHold({ claimant: "someone", claimantSource: "operator" })],
+      workerAgents: new Set(["alpha"]),
+    });
+    expect(items).toEqual([]);
+  });
+
+  it("surfaces a label-sourced claimant outside the declared worker space (#1797)", () => {
+    // The gate refuses a human-owned claimant in every mode, so the row dispatches
+    // nowhere: it is unowned in the sense the operator has to fix.
+    const { items } = compute({
+      unownedEscalations: [escalationHold({ claimant: "someone", claimantSource: "owner-label" })],
+      workerAgents: new Set(["alpha"]),
+    });
+    expect(items.map((i) => i.category)).toEqual(["unowned_escalation"]);
+    expect(items[0].reason).toContain("someone");
+    expect(items[0].unownedEscalation?.repo).toBe("org/repo");
+    expect(items[0].unownedEscalation?.pr).toBe(7);
+  });
+
+  it("treats a label-sourced claimant as owned when the deployment declares no worker space (#1797)", () => {
+    // #1615 fail-open: an unset DISPATCH_PR_FIX_AGENTS declares no identity space,
+    // so nothing is human-owned and the row is dispatchable.
+    const { items } = compute({
+      unownedEscalations: [escalationHold({ claimant: "someone", claimantSource: "owner-label" })],
+    });
+    expect(items).toEqual([]);
+  });
+
+  it("resolves the held-escalation item once the row gets a dispatchable claimant (#1797)", () => {
+    const before = compute({
+      unownedEscalations: [escalationHold()],
+      workerAgents: new Set(["alpha"]),
+    });
+    expect(before.items).toHaveLength(1);
+    const after = compute({
+      unownedEscalations: [escalationHold({ claimant: "alpha", claimantSource: "operator" })],
+      workerAgents: new Set(["alpha"]),
+    });
+    expect(after.items).toEqual([]);
+  });
+
+  it("sorts a held-escalation item inside the urgency-2 group", () => {
+    const { items } = compute({
+      prFixItems: [prFix({ id: "hd", queuedAt: "2026-11-04T10:00:00Z" })],
+      unownedEscalations: [escalationHold()],
+      agentExecutions: [execution()],
+    });
+    expect(items.map((i) => i.category)).toEqual(["human_decision", "unowned_escalation", "review_ready"]);
   });
 
   it("drops a human-decision item once fresh evidence requeues it (resolution after new evidence)", () => {
