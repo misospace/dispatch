@@ -197,6 +197,12 @@ export interface RequeuePrFixInput {
   note?: string | null;
   isPrMergedOrClosed?: boolean;
   isRepoArchived?: boolean;
+  /**
+   * #1840 review: explicit operator confirmation that the writer of a
+   * handed-out generation is gone. Required to release a `QUEUED` row whose
+   * current generation was handed out; ignored for every other status.
+   */
+  confirmWriterDead?: boolean;
 }
 
 export function parseEnqueuePrFixInput(body: unknown): EnqueuePrFixInput | { error: string } {
@@ -365,5 +371,6 @@ export function parseRequeuePrFixInput(body: unknown): RequeuePrFixInput | { err
     pr: Number(input.pr),
     note: typeof input.note === "string" ? input.note : null,
     isPrMergedOrClosed: input.isPrMergedOrClosed === true,
+    confirmWriterDead: input.confirmWriterDead === true,
   };
 }

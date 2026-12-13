@@ -38,6 +38,8 @@ Configuration:
 | `PR_FOLLOWUP_BOT_IDENTITIES` | Comma-separated GitHub logins whose PRs are eligible | `github-actions[bot]` |
 | `PR_FOLLOWUP_BOT_IDENTITY_SCOPES` | JSON object narrowing a configured login to PRs whose head repository is the base repository AND whose head branch starts with one of its prefixes, e.g. `{"renovate[bot]": ["renovate/"]}`. Fail closed when the head repo or branch is missing. Unscoped logins in `PR_FOLLOWUP_BOT_IDENTITIES` keep the legacy behavior. | Unset (no scopes) |
 | `PR_FOLLOWUP_BRANCH_OWNERS` | Comma-separated repo owners allowed for queueing | All (opt-in safety) |
+| `PR_REVIEWER_IDENTITIES` | Comma-separated logins of automated reviewer publishers. Only their bodies carry machine authority. No built-in default. See "Reviewer-observation intake (#1833)". | Unset (no reviewer holds; intake unchanged) |
+| `PR_REVIEW_CHECK_NAMES` | Comma-separated check-run names produced by the reviewer workflow, e.g. `review`. A failed check under one of these names is decided by failure evidence instead of the generic CI gate. | Unset (every failed check keeps the generic intake) |
 
 ### Real-time webhooks
 
@@ -137,6 +139,63 @@ Incoming feedback is classified as **actionable** or **needs_human**:
 
 Items in the `NEEDS_HUMAN` lane receive `BLOCKED` status and are excluded from the normal agent queue unless `include_blocked=true`.
 
+## Reviewer-observation intake (#1833)
+
+A missing reviewer approval is not evidence that a PR needs code changes. When
+a reviewer abstains, Dispatch must not create coding work. The shared
+classifier lives in `src/lib/reviewer-observation.ts`.
+
+It reads the published `review-handoff/v1` block in the reviewer's managed
+body. Trust starts with provenance: the forge-reported author must be in
+`PR_REVIEWER_IDENTITIES`. The marker alone never proves ownership, because any
+reader of a repository can post a look-alike block. The envelope also names
+the exact head it reviewed. Dispatch acts on it only when that head is still
+the current PR head.
+
+The classifier decides a valid, current-head envelope in one of two ways:
+
+- It carries findings, or a proven-unmet review obligation: the review is
+  delivered as `REVIEW_FEEDBACK` work. This includes a `COMMENTED` review
+  that carries genuine findings, and a proven-unmet obligation, which is a
+  requirement the PR proved false. That is PR-owned work.
+- It carries no PR-owned signal: the observation is a hold. This covers an
+  INCOMPLETE review without findings, a partial or approved review that only
+  carries reviewer-owned coverage gaps, and a NO-VERDICT or model-unavailable
+  run with an empty handoff. A hold never creates, reopens, requeues, or
+  advances stagnation of a coding attempt. It holds even when the native
+  state is `CHANGES_REQUESTED` or the verdict field says `request_changes`
+  over zero items.
+
+When the envelope is absent, malformed, stale, or from an unconfigured
+publisher, the machine surface decides nothing. Intake then falls back to the
+pre-#1833 rules: native review state for reviews, and the actionable-comment
+gate for comments. A malformed or foreign envelope never suppresses genuine
+feedback, and it never certifies an approval.
+
+Coverage statements never create work. `derived_obligation_state`, unresolved
+requirement ids, and unresolved required-check ids explain why the reviewer
+withheld approval. They are reviewer-owned investigation gaps. The reviewer
+workflow and its retry policy own them, not a coding attempt.
+
+A failed check under a `PR_REVIEW_CHECK_NAMES` name is coding work only when
+the fetched job log names an actual PR-caused workflow or config failure, for
+example an invalid workflow file. Provider, tool, quota, network, and
+publication failures belong to reviewer recovery. No evidence is no decision:
+the failure is recorded with `actionable: false` and enqueues nothing. Checks
+under any other name keep the generic CI_FAILURE intake.
+
+The same decision governs every path that could create or re-create work: the
+pull-based sync and the webhook, the durable evidence ledger, the evidence
+reopen set at settlement, and the linked-PR health materialization. The review
+and check-run ledger versions carry the intake token, so a re-observation
+after rollout restamps an old ledger row to the authoritative actionability.
+Materialization drops a named reviewer-job check from `failing_checks`, and a
+`CHANGES_REQUESTED` decision whose pending requests are all reviewer holds
+drops `changes_requested`. Human changes-requested always survive. The
+explicit `/dispatch-fix` operator handoff, genuine inline review comments,
+rebase work, merge blocking, and required checks are unchanged. Dispatch
+invents no approval.
+
 ## Ownership evidence (#1569)
 
 Each queue row records the work's ORIGINAL CLAIMANT (`claimant` + provenance
@@ -176,9 +235,20 @@ A PR can have review feedback and a merge conflict at the same time. The queue k
 - **Marker columns:** `conflictState` holds the literal `CONFLICTING` while the marker is live. `conflictHeadSha` holds the head the observation saw. `conflictFlaggedAt` holds when the observation ran. The enqueue-side collapse in `pr-fix-queue/enqueue.ts` is the only writer.
 - **Refresh:** every later `CONFLICTING` observation refreshes the marker. A head that a rebase moved updates the recorded head. The row keeps its `type`, `lane`, `reason`, and review instruction — the REBASE observation skips the #1503 escalation raise, so the collapse also never writes its own lane: a live `ESCALATED` review row is not silently lowered to the ordinary lane. The mechanical rebase wall never lands on a review row.
 - **Hand-out:** the hand-out reads the marker from the same row snapshot it ships. With a live marker, the `followup-pr` task carries `mergeConflict` (`{ observedHeadSha, flaggedAt }`), and `reasons` end with the short instruction from `reviewFeedbackRebaseInstruction`: rebase onto the live base first, then apply the review fixes. The flag keys on the DISPATCHED lane (`attemptType`, the same derivation settlement uses), not the mutable `type`: a row dispatched as `REBASE` whose type later flipped to `REVIEW_FEEDBACK` ships the plain rebase hand-out, and the mirror flip keeps its review instruction. A task without a marker stays byte-identical to a pre-#1689 task.
-- **Clear:** the PR-followup sync calls `clearResolvedConflictItems` on every non-`CONFLICTING` observation. For a review row it clears the three marker columns and records the cleared `merge_conflict` ledger baseline. It does not touch the row's `type` or `status`. A standalone `REBASE` row still settles `FIXED` the same way. Both writes share one fenced transaction pinned to the exact marker this observation saw: a newer `CONFLICTING` that commits mid-sweep keeps its marker and its actionable baseline, and the next sweep re-decides. A ledger record that throws or gives up without writing also gives up the clear, so a cleared marker never sits over an absent cleared baseline. A ledger that already holds the cleared version is an inert replay: the clear still proceeds, and the ledger stays untouched.
+- **Clear:** the PR-followup sync calls `clearResolvedConflictItems` on every verified `MERGEABLE` observation (`UNKNOWN` defers — an unverified read never settles the prerequisite). For a review row it clears the three marker columns and records the cleared `merge_conflict` ledger baseline. It does not touch the row's `type` or `status`. A standalone `REBASE` row still settles `FIXED` the same way. Both writes share one fenced transaction pinned to the exact marker this observation saw: a newer `CONFLICTING` that commits mid-sweep keeps its marker and its actionable baseline, and the next sweep re-decides. A ledger record that throws or gives up without writing also gives up the clear, so a cleared marker never sits over an absent cleared baseline. A ledger that already holds the cleared version is an inert replay: the clear still proceeds, and the ledger stays untouched.
 - **Listing shape:** every queue listing row carries `mergeConflict`: null unless the marker is live, `{ observedHeadSha, flaggedAt }` when it is. This matches every other additive field on that projection (`ciParkState`, `semanticConflict`): the key is always present, so a consumer never has to branch on key presence.
 - **Standalone conflicts:** a `CONFLICTING` PR without live review feedback (no row, `FIXED`, `CI_FAILURE`, and so on) still produces or flips to a `REBASE` item. Its ownership keeps the rebase-in-any-lane rules (#1327, #1575).
+
+## Review evidence reconciliation and the rebase prerequisite (#1817)
+
+The #1689 collapse keeps a review row on the review lane while its findings stand. #1817 reconciles those findings before the queue picks a lane. It also lets the mechanical rebase lane run the conflict that blocks the review work.
+
+- **Reconciliation:** `reconcileReviewEvidence` in `pr-fix-queue/review-reconciliation.ts` reads the durable evidence ledger of the row and the live reviews of the PR. It returns `cleared`, `actionable`, or `unknown`. The verdict uses forge state only. A dismissed or approved review, a resolved thread, an outdated thread, and the own later review of a reviewer clear a finding: the later review must carry an affirmative disposition (`APPROVED` or `CHANGES_REQUESTED`) and must name the observed head. A PENDING draft, a COMMENTED-only review, and a dismissed re-review carry no disposition and never withdraw the earlier request. An author reply, the approval of another reviewer, a head move, and an unreadable forge never clear a finding. The verdict `unknown` defers, so the row keeps the #1689 behavior.
+- **Cleared evidence:** a `QUEUED` review row whose findings are all cleared does not collapse — unless a dispatch stamp names the current generation, i.e. a writer holds the attempt: the lift waits for that writer to settle, and the row keeps the #1689 collapse and its marker until then. The `CONFLICTING` observation writes the type `REBASE`, so the dedicated rebase lane takes the row and the bounded model-assisted phase applies. A held row (`BLOCKED`, `PARKED`, `WAITING_EXTERNAL`) keeps the collapse, so no human hold, no security hold, and no external prerequisite is re-routed.
+- **Prerequisite rebase:** a review row keeps its findings and its conflict, and it still needs a rebase. The enqueue writes the type `REBASE` when four facts hold: the findings stand (`actionable`), the row already burned one attempt without progress (`stagnationCount >= 1`), the row is idle at the current generation (a dispatch stamp naming this generation means a writer holds the attempt — the enqueue never retypes a row under a live writer), and the conflict is verified. The review reason and the review feedback stay on the row, and the findings stay in the durable ledger. The dedicated rebase lane then runs the conflict.
+- **No lane bounce:** while the row waits on its prerequisite, a later observation of any kind does not write the type. The row keeps the mechanical lane, the review reason, and the marker. Repeated observations never mint an attempt and never move the lane.
+- **Hand-out wall:** a REBASE-lane hand-out whose row carries no persisted mechanical wall — the prerequisite-flipped review row keeps its review reason and feedback for the restore — ships the canonical `rebaseWorkItem` contract instead, so the rebase executor receives the mechanical-only rules and the structured-refusal instruction, not review findings it must not act on. A pure rebase row ships its persisted wall untouched, and the model-assist path keeps its own composition.
+- **Restore:** when the conflict clears, `clearResolvedConflictItems` re-queues a prerequisite row onto the review lane as a fresh attempt — but only on a verified `MERGEABLE` observation (`UNKNOWN` defers), and only when the row is verified **undispatched** at the current generation: any current dispatch evidence (dispatch stamp, hand-out, receipt, ack) defers the whole clear and keeps the marker, whatever the attempt-writer telemetry says. The classifier is generation-level advisory telemetry (#1842) and never authorizes clearing a hand-out — a finished old report alongside a current receipt still leaves a rotated writer the gate cannot see — and a live or settling run defers as well. The row waits for its normal settlement (a landed report settles the row `FIXED`, and the reopen below restores the review work) or the operator's explicit dead-writer release (#1842). The restore write is pinned to the exact generation, dispatch stamp, hand-out records, and evidence sequence the decision read, so a concurrent hand-out, transfer, or settlement misses the pin and the next sweep re-decides. The premise is re-reconciled at restore: a finding the reviewer's own later review at the observed head superseded is done, and the row settles instead of restoring. A restored row keeps its claimant, lane, reason, and feedback. A `FIXED` row restores too, because a rebase report completes the prerequisite and not the review work; a transferred repair row (#1675) that still holds standing review evidence restores the same way instead of settling `FIXED` (the same undispatched gate applies). A row that holds no standing review evidence keeps the old behavior: the marker clears and the row settles `FIXED`.
 
 ## Endpoints
 
@@ -432,6 +502,24 @@ as the `pr-fix-sweep` job:
   dated by the dispatch stamp so already-stranded rows stay recoverable. Queue listings expose the stuck generation
   (`handoutAcks`, `dispatchedAt`, `dispatchedGeneration`) and a derived
   `idleReason`; the observability snapshot counts `overdueAcked`.
+- **Settled generations held by a stale acknowledged hand-out (#1840):** an
+  acknowledgement pins a generation only while its attempt runs. When the
+  attempt ends and the row stays `QUEUED` at that generation, the holder is
+  skipped for re-hand and the item strands. The run ledger's attempt identity
+  `(item, generation)` is generation-level telemetry: `tasks/report` stamps it
+  after checking repo/PR and the issued generation range only — never the
+  agent, the hand-out token, or a successful settlement — and a
+  same-generation release/reclaim (#1256, #1340) rotates a fresh receipt onto
+  the same generation. So no automatic pass may clear an acknowledged hand-out
+  from ledger evidence: an aged report from a former holder cannot prove
+  anything about the current receipt holder, and clearing a live one would
+  fence its later report out as stale. The release is therefore an operator
+  escape hatch: `POST /api/pr-fix-queue/requeue` accepts such a row only with
+  an explicit `confirmWriterDead: true`, refuses `live`, `settling`, and
+  unreadable-ledger attempts, and CAS-pins the generation, the dispatch stamp
+  and the exact hand-out/receipt arrays so a receipt rotated in after the read
+  survives untouched. Automatic recovery waits for settlement evidence tied to
+  the current receipt (#1840 stays open).
 - A **merged or closed** PR goes `STALE` (nothing left to fix).
 - A **hard-deleted** PR also goes `STALE` (#1641). A hard-deleted PR is in no
   PR listing, so the merged and closed reap never sees the row. Two routes run

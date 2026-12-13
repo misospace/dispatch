@@ -1,6 +1,7 @@
 import { extractUrlsFromText } from "../pr-fix-surfacing";
 import { fetchPullRequestHeadSha } from "../github-prs";
 import { isPrFixEvidenceKind, ledgerRowsToPostDispatchEntries, normalizeEvidenceContentSignature } from "../pr-fix-evidence";
+import { isReviewEvidenceKind, type ReviewEvidenceLedgerIdentity } from "./review-reconciliation";
 import { type PrFixQueueClient } from "./client";
 import { laneLabel, parseEvidenceObservedAt } from "./shared";
 import { type EnqueuePrFixInput } from "./inputs";
@@ -72,6 +73,48 @@ export async function readEvidenceLedgerView(
     repeatedSignature = (matches ?? []).some((row: any) => row.identity !== input.evidenceKey);
   }
   return { records: true, prior: prior ?? null, repeatedSignature };
+}
+
+/**
+ * The item's durable REVIEW evidence (#1817): the recorded review /
+ * review_comment identities and their CURRENT actionability.
+ *
+ * The ledger is the authority for "does this row still hold review work": a
+ * finding's actionability is its recorded version's flag, never the prose the
+ * row carries. The kind filter is applied HERE as well as in the query, so a
+ * client that ignores the `in` predicate can never turn a merge-conflict
+ * baseline into a review finding.
+ */
+export async function readReviewEvidenceRows(
+  tx: PrFixQueueClient,
+  itemId: string,
+): Promise<ReviewEvidenceLedgerIdentity[]> {
+  if (!tx.prFixEvidence) return [];
+  const rows = await tx.prFixEvidence.findMany({
+    where: { itemId, kind: { in: ["review", "review_comment"] } },
+  });
+  return (rows ?? [])
+    .filter((row: any) => isReviewEvidenceKind(row.kind))
+    .map((row: any) => ({
+      identity: String(row.identity),
+      kind: String(row.kind ?? ""),
+      // Only an explicit false clears: a missing flag reads as actionable.
+      actionable: row.actionable !== false,
+    }));
+}
+
+/**
+ * Whether the item's durable ledger still holds at least one ACTIONABLE
+ * review / review_comment identity (#1817) — the premise for routing a
+ * conflicted review row's prerequisite through the mechanical lane, and for
+ * restoring it afterwards.
+ */
+export async function holdsActionableReviewEvidence(
+  tx: PrFixQueueClient,
+  itemId: string,
+): Promise<boolean> {
+  const rows = await readReviewEvidenceRows(tx, itemId);
+  return rows.some((row) => row.actionable);
 }
 
 /**
@@ -154,6 +197,42 @@ export async function listDurablePostDispatchEntries(
 }
 
 /**
+ * #1833: the durable ledger is the authoritative CURRENT state of an
+ * identity; the bounded cache can only ever look stale. When the ledger's
+ * LATEST row for an identity is NON-actionable (a cleared condition, a
+ * dismissed review, a held managed comment), it supersedes every cached
+ * copy of the identity, so a known-cleared review-only observation cannot
+ * mint a successor coding generation at settlement. A LATER actionable row
+ * (a fresh findings observation) un-supersedes. Identities the ledger
+ * never recorded keep the legacy kind-based decision — the fallback exists
+ * for genuinely unrecorded entries (pre-#1249 rows, lost stamps) only.
+ */
+export async function dropLedgerSupersededEntries(
+  client: PrFixQueueClient,
+  itemId: string,
+  entries: string[],
+): Promise<string[]> {
+  if (entries.length === 0 || !client.prFixEvidence) return entries;
+  const identities = new Set<string>();
+  for (const entry of entries) identities.add(parsePostDispatchEvidenceEntry(entry).key);
+  const rows = await client.prFixEvidence.findMany({
+    where: { itemId, identity: { in: [...identities] } },
+  });
+  const latest = new Map<string, any>();
+  for (const row of rows ?? []) {
+    const current = latest.get(row.identity);
+    if (!current || (row.sequence ?? 0) > (current.sequence ?? 0)) latest.set(row.identity, row);
+  }
+  const superseded = new Set(
+    [...latest.entries()]
+      .filter(([, row]) => row.actionable === false)
+      .map(([identity]) => identity),
+  );
+  if (superseded.size === 0) return entries;
+  return entries.filter((entry) => !superseded.has(parsePostDispatchEvidenceEntry(entry).key));
+}
+
+/**
  * Append one post-dispatch evidence entry, evicting the OLDEST NON-PRIORITY
  * entry when the list would exceed `maxItems` (#1119). Priority = parsed
  * eventType is `review` / `review_comment` / `comment`: a human asking for
@@ -206,14 +285,14 @@ export function encodePostDispatchEvidenceKey(evidenceKey: string, headSha: stri
  * back as "unknown" — it was never recorded. Unknown event types are
  * non-actionable (fail-closed) in `hasActionablePostDispatchEvidence`.
  */
-function parsePostDispatchEvidenceEntry(entry: string): { eventType: string; head: string } {
+function parsePostDispatchEvidenceEntry(entry: string): { eventType: string; head: string; key: string } {
   const at = entry.indexOf("@");
   const keyPart = at >= 0 ? entry.slice(0, at) : entry;
   const headPart = at >= 0 ? entry.slice(at + 1) : "";
   const colon = keyPart.indexOf(":");
   const eventType = colon >= 0 ? keyPart.slice(0, colon) : keyPart;
   const head = /^[0-9a-fA-F]{4,64}$/.test(headPart) ? headPart : "unknown";
-  return { eventType, head };
+  return { eventType, head, key: keyPart };
 }
 
 /**
