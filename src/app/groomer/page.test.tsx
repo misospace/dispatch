@@ -490,6 +490,8 @@ describe("Hosted Groomer history page", () => {
     expect(refusal).toHaveTextContent("the live state no longer matches the recorded post-state");
     expect(refusal).toHaveTextContent("reason: stale");
     expect(refusal).toHaveTextContent("drift");
+    expect(refusal).toHaveTextContent("drifted from source; undo will refuse");
+    expect(refusal).not.toHaveTextContent("nothing to change");
     expect(within(refusal).queryByRole("button", { name: "Confirm undo" })).toBeNull();
   });
 
@@ -611,5 +613,47 @@ describe("Hosted Groomer history page", () => {
     await expandRunAndOpenUndo();
 
     expect(await screen.findByTestId("undo-confirm")).toBeInTheDocument();
+  });
+
+  it("shows nothing to change (not the drift text) for an at-target labels dimension", async () => {
+    mockFlow({
+      previewOk: true,
+      previewBody: {
+        undoable: true,
+        reason: null,
+        message: null,
+        dimensions: [{ stepName: "labels", field: "labels", state: "at-target", current: ["status/backlog"], removals: [], additions: [], restore: null }],
+      },
+    });
+
+    await expandRunAndOpenUndo();
+
+    const confirm = await screen.findByTestId("undo-confirm");
+    expect(confirm).toHaveTextContent("nothing to change");
+    expect(confirm).not.toHaveTextContent("drifted from source");
+  });
+
+  it("does not report success for a 200 undo carrying an unrecognized outcome", async () => {
+    mockFlow({
+      previewOk: true,
+      previewBody: {
+        undoable: true,
+        reason: null,
+        message: null,
+        dimensions: [{ stepName: "labels", field: "labels", state: "at-source", current: [], removals: ["status/ready"], additions: ["status/backlog"], restore: null }],
+      },
+      undoOk: true,
+      undoBody: { outcome: "weird", steps: [{ step: "labels", status: "applied" }], auditLogId: "audit-3" },
+    });
+
+    await expandRunAndOpenUndo();
+
+    const confirm = await screen.findByTestId("undo-confirm");
+    fireEvent.click(within(confirm).getByRole("button", { name: "Confirm undo" }));
+
+    const result = await screen.findByTestId("undo-result");
+    expect(result).toHaveTextContent("The undo returned an unexpected result.");
+    expect(result).toHaveTextContent('reported "weird"');
+    expect(result).not.toHaveTextContent("Undo complete.");
   });
 });

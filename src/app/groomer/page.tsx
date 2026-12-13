@@ -131,7 +131,9 @@ function UndoDimensionList({ dimensions }: { dimensions: UndoPreviewDimension[] 
                 <span className="text-muted-foreground">restores: {dimension.additions.join(", ")}</span>
               )}
               {dimension.removals.length === 0 && dimension.additions.length === 0 && (
-                <span className="text-muted-foreground">nothing to change</span>
+                <span className="text-muted-foreground">
+                  {dimension.state === "drift" ? "drifted from source; undo will refuse" : "nothing to change"}
+                </span>
               )}
             </>
           ) : (
@@ -210,8 +212,8 @@ function UndoControl({ applicationKey }: { applicationKey: string }) {
       });
       const data = await res.json().catch(() => null);
       const steps = Array.isArray(data?.steps) ? data.steps : [];
-      if (res.ok) {
-        const value = typeof data?.outcome === "string" ? data.outcome : "unknown";
+      const value = typeof data?.outcome === "string" ? data.outcome : "unknown";
+      if (res.ok && (value === "complete" || value === "already_undone")) {
         setOutcome({
           tone: "ok",
           headline:
@@ -219,6 +221,16 @@ function UndoControl({ applicationKey }: { applicationKey: string }) {
               ? "The recorded pre-state is already in place; nothing was written."
               : "Undo complete.",
           detail: null,
+          steps,
+        });
+      } else if (res.ok) {
+        // An HTTP 200 carrying an unrecognized outcome is not a confirmed undo:
+        // the route returns 200 only for complete/already_undone, so anything
+        // else is unexpected and must not be reported as success (#1739 review).
+        setOutcome({
+          tone: "warn",
+          headline: "The undo returned an unexpected result.",
+          detail: `The server reported "${value}"; verify the issue state before relying on it.`,
           steps,
         });
       } else if (data?.outcome === "partial") {
