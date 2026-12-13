@@ -778,12 +778,17 @@ export async function resolvePrFixFromAgentReport(
       // tick rather than us putting a tombstone on a red PR.
       // #1864: the deferral settles nothing but the attempt is over — release
       // the reporting hand-out so the finished report cannot pin the row.
-      await releaseDeferredReportHandout(client as PrFixQueueClient, existing, input, attempt);
+      // PR #1866 review: the released row is dispatchable again, so the deferral
+      // consumes the row's no-progress budget — a PR whose merge state never
+      // verifies must not be re-dispatched at the same generation forever.
+      const deferred = await releaseDeferredReportHandout(client as PrFixQueueClient, existing, input, attempt, repo, pr);
       return {
         matched: true,
-        action: "deferred",
+        action: deferred.parked ? "parked" : "deferred",
         itemId: existing.id ?? null,
-        reason: `pr not mergeable (mergeable_state=${mergeState.mergeableState ?? "unknown"})`,
+        reason: deferred.parked
+          ? `pr not mergeable (mergeable_state=${mergeState.mergeableState ?? "unknown"}); the no-progress budget is exhausted after ${deferred.stagnationCount} unverified settlements — parked instead of re-dispatched`
+          : `pr not mergeable (mergeable_state=${mergeState.mergeableState ?? "unknown"})`,
         attemptGeneration: attempt?.generation ?? null,
       };
     }
@@ -792,12 +797,16 @@ export async function resolvePrFixFromAgentReport(
     // re-verify on the next reconcile pass.
     console.error(`pr-fix-queue resolve: pr merge state check failed for ${repo}#${pr}:`, error);
     // #1864: same release as the unverified-mergeable deferral above.
-    await releaseDeferredReportHandout(client as PrFixQueueClient, existing, input, attempt);
+    // PR #1866 review: same bounded re-dispatch — the budget is consumed and the
+    // row parks when it is exhausted.
+    const deferred = await releaseDeferredReportHandout(client as PrFixQueueClient, existing, input, attempt, repo, pr);
     return {
       matched: true,
-      action: "deferred",
+      action: deferred.parked ? "parked" : "deferred",
       itemId: existing.id ?? null,
-      reason: "pr merge state check failed; leaving for bridge reconcile",
+      reason: deferred.parked
+        ? `pr merge state check failed; the no-progress budget is exhausted after ${deferred.stagnationCount} unverified settlements — parked instead of re-dispatched`
+        : "pr merge state check failed; leaving for bridge reconcile",
       attemptGeneration: attempt?.generation ?? null,
     };
   }
@@ -842,18 +851,148 @@ export async function resolvePrFixFromAgentReport(
  * exact-receipt one (#1256/#1340) — the reporting agent plus the token it
  * echoes — so a token-less or rotated report releases nothing and another
  * live hand-out keeps the stamps (#1842). See docs/pr-review-fix-queue.md.
+ *
+ * PR #1866 review: the released row is dispatchable again, so the deferral also
+ * consumes the row's no-progress budget (see `accountDeferredAttemptBudget`).
+ * Both halves are best-effort: the report has already decided its outcome, so
+ * a failure here only logs and never fails the report.
  */
 async function releaseDeferredReportHandout(
   client: PrFixQueueClient,
   existing: { id: string; generation: number },
   input: ResolvePrFixFromAgentReportInput,
   attempt: PrFixReportAttempt | null,
-): Promise<void> {
-  await releaseAgentHandout(
-    client,
-    existing.id,
-    input.agentName?.trim(),
-    attempt?.generation ?? existing.generation,
-    attempt?.handoutToken,
-  );
+  repo: string,
+  pr: number,
+): Promise<{ parked: boolean; stagnationCount: number | null }> {
+  let released = false;
+  try {
+    released = await releaseAgentHandout(
+      client,
+      existing.id,
+      input.agentName?.trim(),
+      attempt?.generation ?? existing.generation,
+      attempt?.handoutToken,
+    );
+  } catch (error) {
+    console.error(`pr-fix-queue deferred report: hand-out release failed for ${existing.id}:`, error);
+  }
+  // Only a report that ended a LIVE attempt may consume the budget: a replay
+  // (the receipt already retired), a token-less or rotated report, and a lost
+  // release race all retire nothing and must not spend the row's budget twice.
+  if (!released) return { parked: false, stagnationCount: null };
+  try {
+    return await accountDeferredAttemptBudget(client, existing, input, attempt, repo, pr);
+  } catch (error) {
+    console.error(`pr-fix-queue deferred report: budget accounting failed for ${existing.id}:`, error);
+    return { parked: false, stagnationCount: null };
+  }
+}
+
+/**
+ * PR #1866 review: the bound on the deferred re-dispatch.
+ *
+ * The #1864 release ends the reporting attempt and leaves the row QUEUED at
+ * the SAME generation with no dispatch evidence — dispatchable again. A PR
+ * whose merge state never verifies (a conflict the fix lane cannot clear, a
+ * mergeability GitHub never computes) would then be re-dispatched at that
+ * generation round after round, burning one worker attempt each time, with
+ * nothing to stop it: the deferral settles nothing, so no fresh attempt opens
+ * and no budget resets.
+ *
+ * The queue's one bounded loop stop is the consecutive-stagnation budget
+ * (#1543), and a deferred attempt is exactly what it counts: the attempt ended
+ * WITHOUT a verified settlement, and — unlike a failed report — it never opens
+ * a fresh attempt, so the budget it consumes is not reset by the attempt's own
+ * head movement. The deferral therefore consumes one unit of that budget, and
+ * at the cap the row parks (PARKED/`no_progress`, operator-visible) instead of
+ * being re-dispatched again — the same shape every other exhausted-budget park
+ * uses.
+ *
+ * The budget is consumed only when the deferral actually re-armed the row:
+ * while another live hand-out keeps the stamps (#1842), the row stays pinned,
+ * no re-dispatch can happen, and the other writer's own report settles it.
+ */
+async function accountDeferredAttemptBudget(
+  client: PrFixQueueClient,
+  existing: { id: string; generation: number },
+  input: ResolvePrFixFromAgentReportInput,
+  attempt: PrFixReportAttempt | null,
+  repo: string,
+  pr: number,
+): Promise<{ parked: boolean; stagnationCount: number | null }> {
+  const generation = attempt?.generation ?? existing.generation;
+  const fresh = await client.prFixQueueItem.findUnique({ where: { id: existing.id } });
+  // A row that moved on (settled, re-issued, gone) owns its own budget.
+  if (!fresh || fresh.status !== "QUEUED" || fresh.generation !== generation) {
+    return { parked: false, stagnationCount: null };
+  }
+  // Not re-armed: another live hand-out still holds this generation, so the
+  // stamps survive and no re-dispatch can happen.
+  if (fresh.dispatchedGeneration != null && fresh.dispatchedGeneration === fresh.generation) {
+    return { parked: false, stagnationCount: null };
+  }
+  const nextStagnation = (fresh.stagnationCount ?? 0) + 1;
+  if (nextStagnation < maxPrFixStagnation()) {
+    const { count } = await client.prFixQueueItem.updateMany({
+      where: { id: fresh.id, status: "QUEUED", generation: fresh.generation },
+      data: { stagnationCount: nextStagnation },
+    });
+    return { parked: false, stagnationCount: count === 1 ? nextStagnation : null };
+  }
+  const parkNote = `The PR's merge state could not be verified in ${nextStagnation} consecutive deferred settlements (PR_FIX_MAX_STAGNATION=${maxPrFixStagnation()}); the item's no-progress budget is exhausted, so it is parked instead of re-dispatched (PR #1866).`;
+  const parkedRow = await client.$transaction(async (tx) => {
+    const { count } = await tx.prFixQueueItem.updateMany({
+      where: { id: fresh.id, status: "QUEUED", generation: fresh.generation },
+      data: {
+        status: "PARKED",
+        // #1503: an operational park never demotes the exclusive lane.
+        lane: preserveEscalationLane(fresh.lane),
+        outcome: "no_progress",
+        // #1543: record the exhausted count.
+        stagnationCount: nextStagnation,
+        decisionDetail: null,
+        // #1253: disposition audit stamp (budget-exhausted deferral park).
+        disposedAt: new Date(),
+        disposedEvidence: null,
+        // #1119: the attempt ended without a verified settlement, so its
+        // post-dispatch evidence list dies with it (the durable ledger keeps
+        // the evidence itself).
+        postDispatchEvidenceKeys: [],
+        // #1249: the attempt ended without a verified settlement.
+        attemptEvidenceWatermark: null,
+      },
+    });
+    if (count !== 1) return null;
+    await tx.prFixHistory.create({
+      data: {
+        itemId: fresh.id,
+        action: "mark",
+        status: "PARKED",
+        lane: preserveEscalationLane(fresh.lane),
+        outcome: "no_progress",
+        note: parkNote,
+      },
+    });
+    return tx.prFixQueueItem.findUnique({ where: { id: fresh.id } });
+  });
+  if (!parkedRow) return { parked: false, stagnationCount: null };
+  // Operator-visible: the same surfacing every other exhausted-budget park
+  // uses — a parked notice on the PR, never the needs-human label (a bounded
+  // exhaustion is not a human decision). Best-effort: the park already landed,
+  // so a surfacing failure only means the operator sees it in the queue.
+  try {
+    const context = await buildPrFixBlockedContext(client, parkedRow);
+    await surfacePrFixParked({
+      repo,
+      pr,
+      reason: parkNote,
+      outcome: "no_progress",
+      latestNote: input.summary ?? null,
+      context,
+    });
+  } catch (error) {
+    console.error(`pr-fix-queue deferred report: parked surfacing failed for ${existing.id}:`, error);
+  }
+  return { parked: true, stagnationCount: nextStagnation };
 }

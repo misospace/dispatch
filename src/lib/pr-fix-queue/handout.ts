@@ -219,6 +219,10 @@ export function agentAlreadyHanded(
  *
  * Best-effort throughout: the settlement (or the skip decision) is already
  * made, so a failure here only logs and never fails the report.
+ *
+ * Returns whether the agent's hand-out records actually retired (#1866): a
+ * replayed report, a token-less report, or a lost CAS retires nothing and
+ * says so, so a caller can tell a real release from a no-op.
  */
 export async function releaseAgentHandout(
   client: PrFixQueueClient,
@@ -226,17 +230,17 @@ export async function releaseAgentHandout(
   agentName: string | undefined,
   generation: number,
   handoutToken?: string | null,
-): Promise<void> {
+): Promise<boolean> {
   const agent = agentName?.trim();
-  if (!agent) return;
+  if (!agent) return false;
   const token = handoutToken?.trim();
   // Exact-issuance fence (#1256 rule): without the echoed token, nothing is
   // authorized — fail closed, on every path, settled row or not.
-  if (!token) return;
+  if (!token) return false;
   try {
     for (let pass = 0; pass < 2; pass++) {
       const fresh = await client.prFixQueueItem.findUnique({ where: { id: itemId } });
-      if (!fresh || fresh.generation !== generation) return;
+      if (!fresh || fresh.generation !== generation) return false;
       const receipts: string[] = Array.isArray(fresh.handoutReceipts) ? fresh.handoutReceipts : [];
       const handouts: string[] = Array.isArray(fresh.agentHandouts) ? fresh.agentHandouts : [];
       const acks: string[] = Array.isArray(fresh.handoutAcks) ? fresh.handoutAcks : [];
@@ -251,7 +255,7 @@ export async function releaseAgentHandout(
       // agent's live receipt at this generation. A mismatched, rotated, or
       // already released receipt authorizes nothing.
       const owned = findHandoutReceipt(receipts, { agentName: agent, generation, token });
-      if (!owned) return;
+      if (!owned) return false;
       const remainingReceipts = receipts.filter((entry) => entry !== owned);
       const remainingHandouts = handouts.filter((entry) => !isOwnToken(entry));
       const remainingAcks = acks.filter((entry) => !isOwnToken(entry));
@@ -263,7 +267,7 @@ export async function releaseAgentHandout(
         remainingHandouts.length === handouts.length &&
         remainingAcks.length === acks.length
       ) {
-        return;
+        return false;
       }
       const { count } = await client.prFixQueueItem.updateMany({
         where: {
@@ -287,12 +291,13 @@ export async function releaseAgentHandout(
             : {}),
         },
       });
-      if (count === 1) return;
+      if (count === 1) return true;
       // The pin lost a race; loop once more against a fresh read.
     }
   } catch (error) {
     console.error(`pr-fix-queue handout release failed for ${itemId}:`, error);
   }
+  return false;
 }
 
 /**

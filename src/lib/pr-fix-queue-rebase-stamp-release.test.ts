@@ -60,6 +60,7 @@ vi.mock("@/lib/prisma", () => ({ prisma: {} }));
 import { clearResolvedConflictItems } from "./pr-followup-ingestion";
 import { resolvePrFixFromAgentReport } from "./pr-fix-queue/report-resolution";
 import { agentHandoutToken, handoutReceipt } from "./pr-fix-queue/handout";
+import { maxPrFixStagnation } from "./pr-fix-queue/external-wait";
 import { type PrFixQueueClient } from "./pr-fix-queue/client";
 
 // ─── Fake client ─────────────────────────────────────────────────────────────
@@ -221,6 +222,7 @@ function seedIncidentRow(client: ReturnType<typeof makeClient>, overrides: Recor
     attemptType: "REBASE",
     lane: "NORMAL",
     status: "QUEUED",
+    outcome: null,
     issue: null,
     branch: "courier/misospace/courier/issue-994",
     url: `https://github.com/${REPO}/pull/${PR}`,
@@ -462,5 +464,66 @@ describe("#1864 deferred done-like settlement retires the reporting hand-out", (
     expect(row.agentHandouts).toEqual([]);
     expect(row.handoutReceipts).toEqual([]);
     expect(row.status).toBe("QUEUED");
+  });
+});
+
+// #1866 review: the released row is dispatchable again, so the deferred
+// settlement must be bounded — otherwise a PR whose merge state never
+// verifies is re-dispatched at the same generation round after round, burning
+// one worker attempt each time.
+describe("#1866 review: the deferred settlement is bounded", () => {
+  it("consumes one unit of the row's no-progress budget and stays dispatchable", async () => {
+    const client = makeClient();
+    const row = seedIncidentRow(client);
+
+    const report = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
+    expect(report.action).toBe("deferred");
+    expect(row.stagnationCount, "the unverified settlement consumes the budget").toBe(2);
+    expect(row.status, "the row stays dispatchable while the budget lasts").toBe("QUEUED");
+    expect(row.dispatchedGeneration).toBeNull();
+  });
+
+  it("parks the row instead of re-dispatching it once the budget is exhausted", async () => {
+    const client = makeClient();
+    const row = seedIncidentRow(client, { stagnationCount: maxPrFixStagnation() - 1 });
+
+    const report = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
+    expect(report.action).toBe("parked");
+    expect(report.reason).toContain("no-progress budget is exhausted");
+    expect(row.status).toBe("PARKED");
+    expect(row.outcome).toBe("no_progress");
+    expect(row.stagnationCount).toBe(maxPrFixStagnation());
+    expect(surfacingMocks.surfacePrFixParked, "the park is operator-visible").toHaveBeenCalled();
+    const history = client.history.find((entry) => entry.status === "PARKED");
+    expect(history?.note).toContain("merge state could not be verified");
+  });
+
+  it("consumes no budget while another live hand-out keeps the row pinned", async () => {
+    const client = makeClient();
+    const row = seedIncidentRow(client, {
+      agentHandouts: [agentHandoutToken(AGENT, GENERATION), agentHandoutToken("ally", GENERATION)],
+      handoutReceipts: [
+        handoutReceipt(TOKEN, AGENT, GENERATION),
+        handoutReceipt("hnd_ffff0000aaaa1111", "ally", GENERATION),
+      ],
+    });
+
+    const report = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
+    expect(report.action).toBe("deferred");
+    expect(row.stagnationCount, "a pinned row cannot be re-dispatched, so nothing is consumed").toBe(1);
+    expect(row.dispatchedGeneration).toBe(GENERATION);
+  });
+
+  it("a replayed deferred report ends no live attempt and consumes no budget", async () => {
+    const client = makeClient();
+    const row = seedIncidentRow(client);
+
+    const first = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
+    expect(first.action).toBe("deferred");
+    expect(row.stagnationCount).toBe(2);
+
+    const replay = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
+    expect(replay.action).toBe("deferred");
+    expect(row.stagnationCount, "the replay spends no budget").toBe(2);
   });
 });
