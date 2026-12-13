@@ -780,6 +780,11 @@ describe("legacy fallback and snapshot lifecycle (#1249)", () => {
     // fresh attempt that kept `dispatchedGeneration == generation` reads as
     // already handed out at its own generation, so a re-typed row (a completed
     // rebase episode transferring back to its fix work) never re-dispatched.
+    //
+    // #1866: the deferred baseline resets with the attempt too — a fresh
+    // attempt measures its own progress against its own attempt baseline, and
+    // an inherited deferred baseline would compare the new attempt against a
+    // head that predates it.
     expect(freshAttemptGeneration()).toEqual({
       generation: { increment: 1 },
       attemptEvidenceWatermark: null,
@@ -791,6 +796,7 @@ describe("legacy fallback and snapshot lifecycle (#1249)", () => {
       attemptType: null,
       dispatchedGeneration: null,
       dispatchedAt: null,
+      deferredHeadSha: null,
     });
   });
 });

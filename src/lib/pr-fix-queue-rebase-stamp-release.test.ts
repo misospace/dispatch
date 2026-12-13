@@ -33,7 +33,7 @@ const { surfacingMocks, githubPrsMocks } = vi.hoisted(() => ({
     extractUrlsFromText: vi.fn(() => [] as string[]),
   },
   githubPrsMocks: {
-    fetchPullRequestMergeState: vi.fn(async () => ({ mergeableState: null, mergeable: null })),
+    fetchPullRequestMergeState: vi.fn(async () => ({ mergeableState: null, mergeable: null, headSha: null as string | null })),
     fetchPullRequestHeadSha: vi.fn(async () => null as string | null),
     fetchPullRequestState: vi.fn(async () => ({ state: null, mergedAt: null })),
   },
@@ -209,6 +209,9 @@ const TOKEN = "hnd_deadbeefcafe1234";
 // mergeability VERIFICATION, never about whether the work ran).
 const HEAD_BEFORE = "aaaabbbbccccdddd";
 const HEAD_AFTER = "1111222233334444";
+// The head a later attempt published — the movement a deferral observes as
+// progress against the head the previous deferral recorded.
+const HEAD_NEXT = "5555666677778888";
 // The stamp from 04:03 — the incident's last queue movement.
 const STAMPED_AT = new Date(Date.UTC(2026, 11, 13, 4, 3, 0));
 
@@ -251,6 +254,9 @@ function seedIncidentRow(client: ReturnType<typeof makeClient>, overrides: Recor
     postDispatchEvidenceKeys: [],
     headSha: HEAD_AFTER,
     attemptHeadSha: HEAD_BEFORE,
+    // #1866: the deferred baseline — the head observed at the LAST deferred
+    // settlement. Null until a deferral records one.
+    deferredHeadSha: null as string | null,
     // Current-generation stamp + acked live hand-out — the pinned state.
     dispatchedGeneration: GENERATION,
     dispatchedAt: STAMPED_AT,
@@ -305,7 +311,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   // The rebase push landed; GitHub is still computing mergeability — the
   // exact async-lag window the live incident died in.
-  githubPrsMocks.fetchPullRequestMergeState.mockResolvedValue({ mergeable: null, mergeableState: null });
+  githubPrsMocks.fetchPullRequestMergeState.mockResolvedValue({ mergeable: null, mergeableState: null, headSha: null });
 });
 
 afterEach(() => {
@@ -319,11 +325,15 @@ describe("#1864 deferred done-like settlement retires the reporting hand-out", (
 
     // Stage 1 — the rebase executor's success report defers (mergeability
     // still computing). The deferral settles nothing, but the attempt is
-    // over: the reporting agent's receipt-fenced records must retire.
+    // over: the reporting agent's receipt-fenced records must retire. The
+    // mechanical rebase lane gets one attempt per DIRTY episode (#1327), so
+    // the deferred rebase attempt parks the row instead of being re-dispatched
+    // as another rebase of the same episode.
     const report = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
-    expect(report.action).toBe("deferred");
+    expect(report.action).toBe("parked");
     expect(report.reason).toContain("not mergeable");
-    expect(row.status, "the deferred settlement leaves the row QUEUED").toBe("QUEUED");
+    expect(row.status, "the deferred rebase attempt parks the row").toBe("PARKED");
+    expect(row.outcome, "the deferred park is fail-closed against PR evidence").toBe("infra_failure");
     expect(row.generation, "the deferral does not mint an attempt").toBe(GENERATION);
     expect(row.dispatchedGeneration, "the acked stamp died with the finished hand-out").toBeNull();
     expect(row.dispatchedAt).toBeNull();
@@ -337,7 +347,10 @@ describe("#1864 deferred done-like settlement retires the reporting hand-out", (
     // Stage 2 — GitHub computes MERGEABLE; the conflict-clearing sweep runs
     // the #1817 restore. Before the fix the writer gate refused it here
     // forever (current dispatch evidence); now the row is undispatched and
-    // the standing review work restores onto the review lane.
+    // the standing review work restores onto the review lane. The deferred
+    // park is released by the same sweep: the conflict clearing IS the
+    // prerequisite's success, and a fail-closed park is never reopened by PR
+    // evidence alone (#1866).
     const cleared = await clearResolvedConflictItems(client, {
       repoFullName: REPO,
       prNumber: PR,
@@ -369,7 +382,7 @@ describe("#1864 deferred done-like settlement retires the reporting hand-out", (
     const row = seedIncidentRow(client);
 
     const report = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
-    expect(report.action).toBe("deferred");
+    expect(report.action).toBe("parked");
     const cleared = await clearResolvedConflictItems(client, {
       repoFullName: REPO,
       prNumber: PR,
@@ -485,7 +498,7 @@ describe("#1864 deferred done-like settlement retires the reporting hand-out", (
     githubPrsMocks.fetchPullRequestMergeState.mockRejectedValue(new Error("network timeout"));
 
     const report = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
-    expect(report.action).toBe("deferred");
+    expect(report.action).toBe("parked");
     expect(report.reason).toContain("merge state check failed");
     expect(row.dispatchedGeneration).toBeNull();
     expect(row.agentHandouts).toEqual([]);
@@ -516,41 +529,107 @@ describe("#1864 deferred done-like settlement retires the reporting hand-out", (
 // verifies is re-dispatched at the same generation round after round, burning
 // one worker attempt each time. The bound is the queue's consecutive-stagnation
 // budget (#1543) and it follows the SAME progress rule every sibling consumer
-// applies: a settlement that observed the head advancing past the attempt's
-// baseline proves progress and RESETS the budget; one that observed no
-// movement consumes a unit, and the cap parks the row.
+// applies: a settlement that observed the head advancing past the baseline
+// proves progress and RESETS the budget; one that observed no movement
+// consumes a unit, and the cap parks the row.
+//
+// #1866 review: the baseline is the head observed at the LAST deferral
+// (`deferredHeadSha`), NOT the attempt's own baseline: the deferred attempt is
+// the one that produced the head, so the attempt baseline reads "advanced" on
+// every deferral, the count is pinned at 0, and the row is re-dispatched at
+// the same generation without bound — the very loop the budget exists to stop.
+// The attempt's baseline cannot be re-based instead: it is the #1074
+// head-moved guard's baseline, and moving it would refuse the fix the worker
+// already published.
 describe("#1866 review: the deferred settlement is bounded", () => {
-  it("consumes one unit of the row's no-progress budget and stays dispatchable", async () => {
-    const client = makeClient();
-    // The observed head did not move past the attempt's baseline: the
-    // settlement proved no progress, so it consumes the budget.
-    const row = seedIncidentRow(client, { headSha: HEAD_BEFORE });
+  // The ordinary fix lane: the budget accounting is about the deferred
+  // settlement itself, not the rebase lane's one-attempt-per-episode rule.
+  function seedFixLaneRow(client: ReturnType<typeof makeClient>, overrides: Record<string, unknown> = {}) {
+    return seedIncidentRow(client, {
+      type: "REVIEW_FEEDBACK",
+      attemptType: "REVIEW_FEEDBACK",
+      conflictState: null,
+      conflictHeadSha: null,
+      conflictFlaggedAt: null,
+      ...overrides,
+    });
+  }
 
-    const report = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
-    expect(report.action).toBe("deferred");
-    expect(row.stagnationCount, "the unverified settlement consumes the budget").toBe(2);
+  // The re-dispatch the release enables: the row is handed out again at the
+  // same generation, with a fresh receipt.
+  function rehandout(row: any, token: string) {
+    row.agentHandouts = [agentHandoutToken(AGENT, GENERATION)];
+    row.handoutReceipts = [handoutReceipt(token, AGENT, GENERATION)];
+    row.dispatchedGeneration = GENERATION;
+    row.dispatchedAt = new Date();
+  }
+
+  it("accumulates the no-progress budget across consecutive deferrals — the head did not move", async () => {
+    const client = makeClient();
+    const row = seedFixLaneRow(client, { headSha: HEAD_AFTER, stagnationCount: 0 });
+
+    // The first deferral: the head advanced past the attempt's baseline (the
+    // worker published), so it proves progress and resets the budget — and it
+    // records the head it observed as the NEXT deferral's baseline.
+    const first = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
+    expect(first.action).toBe("deferred");
+    expect(row.stagnationCount, "proven progress resets the budget").toBe(0);
+    expect(row.deferredHeadSha, "the deferral records the head it observed").toBe(HEAD_AFTER);
     expect(row.status, "the row stays dispatchable while the budget lasts").toBe("QUEUED");
-    expect(row.dispatchedGeneration).toBeNull();
+
+    // The row is re-dispatched (the release made it dispatchable again) and
+    // the worker reports again without publishing anything: this deferral
+    // observed NO movement since the last one, so it consumes a unit.
+    rehandout(row, "hnd_aaaa0000000001");
+    const second = await resolvePrFixFromAgentReport(
+      rebaseSuccessReport(client, { handoutToken: "hnd_aaaa0000000001" }),
+    );
+    expect(second.action).toBe("deferred");
+    expect(row.stagnationCount, "the second deferral consumes one unit").toBe(1);
+    expect(row.status).toBe("QUEUED");
+
+    // A third deferral, still without movement: the budget ACCUMULATES
+    // instead of being pinned at 0 (the unbounded re-dispatch the #1866
+    // review flagged — the attempt's own baseline reads "advanced" on every
+    // deferral, so it can never count).
+    rehandout(row, "hnd_bbbb0000000002");
+    const third = await resolvePrFixFromAgentReport(
+      rebaseSuccessReport(client, { handoutToken: "hnd_bbbb0000000002" }),
+    );
+    expect(third.action).toBe("deferred");
+    expect(row.stagnationCount, "the budget accumulates across deferrals").toBe(2);
   });
 
-  it("spends no budget when the settlement observed real progress (the live rebase case)", async () => {
+  it("resets the budget when the head advanced since the last deferral", async () => {
     const client = makeClient();
-    // The rebase published, so the observed head advanced past the attempt's
-    // baseline: proven progress resets the budget instead of consuming it,
-    // exactly like the failed report and the enqueue. A row whose worker
-    // really advanced the head must never be parked as no-progress.
-    const row = seedIncidentRow(client, { stagnationCount: maxPrFixStagnation() - 1 });
+    const row = seedFixLaneRow(client, { headSha: HEAD_AFTER, stagnationCount: 2 });
+
+    // The worker published again: the live head moved past the head the last
+    // deferral observed, so the deferral proves progress and resets the
+    // budget exactly like every sibling consumer does.
+    githubPrsMocks.fetchPullRequestMergeState.mockResolvedValue({
+      mergeable: null,
+      mergeableState: null,
+      headSha: HEAD_NEXT,
+    });
+    row.headSha = HEAD_NEXT;
+    row.deferredHeadSha = HEAD_AFTER;
 
     const report = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
     expect(report.action).toBe("deferred");
     expect(row.stagnationCount, "proven progress resets the budget").toBe(0);
+    expect(row.deferredHeadSha, "the baseline moves with the deferral").toBe(HEAD_NEXT);
     expect(row.status, "a progressing row stays dispatchable").toBe("QUEUED");
     expect(row.outcome).toBeNull();
   });
 
   it("parks the row instead of re-dispatching it once the budget is exhausted", async () => {
     const client = makeClient();
-    const row = seedIncidentRow(client, { stagnationCount: maxPrFixStagnation() - 1, headSha: HEAD_BEFORE });
+    const row = seedFixLaneRow(client, {
+      stagnationCount: maxPrFixStagnation() - 1,
+      headSha: HEAD_AFTER,
+      deferredHeadSha: HEAD_AFTER,
+    });
 
     const report = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
     expect(report.action).toBe("parked");
@@ -565,8 +644,8 @@ describe("#1866 review: the deferred settlement is bounded", () => {
 
   it("consumes no budget while another live hand-out keeps the row pinned", async () => {
     const client = makeClient();
-    const row = seedIncidentRow(client, {
-      headSha: HEAD_BEFORE,
+    const row = seedFixLaneRow(client, {
+      headSha: HEAD_AFTER,
       agentHandouts: [agentHandoutToken(AGENT, GENERATION), agentHandoutToken("ally", GENERATION)],
       handoutReceipts: [
         handoutReceipt(TOKEN, AGENT, GENERATION),
@@ -582,14 +661,88 @@ describe("#1866 review: the deferred settlement is bounded", () => {
 
   it("a replayed deferred report ends no live attempt and consumes no budget", async () => {
     const client = makeClient();
-    const row = seedIncidentRow(client, { headSha: HEAD_BEFORE });
+    const row = seedFixLaneRow(client, { headSha: HEAD_AFTER });
 
     const first = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
     expect(first.action).toBe("deferred");
-    expect(row.stagnationCount).toBe(2);
+    expect(row.stagnationCount).toBe(0);
+    expect(row.deferredHeadSha).toBe(HEAD_AFTER);
 
     const replay = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
     expect(replay.action).toBe("deferred");
-    expect(row.stagnationCount, "the replay spends no budget").toBe(2);
+    expect(row.stagnationCount, "the replay spends no budget").toBe(0);
+    expect(row.deferredHeadSha, "the replay records no new observation").toBe(HEAD_AFTER);
+  });
+});
+
+// #1866 review: the mechanical rebase lane gets ONE attempt per DIRTY
+// episode (#1327), so a deferred REBASE attempt must not be re-dispatched as
+// another mechanical rebase of the same episode. The deferral parks the row
+// fail-closed (PR evidence never reopens a fail-closed park) and the
+// conflict-clearing sweep releases it once the merge state verifies — the
+// prerequisite's success is the release, so the standing review work is
+// restored automatically (no operator requeue, which is the point of #1864).
+describe("#1866 review: a deferred REBASE attempt ends the mechanical lane's episode", () => {
+  it("parks the deferred rebase fail-closed instead of re-running the rebase on the same episode", async () => {
+    const client = makeClient();
+    const row = seedIncidentRow(client);
+
+    const report = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
+    expect(report.action).toBe("parked");
+    expect(report.reason).toContain("one attempt per DIRTY episode");
+    expect(row.status).toBe("PARKED");
+    expect(row.outcome, "fail-closed: PR evidence never reopens it").toBe("infra_failure");
+    expect(row.deferredHeadSha, "the deferral records the head it observed").toBe(HEAD_AFTER);
+    expect(row.dispatchedGeneration).toBeNull();
+    expect(row.agentHandouts).toEqual([]);
+
+    // The row is NOT dispatchable again — a parked row is never handed out,
+    // so the mechanical rebase cannot re-run on this episode.
+    expect(await hasInFlightRebaseHandout(client)).toBe(false);
+  });
+
+  it("the conflict-clearing sweep restores the deferred park onto the review lane", async () => {
+    const client = makeClient();
+    const row = seedIncidentRow(client);
+
+    const report = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
+    expect(report.action).toBe("parked");
+    expect(row.status).toBe("PARKED");
+
+    const cleared = await clearResolvedConflictItems(client, {
+      repoFullName: REPO,
+      prNumber: PR,
+      mergeable: "MERGEABLE",
+      headSha: HEAD_AFTER,
+    });
+    expect(cleared, "the conflict clearing releases the deferred park").toBe(true);
+    expect(row.status, "the row returns to the queue").toBe("QUEUED");
+    expect(row.type, "the remaining fix work is eligible again").toBe("REVIEW_FEEDBACK");
+    expect(row.generation, "a fresh attempt").toBe(GENERATION + 1);
+    expect(row.outcome, "the park is released").toBeNull();
+    expect(row.deferredHeadSha, "the fresh attempt has no deferred baseline").toBeNull();
+    expect(row.conflictState ?? null).toBeNull();
+    expect(row.feedback).toEqual(["guard the inventory when the source field is missing"]);
+  });
+
+  it("the conflict-clearing sweep settles the deferred park when no review work stands", async () => {
+    const client = makeClient();
+    // A pure rebase row: the ledger holds no review finding, so the conflict
+    // clearing completes the episode instead of restoring review work.
+    const row = seedIncidentRow(client);
+    client.ledger.length = 0;
+
+    const report = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
+    expect(report.action).toBe("parked");
+
+    const cleared = await clearResolvedConflictItems(client, {
+      repoFullName: REPO,
+      prNumber: PR,
+      mergeable: "MERGEABLE",
+      headSha: HEAD_AFTER,
+    });
+    expect(cleared).toBe(true);
+    expect(row.status, "the rebase episode settled").toBe("FIXED");
+    expect(row.conflictState ?? null).toBeNull();
   });
 });

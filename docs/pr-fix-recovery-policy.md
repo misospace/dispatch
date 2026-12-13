@@ -255,18 +255,29 @@ by fresh evidence depends on **hold class** and **remaining budget**, not on
 
 **Budget-exhausted** means `stagnationCount >= PR_FIX_MAX_STAGNATION` **or**
 `handoutReclaims >= PR_FIX_MAX_RECLAIMS` (#1543). This matters because
-`PARKED`/`no_progress` is *created by* those caps: seven of the eight `PARKED`
+`PARKED`/`no_progress` is *created by* those caps: seven of the nine `PARKED`
 write sites are cap-exhaustion (`src/lib/pr-fix-queue/enqueue.ts:615`, `src/lib/pr-fix-queue/settlement.ts:298`, `src/lib/pr-fix-queue/settlement.ts:581`,
-`src/lib/pr-fix-queue/settlement.ts:898`, `src/lib/pr-fix-queue/report-resolution.ts:654`, `src/lib/pr-fix-queue/report-resolution.ts:966`, `src/lib/pr-fix-queue/claim-handout.ts:484`). The eighth is the generic `markPrFixItem` `PARKED`
+`src/lib/pr-fix-queue/settlement.ts:898`, `src/lib/pr-fix-queue/report-resolution.ts:654`, `src/lib/pr-fix-queue/report-resolution.ts:1102`, `src/lib/pr-fix-queue/claim-handout.ts:484`). The eighth is the generic `markPrFixItem` `PARKED`
 path (`src/lib/pr-fix-queue/settlement.ts:454`), reachable from the worker-tier
 `POST /api/pr-fix-queue/mark` and from the bare-`blocked` report in
 `resolvePrFixFromAgentReport` (`src/lib/pr-fix-queue/report-resolution.ts:444`); it parks without consuming the
-stagnation budget, so it is **budget-available** and reactivatable.
+stagnation budget, so it is **budget-available** and reactivatable. The ninth
+is the deferred REBASE park (`src/lib/pr-fix-queue/report-resolution.ts:1036`),
+which is **fail-closed** (`infra_failure`) and released only by the
+conflict-clearing sweep.
 
-The newest of the seven is `src/lib/pr-fix-queue/report-resolution.ts:966`: a
+The newest of the seven is `src/lib/pr-fix-queue/report-resolution.ts:1102`: a
 deferred done-like settlement (#1864) re-arms its row, and the re-dispatch it
 enables is bounded by the same budget — at the cap the row parks instead of
 being handed out again.
+
+A deferred **REBASE** attempt parks on a different ground (#1866, #1327): the
+mechanical rebase lane gets one attempt per DIRTY episode, so the deferred
+attempt is parked fail-closed (`infra_failure`) instead of re-running the
+rebase on the same episode. That park is **not** budget-exhausted — it is
+released by the conflict-clearing sweep (the prerequisite's success returns the
+row to the review lane), never by PR evidence, which is the fail-closed
+classification's whole point.
 
 **Proposed:** the item records why it parked (cap-exhausted vs. budget-available
 vs. fail-closed), so reactivation never mistakes an exhausted park for a

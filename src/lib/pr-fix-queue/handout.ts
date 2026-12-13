@@ -33,6 +33,7 @@ export function freshAttemptGeneration(): {
   attemptType: null;
   dispatchedGeneration: null;
   dispatchedAt: null;
+  deferredHeadSha: null;
 } {
   // A fresh attempt has no hand-out yet, so it has no evidence snapshot: the
   // watermark resets alongside the post-dispatch list and dies only with the
@@ -61,6 +62,11 @@ export function freshAttemptGeneration(): {
   // #1817 restore gate and the reclaim sweep, which stranded a re-typed row
   // (a completed rebase episode transferring back to its fix work) until an
   // operator requeue.
+  //
+  // #1866: the deferred settlement's no-progress baseline dies with the
+  // attempt too — a fresh attempt measures its own progress against its own
+  // attempt baseline, and a deferred baseline inherited from a prior attempt
+  // would compare the new attempt against a head that predates it.
   return {
     generation: { increment: 1 },
     attemptEvidenceWatermark: null,
@@ -72,6 +78,7 @@ export function freshAttemptGeneration(): {
     attemptType: null,
     dispatchedGeneration: null,
     dispatchedAt: null,
+    deferredHeadSha: null,
   };
 }
 
