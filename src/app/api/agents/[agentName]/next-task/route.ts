@@ -903,7 +903,13 @@ export async function GET(
          const confirmed = await confirmPrFixHandOut(candidate, agentName, excluded, client);
          if (!confirmed) return null;
 
-         if (excluded(candidate.repo, candidate.pr, confirmed.generation)) return null;
+         if (excluded(candidate.repo, candidate.pr, confirmed.generation)) {
+           // #1867: confirmation already stamped this generation and pinned its
+           // evidence watermark, so this refusal undoes its own flip like the
+           // model-phase refusals below.
+           await clearRefusedDispatchStamp(client, candidate.id, confirmed.generation, confirmed.newlyDispatched);
+           return null;
+         }
          // #1569: the OWNERSHIP arm of the hand-out gate, decided against the
          // CONFIRMED live row (not the queue-read snapshot) inside the same
          // issuance boundary the fence/admission transaction provides — a
@@ -949,7 +955,13 @@ export async function GET(
             claimantSource: ownershipClaimantSource,
             fixType: confirmed.attemptType ?? dispatchedLane ?? null,
           });
-         if (liveOwnership.decision === "refuse") return null;
+         if (liveOwnership.decision === "refuse") {
+           // #1867: this arm runs AFTER the stamp, so it must keep the rule the
+           // early arm states above — a refusal leaves no dispatch stamp. The
+           // claimant backfill it performed may stay; the stamp may not.
+           await clearRefusedDispatchStamp(client, candidate.id, confirmed.generation, confirmed.newlyDispatched);
+           return null;
+         }
          // #1676 re-review (stale-candidate bypass): the model phase is
          // revalidated on the CONFIRMED row before this function's hand-out
          // write. A poll whose queue read predated the mechanical settlement

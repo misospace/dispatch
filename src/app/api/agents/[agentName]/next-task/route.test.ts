@@ -4674,6 +4674,137 @@ describe("GET next-task PR-fix ownership evidence (#1569)", () => {
     expect(handoutWrites().filter((args) => Array.isArray(args.data?.agentHandouts?.push))).toHaveLength(0);
   });
 
+  /**
+   * #1867: a post-stamp refusal must undo the dispatch stamp. These cases use a
+   * stateful fake row so the stamp, the evidence watermark, and the rollback
+   * are genuinely applied rather than only observed in the emitted `where`.
+   */
+  function stampedOwnershipRow(pr: number, overrides: Record<string, unknown> = {}) {
+    return {
+      ...ownershipRow(pr, { claimant: "worker-7", claimantSource: "agent-label" }),
+      dispatchedAt: null,
+      dispatchedGeneration: null,
+      postDispatchEvidenceKeys: [],
+      attemptEvidenceWatermark: null,
+      evidenceSequence: 5,
+      ...overrides,
+    };
+  }
+
+  function statefulQueueWrites(row: any) {
+    mocks.prFixUpdateMany.mockImplementation(async ({ where, data }: any) => {
+      if (!matchesLiveRow(row, where)) return { count: 0 };
+      applyUpdate(row, data);
+      return { count: 1 };
+    });
+  }
+
+  it("rolls back the dispatch stamp and evidence watermark when the confirmed-row ownership gate refuses (#1867)", async () => {
+    // The queue-read snapshot names a claimant so the cheap early arm passes;
+    // the confirmed live row does not, so the authoritative arm refuses AFTER
+    // `confirmPrFixHandOut` already flipped this generation's stamp and pinned
+    // its watermark (#1249). Leaving either in place would bound a payload no
+    // worker received and block the next real hand-out from re-stamping.
+    const row = stampedOwnershipRow(61);
+    mocks.prFixFindMany.mockResolvedValue([row]);
+    scriptConfirmed({ ...row, claimant: null, claimantSource: null });
+    statefulQueueWrites(row);
+
+    const body = await (
+      await GET(request("/api/agents/example-agent/next-task?lane=local"), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })
+    ).json();
+
+    expect(body.type).toBe("idle");
+    expect(handoutWrites().filter((args) => Array.isArray(args.data?.agentHandouts?.push))).toHaveLength(0);
+    // This generation is back to its undispatched state: stamp, timestamp,
+    // evidence-key pin, and watermark all cleared together.
+    expect(row.dispatchedGeneration).toBeNull();
+    expect(row.dispatchedAt).toBeNull();
+    expect(row.postDispatchEvidenceKeys).toEqual([]);
+    expect(row.attemptEvidenceWatermark).toBeNull();
+    // The clear is CAS-pinned to the facts this pass may undo, so it cannot
+    // roll back another reader's stamp or race evidence that landed with it.
+    const rollback = handoutWrites().find((args) => args.data?.dispatchedGeneration === null);
+    expect(rollback).toBeTruthy();
+    expect(rollback.where).toEqual({
+      id: row.id,
+      generation: 1,
+      status: "QUEUED",
+      dispatchedGeneration: 1,
+      agentHandouts: { isEmpty: true },
+      postDispatchEvidenceKeys: { equals: [] },
+    });
+    expect(rollback.data).toEqual({
+      dispatchedGeneration: null,
+      dispatchedAt: null,
+      postDispatchEvidenceKeys: [],
+      attemptEvidenceWatermark: null,
+    });
+  });
+
+  it("leaves a stamp belonging to another agent's live hand-out intact when the ownership gate refuses (#1867)", async () => {
+    // This generation was already dispatched by another agent, so this pass's
+    // stamp update no-ops (`newlyDispatched` false). The refusal must not undo
+    // an issuance that really happened.
+    const row = stampedOwnershipRow(62, {
+      dispatchedAt: new Date("2026-01-01T00:00:00Z"),
+      dispatchedGeneration: 1,
+      postDispatchEvidenceKeys: ["review:org/repo#62:r1@H1"],
+      attemptEvidenceWatermark: 4,
+      evidenceSequence: 9,
+      agentHandouts: ["other-agent@1"],
+    });
+    mocks.prFixFindMany.mockResolvedValue([row]);
+    scriptConfirmed({ ...row, claimant: null, claimantSource: null });
+    statefulQueueWrites(row);
+
+    const body = await (
+      await GET(request("/api/agents/example-agent/next-task?lane=local"), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })
+    ).json();
+
+    expect(body.type).toBe("idle");
+    expect(handoutWrites().filter((args) => args.data?.dispatchedGeneration === null)).toHaveLength(0);
+    expect(row.dispatchedGeneration).toBe(1);
+    expect(row.dispatchedAt).toEqual(new Date("2026-01-01T00:00:00Z"));
+    expect(row.postDispatchEvidenceKeys).toEqual(["review:org/repo#62:r1@H1"]);
+    expect(row.attemptEvidenceWatermark).toBe(4);
+  });
+
+  it("leaves no dispatch stamp or watermark when a client exclusion refuses the hand-out (#1867)", async () => {
+    // The live row moved to generation 2 after the queue read, and the client
+    // excluded generation 2. The stamp is generation-pinned, so the
+    // stale-generation stamp attempt misses and the exclusion refusal lands
+    // with this poll holding no stamp and no watermark at all.
+    const live = stampedOwnershipRow(63, { generation: 2 });
+    mocks.prFixFindMany.mockResolvedValue([{ ...live, generation: 1 }]);
+    scriptConfirmed(live);
+    statefulQueueWrites(live);
+
+    const params = new URLSearchParams({
+      lane: "local",
+      exclude_pr_fix_version: "1",
+      exclude_pr_fix: "org/repo#63@2",
+    });
+    const body = await (
+      await GET(request(`/api/agents/example-agent/next-task?${params}`), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })
+    ).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.prFixExclusions.skipped).toEqual([
+      { repoFullName: "org/repo", pullRequestNumber: 63, generation: 2, phase: "QUEUED", reason: "client-excluded" },
+    ]);
+    expect(handoutWrites().filter((args) => Array.isArray(args.data?.agentHandouts?.push))).toHaveLength(0);
+    expect(live.dispatchedGeneration).toBeNull();
+    expect(live.dispatchedAt).toBeNull();
+    expect(live.attemptEvidenceWatermark).toBeNull();
+  });
+
   it("backfills the original claimant from the linked issue's agent label and hands out", async () => {
     const row = ownershipRow(53); // unresolved at the hand-out boundary...
     mocks.prFixFindMany.mockResolvedValue([row]);
