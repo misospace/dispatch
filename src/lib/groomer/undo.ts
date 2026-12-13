@@ -23,7 +23,6 @@
 
 import {
   ACTIVE_CLAIM_MS,
-  readSteps,
   undoSnapshotIsConsumable,
   undoneApplicationSteps,
   UNDONE_APPLICATION_STATUS,
@@ -33,6 +32,7 @@ import {
   type UndoStepName,
 } from "./mutation-applier";
 import { errorMessage } from "./sanitize";
+import { stepsLandedStructuralWork } from "./structural-steps";
 
 /** The application row an undo targets, as the undo reads it. */
 export interface UndoApplicationRecord {
@@ -323,27 +323,11 @@ export function selectConsumableSnapshots(
 }
 
 /**
- * Whether the application's recorded steps landed structural work the label
- * inverse cannot represent (#1738 review): a decomposition (`children`) or a
- * closure (`close`). The applier's `labels` snapshot folds the umbrella label
- * in after a landed children step and the done-status after a landed close,
- * so an inverse computed from the labels alone would remove the umbrella or
- * revert the done-status while the children or the closure stand. The refusal
- * is decided from the application's own recorded steps — never from the label
- * diff, which cannot tell a groomer's structural landing from an operator's
- * label edit. A failed children step still counts when it carries children
- * that landed before the failure (the applier's partial-step carry).
+ * The undo service's non-reversibility gate. The rule itself is shared with the
+ * read-only preview and the operator run view so all three agree (#1738 review).
  */
 export function hasLandedStructuralStep(steps: unknown): boolean {
-  const recorded = readSteps(steps);
-  for (const stepName of ["children", "close"] as const) {
-    const result = recorded[stepName];
-    if (!result) continue;
-    if (result.status === "applied" || result.status === "replayed") return true;
-    const children = result.children;
-    if (children && (children.created.length > 0 || children.reused.length > 0)) return true;
-  }
-  return false;
+  return stepsLandedStructuralWork(steps);
 }
 
 /**

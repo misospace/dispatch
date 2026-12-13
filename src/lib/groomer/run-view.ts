@@ -16,6 +16,7 @@
 
 import { isObj, str, type Obj } from "@/lib/json-guards";
 import { summarizeGroomingOutput } from "./plan-summary";
+import { stepsLandedStructuralWork } from "./structural-steps";
 
 /**
  * Bounded identity of one persisted evidence source. Repository sources
@@ -96,6 +97,12 @@ export interface GroomingRunApplicationView {
   freshApplication: boolean;
   applicationCount: number | null;
   lastApplicationAt: string | null;
+  /**
+   * True when the application landed a decomposition or a closure (#1738).
+   * Those effects are outside what an undo can invert, so a read-side consumer
+   * must not offer one; the undo service applies the same rule and refuses.
+   */
+  structuralLanding: boolean;
 }
 
 /**
@@ -368,6 +375,7 @@ function applicationView(
   run: Obj,
   applicationKey: unknown,
   applyOutcome: unknown,
+  appliedMutations: Obj | null,
 ): GroomingRunApplicationView {
   const countFromCount =
     isObj(run._count) && typeof run._count.applications === "number" ? run._count.applications : null;
@@ -385,6 +393,9 @@ function applicationView(
     freshApplication: applyOutcome === "applied",
     applicationCount: countFromCount ?? countFromRows,
     lastApplicationAt,
+    // The applier's own recorded steps, which is what the undo service reads
+    // when it refuses a landed decomposition or closure.
+    structuralLanding: stepsLandedStructuralWork(appliedMutations?.steps),
   };
 }
 
@@ -591,7 +602,7 @@ export function buildGroomingRunView(run: unknown): GroomingRunView {
       row.preconditionFailures,
       row.applyOutcome ?? (mutationPlan !== null ? mutationPlan.applyOutcome : undefined),
     ),
-    application: applicationView(row, row.applicationKey ?? (mutationPlan !== null ? mutationPlan.applicationKey : undefined), row.applyOutcome ?? (mutationPlan !== null ? mutationPlan.applyOutcome : undefined)),
+    application: applicationView(row, row.applicationKey ?? (mutationPlan !== null ? mutationPlan.applicationKey : undefined), row.applyOutcome ?? (mutationPlan !== null ? mutationPlan.applyOutcome : undefined), appliedMutations),
     decision: {
       close: closeDecision(mutationPlan, validatedOutput),
       readyPromotion: readyPromotionDecision(validatedOutput),

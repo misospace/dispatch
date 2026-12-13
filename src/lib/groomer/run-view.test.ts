@@ -258,6 +258,46 @@ describe("buildGroomingRunView", () => {
     });
   });
 
+  it("marks a landed decomposition or closure as not undoable", () => {
+    const closed = buildGroomingRunView(
+      appliedPlanRun({
+        appliedMutations: {
+          outcome: "applied",
+          steps: { labels: { status: "applied" }, close: { status: "applied" } },
+          labelsUpdated: true,
+          issueClosed: true,
+        },
+      }),
+    );
+    expect(closed.application.structuralLanding).toBe(true);
+
+    const decomposed = buildGroomingRunView(
+      appliedPlanRun({
+        appliedMutations: {
+          outcome: "applied",
+          steps: {
+            labels: { status: "applied" },
+            children: { status: "partial", children: { created: [{ number: 1300 }], reused: [] } },
+          },
+        },
+      }),
+    );
+    expect(decomposed.application.structuralLanding).toBe(true);
+
+    const labelsOnly = buildGroomingRunView(
+      appliedPlanRun({
+        appliedMutations: {
+          outcome: "applied",
+          steps: {
+            labels: { status: "applied" },
+            children: { status: "failed", children: { created: [], reused: [] } },
+          },
+        },
+      }),
+    );
+    expect(labelsOnly.application.structuralLanding).toBe(false);
+  });
+
   it("surfaces a stale-aborted run and what changed", () => {
     const run = appliedPlanRun({
       status: "stale",

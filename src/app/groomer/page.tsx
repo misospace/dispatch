@@ -150,11 +150,13 @@ const UNDO_LANDED_OUTCOMES: ReadonlySet<string> = new Set(["applied", "partial",
 
 /**
  * Run-side gate (#1739): the control appears only when this run landed a
- * mutation, so observe-mode, dry-run, stale, failed, replayed and busy runs
- * never offer an undo. The preview endpoint still decides final undoability.
+ * mutation the undo can invert, so observe-mode, dry-run, stale, failed,
+ * replayed and busy runs never offer an undo, and neither does a landed
+ * decomposition or closure. The preview endpoint still decides final undoability.
  */
 function undoOffered(run: GroomingRunRow, view: GroomingRunView): boolean {
   if (run.mode === "observe" || run.dryRun) return false;
+  if (view.application.structuralLanding) return false;
   const outcome = view.application.applyOutcome;
   return outcome !== null && UNDO_LANDED_OUTCOMES.has(outcome);
 }
@@ -504,6 +506,12 @@ function RunEvidencePanel({ run }: { run: GroomingRunRow }) {
         </div>
         {view.application.applicationKey && undoOffered(run, view) && (
           <UndoControl applicationKey={view.application.applicationKey} />
+        )}
+        {view.application.structuralLanding && (
+          <p className="mt-2 text-xs text-muted-foreground" data-testid="undo-unavailable">
+            No undo offered: this application landed a decomposition or a closure, whose effects the undo cannot
+            invert.
+          </p>
         )}
       </div>
 

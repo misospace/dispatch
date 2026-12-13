@@ -18,6 +18,8 @@ export interface UndoPreviewStore {
     repoFullName: string;
     issueNumber: number;
     status: string;
+    /** The applier's recorded steps: the landed-structural gate reads them. */
+    steps: unknown;
     groomingRunId: string | null;
   } | null>;
   listLandingRuns(applicationKey: string): Promise<UndoPreviewRun[]>;
@@ -36,6 +38,7 @@ export function makeUndoPreviewStore(client: typeof prisma): UndoPreviewStore {
           repoFullName: true,
           issueNumber: true,
           status: true,
+          steps: true,
           groomingRunId: true,
         },
       });
