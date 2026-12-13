@@ -1321,8 +1321,11 @@ model IssueSyncRun {
   errorMessage String?
   notes        String?   @db.Text
   syncType     String    @default("scheduled") // "scheduled" | "manual" | "automation"
-  startedAt    DateTime  @default(now())
-  completedAt  DateTime?
+  // #1860: created as TIMESTAMPTZ(6) by the hand-written migration; the
+  // annotation records the live shape so the migrate-diff gate stays green
+  // without a lossy type conversion on a populated table.
+  startedAt    DateTime  @db.Timestamptz(6) @default(now())
+  completedAt  DateTime? @db.Timestamptz(6)
 
   @@index([startedAt])
   @@index([status])
@@ -1336,7 +1339,8 @@ model IssueSyncRun {
 model SyncLock {
   id         String   @id
   syncRunId  String?
-  acquiredAt DateTime @default(now())
+  // #1860: TIMESTAMPTZ(6) in the live schema; see IssueSyncRun.startedAt.
+  acquiredAt DateTime @db.Timestamptz(6) @default(now())
 
   @@map("sync_lock")
 }
