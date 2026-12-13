@@ -578,8 +578,8 @@ The endpoint refuses with a reason instead of a diff:
 
 - `unknown_application` — no application matches the key.
 - `not_undoable` — the run never landed the mutation, or no snapshot names a reversible field.
-- `in_progress` — the grooming application is still claimed, or the issue carries an `agent/*` claim. Both can still move the issue, so the endpoint refuses instead of reporting a diff.
-- `stale` — the live state drifted from the recorded post-state.
+- `in_progress` — the grooming application is still claimed, or the issue carries an `agent/*` claim. Both can still move the issue, so the endpoint refuses instead of reporting a diff. The claim check runs before the drift check, so a claim added after the landing is also refused as `in_progress`.
+- `stale` — the live state drifted from the recorded post-state. A live `agent/*` claim is never reported as drift; it is `in_progress`.
 - `already_undone` — the recorded pre-state is already in place.
 - `unavailable` — the live labels or the issue could not be read.
 

@@ -130,7 +130,7 @@ describe("planUndoPreview", () => {
       application: APPLICATION,
       runs: LANDING_RUNS,
       snapshots: [LABELS_SNAPSHOT],
-      liveLabels: ["priority/p2", "status/ready", "agent/worker"],
+      liveLabels: ["priority/p2", "status/ready", "type/bug"],
       liveIssue: LIVE_ISSUE,
     });
 
@@ -202,6 +202,22 @@ describe("planUndoPreview", () => {
       application: APPLICATION,
       runs: LANDING_RUNS,
       snapshots: [LANE_SNAPSHOT],
+      liveLabels: ["priority/p2", "status/ready", "agent/worker"],
+      liveIssue: LIVE_ISSUE,
+    });
+
+    expect(preview.undoable).toBe(false);
+    expect(preview.reason).toBe("in_progress");
+    expect(preview.message).toBe("the issue is claimed by worker and work is in progress");
+  });
+
+  it("refuses a claimed issue as in_progress when the claim landed after the mutation", () => {
+    // The claim adds a label the post-state never recorded, so the live labels
+    // drift; the claim check still precedes drift (#1846 review).
+    const preview = planUndoPreview({
+      application: APPLICATION,
+      runs: LANDING_RUNS,
+      snapshots: [LABELS_SNAPSHOT],
       liveLabels: ["priority/p2", "status/ready", "agent/worker"],
       liveIssue: LIVE_ISSUE,
     });

@@ -135,7 +135,7 @@ describe("GET /api/groomer/applications/[applicationKey]/undo-preview", () => {
   });
 
   it("returns 409 with the stale reason when the live state drifted", async () => {
-    mocks.fetchLabels.mockResolvedValue(["status/ready", "agent/worker"]);
+    mocks.fetchLabels.mockResolvedValue(["status/ready", "type/bug"]);
 
     const res = await GET(request(), { params: params() });
 
@@ -194,6 +194,20 @@ describe("GET /api/groomer/applications/[applicationKey]/undo-preview", () => {
         groomingRunId: "run-2",
       },
     ]);
+    mocks.fetchLabels.mockResolvedValue(["status/ready", "agent/worker"]);
+
+    const res = await GET(request(), { params: params() });
+
+    expect(res.status).toBe(409);
+    const body = await res.json();
+    expect(body.reason).toBe("in_progress");
+    expect(body.error).toBe("the issue is claimed by worker and work is in progress");
+  });
+
+  it("returns 409 with the in-progress reason when the claim landed after a label mutation", async () => {
+    // The default snapshot is a label move; the claim adds a label the
+    // post-state never recorded, so it reads as drift but is refused first
+    // (#1846 review).
     mocks.fetchLabels.mockResolvedValue(["status/ready", "agent/worker"]);
 
     const res = await GET(request(), { params: params() });

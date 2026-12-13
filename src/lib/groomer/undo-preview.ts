@@ -291,7 +291,7 @@ export function resolveUndoPreviewLocalState(input: {
  *
  * The refusal order is fixed: an unknown key, a claimed application, an
  * application that never landed, a landing that is not undoable, a missing or
- * superseded pre-state, an unreadable live state, drift, a claimed issue, and
+ * superseded pre-state, an unreadable live state, a claimed issue, drift, and
  * finally an undo that is already in place.
  */
 export function planUndoPreview(input: {
@@ -331,6 +331,13 @@ export function planUndoPreview(input: {
   if (dimensions.length === 0) {
     return refuse("not_undoable", "the recorded pre-state names no undoable dimension");
   }
+  // The claim check precedes drift: a claim added after the landing would
+  // otherwise read as drift, but a claimed issue is in progress either way
+  // (#1846 review). Claims that predate the landing are refused too.
+  const claim = claimingAgent(liveLabels);
+  if (claim !== null) {
+    return refuse("in_progress", `the issue is claimed by ${claim} and work is in progress`);
+  }
   if (dimensions.some((dimension) => dimension.state === "drift")) {
     return {
       undoable: false,
@@ -338,14 +345,6 @@ export function planUndoPreview(input: {
       message: "the live state no longer matches the recorded post-state",
       dimensions,
     };
-  }
-  // A claimed issue can still be worked on, so an undo of it describes a state
-  // that is not final (#1846 review). The claim is refused even when it
-  // predates the mutation: the preview cannot prove that a worker does not
-  // rely on the state the grooming moved.
-  const claim = claimingAgent(liveLabels);
-  if (claim !== null) {
-    return refuse("in_progress", `the issue is claimed by ${claim} and work is in progress`);
   }
   if (dimensions.every((dimension) => dimension.state === "at-target")) {
     return {
