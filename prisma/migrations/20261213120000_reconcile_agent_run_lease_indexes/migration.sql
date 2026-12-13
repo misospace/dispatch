@@ -7,9 +7,12 @@
 -- `prisma migrate diff` of a freshly deployed database against the schema
 -- reported drift.
 --
--- Additive only: five ordinary CREATE INDEX statements, no column drop or
--- type change, so `prisma migrate deploy` is safe against a database at
--- any earlier revision.
+-- Additive only: five ordinary CREATE INDEX IF NOT EXISTS statements, no
+-- column drop or type change, so `prisma migrate deploy` is safe against a
+-- database at any earlier revision. IF NOT EXISTS follows the repo's
+-- repair-migration precedent (20260824000000_repair_current_lane_indexes)
+-- and keeps the deploy safe on environments provisioned by `prisma db
+-- push`, which already carry the schema-declared indexes.
 --
 -- Scope: only the five indexes are reconciled here (#1859's acceptance
 -- criterion: additive only, no drops or type changes). The remaining
@@ -32,8 +35,8 @@
 -- block; a Helm upgrade runs the same build in the pre-install/pre-upgrade
 -- migrate Job while old replicas still serve traffic, so expect writes to
 -- those tables to block for the duration of the build.
-CREATE INDEX "AgentRun_agentName_idx" ON "AgentRun"("agentName");
-CREATE INDEX "AgentRun_runType_idx" ON "AgentRun"("runType");
-CREATE INDEX "AgentRun_status_idx" ON "AgentRun"("status");
-CREATE INDEX "AgentRun_createdAt_idx" ON "AgentRun"("createdAt");
-CREATE INDEX "Lease_agentName_expiredAt_idx" ON "Lease"("agentName", "expiredAt");
+CREATE INDEX IF NOT EXISTS "AgentRun_agentName_idx" ON "AgentRun"("agentName");
+CREATE INDEX IF NOT EXISTS "AgentRun_runType_idx" ON "AgentRun"("runType");
+CREATE INDEX IF NOT EXISTS "AgentRun_status_idx" ON "AgentRun"("status");
+CREATE INDEX IF NOT EXISTS "AgentRun_createdAt_idx" ON "AgentRun"("createdAt");
+CREATE INDEX IF NOT EXISTS "Lease_agentName_expiredAt_idx" ON "Lease"("agentName", "expiredAt");
