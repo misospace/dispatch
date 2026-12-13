@@ -1,12 +1,13 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 import { authedFetch } from "@/lib/client-auth";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { AlertTriangle, ExternalLink, PauseCircle, RefreshCw } from "lucide-react";
+import { prFixHandedOutAtCurrentGeneration } from "@/lib/pr-fix-queue/shared";
 
 interface PrFixItem {
   id: string;
@@ -40,6 +41,9 @@ interface PrFixItem {
   // re-ingestion, an operator requeue, or a maintainer claimant repair
   // resolves it. Shown as blocked-with-reason on an otherwise-QUEUED row.
   claimantAmbiguous?: boolean;
+  // #1840: a QUEUED row stamped at its current generation is the operator-releasable hand-out shape.
+  generation?: number;
+  dispatchedGeneration?: number | null;
 }
 
 const PARKED_OUTCOME_LABELS: Record<string, string> = {
@@ -62,6 +66,19 @@ function prTitle(item: PrFixItem): string {
   return item.title ?? `${item.repo}#${item.pr}`;
 }
 
+// Shared per-row identity for the in-flight guard, error banners and confirmations.
+function requeueKey(item: PrFixItem): string {
+  return `${item.repo}#${item.pr}`;
+}
+
+// Per-row record dismissal; identity-preserving when the key is absent.
+function withoutKey<T>(prev: Record<string, T>, key: string): Record<string, T> {
+  if (!(key in prev)) return prev;
+  const next = { ...prev };
+  delete next[key];
+  return next;
+}
+
 function parkedReason(item: PrFixItem): string {
   const outcome = PARKED_OUTCOME_LABELS[item.outcome ?? ""] ?? item.outcome ?? "no progress";
   const attempts = typeof item.fixAttempts === "number" ? item.fixAttempts : null;
@@ -79,8 +96,12 @@ export default function PrFixQueuePage() {
   const [items, setItems] = useState<PrFixItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [requeueingKey, setRequeueingKey] = useState<string | null>(null);
-  const [requeueError, setRequeueError] = useState("");
+  // Per-row requeue state keyed by `requeueKey`; concurrent rows never share in-flight, banner or confirmation state.
+  const [requeueingKeys, setRequeueingKeys] = useState<Set<string>>(new Set());
+  const [requeueErrors, setRequeueErrors] = useState<Record<string, string>>({});
+  const [requeueConfirms, setRequeueConfirms] = useState<Record<string, { item: PrFixItem; message: string; snapshotToken: string }>>({});
+  // Synchronous guard: a fast double activation can reach the handler twice before React re-renders.
+  const requeueInFlight = useRef<Set<string>>(new Set());
 
   const fetchData = useCallback(async () => {
     try {
@@ -103,43 +124,78 @@ export default function PrFixQueuePage() {
     fetchData();
   }, [fetchData]);
 
-  const requeue = useCallback(async (item: PrFixItem) => {
-    const key = `${item.repo}#${item.pr}`;
-    setRequeueingKey(key);
-    setRequeueError("");
-    try {
-      // Fetch the current PR state so we can refuse requeue when the upstream
-      // PR is already merged or closed (consistent with classify_pr_lifecycle
-      // treating those as nothing-left-to-fix).
-      const prRes = await authedFetch(`/api/github/prs/${item.repo}/${item.pr}`).catch(() => null);
-      let isPrMergedOrClosed = false;
-      if (prRes && prRes.ok) {
-        const pr = await prRes.json().catch(() => null);
-        if (pr && (pr.state === "closed" || pr.merged === true || pr.state === "merged")) {
-          isPrMergedOrClosed = true;
+  const dismissRequeueConfirm = useCallback(
+    (key: string) => setRequeueConfirms((prev) => withoutKey(prev, key)),
+    [],
+  );
+
+  const dismissRequeueError = useCallback(
+    (key: string) => setRequeueErrors((prev) => withoutKey(prev, key)),
+    [],
+  );
+
+  const postRequeue = useCallback(
+    async (item: PrFixItem, confirmation?: { snapshotToken: string }) => {
+      const key = requeueKey(item);
+      if (requeueInFlight.current.has(key)) return;
+      requeueInFlight.current.add(key);
+      setRequeueingKeys((prev) => new Set(prev).add(key));
+      setRequeueErrors((prev) => withoutKey(prev, key));
+      dismissRequeueConfirm(key);
+      try {
+        // Fetch the current PR state so we can refuse requeue when the upstream
+        // PR is already merged or closed (consistent with classify_pr_lifecycle
+        // treating those as nothing-left-to-fix).
+        const prRes = await authedFetch(`/api/github/prs/${item.repo}/${item.pr}`).catch(() => null);
+        let isPrMergedOrClosed = false;
+        if (prRes && prRes.ok) {
+          const pr = await prRes.json().catch(() => null);
+          if (pr && (pr.state === "closed" || pr.merged === true || pr.state === "merged")) {
+            isPrMergedOrClosed = true;
+          }
         }
+        const res = await authedFetch("/api/pr-fix-queue/requeue", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            repo: item.repo,
+            pr: item.pr,
+            isPrMergedOrClosed,
+            // A distinct note keeps the confirmed release identifiable in the queue history.
+            note: confirmation ? "writer-death confirmed release from queue page" : "requeue from queue page",
+            // Only the confirmed retry carries these; the snapshot binds the release to the state the prompt named.
+            ...(confirmation ? { confirmWriterDead: true, snapshotToken: confirmation.snapshotToken } : {}),
+          }),
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok) {
+          const confirmSnapshot = typeof data?.confirmSnapshot === "string" && data.confirmSnapshot !== "" ? data.confirmSnapshot : null;
+          const message = data?.error || "Failed to requeue";
+          if (confirmSnapshot) {
+            // A confirmation refusal re-parks this row's prompt with the snapshot the server just named.
+            setRequeueConfirms((prev) => ({ ...prev, [key]: { item, message, snapshotToken: confirmSnapshot } }));
+          } else {
+            throw new Error(message);
+          }
+        } else {
+          await fetchData();
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Failed to requeue";
+        setRequeueErrors((prev) => ({ ...prev, [key]: message }));
+      } finally {
+        requeueInFlight.current.delete(key);
+        setRequeueingKeys((prev) => {
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
       }
-      const res = await authedFetch("/api/pr-fix-queue/requeue", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          repo: item.repo,
-          pr: item.pr,
-          isPrMergedOrClosed,
-          note: "requeue from queue page",
-        }),
-      });
-      const data = await res.json().catch(() => null);
-      if (!res.ok) {
-        throw new Error(data?.error || "Failed to requeue");
-      }
-      await fetchData();
-    } catch (err) {
-      setRequeueError(err instanceof Error ? err.message : "Failed to requeue");
-    } finally {
-      setRequeueingKey(null);
-    }
-  }, [fetchData]);
+    },
+    [fetchData, dismissRequeueConfirm],
+  );
+
+  const requeue = useCallback((item: PrFixItem) => postRequeue(item), [postRequeue]);
 
   const blocked = items.filter((i) => i.status === "BLOCKED");
   const parked = items.filter((i) => i.status === "PARKED");
@@ -171,11 +227,48 @@ export default function PrFixQueuePage() {
           <CardContent className="py-4 text-sm text-destructive">{error}</CardContent>
         </Card>
       )}
-      {requeueError && (
-        <Card className="border-destructive">
-          <CardContent className="py-4 text-sm text-destructive">Requeue failed: {requeueError}</CardContent>
+      {Object.entries(requeueErrors).map(([errorKey, message]) => (
+        <Card key={errorKey} className="border-destructive">
+          <CardContent className="py-4 text-sm text-destructive flex items-center justify-between gap-2">
+            <span className="flex min-w-0 items-center gap-2">
+              <Badge variant="destructive" className="shrink-0">{errorKey}</Badge>
+              <span className="min-w-0 break-words">Requeue failed: {message}</span>
+            </span>
+            <Button size="sm" variant="outline" className="shrink-0" onClick={() => dismissRequeueError(errorKey)}>
+              Dismiss
+            </Button>
+          </CardContent>
         </Card>
-      )}
+      ))}
+      {Object.entries(requeueConfirms).map(([confirmKey, confirm]) => (
+        <Card key={confirmKey} className="border-yellow-400">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2">
+              Requeue needs confirmation
+              <Badge className="bg-yellow-100 text-yellow-700">
+                {confirm.item.repo}#{confirm.item.pr}
+              </Badge>
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            {/* Shown verbatim so the operator confirms the exact holders the API named. */}
+            <p className="text-sm">{confirm.message}</p>
+            <p className="text-sm text-muted-foreground">
+              This generation was handed to a worker. Confirm only if that worker
+              is gone — releasing now fences out any report the worker still sends
+              as a stale generation.
+            </p>
+            <div className="flex gap-2">
+              <Button size="sm" onClick={() => postRequeue(confirm.item, { snapshotToken: confirm.snapshotToken })}>
+                Confirm writer is dead — release
+              </Button>
+              <Button size="sm" variant="outline" onClick={() => dismissRequeueConfirm(confirmKey)}>
+                Cancel
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+      ))}
 
       <Card className={blocked.length > 0 ? "border-destructive" : ""}>
         <CardHeader>
@@ -214,10 +307,10 @@ export default function PrFixQueuePage() {
                         size="sm"
                         variant="outline"
                         onClick={() => requeue(item)}
-                        disabled={requeueingKey === `${item.repo}#${item.pr}`}
+                        disabled={requeueingKeys.has(requeueKey(item))}
                         className="mb-1"
                       >
-                        {requeueingKey === `${item.repo}#${item.pr}` ? "Requeueing…" : "Requeue"}
+                        {requeueingKeys.has(requeueKey(item)) ? "Requeueing…" : "Requeue"}
                       </Button>
                       <div className="font-medium text-sm">{prTitle(item)}</div>
                       <div className="text-xs text-muted-foreground">{item.repo}</div>
@@ -286,10 +379,10 @@ export default function PrFixQueuePage() {
                         size="sm"
                         variant="outline"
                         onClick={() => requeue(item)}
-                        disabled={requeueingKey === `${item.repo}#${item.pr}`}
+                        disabled={requeueingKeys.has(requeueKey(item))}
                         className="mb-1"
                       >
-                        {requeueingKey === `${item.repo}#${item.pr}` ? "Requeueing…" : "Requeue"}
+                        {requeueingKeys.has(requeueKey(item)) ? "Requeueing…" : "Requeue"}
                       </Button>
                       <div className="font-medium text-sm">{prTitle(item)}</div>
                       <div className="text-xs text-muted-foreground">{item.repo}</div>
@@ -379,6 +472,17 @@ export default function PrFixQueuePage() {
                 {queued.map((item) => (
                   <TableRow key={item.id}>
                     <TableCell>
+                      {prFixHandedOutAtCurrentGeneration(item) && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => requeue(item)}
+                          disabled={requeueingKeys.has(requeueKey(item))}
+                          className="mb-1"
+                        >
+                          {requeueingKeys.has(requeueKey(item)) ? "Requeueing…" : "Requeue"}
+                        </Button>
+                      )}
                       <div className="font-medium text-sm">{prTitle(item)}</div>
                       <div className="text-xs text-muted-foreground">{item.repo}</div>
                     </TableCell>

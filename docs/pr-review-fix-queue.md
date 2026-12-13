@@ -518,8 +518,13 @@ as the `pr-fix-sweep` job:
   an explicit `confirmWriterDead: true`, refuses `live`, `settling`, and
   unreadable-ledger attempts, and CAS-pins the generation, the dispatch stamp
   and the exact hand-out/receipt arrays so a receipt rotated in after the read
-  survives untouched. Automatic recovery waits for settlement evidence tied to
-  the current receipt (#1840 stays open).
+  survives untouched. The refusal also carries an opaque SHA-256 fingerprint of
+  that hand-out state. A confirmed retry echoes the fingerprint as
+  `snapshotToken`, and the server refuses a release whose fingerprint no
+  longer matches, so a confirmation that outlived a receipt rotation never
+  releases the new holder. The fingerprint is a digest, so raw receipt tokens
+  never leave the server. Automatic recovery waits for settlement evidence tied
+  to the current receipt (#1840 stays open).
 - A **merged or closed** PR goes `STALE` (nothing left to fix).
 - A **hard-deleted** PR also goes `STALE` (#1641). A hard-deleted PR is in no
   PR listing, so the merged and closed reap never sees the row. Two routes run

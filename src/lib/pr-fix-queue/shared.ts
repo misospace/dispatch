@@ -148,3 +148,17 @@ export function prFixAckLivenessMs(): number {
 export function nowIso(now: Date = new Date()): string {
   return now.toISOString();
 }
+
+/**
+ * The operator-releasable hand-out shape (#1840): a QUEUED row whose dispatch
+ * stamp names its current generation. Shared by the requeue release gate and
+ * the queue page's QUEUED Requeue affordance so the two cannot drift; the API
+ * remains the enforcement point.
+ */
+export function prFixHandedOutAtCurrentGeneration(row: {
+  status: string;
+  generation?: number | null;
+  dispatchedGeneration?: number | null;
+}): boolean {
+  return row.status === "QUEUED" && row.dispatchedGeneration != null && row.dispatchedGeneration === row.generation;
+}
