@@ -267,6 +267,19 @@ function difference(left: string[], right: string[]): string[] {
 }
 
 /**
+ * Whether the live label set shows the inverse already making progress: a
+ * label the undo removes is gone, or one it restores is present. Used only to
+ * read evidence from the confirmation re-read after a write region failed —
+ * never to decide the plan (#1738 review).
+ */
+function inverseProgressObserved(removals: string[], additions: string[], observed: string[]): boolean {
+  const set = new Set(observed);
+  for (const label of removals) if (!set.has(label)) return true;
+  for (const label of additions) if (set.has(label)) return true;
+  return false;
+}
+
+/**
  * The snapshot rows an undo may consume: a tombstoned row, or one whose
  * landing run is no longer the key's latest, describes a pre-state an
  * intervening write already replaced — its inverse would skip that decision.
@@ -446,11 +459,18 @@ export interface UndoExecutionInput {
  * When the locked restore refuses after GitHub writes already landed (a
  * concurrent writer moved a restored column, or the landing receipt advanced),
  * the outcome is partial: the label state stands, the local columns do not.
+ * A failed write region is likewise partial, not a nothing-landed failure, when
+ * the confirmation re-read shows inverse progress or cannot confirm the
+ * post-state; only a guard-lost region or a re-read proving no movement fails.
  */
 export async function applyUndo(input: UndoExecutionInput): Promise<UndoExecution> {
   const { plan, github, store } = input;
   const results = new Map<string, UndoStepResult>();
   let wroteAnything = false;
+  // Whether the fenced region actually entered the forge calls (false when the
+  // guard was lost before any call) — the line between an attempted write and
+  // a proven no-write (#1738 review).
+  let labelWriteAttempted = false;
   let failed = false;
   let firstError: string | null = null;
   // The audit's post-state: the observed pre set is the floor, and only a
@@ -470,6 +490,7 @@ export async function applyUndo(input: UndoExecutionInput): Promise<UndoExecutio
       // call the region carries.
       try {
         const written = await input.fence.run(async () => {
+          labelWriteAttempted = true;
           for (const label of labels.removals) {
             await github.removeLabel(input.repoFullName, input.issueNumber, label);
             wroteAnything = true;
@@ -509,6 +530,22 @@ export async function applyUndo(input: UndoExecutionInput): Promise<UndoExecutio
         labelsPostState = "observed";
       } catch {
         labelsPostState = "unknown";
+      }
+      // A failed write region is not proof that nothing landed: the response of
+      // a committed call can be lost. Read the outcome back (#1738 review) so a
+      // real partial is not reported as a nothing-landed failure. An attempted
+      // write whose post-state could not be confirmed stays a conservative
+      // partial (unknown evidence); only a re-read that shows no inverse
+      // movement, or a guard-lost region that never called the forge, is a
+      // proven no-write.
+      if (failed && labelWriteAttempted) {
+        if (
+          labelsPostState === "unknown" ||
+          (labelsPostState === "observed" &&
+            inverseProgressObserved(labels.removals, labels.additions, labelsAfter))
+        ) {
+          wroteAnything = true;
+        }
       }
     }
   }

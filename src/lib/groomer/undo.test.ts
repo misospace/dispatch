@@ -471,7 +471,7 @@ describe("applyUndo", () => {
     expect(audits[0].errorMessage).toContain("GitHub API error");
   });
 
-  it("fails when the first attempted write fails", async () => {
+  it("reports a conservative partial when the first write fails and the post-state cannot be confirmed", async () => {
     const { store, audits } = fakeStore();
     const { github } = fakeGitHub({ failOnCall: 1 });
     const plan = planUndo({
@@ -495,7 +495,78 @@ describe("applyUndo", () => {
       landingRunId: RUN_ID,
     });
 
+    // The write was attempted and its post-state is unknown — a possible landed
+    // write, never a proven nothing-landed failure (#1738 review).
+    expect(execution.outcome).toBe("partial");
+    const notes = JSON.parse(audits[0].notes) as { outcome: string; labelsPostState: string };
+    expect(notes.outcome).toBe("partial");
+    expect(notes.labelsPostState).toBe("unknown");
+    expect(audits[0].success).toBe(false);
+  });
+
+  it("reports a partial when the first write commits but its response is lost (#1738 review)", async () => {
+    const { store, audits } = fakeStore();
+    // The removal committed on GitHub (status/ready gone) even though the call
+    // threw; the confirmation re-read shows the inverse progress.
+    const { github } = fakeGitHub({ failOnCall: 1, postWriteLabels: [] });
+    const plan = planUndo({
+      snapshots: [LABELS_ROW],
+      liveLabels: ["status/ready"],
+      liveIssue: LIVE_ISSUE,
+    });
+
+    const execution = await applyUndo({
+      plan,
+      github,
+      store,
+      fence: fakeFence(),
+      applicationKey: KEY,
+      repoFullName: "org/repo",
+      issueNumber: 42,
+      issueId: "issue-1",
+      actor: "operator",
+      snapshots: [LABELS_ROW],
+      observedLabelsBefore: ["status/ready"],
+      landingRunId: RUN_ID,
+    });
+
+    expect(execution.outcome).toBe("partial");
+    expect(audits[0].afterLabels).toEqual([]);
+    const notes = JSON.parse(audits[0].notes) as { outcome: string; labelsPostState: string };
+    expect(notes.outcome).toBe("partial");
+    expect(notes.labelsPostState).toBe("observed");
+  });
+
+  it("fails only for a proven no-write: the first write fails and the re-read shows no movement", async () => {
+    const { store, audits } = fakeStore();
+    // The write threw before landing anything, and the confirmation re-read
+    // proves the labels are unchanged — nothing landed, so it is not partial.
+    const { github } = fakeGitHub({ failOnCall: 1, postWriteLabels: ["status/ready"] });
+    const plan = planUndo({
+      snapshots: [LABELS_ROW],
+      liveLabels: ["status/ready"],
+      liveIssue: LIVE_ISSUE,
+    });
+
+    const execution = await applyUndo({
+      plan,
+      github,
+      store,
+      fence: fakeFence(),
+      applicationKey: KEY,
+      repoFullName: "org/repo",
+      issueNumber: 42,
+      issueId: "issue-1",
+      actor: "operator",
+      snapshots: [LABELS_ROW],
+      observedLabelsBefore: ["status/ready"],
+      landingRunId: RUN_ID,
+    });
+
     expect(execution.outcome).toBe("failed");
+    const notes = JSON.parse(audits[0].notes) as { outcome: string; labelsPostState: string };
+    expect(notes.outcome).toBe("failed");
+    expect(notes.labelsPostState).toBe("observed");
     expect(audits[0].success).toBe(false);
   });
 
