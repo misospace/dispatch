@@ -431,7 +431,16 @@ The loop stop is a consecutive-stagnation budget, not a lifetime attempt count (
 ## Hand-out acknowledgement and reclamation (#1211)
 
 A hand-out is stamped when `next-task` issues a `followup-pr` task (the item's
-current generation is recorded in `dispatchedGeneration`/`dispatchedAt`). To
+current generation is recorded in `dispatchedGeneration`/`dispatchedAt`). The
+stamp belongs to the hand-out, not the row: **every fresh attempt mints a new
+generation AND clears `dispatchedGeneration`/`dispatchedAt` alongside the
+per-agent hand-out records** (`handoutReceipts`/`agentHandouts`/`handoutAcks`/
+`handoutAckTimes`) and the dispatched-lane stamp (`attemptType`) — all through
+the single `freshAttemptGeneration()` helper. A row that re-entered the queue as
+a fresh attempt but kept a current-generation stamp read as "already handed out
+at this generation", so a completed rebase episode transferring back to its fix
+work (or a #1817 review-lane restore) never re-dispatched until an operator
+requeue (#1864). To
 prove the stamped hand-out reached a live worker, the worker acknowledges it
 **after durably creating the run that owns the work**:
 

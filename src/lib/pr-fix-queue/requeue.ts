@@ -205,10 +205,10 @@ export async function requeuePrFixItem(client: PrFixQueueClient, rawInput: Reque
       handoutAckTimes: [],
       handoutReceipts: [],
       handoutReclaims: 0,
-      // #1840: releasing a handed-out generation ends that hand-out, so the
-      // dispatch stamp must not outlive the generation it named — the fresh
-      // generation is undispatched until a worker picks it up.
-      ...(handedOutAtCurrentGeneration ? { dispatchedGeneration: null, dispatchedAt: null } : {}),
+      // #1840: releasing a handed-out generation ends that hand-out; the
+      // dispatch stamp is released with it by `freshAttemptGeneration()`
+      // (#1864), so the fresh generation is undispatched until a worker picks
+      // it up.
     };
     // #1840: the release of a QUEUED handed-out row is pinned on the
     // generation, the dispatch stamp AND the exact hand-out arrays it read, so

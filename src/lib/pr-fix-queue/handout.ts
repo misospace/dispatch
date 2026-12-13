@@ -31,6 +31,8 @@ export function freshAttemptGeneration(): {
   ciParkFence: null;
   ciParkAt: null;
   attemptType: null;
+  dispatchedGeneration: null;
+  dispatchedAt: null;
 } {
   // A fresh attempt has no hand-out yet, so it has no evidence snapshot: the
   // watermark resets alongside the post-dispatch list and dies only with the
@@ -51,6 +53,14 @@ export function freshAttemptGeneration(): {
   // REBASE attempt (bypassing the gate and its serialization, a fan-out
   // door) or gating an ordinary fresh attempt behind the rebase lane. The
   // lane is stamped by the hand-out itself; a fresh attempt has none.
+  //
+  // #1864: the dispatch stamp belongs to the released hand-out, not to the row,
+  // so it dies with the receipts/handouts/acks it names. A fresh attempt that
+  // kept a current-generation stamp reads as "already handed out" to the
+  // next-task first-hand-out pin, enqueue's `dispatchedThisGeneration`, the
+  // #1817 restore gate and the reclaim sweep, which stranded a re-typed row
+  // (a completed rebase episode transferring back to its fix work) until an
+  // operator requeue.
   return {
     generation: { increment: 1 },
     attemptEvidenceWatermark: null,
@@ -60,6 +70,8 @@ export function freshAttemptGeneration(): {
     ciParkFence: null,
     ciParkAt: null,
     attemptType: null,
+    dispatchedGeneration: null,
+    dispatchedAt: null,
   };
 }
 

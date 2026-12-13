@@ -3446,6 +3446,15 @@ describe("review-lane restore after the rebase prerequisite clears (#1817)", () 
     expect(item.status).toBe("QUEUED");
     expect(item.generation, "a fresh attempt").toBe(3);
     expect(item.conflictState ?? null).toBeNull();
+    // #1864: the settled rebase attempt's acked dispatch stamp must not survive
+    // onto the restored review attempt. A restore that left the stamp in place
+    // kept the row reading as already handed out (idle-reason, enqueue's
+    // dispatchedThisGeneration, the reclaim sweep) until an operator requeue.
+    expect(item.dispatchedGeneration ?? null, "the released hand-out's dispatch stamp is cleared").toBeNull();
+    expect(item.dispatchedAt ?? null).toBeNull();
+    expect(item.agentHandouts, "no hand-out records ride into the fresh attempt").toEqual([]);
+    expect(item.handoutReceipts ?? []).toEqual([]);
+    expect(item.handoutAcks ?? []).toEqual([]);
     expect(item.claimant, "the original ownership is preserved").toBe("pr-author-bot");
     expect(item.feedback).toEqual(["rename the helper"]);
   });
