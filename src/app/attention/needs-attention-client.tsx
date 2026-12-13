@@ -29,7 +29,15 @@ function identity(item: NeedsAttentionItem): string {
   return item.title;
 }
 
-function ItemRow({ item, now }: { item: NeedsAttentionItem; now: string }) {
+function ItemRow({
+  item,
+  now,
+}: {
+  item: NeedsAttentionItem;
+  now: string;
+}) {
+  const escalation = item.unownedEscalation;
+
   return (
     <div className="flex items-start justify-between gap-4 py-2">
       <div className="min-w-0">
@@ -38,6 +46,25 @@ function ItemRow({ item, now }: { item: NeedsAttentionItem; now: string }) {
           <span className="text-muted-foreground text-sm">{identity(item)}</span>
         </div>
         <div className="text-sm text-muted-foreground">{item.reason}</div>
+        {escalation ? (
+          <div className="mt-2 space-y-1 text-sm text-muted-foreground">
+            <div>
+              Blocking PR-fix row: {escalation.repo}#{escalation.pr}
+            </div>
+            <div>To repair the row&apos;s ownership:</div>
+            <ul className="list-disc pl-5">
+              {escalation.ownershipRepair.map((step) => (
+                <li key={step}>{step}</li>
+              ))}
+            </ul>
+            <div>To end the hold on the issue&apos;s lane:</div>
+            <ul className="list-disc pl-5">
+              {escalation.laneDemotion.map((step) => (
+                <li key={step}>{step}</li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
         {item.decision?.question ? (
           <div className="mt-1 text-sm">
             <span className="font-medium">Decision needed:</span> {item.decision.question}

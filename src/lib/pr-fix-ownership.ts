@@ -1,3 +1,5 @@
+import { parsePullRequestReference } from "./lifecycle-backfill";
+
 /**
  * #1569: PR-fix ownership evidence contract.
  *
@@ -16,12 +18,44 @@
  * lane change does not transfer ownership.
  *
  * Provenance of the claimant (resolution order, first match wins):
- * 1. "lease"       — a live `Lease` on the linked issue names the holder.
- * 2. "agent-label" — exactly one distinct `agent/<name>` label on the issue.
- * 3. "owner-label" — exactly one distinct `owner/<name>` label on the issue.
- * 4. "pr-author"   — no linked issue: the PR author login is the fallback
- *                    owner of PR repair work.
- * 5. "operator"    — an explicit operator stamp (recovery path).
+ * 1. "lease"           — a live `Lease` on the linked issue names the holder.
+ * 2. "agent-label"     — exactly one distinct `agent/<name>` label on the issue.
+ * 3. "owner-label"     — exactly one distinct `owner/<name>` label on the issue.
+ * 4. "work-record"     — #1838/#1844 durable fallback: a Lease or AgentWork
+ *    work record on the linked issue whose `prUrl` is THIS PR names an
+ *    authenticated identity tied to the PR. The two kinds carry different
+ *    evidence: `Lease.prUrl` is stamped only by the operator-reassign
+ *    carry-over, so its identity is the agent the operator TRANSFERRED the
+ *    PR work to (the current owner by an explicit operator act, not
+ *    necessarily the publisher); an AgentWork record would name the agent
+ *    an authenticated start act tied to the PR, but no production writer
+ *    stamps `AgentWork.prUrl` today, so that kind is reserved and the read
+ *    is defensive. Current production code stamps neither field on the
+ *    normal path, so the fallback is dormant today and fires only where
+ *    such records exist (#1844 re-review). The record ties the identity to
+ *    the PR itself, so an ordinary claim release cannot strand the row and a
+ *    later unrelated claim by another agent cannot transfer it. Uncorrelated
+ *    claim history (the issue's lifecycle `claim` events) is NOT ownership
+ *    evidence and never resolves (#1844 review): it names who claimed the
+ *    ISSUE, not who ran THIS PR. Execution observations are NOT work records
+ *    and never resolve (#1844 re-review): the observations writer contract
+ *    carries no claim receipt, fence token, or lease data, and the source
+ *    contract forbids telemetry from claiming ownership — a reporter
+ *    identity, including a fix-pr worker reporting its own attempt or a
+ *    stale observer, is telemetry, not publication authority, and can never
+ *    bypass the #1615 human-owned classification. Observations stay
+ *    operator-visible (the maintainer-tier observation listing) as recovery
+ *    hints for the explicit operator assignment below; a row whose only
+ *    surviving evidence was an observation — or whose linked Issue row was
+ *    pruned — takes that operator path instead of auto-resolving. A record
+ *    counts only when its URL VERIFIES as this repo's PR (host, repo and
+ *    number): the URL is the tie, so a URL on another host or naming another
+ *    repo's PR is not evidence (#1844 review). Fires ONLY on a definitive
+ *    no-live-evidence result ("missing") — conflicting evidence still parks
+ *    — and honors the #1615 exclusions.
+ * 5. "pr-author"       — no linked issue: the PR author login is the fallback
+ *                        owner of PR repair work.
+ * 6. "operator"        — an explicit operator stamp (recovery path).
  * Failure states:
  * - "ambiguous" — the available sources DISAGREE (a live lease and a
  *   different agent label, two different agent labels, two different owner
@@ -52,6 +86,19 @@
  * the gate refuses an unresolved row in every mode, so a shipped block
  * always names an identity. The queue listing shows a null `originalClaimant`
  * for a row that still needs recovery.
+ *
+ * The `provenance` value set is descriptive and OPEN inside contract 1: it
+ * names WHY a claimant was recorded, and only the two failure states
+ * ("missing", "ambiguous") refuse — both always carry a NULL claimant. The
+ * authorization signal is the CLAIMANT, never the provenance string, so a
+ * peer that meets a provenance value it does not know (the #1838/#1844
+ * "work-record" value is newer than the first peers that negotiated this
+ * capability) reads the same decision: a claimed row dispatches, an
+ * unclaimed row refuses. No contract bump is owed for an additive value —
+ * the strict negotiation grants exactly one capability version, so a bump
+ * would withhold the whole block from every deployed v1 peer — and this
+ * server's own writer maps any unrecognized source to "legacy", so it never
+ * ships an unknown provenance string.
  */
 
 export const PR_FIX_OWNERSHIP_CONTRACT_VERSION = 1 as const;
@@ -65,6 +112,7 @@ export type PrFixClaimantSource =
   | "lease"
   | "agent-label"
   | "owner-label"
+  | "work-record"
   | "pr-author"
   | "operator";
 
@@ -232,7 +280,109 @@ export function splitClaimantLabels(labels: readonly string[] | null | undefined
 /** Minimal read surface needed to resolve claimant facts (testable). */
 export interface ClaimantFactsClient {
   issue?: { findFirst(args?: any): Promise<{ id: string; labels: string[] } | null | undefined> };
-  lease?: { findFirst(args?: any): Promise<{ agentName: string } | null | undefined> };
+  lease?: {
+    findFirst(args?: any): Promise<{ agentName: string } | null | undefined>;
+    // #1838/#1844: durable work-record read for the PR-correlated fallback.
+    // Optional like the other additive delegates: an absent surface never
+    // fabricates ownership — resolution simply has no correlated fallback.
+    findMany?(args?: any): Promise<Array<{ agentName: string | null; prUrl: string | null }> | null | undefined>;
+  };
+  // #1838/#1844: AgentWork run/report records — the same PR-correlated
+  // evidence family as the lease work records.
+  agentWork?: {
+    findMany?(args?: any): Promise<Array<{ agentName: string | null; prUrl: string | null }> | null | undefined>;
+  };
+}
+
+/** The PR a claimant resolution must be correlated to (the queue row's identity). */
+export interface PrFixClaimRef {
+  /** Queue-folded repo full name (the PR's base repo). */
+  repo: string;
+  /** The PR number the work record must be tied to. */
+  number: number;
+}
+
+/**
+ * True when a stored work-record URL is the referenced PR: the URL parses as
+ * a GitHub PR reference (the html form `https://github.com/<org>/<repo>/pull/<n>`
+ * or the API form `https://api.github.com/repos/<org>/<repo>/pulls/<n>`) and
+ * names THIS repo and number, with the org/repo compared case-insensitively
+ * (#1145 casing convention).
+ *
+ * The HOST is part of the check, not just the path (#1844 review): a record
+ * carrying a URL on some other host is not this repo's PR, however well its
+ * path happens to look. Work records store GitHub URLs; any other shape
+ * (malformed, an issue URL, another host, another repo's PR) is not evidence
+ * for this PR.
+ */
+function prUrlMatchesRef(prUrl: string | null | undefined, repo: string, prNumber: number): boolean {
+  if (typeof prUrl !== "string" || prUrl.trim() === "") return false;
+  const reference = parsePullRequestReference(prUrl);
+  if (!reference) return false;
+  return reference.number === prNumber && reference.repo.toLowerCase() === repo.toLowerCase();
+}
+
+/**
+ * The distinct agent identities of the durable work records tied to the
+ * referenced PR: Lease and AgentWork rows on the issue whose `prUrl` is the
+ * PR. A release deletes the lease row and an expiry tombstone retains it —
+ * either way a record that survives ties the identity to the PR through a
+ * record, so it stays evidence for the PR it names. `Lease.prUrl` is
+ * stamped only by the operator-reassign carry-over: such a record names
+ * the agent the operator transferred the PR work to — an explicit ownership
+ * transfer, not publication history. No production writer stamps either
+ * field on the normal path today, so these records are dormant in
+ * production and the read is defensive (#1844 re-review). A malformed or
+ * absent URL is not evidence. Execution observations are deliberately NOT
+ * read here (#1844 re-review): they are telemetry without ownership
+ * authority.
+ */
+async function readPrCorrelatedWorkRecords(
+  client: ClaimantFactsClient,
+  issueId: string,
+  prRef: PrFixClaimRef,
+): Promise<Set<string>> {
+  const agents = new Set<string>();
+  const collect = (rows: Array<{ agentName: string | null; prUrl: string | null }> | null | undefined) => {
+    for (const record of rows ?? []) {
+      const name = record.agentName?.trim();
+      if (name && prUrlMatchesRef(record.prUrl, prRef.repo, prRef.number)) agents.add(name);
+    }
+  };
+  if (client.lease?.findMany) {
+    collect(
+      await client.lease.findMany({
+        where: { issueId, prUrl: { not: null } },
+        select: { agentName: true, prUrl: true },
+      }),
+    );
+  }
+  if (client.agentWork?.findMany) {
+    collect(
+      await client.agentWork.findMany({
+        where: { issueId, prUrl: { not: null } },
+        select: { agentName: true, prUrl: true },
+      }),
+    );
+  }
+  return agents;
+}
+
+/**
+ * Resolve a set of PR-tied agent identities to a claimant decision: one
+ * eligible identity resolves as "work-record"; two distinct eligible
+ * identities are conflicting publication evidence and park as "ambiguous"
+ * instead of picking a representative; none stays unresolved. Excluded
+ * (#1615) names never resolve and never manufacture the ambiguity.
+ */
+function claimantFromWorkRecordAgents(
+  agents: ReadonlySet<string>,
+  options?: ClaimantResolutionOptions,
+): ClaimantResolution | null {
+  const eligible = [...agents].filter((name) => !isExcludedClaimant(name, options));
+  if (eligible.length === 1) return { state: "resolved", claimant: eligible[0], source: "work-record" };
+  if (eligible.length > 1) return { state: "ambiguous" };
+  return null;
 }
 
 /**
@@ -242,6 +392,10 @@ export interface ClaimantFactsClient {
  * store a confident failure state either.
  * `repo` is the queue-folded repo; `Issue.repository.fullName` keeps GitHub
  * casing, so the issue lookup matches case-insensitively (#1145 convention).
+ * `prRef` is the PR the row is about: the durable work-record fallback
+ * correlates its evidence to THAT PR, so it is passed at every queue-side
+ * resolution point. Without it the fallback has nothing to correlate to and
+ * resolution stays at the live evidence.
  */
 export async function resolvePrFixClaimantFacts(
   client: ClaimantFactsClient,
@@ -249,6 +403,7 @@ export async function resolvePrFixClaimantFacts(
   issueNumber: number,
   now: Date = new Date(),
   options?: ClaimantResolutionOptions,
+  prRef?: PrFixClaimRef | null,
 ): Promise<ClaimantResolution | null> {
   try {
     const row = await client.issue?.findFirst({
@@ -259,9 +414,14 @@ export async function resolvePrFixClaimantFacts(
       select: { id: true, labels: true },
     });
     if (!row) {
-      // No issue row is a DEFINITIVE "no source": like the #1503 missing-row
-      // rule, a pruned row cannot conceal a live claim, and treating it as a
-      // read failure would strand the row forever.
+      // No issue row is a DEFINITIVE "no live source": like the #1503
+      // missing-row rule, a pruned row cannot conceal a live claim, and
+      // treating it as a read failure would strand the row forever. The
+      // Lease/AgentWork work records need the linked issue, and execution
+      // observations are telemetry, not ownership evidence (#1844
+      // re-review) — a pruned row whose only surviving evidence was an
+      // observation takes the explicit operator-recovery path instead of
+      // auto-resolving.
       return { state: "missing" };
     }
     const { agentLabelNames, ownerLabelNames } = splitClaimantLabels(row.labels as string[]);
@@ -274,7 +434,29 @@ export async function resolvePrFixClaimantFacts(
       });
       leaseAgent = lease?.agentName ?? null;
     }
-    return resolveClaimantFromIssueFacts({ leaseAgent, agentLabelNames, ownerLabelNames }, options);
+    const live = resolveClaimantFromIssueFacts({ leaseAgent, agentLabelNames, ownerLabelNames }, options);
+    if (live.state !== "missing") return live;
+    // #1838/#1844: the live assignment evidence (lease / labels) is transient —
+    // an ordinary claim release removes it, and #1695 invalidation clears the
+    // agent-label-derived claimant with it, stranding the row unresolved. The
+    // durable fallback is the PR-correlated work record: a Lease or AgentWork
+    // row on the issue whose `prUrl` is THIS PR names an authenticated
+    // identity tied to the PR (a lease work record names the agent the
+    // operator reassigned the PR work to), and the tie to the PR is what
+    // makes it ownership evidence — a later unrelated claim by another agent
+    // (or a human board claim) never transfers it, and an ordinary release
+    // cannot strand it. Execution observations are NOT consulted: telemetry
+    // carries no ownership authority (#1844 re-review).
+    // The issue's lifecycle `claim` events are NOT consulted: they name who
+    // claimed the ISSUE, with no PR/publication/attempt correlation, and
+    // representing them as original PR ownership is exactly the fabrication
+    // #1844 review refuses (#1838). The fallback fires ONLY on a definitive
+    // no-live-evidence result: conflicting/ambiguous evidence still parks, an
+    // excluded (#1615) name never resolves, and a failed read propagates to
+    // the catch below (nothing is recorded).
+    if (!prRef) return live;
+    const workRecordAgents = await readPrCorrelatedWorkRecords(client, row.id, prRef);
+    return claimantFromWorkRecordAgents(workRecordAgents, options) ?? live;
   } catch {
     return null;
   }
@@ -286,6 +468,8 @@ export async function resolvePrFixClaimantFacts(
  * issue read returns "unavailable" — nothing is recorded, and a later
  * ingestion/recovery re-resolves it, so a transient database error can never
  * be stored as a provenance the row does not actually have.
+ * `prRef` carries the row's PR identity so the durable work-record fallback
+ * can correlate its evidence to the PR the row is about (#1844).
  */
 export async function resolveIngestionClaimant(
   client: ClaimantFactsClient,
@@ -294,9 +478,10 @@ export async function resolveIngestionClaimant(
   prAuthor: string | null | undefined,
   now: Date = new Date(),
   options?: ClaimantResolutionOptions,
+  prRef?: PrFixClaimRef | null,
 ): Promise<ClaimantResolution> {
   if (issueNumber !== null && issueNumber !== undefined) {
-    const resolved = await resolvePrFixClaimantFacts(client, repo, issueNumber, now, options);
+    const resolved = await resolvePrFixClaimantFacts(client, repo, issueNumber, now, options, prRef);
     if (resolved) return resolved;
     return { state: "unavailable" };
   }
@@ -330,7 +515,7 @@ export function prFixOwnershipEvidence(row: {
   if (claimant !== null) {
     const source = row.claimantSource;
     provenance =
-      source === "lease" || source === "agent-label" || source === "owner-label" || source === "pr-author" || source === "operator"
+      source === "lease" || source === "agent-label" || source === "owner-label" || source === "work-record" || source === "pr-author" || source === "operator"
         ? source
         // A claimant with an unknown/absent source is still a recorded
         // identity; the honest provenance is "legacy" (pre-contract write).
@@ -370,15 +555,23 @@ export function ownershipAuthorizesHandout(evidence: PrFixOwnershipEvidence): bo
  * auto-offered to a connector pool that cannot own it.
  *
  * Sources that DO authenticate the identity through Dispatch's own API are
- * never classified human: a live `lease` holder and an `operator` stamp are
- * bearer-authenticated acts, so they are worker identities by construction.
+ * never classified human: a live `lease` holder, a `work-record` worker (the
+ * record is written through an authenticated Dispatch act — today only the
+ * operator-reassign carry-over), and an `operator` stamp are
+ * bearer-authenticated acts, so they are worker identities by construction. Execution observations never resolve and never
+ * reach this classification (#1844 re-review): telemetry is not an
+ * authenticated ownership act.
  *
  * Fail-open by design: with NO worker identity space configured (an empty
  * set — `DISPATCH_PR_FIX_AGENTS` unset or empty), classification is
  * unavailable and nothing is human-owned, which preserves the unclassified
  * dispatch behavior for deployments that have not declared the space.
  */
-const UNAUTHENTICATED_CLAIMANT_SOURCES: ReadonlySet<string> = new Set(["agent-label", "owner-label", "pr-author"]);
+const UNAUTHENTICATED_CLAIMANT_SOURCES: ReadonlySet<string> = new Set([
+  "agent-label",
+  "owner-label",
+  "pr-author",
+]);
 
 export function claimantIsHumanOwned(
   evidence: PrFixOwnershipEvidence,

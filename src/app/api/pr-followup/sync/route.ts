@@ -7,7 +7,7 @@ import { getTrackedRepos } from "@/lib/config";
 import { getGitHubToken, fetchPaginated, fetchPullRequests, fetchPullRequestMergeState, fetchFailedJobLogExcerpt, fetchClosedPullRequests, jobIdFromCheckRunUrl, type GithubPR as GithubPRBase } from "@/lib/github";
 import { fetchPullRequestCommitMessages } from "@/lib/github";
 import { fetchPullRequestReviewThreadStates } from "@/lib/github-prs";
-import { processPrFollowupEvents, extractLinkedIssue, isAllowedBotAuthor, ingestMergeConflict, clearResolvedConflictItems } from "@/lib/pr-followup-ingestion";
+import { processPrFollowupEvents, extractLinkedIssue, isAllowedBotAuthor, ingestMergeConflict, clearResolvedConflictItems, linkedIssueNeedsCommitMessages } from "@/lib/pr-followup-ingestion";
 import { enforceRateLimit } from "@/lib/rate-limit";
 import { acquireLock, releaseLock, type AcquiredLock, type LockConflict } from "@/lib/sync-lock";
 
@@ -195,20 +195,34 @@ export async function POST(request: NextRequest) {
       prsScanned += botPrs.length;
 
       for (const pr of botPrs) {
-        // Fall back to the commit messages when the PR carries no reference.
-        // An unlinked PR never reaches follow-up, so a review requesting
-        // changes on it is never queued for a fix.
-        let linkedIssue = extractLinkedIssue(pr);
+        // #1844: resolve the explicit declaration and the corroborated branch
+        // convention FIRST; when neither hits, fetch the commit messages so a
+        // commit's closing declaration cannot lose to an incidental "#N" in the
+        // body (Courier #1070), and only then fall back to the guarded bare
+        // reference. An unlinked PR never reaches follow-up, so a review
+        // requesting changes on it is never queued for a fix.
+        const prFacts = {
+          title: pr.title,
+          body: pr.body,
+          headBranch: pr.head?.ref ?? null,
+          baseRepoFullName: repoFullName,
+        };
+        let linkedIssue = extractLinkedIssue(prFacts, { allowBareReference: false });
         if (linkedIssue === null) {
-          try {
-            const commitMessages = await fetchPullRequestCommitMessages(
-              `${owner}/${repo}`,
-              pr.number,
-            );
-            linkedIssue = extractLinkedIssue({ ...pr, commitMessages });
-          } catch {
-            // Best effort: an unlinked PR is the status quo, not a failure.
+          // The commit fetch is spent only when it can still change the answer
+          // (#1844 review): a title/body naming exactly one issue is taken as
+          // it stands, so the common PR costs no extra GitHub call per cycle.
+          let commitMessages: string[] | null = null;
+          if (linkedIssueNeedsCommitMessages(prFacts)) {
+            try {
+              commitMessages = await fetchPullRequestCommitMessages(`${owner}/${repo}`, pr.number);
+            } catch {
+              // Best effort: the title/body bare reference is the status quo,
+              // not a failure.
+              commitMessages = null;
+            }
           }
+          linkedIssue = extractLinkedIssue(commitMessages ? { ...prFacts, commitMessages } : prFacts);
         }
 
         // Comments, reviews, and check runs are independent — fetch them in
@@ -223,7 +237,12 @@ export async function POST(request: NextRequest) {
         const checksUrl = `${githubApi}/repos/${owner}/${repo}/commits/${pr.head?.ref ?? ""}/check-runs?status=completed&per_page=100`;
         const [comments, reviews, reviewComments, checkRuns, mergeState] = await Promise.all([
           fetchPaginated<GithubComment>(commentsUrl, 100).catch(() => [] as GithubComment[]),
-          fetchPaginated<GithubReview>(reviewsUrl, 100).catch(() => [] as GithubReview[]),
+          // Paginate to the END: GitHub returns reviews oldest-first, so a
+          // record cap truncates the NEWEST reviews — exactly the ones review
+          // evidence ingestion and the #1817 restore-time reconciliation need
+          // (a superseding approval past a cap would read as absent). Same
+          // reason the `fetchPullRequestReviews` adapter paginates fully.
+          fetchPaginated<GithubReview>(reviewsUrl).catch(() => [] as GithubReview[]),
           fetchPaginated<GithubReviewComment>(reviewCommentsUrl, 100).catch(() => [] as GithubReviewComment[]),
           fetchPaginated<GithubCheckRun>(
             checksUrl,
@@ -484,6 +503,18 @@ export async function POST(request: NextRequest) {
               // the head the clearing was observed at, so a re-conflict at this
               // head still reads as a transition rather than a replay.
               headSha: prHeadSha,
+              // #1817 review: the restore-time reconciliation reads the PR's
+              // live reviews — the same read this sweep already made — so a
+              // restore re-reconciles the evidence against the forge instead
+              // of a historical ledger bit. A failed fetch yields [], which
+              // keeps every finding standing (conservative).
+              liveReviews: reviews.map((review) => ({
+                id: review.id == null ? "" : String(review.id),
+                actorLogin: review.user?.login ?? null,
+                state: review.state ?? null,
+                commitId: review.commit_id ?? null,
+                submittedAt: review.submitted_at ?? null,
+              })),
             });
           }
         }

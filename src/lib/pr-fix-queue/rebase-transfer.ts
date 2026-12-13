@@ -477,6 +477,8 @@ export async function transferRebaseEpisodeToFix(
         row.author,
         new Date(),
         rebaseExecutorClaimantExclusion("OTHER"),
+        // #1844: correlate the durable work-record fallback to this row's PR.
+        { repo: row.repo, number: row.pr },
       );
       if (resolution.state === "unavailable") {
         return {
