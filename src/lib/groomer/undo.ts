@@ -805,9 +805,25 @@ export async function undoGroomingApplication(
     );
   }
 
-  const guarded = await deps.mutationGuard.withGuard(record.issueId, "groom-undo", (fence) =>
-    undoUnderGuard(deps, record, input, fence),
-  );
+  // The computed outcome must survive a throw from the guard's own
+  // post-callback cleanup (#1738 review): the guard deletes its anchor on a
+  // leaked throw, but a cleanup failure there must not discard the truth the
+  // service already computed and audited into a bare 500.
+  let completed: UndoServiceResult | null = null;
+  let guarded: { status: "completed"; value: UndoServiceResult } | { status: "busy" };
+  try {
+    guarded = await deps.mutationGuard.withGuard(record.issueId, "groom-undo", (fence) =>
+      undoUnderGuard(deps, record, input, fence).then((result) => {
+        completed = result;
+        return result;
+      }),
+    );
+  } catch (error) {
+    const landed: UndoServiceResult | null = completed;
+    if (!landed) throw error;
+    console.error("Groomer undo guard cleanup failed after the undo completed:", error);
+    guarded = { status: "completed", value: landed };
+  }
   if (guarded.status === "busy") {
     return refused("busy", "Another issue mutation holds this issue", applicationOf(record));
   }
@@ -915,8 +931,15 @@ async function undoUnderGuard(
     };
   } finally {
     // Fenced to the attempt version this undo took: a successor that claimed
-    // the key in the meantime keeps its own status.
-    await deps.applicationStore.releaseUndo(input.applicationKey, release, heldAttempts);
+    // the key in the meantime keeps its own status. A failed release must not
+    // discard the computed outcome into a bare 500 (#1738 review): the key
+    // stays `in_progress` — conservative until its claim window expires, when
+    // a retry converges — and the audit row already holds the durable truth.
+    try {
+      await deps.applicationStore.releaseUndo(input.applicationKey, release, heldAttempts);
+    } catch (error) {
+      console.error("Groomer undo key release failed:", error);
+    }
   }
 }
 

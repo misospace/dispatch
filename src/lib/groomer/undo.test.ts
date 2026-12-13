@@ -154,7 +154,7 @@ function fakeGitHub(options: {
   return { github, calls };
 }
 
-function fakeApplicationStore(initial: { status: string; attempts: number }) {
+function fakeApplicationStore(initial: { status: string; attempts: number }, options: { releaseFails?: boolean } = {}) {
   const state: { status: string; attempts: number; steps?: ApplySteps } = {
     status: initial.status,
     attempts: initial.attempts,
@@ -175,6 +175,7 @@ function fakeApplicationStore(initial: { status: string; attempts: number }) {
       return true;
     },
     releaseUndo: async (_key, release, heldAttempts) => {
+      if (options.releaseFails) throw new Error("release write failed");
       // The fenced release: it lands only while the key still carries the
       // attempt version this undo's claim took.
       if (state.status !== "in_progress" || state.attempts !== heldAttempts) {
@@ -219,7 +220,9 @@ function fakeFence(options: { guardLost?: boolean } = {}): UndoFence & { regions
   return fence;
 }
 
-function fakeMutationGuard(options: { busy?: boolean; guardLost?: boolean } = {}): UndoMutationGuard & {
+function fakeMutationGuard(
+  options: { busy?: boolean; guardLost?: boolean; throwAfterComplete?: boolean } = {},
+): UndoMutationGuard & {
   operations: string[];
   fence: UndoFence & { regions: number };
 } {
@@ -231,7 +234,11 @@ function fakeMutationGuard(options: { busy?: boolean; guardLost?: boolean } = {}
     withGuard: async (_issueId, operation, fn) => {
       operations.push(operation);
       if (options.busy) return { status: "busy" };
-      return { status: "completed", value: await fn(fence) };
+      const value = await fn(fence);
+      // The guard's own post-callback cleanup failing after the undo's work
+      // completed (#1738 review): the throw escapes with the value lost.
+      if (options.throwAfterComplete) throw new Error("guard cleanup failed");
+      return { status: "completed", value };
     },
   };
 }
@@ -1070,6 +1077,75 @@ describe("undoGroomingApplication", () => {
     expect(application.missed).toEqual([]);
     expect(application.state.status).toBe("undone");
     expect(application.state.attempts).toBe(2);
+  });
+
+  it("reports the computed outcome when the key release fails (#1738 review)", async () => {
+    // The audit row already holds the durable truth: a failed release must
+    // not discard the outcome into a bare 500. The key keeps the claim this
+    // undo took — conservative until its window expires, when a retry
+    // converges — so the release failure stays visible in the key's state.
+    const { store, audits } = fakeStore();
+    const { github } = fakeGitHub({ postWriteLabels: ["status/backlog"] });
+    const application = fakeApplicationStore({ status: "applied", attempts: 1 }, { releaseFails: true });
+
+    const result = await undoGroomingApplication(
+      { store, github, applicationStore: application.store, mutationGuard: fakeMutationGuard() },
+      { applicationKey: KEY, actor: "operator" },
+    );
+
+    expect(result.status).toBe("completed");
+    if (result.status !== "completed") return;
+    expect(result.outcome).toBe("complete");
+    expect(result.auditLogId).toBe("audit-1");
+    expect(audits).toHaveLength(1);
+    expect(application.released).toEqual([]);
+    expect(application.state.status).toBe("in_progress");
+  });
+
+  it("reports the computed outcome when the guard's cleanup fails after the undo completed (#1738 review)", async () => {
+    // The guard deletes its anchor on a leaked throw, but its own cleanup
+    // failing there must not discard the computed, audited truth.
+    const { store, audits } = fakeStore();
+    const { github } = fakeGitHub({ postWriteLabels: ["status/backlog"] });
+    const application = fakeApplicationStore({ status: "applied", attempts: 1 });
+
+    const result = await undoGroomingApplication(
+      {
+        store,
+        github,
+        applicationStore: application.store,
+        mutationGuard: fakeMutationGuard({ throwAfterComplete: true }),
+      },
+      { applicationKey: KEY, actor: "operator" },
+    );
+
+    expect(result.status).toBe("completed");
+    if (result.status !== "completed") return;
+    expect(result.outcome).toBe("complete");
+    expect(result.auditLogId).toBe("audit-1");
+    expect(audits).toHaveLength(1);
+    // The key release landed inside the undo, before the guard's cleanup ran.
+    expect(application.released).toEqual(["undone"]);
+  });
+
+  it("propagates a guard failure that happened before the undo completed", async () => {
+    // Nothing landed and no outcome was computed, so the route's catch-all
+    // (a bare 500) is the honest answer: the capture must not swallow it.
+    const { store, audits } = fakeStore();
+    const { github } = fakeGitHub();
+    const application = fakeApplicationStore({ status: "applied", attempts: 1 });
+    const guard = fakeMutationGuard();
+    guard.withGuard = async () => {
+      throw new Error("guard acquisition failed");
+    };
+
+    await expect(
+      undoGroomingApplication(
+        { store, github, applicationStore: application.store, mutationGuard: guard },
+        { applicationKey: KEY, actor: "operator" },
+      ),
+    ).rejects.toThrow("guard acquisition failed");
+    expect(audits).toEqual([]);
   });
 
   it("does not overwrite a successor that claimed the key mid-undo", async () => {
