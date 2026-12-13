@@ -12,9 +12,12 @@
 -- Built with ordinary CREATE INDEX, not CREATE INDEX CONCURRENTLY: Prisma
 -- Migrate runs each migration as one transaction, and CONCURRENTLY is
 -- forbidden inside a transaction block. The build therefore takes a lock
--- that blocks writes on "AuditLog" for its duration, but
+-- that blocks writes on "AuditLog" for its duration (reads are unaffected).
+-- Where that window lands depends on the deploy path:
 -- docker-entrypoint.sh runs `prisma migrate deploy` before the server
 -- starts, so on an instance being started there is no application traffic
--- to block; only other replicas writing during a rolling deploy are
--- affected.
+-- to block; the Helm chart's pre-install/pre-upgrade migrate Job
+-- (charts/dispatch/templates/migrate-job.yaml) runs the same build while
+-- old replicas still serve traffic, so on a Helm upgrade expect AuditLog
+-- writes to block for the duration of the build.
 CREATE INDEX "AuditLog_issueId_action_createdAt_idx" ON "AuditLog"("issueId", "action", "createdAt" DESC);
