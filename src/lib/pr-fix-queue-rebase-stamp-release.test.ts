@@ -774,3 +774,97 @@ describe("#1866 review: a deferred REBASE attempt ends the mechanical lane's epi
     expect(row.conflictState ?? null).toBeNull();
   });
 });
+
+// #1866 review: the deferred REBASE park fires on ANY REBASE-lane deferral
+// (report-resolution keys it on `attemptType`), but a pure rebase row — the
+// shape `ingestMergeConflict` and the merge_state event path create — never
+// carries the #1689 conflict marker, and a review re-observation can retype
+// the row mid-attempt. Gating the sweep's release on the prerequisite marker
+// (type REBASE + conflictState CONFLICTING) stranded exactly those parks
+// behind an operator requeue. The release keys on the park's identity
+// (`isDeferredPrFixPark`), so every deferred park releases like any other.
+describe("#1866 review: the deferred park releases without the prerequisite marker", () => {
+  // The pure rebase row: the standalone dirty PR the reviewer flagged. The
+  // merge-conflict ingestion path never stamps the conflict marker, so the
+  // row is REBASE-typed with no marker at all.
+  function seedPureRebaseRow(client: ReturnType<typeof makeClient>, overrides: Record<string, unknown> = {}) {
+    return seedIncidentRow(client, {
+      conflictState: null,
+      conflictHeadSha: null,
+      conflictFlaggedAt: null,
+      ...overrides,
+    });
+  }
+
+  it("the conflict-clearing sweep settles a marker-less pure rebase park when no review work stands", async () => {
+    const client = makeClient();
+    const row = seedPureRebaseRow(client);
+    client.ledger.length = 0;
+
+    const report = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
+    expect(report.action).toBe("parked");
+    expect(row.status).toBe("PARKED");
+    expect(row.outcome, "fail-closed").toBe("infra_failure");
+    expect(row.conflictState ?? null, "the pure row never carried a marker").toBeNull();
+
+    const cleared = await clearResolvedConflictItems(client, {
+      repoFullName: REPO,
+      prNumber: PR,
+      mergeable: "MERGEABLE",
+      headSha: HEAD_AFTER,
+    });
+    expect(cleared, "the park releases without the marker").toBe(true);
+    expect(row.status, "the rebase episode settled").toBe("FIXED");
+    expect(row.outcome, "the disposition dies with the park").toBeNull();
+    expect(row.conflictState ?? null).toBeNull();
+  });
+
+  it("the conflict-clearing sweep restores a marker-less park whose row was retyped mid-attempt", async () => {
+    const client = makeClient();
+    // The retype shape: dispatched as REBASE (attemptType), then a review
+    // re-observation overwrote the mutable type. No marker, review work stands.
+    const row = seedPureRebaseRow(client, { type: "REVIEW_FEEDBACK" });
+
+    const report = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
+    expect(report.action, "the park keys on the dispatched lane, not the mutable type").toBe("parked");
+    expect(row.status).toBe("PARKED");
+    expect(row.outcome).toBe("infra_failure");
+
+    const cleared = await clearResolvedConflictItems(client, {
+      repoFullName: REPO,
+      prNumber: PR,
+      mergeable: "MERGEABLE",
+      headSha: HEAD_AFTER,
+    });
+    expect(cleared, "the park releases without the marker").toBe(true);
+    expect(row.status, "the standing review work returns to the queue").toBe("QUEUED");
+    expect(row.type, "the review lane keeps its type").toBe("REVIEW_FEEDBACK");
+    expect(row.generation, "a fresh attempt").toBe(GENERATION + 1);
+    expect(row.outcome, "the park is released").toBeNull();
+    expect(row.deferredHeadSha, "the fresh attempt has no deferred baseline").toBeNull();
+    expect(row.feedback).toEqual(["guard the inventory when the source field is missing"]);
+  });
+
+  it("an unverified merge state never releases a marker-less park — the fail-closed hold stands", async () => {
+    const client = makeClient();
+    const row = seedPureRebaseRow(client);
+    client.ledger.length = 0;
+
+    const report = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
+    expect(report.action).toBe("parked");
+
+    // CONFLICTING and UNKNOWN both prove nothing: only a verified MERGEABLE
+    // observation is the prerequisite's success.
+    for (const mergeable of ["CONFLICTING", "UNKNOWN"]) {
+      const cleared = await clearResolvedConflictItems(client, {
+        repoFullName: REPO,
+        prNumber: PR,
+        mergeable,
+        headSha: HEAD_AFTER,
+      });
+      expect(cleared, `${mergeable} clears nothing`).toBe(false);
+    }
+    expect(row.status, "the fail-closed park stands").toBe("PARKED");
+    expect(row.outcome).toBe("infra_failure");
+  });
+});
