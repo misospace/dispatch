@@ -849,6 +849,9 @@ model AuditLog {
   // annotation per (actor, action, issue) on every examined candidate; this
   // keeps that lookup a single ordered seek as the log grows.
   @@index([actor, action, issueId, createdAt(sort: Desc)])
+  // #1857: the undo receipt lookup seeks an issue's rows for one action,
+  // newest first; this composite index keeps that read bounded as the log grows.
+  @@index([issueId, action, createdAt(sort: Desc)])
 }
 
 model IssueLane {

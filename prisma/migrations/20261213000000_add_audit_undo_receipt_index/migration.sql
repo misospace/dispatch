@@ -1,0 +1,20 @@
+-- #1857: index the undo receipt lookup (#1738).
+-- The groomer undo receipt scan reads an issue's AuditLog rows for one
+-- action, newest first (WHERE "issueId" = ? AND "action" = ?
+-- ORDER BY "createdAt" DESC, notes filtered afterwards); without a
+-- composite index that read degrades to a scan of the issue's full audit
+-- history as the log grows. The #1363 index leads with "actor", so it
+-- cannot serve this lookup. This index keeps it a single ordered seek.
+--
+-- Additive only: no column drop or type change, so `prisma migrate deploy`
+-- is safe against a database at any earlier revision.
+--
+-- Built with ordinary CREATE INDEX, not CREATE INDEX CONCURRENTLY: Prisma
+-- Migrate runs each migration as one transaction, and CONCURRENTLY is
+-- forbidden inside a transaction block. The build therefore takes a lock
+-- that blocks writes on "AuditLog" for its duration, but
+-- docker-entrypoint.sh runs `prisma migrate deploy` before the server
+-- starts, so on an instance being started there is no application traffic
+-- to block; only other replicas writing during a rolling deploy are
+-- affected.
+CREATE INDEX "AuditLog_issueId_action_createdAt_idx" ON "AuditLog"("issueId", "action", "createdAt" DESC);
