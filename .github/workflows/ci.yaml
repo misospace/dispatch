@@ -117,6 +117,17 @@ jobs:
         run: npx prisma db execute --file scripts/verify-audit-undo-receipt-index.sql
       - name: Verify current-lane indexes
         run: npx prisma db execute --file scripts/verify-current-lane-indexes.sql
+      # The #1860 defaults reconciliation over the FULL replay: the earlier
+      # migrations still CREATE the four drifted defaults, so this CI assertion
+      # only passes if the DROP DEFAULT statements ran. The Prisma schema never
+      # declared them; every writer supplies the value (or Prisma stamps
+      # @updatedAt), so a re-appearing default means drift returned. The same
+      # script pins the schema-side half: the three TIMESTAMPTZ(6) columns the
+      # @db.Timestamptz(6) annotations describe. Unlike the production-copy
+      # replays below, this runs on the empty database only: DROP DEFAULT is
+      # metadata-only and cannot fail on data shape.
+      - name: Verify the lane/guard defaults and timestamp shape (#1860)
+        run: npx prisma db execute --file scripts/verify-reconcile-lane-guard-defaults-migration.sql
       - name: Create production compatibility database
         run: echo 'CREATE DATABASE dispatch_production;' | npx prisma db execute --stdin
       - name: Verify production migration compatibility
