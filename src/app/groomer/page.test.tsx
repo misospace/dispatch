@@ -58,7 +58,7 @@ function appliedView(overrides: Record<string, unknown> = {}): Record<string, un
     },
     plan: { schemaVersion: 1, format: "grooming-plan", actionability: "ready", ready: true, admission: "implementation", summary: "Ready" },
     precondition: { recorded: true, ok: true, failures: [], checks: [{ name: "issue", status: "passed", detail: "unchanged" }], stale: false, unverifiable: false },
-    application: { applicationKey: "key-1", applyOutcome: "applied", replayed: false, freshApplication: true, applicationCount: 1, lastApplicationAt: "2026-10-10T00:00:00.000Z", structuralLanding: false },
+    application: { applicationKey: "key-1", applyOutcome: "applied", replayed: false, freshApplication: true, applicationCount: 1, lastApplicationAt: "2026-10-10T00:00:00.000Z", structuralLanding: false, applicationStatus: "applied" },
     decision: { close: null, readyPromotion: null, decomposition: null },
     ...overrides,
   };
@@ -619,6 +619,35 @@ describe("Hosted Groomer history page", () => {
     expect(within(panel).getByTestId("undo-unavailable")).toHaveTextContent(
       "No undo offered: this application landed a decomposition or a closure",
     );
+  });
+
+  it("hides the undo control once a settled undo has released the application", async () => {
+    mockFlow({
+      view: appliedView({
+        application: {
+          applicationKey: "key-undone",
+          applyOutcome: "applied",
+          replayed: false,
+          freshApplication: true,
+          applicationCount: 1,
+          lastApplicationAt: "2026-10-10T00:00:00.000Z",
+          structuralLanding: false,
+          applicationStatus: "undone",
+        },
+      }),
+      previewOk: true,
+      previewBody: { undoable: true, reason: null, message: null, dimensions: [] },
+    });
+
+    render(<GroomerHistoryPage />);
+    fireEvent.click(await screen.findByText(/org\/repo#42/));
+    const panel = await screen.findByTestId("run-evidence-panel");
+
+    // The run's own apply outcome still reads `applied`; the application's
+    // current status is what ends the undo affordance (#1739 review).
+    expect(within(panel).queryByTestId("undo-control")).toBeNull();
+    expect(within(panel).getByTestId("undo-already-undone")).toHaveTextContent("already undone");
+    expect(within(panel).queryByTestId("undo-unavailable")).toBeNull();
   });
 
   it("shows the undo control for a noop local landing", async () => {

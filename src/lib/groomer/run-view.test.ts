@@ -298,6 +298,36 @@ describe("buildGroomingRunView", () => {
     expect(labelsOnly.application.structuralLanding).toBe(false);
   });
 
+  it("projects the current application status, newest row first", () => {
+    const undone = buildGroomingRunView(
+      appliedPlanRun({
+        applyOutcome: "applied",
+        applications: [
+          { id: "app-2", status: "undone", createdAt: "2026-10-10T00:00:00.000Z" },
+          { id: "app-1", status: "applied", createdAt: "2026-10-09T00:00:00.000Z" },
+        ],
+      }),
+    );
+    expect(undone.application.applicationStatus).toBe("undone");
+    // The run's own outcome still reads what its attempt did.
+    expect(undone.application.applyOutcome).toBe("applied");
+
+    // Out-of-order rows (a serialized copy) are ordered by their own createdAt.
+    const shuffled = buildGroomingRunView(
+      appliedPlanRun({
+        applications: [
+          { id: "app-1", status: "applied", createdAt: "2026-10-09T00:00:00.000Z" },
+          { id: "app-2", status: "undone", createdAt: "2026-10-10T00:00:00.000Z" },
+        ],
+      }),
+    );
+    expect(shuffled.application.applicationStatus).toBe("undone");
+    expect(shuffled.application.lastApplicationAt).toBe("2026-10-10T00:00:00.000Z");
+
+    const withoutRows = buildGroomingRunView(appliedPlanRun({ applicationKey: "key-1" }));
+    expect(withoutRows.application.applicationStatus).toBeNull();
+  });
+
   it("surfaces a stale-aborted run and what changed", () => {
     const run = appliedPlanRun({
       status: "stale",

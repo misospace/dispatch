@@ -1063,13 +1063,8 @@ function landed(result: ApplyStepResult | undefined): boolean {
   return result?.status === "applied" || result?.status === "replayed";
 }
 
-/**
- * The application status a completed undo leaves behind (dispatch#1738): the
- * mutation is reversed, so the row must not claim it is in effect. A later
- * same-key application re-applies the mutation instead of taking the replay
- * path (which skips every write because the key was "already applied").
- */
-export const UNDONE_APPLICATION_STATUS = "undone";
+// The status a completed undo leaves behind, shared with the read-side run view.
+export { UNDONE_APPLICATION_STATUS } from "./application-status";
 
 /**
  * The recorded steps of an application whose label write an operator undo

@@ -10,6 +10,7 @@ import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ExternalLink, Play, RefreshCw, Loader2, AlertCircle, CheckCircle2, Hash, GitBranch, MessageSquareWarning, ChevronRight, ChevronDown, ShieldAlert, Pin, Link2, Undo2 } from "lucide-react";
 import type { GroomingRunView } from "@/lib/groomer/run-view";
+import { UNDONE_APPLICATION_STATUS } from "@/lib/groomer/application-status";
 
 interface PendingReplyRow {
   id: string;
@@ -157,6 +158,10 @@ const UNDO_LANDED_OUTCOMES: ReadonlySet<string> = new Set(["applied", "partial",
 function undoOffered(run: GroomingRunRow, view: GroomingRunView): boolean {
   if (run.mode === "observe" || run.dryRun) return false;
   if (view.application.structuralLanding) return false;
+  // `applyOutcome` is what this run's attempt did; `applicationStatus` is what
+  // the application is now. A settled undo leaves `undone`, so the control must
+  // not stay up for an application that has nothing left to reverse (#1739).
+  if (view.application.applicationStatus === UNDONE_APPLICATION_STATUS) return false;
   const outcome = view.application.applyOutcome;
   return outcome !== null && UNDO_LANDED_OUTCOMES.has(outcome);
 }
@@ -513,6 +518,13 @@ function RunEvidencePanel({ run }: { run: GroomingRunRow }) {
             invert.
           </p>
         )}
+        {!view.application.structuralLanding &&
+          view.application.applicationStatus === UNDONE_APPLICATION_STATUS && (
+            <p className="mt-2 text-xs text-muted-foreground" data-testid="undo-already-undone">
+              No undo offered: this application was already undone. A later groom with the same plan is a fresh
+              application.
+            </p>
+          )}
       </div>
 
       <div>
