@@ -544,4 +544,72 @@ describe("Hosted Groomer history page", () => {
 
     expect(within(panel).queryByTestId("undo-control")).toBeNull();
   });
+
+  it("shows no undo control for runs whose application never landed", async () => {
+    const cases = [
+      { run: { dryRun: true }, outcome: "dry_run" },
+      { run: { mode: "observe" }, outcome: "would_replay" },
+      { run: {}, outcome: "failed" },
+      { run: {}, outcome: "stale" },
+      { run: {}, outcome: "unverifiable" },
+      { run: {}, outcome: "replayed" },
+      { run: {}, outcome: "busy" },
+    ];
+    for (const [index, testCase] of cases.entries()) {
+      const issueNumber = 100 + index;
+      mockAuthedFetch.mockImplementation((url: string) => {
+        if (String(url).includes("/api/groomer/runs")) {
+          return Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve([
+                baseRun({
+                  id: `run-${index}`,
+                  issueNumber,
+                  ...testCase.run,
+                  view: appliedView({
+                    application: {
+                      applicationKey: `key-${index}`,
+                      applyOutcome: testCase.outcome,
+                      replayed: testCase.outcome === "replayed",
+                      freshApplication: false,
+                      applicationCount: 1,
+                      lastApplicationAt: "2026-10-10T00:00:00.000Z",
+                    },
+                  }),
+                }),
+              ]),
+          });
+        }
+        return Promise.resolve({ ok: true, json: () => Promise.resolve([]) });
+      });
+
+      const { unmount } = render(<GroomerHistoryPage />);
+      fireEvent.click(await screen.findByText(new RegExp(`org/repo#${issueNumber}`)));
+      const panel = await screen.findByTestId("run-evidence-panel");
+      expect(within(panel).queryByTestId("undo-control")).toBeNull();
+      unmount();
+    }
+  });
+
+  it("shows the undo control for a noop local landing", async () => {
+    mockFlow({
+      view: appliedView({
+        application: {
+          applicationKey: "key-noop",
+          applyOutcome: "noop",
+          replayed: false,
+          freshApplication: false,
+          applicationCount: 1,
+          lastApplicationAt: "2026-10-10T00:00:00.000Z",
+        },
+      }),
+      previewOk: true,
+      previewBody: { undoable: true, reason: null, message: null, dimensions: [] },
+    });
+
+    await expandRunAndOpenUndo();
+
+    expect(await screen.findByTestId("undo-confirm")).toBeInTheDocument();
+  });
 });

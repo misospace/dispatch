@@ -143,6 +143,20 @@ function UndoDimensionList({ dimensions }: { dimensions: UndoPreviewDimension[] 
   );
 }
 
+/** The apply outcomes that mean a mutation landed; mirrors the preview endpoint's landed set (#1739). */
+const UNDO_LANDED_OUTCOMES: ReadonlySet<string> = new Set(["applied", "partial", "noop"]);
+
+/**
+ * Run-side gate (#1739): the control appears only when this run landed a
+ * mutation, so observe-mode, dry-run, stale, failed, replayed and busy runs
+ * never offer an undo. The preview endpoint still decides final undoability.
+ */
+function undoOffered(run: GroomingRunRow, view: GroomingRunView): boolean {
+  if (run.mode === "observe" || run.dryRun) return false;
+  const outcome = view.application.applyOutcome;
+  return outcome !== null && UNDO_LANDED_OUTCOMES.has(outcome);
+}
+
 /**
  * Undo control for one landed grooming application (#1739). Preview first,
  * confirm on the per-field diff, then execute; the preview endpoint decides
@@ -476,7 +490,7 @@ function RunEvidencePanel({ run }: { run: GroomingRunRow }) {
             </div>
           )}
         </div>
-        {view.application.applicationKey && (
+        {view.application.applicationKey && undoOffered(run, view) && (
           <UndoControl applicationKey={view.application.applicationKey} />
         )}
       </div>
