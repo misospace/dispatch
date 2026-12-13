@@ -302,3 +302,84 @@ describe("toPersistedLinkedPrHealth", () => {
     expect(persisted.linkedPrReviewDecision).toBe("APPROVED");
   });
 });
+
+describe("computeLinkedPrHealth — reviewer-observation intake (#1833)", () => {
+  const base = {
+    url: "https://github.com/org/repo/pull/9",
+    number: 9,
+    state: "open" as const,
+    draft: false,
+    mergedAt: null,
+    mergeStateStatus: "blocked",
+    checkFailures: [],
+  };
+
+  it("counts CHANGES_REQUESTED as follow-up when no reviewer observation exists", () => {
+    const result = computeLinkedPrHealth({ ...base, reviewDecision: "CHANGES_REQUESTED" });
+    expect(result?.needsFollowup).toBe(true);
+    expect(result?.followupReasons).toContain("changes_requested");
+    expect(result?.deferredSignals).toEqual([]);
+  });
+
+  it("withholds changes_requested for a current-head reviewer hold", () => {
+    const result = computeLinkedPrHealth({
+      ...base,
+      reviewDecision: "CHANGES_REQUESTED",
+      reviewerObservation: { actionable: false },
+    });
+    expect(result?.needsFollowup).toBe(false);
+    expect(result?.followupReasons).not.toContain("changes_requested");
+    expect(result?.deferredSignals).toContain("reviewer_hold_no_pr_owned_findings");
+  });
+
+  it("keeps changes_requested when the reviewer envelope carries findings", () => {
+    const result = computeLinkedPrHealth({
+      ...base,
+      reviewDecision: "CHANGES_REQUESTED",
+      reviewerObservation: { actionable: true },
+    });
+    expect(result?.needsFollowup).toBe(true);
+    expect(result?.followupReasons).toContain("changes_requested");
+  });
+
+  it("defers a failing reviewer-job check out of the follow-up signal", () => {
+    process.env.PR_REVIEW_CHECK_NAMES = "review,ai pr review";
+    try {
+      const result = computeLinkedPrHealth({
+        ...base,
+        reviewDecision: null,
+        checkFailures: [
+          { name: "review", conclusion: "failure" },
+          { name: "AI PR Review", conclusion: "timed_out" },
+        ],
+      });
+      expect(result?.needsFollowup).toBe(false);
+      expect(result?.failingChecks).toEqual([]);
+      expect(result?.deferredSignals).toContain("reviewer_check_failure:review");
+      expect(result?.deferredSignals).toContain("reviewer_check_failure:AI PR Review");
+    } finally {
+      delete process.env.PR_REVIEW_CHECK_NAMES;
+    }
+  });
+
+  it("keeps genuine PR-owned check failures and pairs merge states with them", () => {
+    process.env.PR_REVIEW_CHECK_NAMES = "review";
+    try {
+      const result = computeLinkedPrHealth({
+        ...base,
+        mergeStateStatus: "unstable",
+        reviewDecision: null,
+        checkFailures: [
+          { name: "test", conclusion: "failure" },
+          { name: "review", conclusion: "failure" },
+        ],
+      });
+      expect(result?.needsFollowup).toBe(true);
+      expect(result?.followupReasons).toContain("failing_checks");
+      expect(result?.followupReasons).toContain("merge_state_unstable");
+      expect(result?.deferredSignals).toContain("reviewer_check_failure:review");
+    } finally {
+      delete process.env.PR_REVIEW_CHECK_NAMES;
+    }
+  });
+});

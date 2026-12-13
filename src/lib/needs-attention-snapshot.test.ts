@@ -1,4 +1,4 @@
-import { describe, expect, it, vi, beforeEach } from "vitest";
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 
 const { mocks, writes } = vi.hoisted(() => {
   const writeMethodNames = ["create", "update", "updateMany", "upsert", "delete", "deleteMany"] as const;
@@ -18,6 +18,7 @@ const { mocks, writes } = vi.hoisted(() => {
     agentExecution: delegate({ findMany: vi.fn() }),
     ownershipReleaseIntent: delegate({ findMany: vi.fn() }),
     noPrConclusion: delegate({ findMany: vi.fn() }),
+    issue: delegate({ findMany: vi.fn() }),
   };
   return { mocks, writes };
 });
@@ -25,6 +26,7 @@ const { mocks, writes } = vi.hoisted(() => {
 vi.mock("@/lib/prisma", () => ({ prisma: mocks }));
 
 import { collectNeedsAttentionSnapshot } from "./needs-attention-snapshot";
+import { resetLaneConfig, setLaneConfig } from "./lane-config";
 
 const NOW = new Date("2026-11-04T12:00:00.000Z");
 
@@ -83,6 +85,34 @@ const NO_PR_ROW = {
   },
 };
 
+const HOLD_ROW = {
+  id: "hold1",
+  repo: "org/repo",
+  pr: 7,
+  issue: 42,
+  claimant: null,
+  claimantSource: "missing",
+  demotionDeferredAt: new Date("2026-11-04T06:00:00.000Z"),
+  demotionDeferredIssue: null,
+};
+
+const ESCALATION_ISSUE_ROW = {
+  number: 42,
+  title: "Design the API",
+  url: "https://github.com/org/repo/issues/42",
+  currentLane: "frontier",
+  repository: { fullName: "org/repo" },
+};
+
+/** A lane set with an explicit escalation lane (#1713's precondition). */
+const MULTI_LANE = {
+  lanes: [
+    { id: "local", title: "Local", claimable: true, role: "default" as const },
+    { id: "frontier", title: "Frontier", claimable: true, role: "escalation" as const },
+    { id: "backlog", title: "Backlog", claimable: false },
+  ],
+};
+
 describe("collectNeedsAttentionSnapshot", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -90,6 +120,7 @@ describe("collectNeedsAttentionSnapshot", () => {
     mocks.agentExecution.findMany.mockResolvedValue([]);
     mocks.ownershipReleaseIntent.findMany.mockResolvedValue([]);
     mocks.noPrConclusion.findMany.mockResolvedValue([]);
+    mocks.issue.findMany.mockResolvedValue([]);
   });
 
   it("selects only the two human-unblockable PR-fix statuses", async () => {
@@ -233,5 +264,194 @@ describe("collectNeedsAttentionSnapshot", () => {
     for (const write of writes) {
       expect(write).not.toHaveBeenCalled();
     }
+  });
+
+  describe("held-escalation rows (#1797)", () => {
+    afterEach(() => {
+      resetLaneConfig();
+      delete process.env.DISPATCH_PR_FIX_AGENTS;
+    });
+
+    it("selects only escalation rows the demotion deferred for a missing claimant", async () => {
+      setLaneConfig(MULTI_LANE);
+      await collectNeedsAttentionSnapshot(NOW);
+
+      const holdCall = (mocks.prFixQueueItem.findMany.mock.calls as [Record<string, unknown>?][]).find(
+        ([arg]) => (arg?.where as Record<string, unknown> | undefined)?.demotionDeferredReason !== undefined,
+      );
+      expect(holdCall?.[0]).toEqual(
+        expect.objectContaining({
+          where: {
+            lane: "ESCALATED",
+            type: { not: "REBASE" },
+            demotionDeferredReason: "claimant-unresolved",
+            demotionDeferredAt: { not: null },
+          },
+          select: expect.objectContaining({
+            claimant: true,
+            claimantSource: true,
+            demotionDeferredAt: true,
+            demotionDeferredIssue: true,
+          }),
+        }),
+      );
+    });
+
+    it("stays inert with no explicit escalation lane: no issue read, no item", async () => {
+      // A lane set declaring no escalation lane runs no #1713 demotion, so nothing
+      // can be held (#1503's explicitness rule). Set explicitly: this file shares
+      // the lane-config module, so "whatever the default is" is not a premise.
+      resetLaneConfig();
+      mocks.prFixQueueItem.findMany.mockResolvedValue([HOLD_ROW]);
+
+      const snapshot = await collectNeedsAttentionSnapshot(NOW);
+
+      expect(snapshot.items).toEqual([]);
+      expect(mocks.issue.findMany).not.toHaveBeenCalled();
+    });
+
+    it("surfaces the held issue, identified by the issue and actionable on the row", async () => {
+      setLaneConfig(MULTI_LANE);
+      mocks.prFixQueueItem.findMany.mockImplementation((args: { where?: Record<string, unknown> }) =>
+        Promise.resolve(args?.where?.lane === "ESCALATED" ? [HOLD_ROW] : []),
+      );
+      mocks.issue.findMany.mockResolvedValue([ESCALATION_ISSUE_ROW]);
+
+      const snapshot = await collectNeedsAttentionSnapshot(NOW);
+
+      expect(snapshot.items).toHaveLength(1);
+      const item = snapshot.items[0];
+      expect(item.category).toBe("unowned_escalation");
+      expect(item.id).toBe("unowned_escalation:hold1");
+      expect(item.title).toBe("Design the API");
+      expect(item.issueNumber).toBe(42);
+      expect(item.prNumber).toBeNull();
+      expect(item.url).toBe("https://github.com/org/repo/issues/42");
+      expect(item.ageStartedAt).toBe("2026-11-04T06:00:00.000Z");
+      expect(item.unownedEscalation?.repo).toBe("org/repo");
+      expect(item.unownedEscalation?.pr).toBe(7);
+    });
+
+    it("asks for the linked issues case-insensitively on repo (#1145 casing rule)", async () => {
+      setLaneConfig(MULTI_LANE);
+      mocks.prFixQueueItem.findMany.mockImplementation((args: { where?: Record<string, unknown> }) =>
+        Promise.resolve(args?.where?.lane === "ESCALATED" ? [HOLD_ROW] : []),
+      );
+      mocks.issue.findMany.mockResolvedValue([{ ...ESCALATION_ISSUE_ROW, repository: { fullName: "Org/Repo" } }]);
+
+      const snapshot = await collectNeedsAttentionSnapshot(NOW);
+
+      const args = mocks.issue.findMany.mock.calls[0]?.[0] as {
+        where: { repository: { fullName: { in: unknown[]; mode?: string } }; number: { in: unknown[] } };
+      };
+      expect(args.where.repository.fullName).toEqual({ in: ["org/repo"], mode: "insensitive" });
+      expect(args.where.number).toEqual({ in: [42] });
+      expect(snapshot.items.map((i) => i.id)).toEqual(["unowned_escalation:hold1"]);
+    });
+
+    it("drops a row whose issue is no longer escalation-classified (the stall is gone)", async () => {
+      setLaneConfig(MULTI_LANE);
+      mocks.prFixQueueItem.findMany.mockImplementation((args: { where?: Record<string, unknown> }) =>
+        Promise.resolve(args?.where?.lane === "ESCALATED" ? [HOLD_ROW] : []),
+      );
+      mocks.issue.findMany.mockResolvedValue([{ ...ESCALATION_ISSUE_ROW, currentLane: "local" }]);
+
+      const snapshot = await collectNeedsAttentionSnapshot(NOW);
+
+      expect(snapshot.items).toEqual([]);
+    });
+
+    it("drops a deferral whose row names no issue at all, without reading any issue", async () => {
+      // No stored issue AND no stamped issue: there is no known issue to join
+      // the stall to, so the row cannot be shown.
+      setLaneConfig(MULTI_LANE);
+      mocks.prFixQueueItem.findMany.mockImplementation((args: { where?: Record<string, unknown> }) =>
+        Promise.resolve(
+          args?.where?.lane === "ESCALATED"
+            ? [{ ...HOLD_ROW, issue: null, demotionDeferredIssue: null }]
+            : [],
+        ),
+      );
+
+      const snapshot = await collectNeedsAttentionSnapshot(NOW);
+
+      expect(snapshot.items).toEqual([]);
+      expect(mocks.issue.findMany).not.toHaveBeenCalled();
+    });
+
+    it("surfaces a deferral whose row has no stored issue but a stamped one", async () => {
+      // The demotion holds a row whose stored `issue` is null (the issue comes
+      // from the demotion input), so the stamp names it: the stall must not
+      // disappear from the view.
+      setLaneConfig(MULTI_LANE);
+      mocks.prFixQueueItem.findMany.mockImplementation((args: { where?: Record<string, unknown> }) =>
+        Promise.resolve(
+          args?.where?.lane === "ESCALATED"
+            ? [{ ...HOLD_ROW, issue: null, demotionDeferredIssue: 42 }]
+            : [],
+        ),
+      );
+      mocks.issue.findMany.mockResolvedValue([ESCALATION_ISSUE_ROW]);
+
+      const snapshot = await collectNeedsAttentionSnapshot(NOW);
+
+      expect(snapshot.items).toHaveLength(1);
+      const item = snapshot.items[0];
+      expect(item.id).toBe("unowned_escalation:hold1");
+      expect(item.issueNumber).toBe(42);
+      expect(item.url).toBe("https://github.com/org/repo/issues/42");
+      const args = mocks.issue.findMany.mock.calls[0]?.[0] as {
+        where: { number: { in: number[] } };
+      };
+      expect(args.where.number.in).toEqual([42]);
+    });
+
+    it("prefers the stamped issue over the row's stored one", async () => {
+      // The stamp names the issue the demotion actually held; the stored
+      // `issue` column can lag behind it.
+      setLaneConfig(MULTI_LANE);
+      mocks.prFixQueueItem.findMany.mockImplementation((args: { where?: Record<string, unknown> }) =>
+        Promise.resolve(
+          args?.where?.lane === "ESCALATED"
+            ? [{ ...HOLD_ROW, issue: 7, demotionDeferredIssue: 42 }]
+            : [],
+        ),
+      );
+      mocks.issue.findMany.mockResolvedValue([ESCALATION_ISSUE_ROW]);
+
+      const snapshot = await collectNeedsAttentionSnapshot(NOW);
+
+      expect(snapshot.items).toHaveLength(1);
+      expect(snapshot.items[0].issueNumber).toBe(42);
+      const args = mocks.issue.findMany.mock.calls[0]?.[0] as {
+        where: { number: { in: number[] } };
+      };
+      expect(args.where.number.in).toEqual([42]);
+    });
+
+    it("honours the declared PR-fix worker space when deciding who owns the row", async () => {
+      setLaneConfig(MULTI_LANE);
+      process.env.DISPATCH_PR_FIX_AGENTS = "alpha";
+      mocks.prFixQueueItem.findMany.mockImplementation((args: { where?: Record<string, unknown> }) =>
+        Promise.resolve(
+          args?.where?.lane === "ESCALATED"
+            ? [
+                // A declared worker: dispatchable, so nothing is held for it.
+                { ...HOLD_ROW, id: "owned", claimant: "alpha", claimantSource: "agent-label" },
+                // A name outside the declared space: the gate refuses it, so the
+                // operator has to transfer it.
+                { ...HOLD_ROW, id: "human", claimant: "someone", claimantSource: "owner-label" },
+              ]
+            : [],
+        ),
+      );
+      mocks.issue.findMany.mockResolvedValue([ESCALATION_ISSUE_ROW, { ...ESCALATION_ISSUE_ROW, number: 43 }]);
+
+      const snapshot = await collectNeedsAttentionSnapshot(NOW);
+
+      expect(snapshot.items.map((i) => [i.id, i.unownedEscalation?.pr])).toEqual([
+        ["unowned_escalation:human", 7],
+      ]);
+    });
   });
 });

@@ -17,6 +17,7 @@
  */
 
 import { isUniqueViolation } from "@/lib/prisma-errors";
+import { parsePullRequestReference } from "@/lib/lifecycle-backfill";
 
 // ---------------------------------------------------------------------------
 // Vocabularies
@@ -308,6 +309,16 @@ export function validateExecutionObservation(input: unknown): ExecutionObservati
         "pullRequestUrl must be an http(s) URL",
       );
     }
+  }
+
+  // #1844: store the PR number derived from a GitHub PR URL so the
+  // operator-facing observation telemetry (needs-attention snapshot) can
+  // correlate an execution with its PR. This is NOT claimant evidence —
+  // observations never resolve ownership (#1844 re-review). An explicit wire
+  // number is never overwritten, and a URL that is not a GitHub PR reference
+  // leaves the number null.
+  if (pullRequestNumber === null && pullRequestUrl !== null) {
+    pullRequestNumber = parsePullRequestReference(pullRequestUrl)?.number ?? null;
   }
 
   return {

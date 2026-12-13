@@ -94,7 +94,7 @@ const RUN_CONFIG: HostedGroomerConfig = {
   maxRounds: 1,
   maxSearchResults: 1,
   maxDirEntries: 1,
-  exploration: { maxTotalBytes: 1, maxFileBytes: 1, timeoutMs: 1000, source: "medium", windowTokens: null },
+  exploration: { maxTotalBytes: 1, maxFileBytes: 1, timeoutMs: 1000, source: "medium", overrides: [], windowTokens: null },
   planWindow: resolveStageWindow({
     tokens: null,
     declaredBy: null,

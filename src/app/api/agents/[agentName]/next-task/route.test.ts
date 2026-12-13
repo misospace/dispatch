@@ -1,4 +1,5 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+import { rebaseWorkItem } from "@/lib/pr-fix-rebase";
 import { TEST_AGENT_TOKEN as mockToken, makeDispatchEnvMock, authedRequest } from "@/test/route-helpers";
 
 process.env.DISPATCH_AGENT_TOKEN = mockToken;
@@ -3860,6 +3861,70 @@ describe("GET /api/agents/[agentName]/next-task", () => {
     expect(
       body.reasons.some((entry: string) => entry.includes("Merge conflict flag")),
     ).toBe(false);
+  });
+
+  it("ships the canonical mechanical wall on a prerequisite-flipped REBASE hand-out (#1817)", async () => {
+    // #1817: the prerequisite flip preserves the review work's reason/feedback
+    // on the row (the restore needs them), so the hand-out carries NO persisted
+    // wall. The hand-out boundary composes the canonical #1327 rebase work item
+    // instead: the rebase executor receives the mechanical contract — including
+    // the structured-refusal instruction the model phase depends on — not
+    // review findings it must not act on.
+    const row: any = {
+      ...prFixRow(18),
+      type: "REVIEW_FEEDBACK",
+      attemptType: "REBASE",
+      reason: "Review feedback needs fixes",
+      feedback: ["rename the helper"],
+      conflictState: "CONFLICTING",
+      conflictHeadSha: "e".repeat(40),
+      conflictFlaggedAt: new Date("2026-11-08T16:00:00.000Z"),
+    };
+    mocks.prFixFindMany.mockImplementation(async () => [row]);
+    mocks.prFixFindUnique.mockImplementation(async ({ where }: any) =>
+      where.id === row.id ? { ...row } : null,
+    );
+    const body = await (
+      await GET(request(capableExclusionUrl()), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })
+    ).json();
+    expect(body.type).toBe("followup-pr");
+    expect(body.prFixItem.fixType).toBe("REBASE");
+    const canonical = rebaseWorkItem("CONFLICTING");
+    expect(body.reasons).toEqual([canonical.reason, canonical.feedback]);
+    expect(body.reasons.some((entry: string) => entry.includes("rename the helper")), "the review findings do not ship as rebase work").toBe(
+      false,
+    );
+    expect(body.reasons.some((entry: string) => entry.includes("MECHANICALLY ONLY")), "the structured-refusal contract ships").toBe(
+      true,
+    );
+  });
+
+  it("ships a pure rebase row's persisted wall untouched (#1817)", async () => {
+    // The mirror: a row that IS the mechanical work carries the persisted wall
+    // (reason + feedback ARE the work item), so the hand-out ships them as-is.
+    const canonical = rebaseWorkItem("CONFLICTING");
+    const row: any = {
+      ...prFixRow(19),
+      type: "REBASE",
+      attemptType: "REBASE",
+      reason: canonical.reason,
+      feedback: [canonical.feedback],
+      conflictState: "CONFLICTING",
+      conflictHeadSha: "f".repeat(40),
+      conflictFlaggedAt: new Date("2026-11-08T17:00:00.000Z"),
+    };
+    mocks.prFixFindMany.mockImplementation(async () => [row]);
+    mocks.prFixFindUnique.mockImplementation(async ({ where }: any) =>
+      where.id === row.id ? { ...row } : null,
+    );
+    const body = await (
+      await GET(request(capableExclusionUrl()), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })
+    ).json();
+    expect(body.reasons).toEqual([canonical.reason, canonical.feedback]);
   });
 
   it("ships the conflict flag on a REVIEW_FEEDBACK-dispatched hand-out after the type flipped to REBASE (#1689 review)", async () => {

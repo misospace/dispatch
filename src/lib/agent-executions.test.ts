@@ -247,6 +247,35 @@ describe("validateExecutionObservation", () => {
     ).toBe(42);
   });
 
+  it("derives pullRequestNumber from a GitHub PR URL when the wire omits it (#1844 review)", () => {
+    // The durable claimant fallback correlates observations through the
+    // indexed number; a URL-only report still names the PR, so its number
+    // is stored too.
+    expect(
+      validateExecutionObservation(
+        wireBody({ pullRequestUrl: "https://github.com/org/repo/pull/1070" }),
+      ).pullRequestNumber,
+    ).toBe(1070);
+    expect(
+      validateExecutionObservation(
+        wireBody({ pullRequestUrl: "https://api.github.com/repos/org/repo/pulls/1070" }),
+      ).pullRequestNumber,
+    ).toBe(1070);
+    // An explicit wire number is never overwritten, even when the URL names
+    // a different PR — the row's URL stays the verified tie.
+    expect(
+      validateExecutionObservation(
+        wireBody({ pullRequestNumber: 7, pullRequestUrl: "https://github.com/org/repo/pull/1070" }),
+      ).pullRequestNumber,
+    ).toBe(7);
+    // A URL that is not a GitHub PR reference stays number-less.
+    expect(
+      validateExecutionObservation(
+        wireBody({ pullRequestUrl: "https://gitlab.example.com/org/repo/-/merge_requests/3" }),
+      ).pullRequestNumber,
+    ).toBeNull();
+  });
+
   it("rejects an unparseable observedAt", () => {
     expectInvalidReport(
       () => validateExecutionObservation(wireBody({ observedAt: "nope" })),
