@@ -61,6 +61,7 @@ vi.mock("@/lib/prisma", () => ({ prisma: {} }));
 
 import { clearResolvedConflictItems } from "./pr-followup-ingestion";
 import { resolvePrFixFromAgentReport } from "./pr-fix-queue/report-resolution";
+import { markPrFixItem } from "./pr-fix-queue/settlement";
 import { agentAlreadyHanded, agentHandoutToken, handoutReceipt, stampPrFixDispatch } from "./pr-fix-queue/handout";
 import { evaluatePrFixHandoutOwnership } from "./pr-fix-queue/handout-ownership";
 import { hasInFlightRebaseHandout } from "./pr-fix-queue/queue-read";
@@ -866,5 +867,65 @@ describe("#1866 review: the deferred park releases without the prerequisite mark
     }
     expect(row.status, "the fail-closed park stands").toBe("PARKED");
     expect(row.outcome).toBe("infra_failure");
+  });
+});
+
+// #1866 review: the deferred-park identity (`isDeferredPrFixPark`) keys on
+// PARKED + infra_failure + a recorded deferred head. A generic fail-closed park
+// — an operator mark, or a blocked report whose blockReason is infra_failure —
+// settles a row through `markPrFixItem`, NOT the deferred settlement, so it must
+// not carry the deferred marker. Left behind, it would make the
+// conflict-clearing sweep read this operational hold as a deferred park and
+// auto-reopen it on a MERGEABLE observation — reopening a hold #1253 says PR
+// evidence never reopens. The fix sheds the marker at the generic park.
+describe("#1866 review: a generic fail-closed park is not a deferred park", () => {
+  it("a generic infra_failure park on a deferred row sheds the marker and is never auto-reopened", async () => {
+    const client = makeClient();
+    // A fix-lane row (review feedback, no conflict marker) with standing review
+    // work: the shape whose deferral records a deferred baseline while the row
+    // stays dispatchable.
+    const row = seedIncidentRow(client, {
+      type: "REVIEW_FEEDBACK",
+      attemptType: "REVIEW_FEEDBACK",
+      conflictState: null,
+      conflictHeadSha: null,
+      conflictFlaggedAt: null,
+      headSha: HEAD_AFTER,
+      stagnationCount: 0,
+    });
+
+    // The worker's success report defers on the merge-state gate: the row stays
+    // QUEUED and records the head it observed as the deferred baseline.
+    const deferred = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
+    expect(deferred.action).toBe("deferred");
+    expect(row.status).toBe("QUEUED");
+    expect(row.deferredHeadSha, "the deferral records its baseline").toBe(HEAD_AFTER);
+
+    // A LATER generic fail-closed park — an operator mark, or a blocked report
+    // carrying blockReason infra_failure — settles the row as PARKED/infra_failure.
+    const marked = await markPrFixItem(client, {
+      repo: REPO,
+      pr: PR,
+      status: "PARKED",
+      outcome: "infra_failure",
+    });
+    expect(marked.mutated).toBe(true);
+    expect(row.status).toBe("PARKED");
+    expect(row.outcome).toBe("infra_failure");
+    // The fix: the generic park sheds the deferred-park marker, so the row is
+    // no longer shaped like a deferred park.
+    expect(row.deferredHeadSha, "the generic park is not a deferred park").toBeNull();
+
+    // A verified MERGEABLE observation must NOT auto-reopen this fail-closed
+    // park: it carries no deferred marker, so the sweep leaves the hold.
+    const cleared = await clearResolvedConflictItems(client, {
+      repoFullName: REPO,
+      prNumber: PR,
+      mergeable: "MERGEABLE",
+      headSha: HEAD_AFTER,
+    });
+    expect(cleared, "a generic fail-closed park is never auto-reopened").toBe(false);
+    expect(row.status, "the operator hold stands").toBe("PARKED");
+    expect(row.outcome, "the fail-closed disposition stands").toBe("infra_failure");
   });
 });
