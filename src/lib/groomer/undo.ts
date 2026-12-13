@@ -228,12 +228,22 @@ export interface UndoExecution {
   steps: UndoStepResult[];
   auditLogId: string | null;
   /**
-   * Whether the undo's inverse landed: every planned write succeeded. It is
-   * independent of the audit row's fate — a failed audit write downgrades the
-   * reported outcome, but the mutation is still reversed, so the application
-   * row must stop claiming it is in effect (dispatch#1738 review).
+   * Whether the mutation is still (fully) in effect. It goes false as soon as
+   * the undo reversed any part of it — the labels or the local columns — so the
+   * application row must stop claiming a mutation in effect that no longer is
+   * (dispatch#1738 review). It is independent of the audit row's fate: a failed
+   * audit write downgrades the reported outcome, but the mutation is still
+   * reversed.
    */
-  reversed: boolean;
+  mutationInEffect: boolean;
+  /**
+   * Whether the application's recorded label write is still in effect. It goes
+   * false when the labels were reversed, and also when a failed label write's
+   * landing could not be confirmed — an unproven write is not a proven landed
+   * one, and the applier must write the labels again rather than replay a
+   * write that may no longer stand.
+   */
+  labelWriteInEffect: boolean;
 }
 
 export type UndoServiceResult =
@@ -477,6 +487,10 @@ export interface UndoExecutionInput {
  * A failed write region is likewise partial, not a nothing-landed failure, when
  * the confirmation re-read shows inverse progress or cannot confirm the
  * post-state; only a guard-lost region or a re-read proving no movement fails.
+ * The result also says whether the mutation is still in effect and whether the
+ * recorded label write still stands, so the application row's claim follows
+ * what actually landed — a partial undo that reversed the labels leaves the
+ * row claiming neither (#1738 review).
  */
 export async function applyUndo(input: UndoExecutionInput): Promise<UndoExecution> {
   const { plan, github, store } = input;
@@ -486,6 +500,11 @@ export async function applyUndo(input: UndoExecutionInput): Promise<UndoExecutio
   // guard was lost before any call) — the line between an attempted write and
   // a proven no-write (#1738 review).
   let labelWriteAttempted = false;
+  // Whether the application's recorded label write still stands: the labels
+  // are reversed, or a failed write's landing is unproven (#1738 review).
+  let labelWriteInEffect = true;
+  // Whether the local columns (lane, reasons) were restored.
+  let restoredLocal = false;
   let failed = false;
   let firstError: string | null = null;
   // The audit's post-state: the observed pre set is the floor, and only a
@@ -496,6 +515,9 @@ export async function applyUndo(input: UndoExecutionInput): Promise<UndoExecutio
   const labels = plan.dimensions.find((dimension) => dimension.stepName === "labels");
   if (labels) {
     if (labels.state === "at-target") {
+      // The labels already sit at the mutation's pre-state, so the recorded
+      // label write is not in effect (#1738 review).
+      labelWriteInEffect = false;
       results.set("labels", { step: "labels", status: "noop", detail: "labels already restored" });
     } else {
       // The label writes run inside the guard's fenced region (#1738 review):
@@ -523,6 +545,9 @@ export async function applyUndo(input: UndoExecutionInput): Promise<UndoExecutio
           firstError = "the issue anchor was taken over before the label writes";
           results.set("labels", { step: "labels", status: "failed", detail: firstError });
         } else {
+          // The inverse landed: the recorded label write is no longer in
+          // effect, whatever the local restore does next (#1738 review).
+          labelWriteInEffect = false;
           results.set("labels", {
             step: "labels",
             status: "applied",
@@ -560,6 +585,11 @@ export async function applyUndo(input: UndoExecutionInput): Promise<UndoExecutio
             inverseProgressObserved(labels.removals, labels.additions, labelsAfter))
         ) {
           wroteAnything = true;
+          // The labels moved, or their post-state could not be confirmed: the
+          // recorded label write is no longer proven to be in effect, so the
+          // applier must write the labels again instead of replaying a write
+          // that may no longer stand (#1738 review).
+          labelWriteInEffect = false;
         }
       }
     }
@@ -597,6 +627,7 @@ export async function applyUndo(input: UndoExecutionInput): Promise<UndoExecutio
       });
       if (restore.status === "written") {
         wroteAnything = true;
+        restoredLocal = true;
         for (const stepName of restoredSteps) {
           results.set(stepName, { step: stepName, status: "applied", detail: "restored" });
         }
@@ -632,9 +663,12 @@ export async function applyUndo(input: UndoExecutionInput): Promise<UndoExecutio
 
   const steps = STEP_ORDER.filter((stepName) => results.has(stepName)).map((stepName) => results.get(stepName)!);
   const outcome: UndoOutcome = failed ? (wroteAnything ? "partial" : "failed") : "complete";
-  // The inverse landed when no write failed: the mutation is reversed, whether
-  // or not the audit row below can be written.
-  const reversed = !failed;
+  // The mutation is no longer (fully) in effect once the undo reversed any
+  // part of it — the labels or the local columns. A partial undo that
+  // reversed the labels counts: the application row must not claim a mutation
+  // in effect that no longer is, or a later same-key application takes the
+  // replay path and skips re-applying the reversed labels (#1738 review).
+  const mutationInEffect = labelWriteInEffect && !restoredLocal;
 
   const auditEntry: UndoAuditEntry = {
     actor: input.actor,
@@ -668,10 +702,16 @@ export async function applyUndo(input: UndoExecutionInput): Promise<UndoExecutio
     // at target reconciles the missing receipt durably (see the service).
     console.error("Groomer undo audit write failed:", error);
     steps.push({ step: "audit", status: "failed", detail: errorMessage(error) });
-    return { outcome: outcome === "complete" ? "partial" : outcome, steps, auditLogId: null, reversed };
+    return {
+      outcome: outcome === "complete" ? "partial" : outcome,
+      steps,
+      auditLogId: null,
+      mutationInEffect,
+      labelWriteInEffect,
+    };
   }
 
-  return { outcome, steps, auditLogId, reversed };
+  return { outcome, steps, auditLogId, mutationInEffect, labelWriteInEffect };
 }
 
 function reasonField(stepName: UndoStepName): UndoReasonField {
@@ -709,13 +749,15 @@ function refused(reason: UndoRefusalReason, message: string): UndoServiceResult 
  * compare-and-swap is taken on top of that: the key is held `in_progress`
  * while the undo writes, so a concurrent grooming attempt on the same key
  * reads it as busy and refuses. The lock is always released fenced to the
- * attempt version this undo took. An undo that reversed the mutation releases
- * the key as `undone` with the reversed label write no longer recorded as
- * landed: the row must not claim a mutation is in effect that no longer is,
- * or a later same-key application would take the replay path and skip
- * re-applying it (dispatch#1738 review). An undo that did not reverse the
- * mutation releases the key with its pre-undo status, and the application
- * keeps its replay semantics.
+ * attempt version this undo took. An undo that reversed any part of the
+ * mutation releases the key as `undone`: the row must not claim a mutation in
+ * effect that no longer is, or a later same-key application would take the
+ * replay path and skip re-applying it (dispatch#1738 review). That holds for a
+ * partial undo too — an undo whose labels landed but whose local restore was
+ * refused reversed the labels, so the recorded label write is no longer landed
+ * and the applier must write the labels again. An undo that landed nothing
+ * releases the key with its pre-undo status, and the application keeps its
+ * replay semantics.
  */
 export async function undoGroomingApplication(
   deps: UndoServiceDeps,
@@ -815,7 +857,7 @@ async function undoUnderGuard(
     if (plan.state === "already-undone") {
       // Every dimension with a snapshot is at its pre-state: the mutation is
       // not in effect, so the row must not claim that it is.
-      release = undoneRelease(record);
+      release = undoneRelease(record, true);
       return await reconcileAlreadyUndone(deps, record, liveLabels, input);
     }
 
@@ -835,9 +877,10 @@ async function undoUnderGuard(
       landingRunId: latestLandingRunId,
     });
 
-    // The inverse landed: the mutation is reversed, so the application row
-    // must stop claiming it is in effect.
-    if (execution.reversed) release = undoneRelease(record);
+    // The inverse landed — at least in part: the application row must stop
+    // claiming the mutation is in effect, and its recorded label write must no
+    // longer claim to have landed when the labels were reversed (#1738 review).
+    if (!execution.mutationInEffect) release = undoneRelease(record, !execution.labelWriteInEffect);
 
     return {
       status: "completed",
@@ -856,12 +899,15 @@ async function undoUnderGuard(
 }
 
 /**
- * The release a reversed undo hands back (dispatch#1738 review): the key's
- * status no longer claims the mutation is in effect, and its recorded label
- * write is no longer landed, so a later same-key application re-applies the
- * mutation instead of taking the replay path and skipping it.
+ * The release an undo hands back when it reversed (part of) the mutation
+ * (dispatch#1738 review): the key's status no longer claims the mutation is in
+ * effect, so a later same-key application does not take the replay path and
+ * skip it. The recorded label write is marked no longer landed only when the
+ * labels were actually reversed — a write the undo never touched still stands,
+ * and the applier must not write it again.
  */
-function undoneRelease(record: UndoApplicationRecord): UndoApplicationRelease {
+function undoneRelease(record: UndoApplicationRecord, markLabelStep: boolean): UndoApplicationRelease {
+  if (!markLabelStep) return { status: UNDONE_APPLICATION_STATUS };
   return { status: UNDONE_APPLICATION_STATUS, steps: undoneApplicationSteps(record.steps) };
 }
 

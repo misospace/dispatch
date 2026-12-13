@@ -1132,9 +1132,12 @@ describe("undoGroomingApplication", () => {
     expect(application.state.steps).toBeUndefined();
   });
 
-  it("keeps the application row claiming the mutation after a partial undo", async () => {
+  it("stops the application row claiming the mutation after a partial undo that reversed the labels", async () => {
     // The label write landed but the local restore was refused: the mutation
-    // is only half reversed, so the row keeps claiming it.
+    // is only half reversed, yet the labels are no longer in effect, so the
+    // row must not claim the mutation stands and its recorded label write must
+    // no longer claim to have landed — a later same-key application replays
+    // the row as "applied" and would skip the reversed labels (#1738 review).
     const { store } = fakeStore({
       record: defaultRecord({ steps: { labels: { status: "applied" } } }),
       restoreResult: { status: "refused", reason: "drift" },
@@ -1150,9 +1153,31 @@ describe("undoGroomingApplication", () => {
     expect(result.status).toBe("completed");
     if (result.status !== "completed") return;
     expect(result.outcome).toBe("partial");
-    expect(application.released).toEqual(["applied"]);
-    expect(application.state.status).toBe("applied");
-    expect(application.state.steps).toBeUndefined();
+    expect(application.released).toEqual(["undone"]);
+    expect(application.state.status).toBe("undone");
+    expect(application.state.steps?.labels?.status).toBe("undone");
+  });
+
+  it("stops the application row claiming the mutation when a failed label write is unproven", async () => {
+    // The write was attempted and its post-state could not be confirmed: the
+    // recorded label write is unproven, not proven landed, so the applier must
+    // write the labels again rather than replay a write that may no longer
+    // stand (#1738 review).
+    const { store } = fakeStore({ record: defaultRecord({ steps: { labels: { status: "applied" } } }) });
+    const { github } = fakeGitHub({ failOnCall: 1, failFetchAfterWrite: true });
+    const application = fakeApplicationStore({ status: "applied", attempts: 1 });
+
+    const result = await undoGroomingApplication(
+      { store, github, applicationStore: application.store, mutationGuard: fakeMutationGuard() },
+      { applicationKey: KEY, actor: "operator" },
+    );
+
+    expect(result.status).toBe("completed");
+    if (result.status !== "completed") return;
+    expect(result.outcome).toBe("partial");
+    expect(application.released).toEqual(["undone"]);
+    expect(application.state.status).toBe("undone");
+    expect(application.state.steps?.labels?.status).toBe("undone");
   });
 
   it("releases the key as undone when the state was already undone", async () => {

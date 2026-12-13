@@ -277,10 +277,10 @@ suite("undo concurrency against a real PostgreSQL", () => {
     expect(audit?.success).toBe(false);
     // The key lock released normally: no successor was involved.
     const application = await prisma.groomingApplication.findUnique({ where: { applicationKey: KEY } });
-    expect(application?.status).toBe("applied");
-    // The mutation is only half reversed, so the row keeps claiming the label
-    // write landed.
-    expect(recordedLabelStep(application?.steps)).toBe("applied");
+    // The labels are reversed, so the row must not claim the mutation stands
+    // and its recorded label write must no longer claim to have landed.
+    expect(application?.status).toBe("undone");
+    expect(recordedLabelStep(application?.steps)).toBe("undone");
   });
 
   it("refuses the locked restore when the landing receipt advanced mid-undo", async () => {
@@ -652,7 +652,7 @@ suite("undo concurrency against a real PostgreSQL", () => {
     expect(recordedLabelStep(application?.steps)).toBe("undone");
   });
 
-  it("keeps the row applied when a partial undo landed only the labels (#1738 review)", async () => {
+  it("stops the row claiming the mutation when a partial undo landed the labels (#1738 review)", async () => {
     const row = await issue(12, { currentLane: "normal" });
     await seedLandedMutation(row, "it-uc-key-partial", "uc-run-partial");
     // A concurrent writer moves the lane while the undo is in its GitHub
@@ -674,10 +674,11 @@ suite("undo concurrency against a real PostgreSQL", () => {
     if (result.status !== "completed") return;
     expect(result.outcome).toBe("partial");
     const application = await prisma.groomingApplication.findUnique({ where: { applicationKey: "it-uc-key-partial" } });
-    // The mutation is only half reversed, so the row keeps claiming it and
-    // keeps its recorded label write.
-    expect(application?.status).toBe("applied");
-    expect(recordedLabelStep(application?.steps)).toBe("applied");
+    // The labels are reversed, so the row must not claim the mutation stands
+    // and its recorded label write must no longer claim to have landed —
+    // otherwise a later same-key application replays it and skips the labels.
+    expect(application?.status).toBe("undone");
+    expect(recordedLabelStep(application?.steps)).toBe("undone");
   });
 
   it("leaves the row undone when the state was already undone (#1738 review)", async () => {
