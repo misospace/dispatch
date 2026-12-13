@@ -119,8 +119,10 @@ jobs:
       # migrations still CREATE the four drifted defaults, so this CI assertion
       # only passes if the DROP DEFAULT statements ran. The Prisma schema never
       # declared them; every writer supplies the value (or Prisma stamps
-      # @updatedAt), so a re-appearing default means drift returned.
-      - name: Verify the lane/guard defaults reconciliation (#1860)
+      # @updatedAt), so a re-appearing default means drift returned. The same
+      # script pins the schema-side half: the three TIMESTAMPTZ(6) columns the
+      # @db.Timestamptz(6) annotations describe.
+      - name: Verify the lane/guard defaults and timestamp shape (#1860)
         run: npx prisma db execute --file scripts/verify-reconcile-lane-guard-defaults-migration.sql
       - name: Create production compatibility database
         run: echo 'CREATE DATABASE dispatch_production;' | npx prisma db execute --stdin

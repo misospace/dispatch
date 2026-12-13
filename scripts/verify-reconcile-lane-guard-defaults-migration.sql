@@ -8,7 +8,13 @@
 --      20260516010000 rebuild, IssueMutationGuard.updatedAt in the
 --      20261021000000 ADD COLUMN), so this only holds if the DROP DEFAULT
 --      statements ran;
---   3. the migration record landed.
+--   3. the three TIMESTAMPTZ(6) columns still carry the live shape that the
+--      @db.Timestamptz(6) annotations now record. The annotations are only as
+--      good as the type they describe: #1860 chose the annotations over a SET
+--      DATA TYPE, so a later conversion would leave them describing a shape
+--      the database no longer has. Requiring an exact count of three also
+--      covers existence, so a typo cannot pass vacuously;
+--   4. the migration record landed.
 DO $$
 BEGIN
   IF (
@@ -36,6 +42,21 @@ BEGIN
       AND att.atthasdef
   ) THEN
     RAISE EXCEPTION 'a dropped schema/migration-drift default is still present (IssueLane.id/lane/confidence or IssueMutationGuard.updatedAt)';
+  END IF;
+
+  IF (
+    SELECT count(*)
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND (
+        (table_name = 'IssueSyncRun' AND column_name IN ('startedAt', 'completedAt'))
+        OR (table_name = 'sync_lock' AND column_name = 'acquiredAt')
+      )
+      -- udt_name is the catalog type name; data_type is a display string.
+      AND udt_name = 'timestamptz'
+      AND datetime_precision = 6
+  ) <> 3 THEN
+    RAISE EXCEPTION 'a TIMESTAMPTZ(6) column is missing or no longer timestamptz(6) (IssueSyncRun.startedAt/completedAt or sync_lock.acquiredAt)';
   END IF;
 
   IF NOT EXISTS (
