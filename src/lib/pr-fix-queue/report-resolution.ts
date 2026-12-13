@@ -776,6 +776,9 @@ export async function resolvePrFixFromAgentReport(
       // Either CONFLICTING, BLOCKED, unknown (null), or explicitly false.
       // Leave queued so the bridge reconcile pass can re-verify on a later
       // tick rather than us putting a tombstone on a red PR.
+      // #1864: the deferral settles nothing but the attempt is over — release
+      // the reporting hand-out so the finished report cannot pin the row.
+      await releaseDeferredReportHandout(client as PrFixQueueClient, existing, input, attempt);
       return {
         matched: true,
         action: "deferred",
@@ -788,6 +791,8 @@ export async function resolvePrFixFromAgentReport(
     // If we can't reach GitHub, defer rather than guess — the bridge will
     // re-verify on the next reconcile pass.
     console.error(`pr-fix-queue resolve: pr merge state check failed for ${repo}#${pr}:`, error);
+    // #1864: same release as the unverified-mergeable deferral above.
+    await releaseDeferredReportHandout(client as PrFixQueueClient, existing, input, attempt);
     return {
       matched: true,
       action: "deferred",
@@ -828,4 +833,27 @@ export async function resolvePrFixFromAgentReport(
       : "pr merge state verified",
     attemptGeneration: attempt?.generation ?? null,
   };
+}
+
+/**
+ * Release the REPORTING agent's hand-out when a done-like report defers on the
+ * merge-state gate (#1864): the deferral declines to settle the row, it does
+ * not keep the reporting attempt alive. Authorization stays the existing
+ * exact-receipt one (#1256/#1340) — the reporting agent plus the token it
+ * echoes — so a token-less or rotated report releases nothing and another
+ * live hand-out keeps the stamps (#1842). See docs/pr-review-fix-queue.md.
+ */
+async function releaseDeferredReportHandout(
+  client: PrFixQueueClient,
+  existing: { id: string; generation: number },
+  input: ResolvePrFixFromAgentReportInput,
+  attempt: PrFixReportAttempt | null,
+): Promise<void> {
+  await releaseAgentHandout(
+    client,
+    existing.id,
+    input.agentName?.trim(),
+    attempt?.generation ?? existing.generation,
+    attempt?.handoutToken,
+  );
 }

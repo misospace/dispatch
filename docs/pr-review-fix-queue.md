@@ -529,6 +529,24 @@ as the `pr-fix-sweep` job:
   and the exact hand-out/receipt arrays so a receipt rotated in after the read
   survives untouched. Automatic recovery waits for settlement evidence tied to
   the current receipt (#1840 stays open).
+- **A deferred done-like settlement retires its own hand-out (#1864).** The
+  settlement boundary is the release point: a report that ends the attempt
+  without settling the row releases the REPORTING agent's receipt-fenced
+  records through `releaseAgentHandout`, exactly like the #1340 `BLOCKED` and
+  #1256 capacity paths. The live case was a REBASE prerequisite: the rebase
+  succeeded and was force-pushed, but GitHub computes `mergeable` asynchronously,
+  so the success report deferred on the merge-state gate and (before the fix)
+  released nothing. The row then sat `QUEUED` at a generation holding dispatch
+  evidence every recovery owner correctly defers on — the #1817 restore writer
+  gate (a `QUEUED` row restores only verified-undispatched, #1842), the REBASE
+  lane's concurrency-1 self-gate, and the enqueue routing arms — while #1419
+  never ages out an acked hand-out of a still-heartbeating agent. Only the
+  operator `confirmWriterDead` release moved it.
+  This releases the REPORTER's records and nothing else: it is fenced on the
+  report's own `handoutToken` (a missing or rotated token releases nothing,
+  fail-closed), and the stamps survive while any OTHER hand-out is still live
+  at the generation. It is not a weakening of the #1842 fence or #1419: no
+  pass clears a hand-out it does not hold.
 - A **merged or closed** PR goes `STALE` (nothing left to fix).
 - A **hard-deleted** PR also goes `STALE` (#1641). A hard-deleted PR is in no
   PR listing, so the merged and closed reap never sees the row. Two routes run
