@@ -24,6 +24,19 @@ import { handleDispatchFixCommand, parseDispatchFixCommand } from "@/lib/pr-fix-
  * authentication and signature verification.
  */
 
+// #1844: project a webhook PR payload onto the extractor's inputs so the
+// repo-scoped branch convention is corroborated against the base repo here
+// exactly as it is in the sync path. The issue_comment payload carries no
+// head/base facts and keeps the plain call.
+function extractLinkedIssueFromPrPayload(pr: Record<string, any>): number | null {
+  return extractLinkedIssue({
+    title: pr.title,
+    body: pr.body,
+    headBranch: pr.head?.ref ?? null,
+    baseRepoFullName: pr.base?.repo?.full_name ?? null,
+  });
+}
+
 function parseWebhookEvent(githubEvent: string, body: Record<string, unknown>): PrFollowupEvent[] {
   const events: PrFollowupEvent[] = [];
 
@@ -47,7 +60,7 @@ function parseWebhookEvent(githubEvent: string, body: Record<string, unknown>): 
         body: prReview.review?.body ?? "",
         id: String(prReview.review?.id),
         state: prReview.review?.state,
-        linkedIssue: extractLinkedIssue(pr),
+        linkedIssue: extractLinkedIssueFromPrPayload(pr),
         prState: pr.state,
         prMergedAt: pr.merged_at,
         prIsDraft: pr.draft ?? null,
@@ -77,7 +90,7 @@ function parseWebhookEvent(githubEvent: string, body: Record<string, unknown>): 
         author: pr.user?.login ?? null,
         body: comment.comment?.body ?? "",
         id: String(comment.comment?.id),
-        linkedIssue: extractLinkedIssue(pr),
+        linkedIssue: extractLinkedIssueFromPrPayload(pr),
         prState: pr.state,
         prMergedAt: pr.merged_at,
         prIsDraft: pr.draft ?? null,
@@ -188,7 +201,7 @@ function parseWebhookEvent(githubEvent: string, body: Record<string, unknown>): 
         author: pr.user?.login ?? null,
         mergeStateStatus: pr.mergeable_state,
         id: String(pr.id ?? Date.now()),
-        linkedIssue: extractLinkedIssue(pr),
+        linkedIssue: extractLinkedIssueFromPrPayload(pr),
         prState: pr.state,
         prMergedAt: pr.merged_at,
         prIsDraft: pr.draft ?? null,

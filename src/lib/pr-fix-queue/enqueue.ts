@@ -178,6 +178,9 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
     input.author,
     undefined,
     rebaseExecutorClaimantExclusion(type),
+    // #1844: the durable work-record fallback correlates to THIS PR, so the
+    // row's own identity is the correlation anchor.
+    { repo: input.repo, number: input.pr },
   );
   const claimantPatch = ingestionClaimantPatch(claimantResolution);
 
@@ -1396,6 +1399,8 @@ export async function createLinkedPrFixItem(
     null,
     undefined,
     rebaseExecutorClaimantExclusion(materializedType),
+    // #1844: correlate the durable work-record fallback to this row's PR.
+    { repo: input.repo, number: input.pr },
   );
   // #1569: same rule as enqueue — a resolved identity or an honest failure
   // state is recorded at materialization; a failed fact read records nothing

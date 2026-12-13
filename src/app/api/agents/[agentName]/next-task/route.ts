@@ -825,6 +825,7 @@ export async function GET(
           const backfilled = await backfillPrFixClaimant(asPrFixQueueClient(prisma), {
             id: candidate.id,
             repo: candidate.repo,
+            pr: candidate.pr,
             issue: snapshotOwnership.issue,
             author: snapshotOwnership.author,
             claimant: null,
@@ -925,6 +926,7 @@ export async function GET(
             const backfilled = await backfillPrFixClaimant(client, {
               id: candidate.id,
               repo: candidate.repo,
+              pr: candidate.pr,
               issue: candidate.issue ?? null,
               author: confirmed.author,
               claimant: null,

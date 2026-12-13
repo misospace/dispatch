@@ -266,6 +266,141 @@ describe("POST /api/pr-followup/sync", () => {
     vi.unstubAllGlobals();
   });
 
+  it("resolves the corroborated branch convention over an incidental body reference (#1070 shape)", async () => {
+    process.env.GITHUB_TOKEN = "gh_fake_token";
+    mocks.getTrackedRepos.mockResolvedValue(["misospace/courier"]);
+    mocks.isAllowedBotAuthor.mockReturnValue(true);
+
+    const jsonRes = (data: unknown) => ({ ok: true, headers: new Headers(), json: async () => data, text: async () => "" });
+    const fetchMock = vi.fn(async (url: string) => {
+      const u = String(url);
+      if (u.includes("/pulls?state=open")) {
+        return jsonRes([{
+          id: 1, number: 1070, url: "https://gh/pr/1070", title: "fix: carry forward",
+          // The incident shape: the body quotes a DIFFERENT issue while the
+          // repo-scoped work branch names the real parent.
+          body: "That work is issue #996 and stays out of this change.",
+          state: "open", user: { login: "itsmiso-ai" },
+          head: { ref: "courier/misospace/courier/issue-994", sha: "abc123" },
+          base: { ref: "main" }, merged_at: null, draft: false, mergeable_state: "clean",
+        }]);
+      }
+      if (u.includes("/comments")) return jsonRes([{
+        id: 11, body: "Test failed: expected 200", user: { login: "reviewer" },
+        created_at: "2026-12-01T11:00:00Z", updated_at: "2026-12-01T11:00:00Z",
+      }]);
+      if (u.includes("/reviews")) return jsonRes([]);
+      if (u.includes("/check-runs")) return jsonRes({ check_runs: [] });
+      return jsonRes([]);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const res = await postRequest(true);
+    expect(res.status).toBe(200);
+
+    const events = mocks.processPrFollowupEvents.mock.calls.at(-1)?.[1] ?? [];
+    expect(events.length).toBeGreaterThan(0);
+    for (const event of events) {
+      expect(event.linkedIssue).toBe(994);
+    }
+    // The corroborated convention resolves in the first pass: the PR commits
+    // endpoint is not consulted for a PR that already names its parent.
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/pulls/1070/commits"))).toBe(false);
+
+    vi.unstubAllGlobals();
+  });
+
+  it("consults commit messages when the title/body name several issues", async () => {
+    process.env.GITHUB_TOKEN = "gh_fake_token";
+    mocks.getTrackedRepos.mockResolvedValue(["misospace/courier"]);
+    mocks.isAllowedBotAuthor.mockReturnValue(true);
+
+    const jsonRes = (data: unknown) => ({ ok: true, headers: new Headers(), json: async () => data, text: async () => "" });
+    const fetchMock = vi.fn(async (url: string) => {
+      const u = String(url);
+      if (u.includes("/pulls?state=open")) {
+        return jsonRes([{
+          id: 1, number: 500, url: "https://gh/pr/500", title: "fix: thing",
+          // An ambiguous body: several issue numbers, so the bare-reference
+          // scan alone cannot decide the parent.
+          body: "note #7 and also #8",
+          state: "open", user: { login: "itsmiso-ai" }, head: { ref: "fix/thing", sha: "def456" },
+          base: { ref: "main" }, merged_at: null, draft: false, mergeable_state: "clean",
+        }]);
+      }
+      if (u.includes("/pulls/500/commits")) {
+        return jsonRes([{ commit: { message: "fix: thing\n\nFixes #42\n" } }]);
+      }
+      if (u.includes("/comments")) return jsonRes([{
+        id: 12, body: "Test failed: expected 200", user: { login: "reviewer" },
+        created_at: "2026-12-01T11:00:00Z", updated_at: "2026-12-01T11:00:00Z",
+      }]);
+      if (u.includes("/reviews")) return jsonRes([]);
+      if (u.includes("/check-runs")) return jsonRes({ check_runs: [] });
+      return jsonRes([]);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const res = await postRequest(true);
+    expect(res.status).toBe(200);
+
+    // An ambiguous body defers on its own, so the commits are consulted and
+    // the commit's closing declaration resolves the parent.
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/pulls/500/commits"))).toBe(true);
+    const events = mocks.processPrFollowupEvents.mock.calls.at(-1)?.[1] ?? [];
+    expect(events.length).toBeGreaterThan(0);
+    for (const event of events) {
+      expect(event.linkedIssue).toBe(42);
+    }
+
+    vi.unstubAllGlobals();
+  });
+
+  it("does not consult commit messages when the title/body name exactly one issue (#1844 review)", async () => {
+    process.env.GITHUB_TOKEN = "gh_fake_token";
+    mocks.getTrackedRepos.mockResolvedValue(["misospace/courier"]);
+    mocks.isAllowedBotAuthor.mockReturnValue(true);
+
+    const jsonRes = (data: unknown) => ({ ok: true, headers: new Headers(), json: async () => data, text: async () => "" });
+    const fetchMock = vi.fn(async (url: string) => {
+      const u = String(url);
+      if (u.includes("/pulls?state=open")) {
+        return jsonRes([{
+          id: 1, number: 501, url: "https://gh/pr/501", title: "fix: thing",
+          body: "note #7",
+          state: "open", user: { login: "itsmiso-ai" }, head: { ref: "fix/thing", sha: "def456" },
+          base: { ref: "main" }, merged_at: null, draft: false, mergeable_state: "clean",
+        }]);
+      }
+      if (u.includes("/pulls/501/commits")) {
+        return jsonRes([{ commit: { message: "fix: thing\n\nFixes #42\n" } }]);
+      }
+      if (u.includes("/comments")) return jsonRes([{
+        id: 13, body: "Test failed: expected 200", user: { login: "reviewer" },
+        created_at: "2026-12-01T11:00:00Z", updated_at: "2026-12-01T11:00:00Z",
+      }]);
+      if (u.includes("/reviews")) return jsonRes([]);
+      if (u.includes("/check-runs")) return jsonRes({ check_runs: [] });
+      return jsonRes([]);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const res = await postRequest(true);
+    expect(res.status).toBe(200);
+
+    // A body that names exactly one issue is taken as it stands: the commits
+    // cannot change the answer, so the extra GitHub call per PR per cycle is
+    // not spent.
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/pulls/501/commits"))).toBe(false);
+    const events = mocks.processPrFollowupEvents.mock.calls.at(-1)?.[1] ?? [];
+    expect(events.length).toBeGreaterThan(0);
+    for (const event of events) {
+      expect(event.linkedIssue).toBe(7);
+    }
+
+    vi.unstubAllGlobals();
+  });
+
   it("detects a merge conflict via the per-PR detail fetch (list endpoint omits mergeability)", async () => {
     process.env.GITHUB_TOKEN = "gh_fake_token";
     mocks.getTrackedRepos.mockResolvedValue(["misospace/windowstead"]);

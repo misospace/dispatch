@@ -230,6 +230,12 @@ export async function backfillPrFixClaimant(
   row: {
     id: string;
     repo: string;
+    /**
+     * #1844: the row's PR number, when the caller has it — the durable
+     * work-record fallback correlates its evidence to THIS PR, so the
+     * issuance-side backfill passes the candidate's real identity.
+     */
+    pr?: number | null;
     issue?: number | null;
     author?: string | null;
     claimant?: string | null;
@@ -260,6 +266,8 @@ export async function backfillPrFixClaimant(
     row.author,
     new Date(),
     rebaseExecutorClaimantExclusion(row.fixType),
+    // #1844: correlate the durable work-record fallback to this row's PR.
+    typeof row.pr === "number" ? { repo: row.repo, number: row.pr } : null,
   );
   if (resolution.state !== "resolved") return { claimant: null, claimantSource: null };
   try {
