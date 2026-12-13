@@ -11,7 +11,7 @@ import {
 } from "@/lib/agent-task";
 import { isBacklogLane, prFixLaneForRequest } from "@/lib/lane-config";
 import { fetchAgentQueueData } from "@/lib/agent-queue-fetch";
-import { agentAlreadyHanded, agentHandoutToken, backfillPrFixClaimant, createLinkedPrFixItem, enforcePrFixHandoutLaneExclusivity, evaluatePrFixHandoutOwnership, handoutReceipt, hasInFlightRebaseHandout, isHeadRepoOfBaseRepo, isRebaseLaneAgent, isRebaseModelLaneAgent, linkedIssueEscalationClassified, linkedIssueEscalationClassifiedForModelPhase, linkedIssueEscalationClassifiedLocked, linkedIssueRowAbsent, newHandoutToken, normalizeQueueRepo, prFixOwnershipMode, readMergeConflictFlag, rebaseModelWorkerReachable, storedEscalatedParentClass, withHandoutLaneExclusivityFence, withRebaseLaneAdmission, type LinkedIssueEscalationClassification, type PrFixQueueClient } from "@/lib/pr-fix-queue";
+import { agentAlreadyHanded, agentHandoutToken, backfillPrFixClaimant, createLinkedPrFixItem, enforcePrFixHandoutLaneExclusivity, evaluatePrFixHandoutOwnership, handoutReceipt, hasInFlightRebaseHandout, isHeadRepoOfBaseRepo, isRebaseLaneAgent, isRebaseModelLaneAgent, linkedIssueEscalationClassified, linkedIssueEscalationClassifiedForModelPhase, linkedIssueEscalationClassifiedLocked, linkedIssueRowAbsent, newHandoutToken, normalizeQueueRepo, prFixOwnershipMode, readMergeConflictFlag, rebaseModelWorkerReachable, stampPrFixDispatch, storedEscalatedParentClass, withHandoutLaneExclusivityFence, withRebaseLaneAdmission, type LinkedIssueEscalationClassification, type PrFixQueueClient } from "@/lib/pr-fix-queue";
 import { prFixOwnershipEvidence } from "@/lib/pr-fix-ownership";
 import { fetchPullRequestLabels, fetchPullRequestHeadSha, fetchPullRequestHeadRepo } from "@/lib/github";
 import { NEEDS_HUMAN_LABEL } from "@/lib/pr-fix-surfacing";
@@ -271,43 +271,8 @@ async function rebaseModelPhaseProbeIdentity(
     for (let attempt = 0; attempt < 2; attempt++) {
       const stampGeneration = nextGeneration;
       if (excluded(candidate.repo, candidate.pr, stampGeneration)) return null;
-       const stamp = await client.prFixQueueItem.updateMany({
-        where: {
-          id: candidate.id,
-          generation: stampGeneration,
-          status: "QUEUED",
-          AND: [
-            // First-hand-out pin: the OR clause matches rows not yet stamped
-            // at the stamped generation. Re-hand-outs of a still-QUEUED
-            // generation must not re-stamp or clear postDispatchEvidenceKeys.
-            {
-              OR: [
-                { dispatchedGeneration: null },
-                { dispatchedGeneration: { not: stampGeneration } },
-              ],
-            },
-            // #495: never stamp a hand-out on a row whose CI park deferral is
-            // still active. Prisma `{ not: "active" }` does NOT match NULL
-            // rows (SQL <> semantics), so the guard is composed explicitly:
-            // null (lifecycle never recorded) and released/settled rows pass.
-            {
-              OR: [{ ciParkState: null }, { ciParkState: { not: "active" } }],
-            },
-          ],
-        },
-        data: {
-          dispatchedAt: new Date(),
-          dispatchedGeneration: stampGeneration,
-          postDispatchEvidenceKeys: [],
-          // The lane is deliberately NOT stamped here: `attemptType` rides
-          // the hand-out append below (see `issueHandout`), so the stamp can
-          // never name a lane without an issued hand-out to back it — a
-          // failed append would otherwise leave a stale same-generation lane
-          // stamp that the next poll's gate trusts past the REBASE
-          // worker-pool and serialized-admission checks.
-        },
-      });
-      if (stamp.count === 1) newlyDispatchedGeneration = stampGeneration;
+       const stamped = await stampPrFixDispatch(client, { id: candidate.id, generation: stampGeneration });
+       if (stamped) newlyDispatchedGeneration = stampGeneration;
        const fresh = await client.prFixQueueItem.findUnique({
          where: { id: candidate.id },
          select: {

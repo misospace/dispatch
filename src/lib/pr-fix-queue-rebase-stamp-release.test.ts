@@ -14,8 +14,10 @@
 // Fake-client based (mirrors pr-fix-queue-rebase-transfer.test.ts), driving
 // the real `resolvePrFixFromAgentReport` → release → `clearResolvedConflictItems`
 // → restore chain, and finally running the REAL next-task first-hand-out
-// stamp CAS to prove the restored row is hand-out eligible.
-import { describe, it, expect, vi, beforeEach } from "vitest";
+// stamp CAS — the production `stampPrFixDispatch` helper the route calls — plus
+// the production dispatch gates (ownership/claimant, REBASE lane, per-agent
+// skip) to prove the restored row is hand-out eligible (#1866 review).
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 const { surfacingMocks, githubPrsMocks } = vi.hoisted(() => ({
   surfacingMocks: {
@@ -59,7 +61,10 @@ vi.mock("@/lib/prisma", () => ({ prisma: {} }));
 
 import { clearResolvedConflictItems } from "./pr-followup-ingestion";
 import { resolvePrFixFromAgentReport } from "./pr-fix-queue/report-resolution";
-import { agentHandoutToken, handoutReceipt } from "./pr-fix-queue/handout";
+import { agentAlreadyHanded, agentHandoutToken, handoutReceipt, stampPrFixDispatch } from "./pr-fix-queue/handout";
+import { evaluatePrFixHandoutOwnership } from "./pr-fix-queue/handout-ownership";
+import { hasInFlightRebaseHandout } from "./pr-fix-queue/queue-read";
+import { isRebaseLaneAgent } from "./pr-fix-queue/lane-admission";
 import { maxPrFixStagnation } from "./pr-fix-queue/external-wait";
 import { type PrFixQueueClient } from "./pr-fix-queue/client";
 
@@ -303,6 +308,10 @@ beforeEach(() => {
   githubPrsMocks.fetchPullRequestMergeState.mockResolvedValue({ mergeable: null, mergeableState: null });
 });
 
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
 describe("#1864 deferred done-like settlement retires the reporting hand-out", () => {
   it("a completed acked rebase whose success report defers releases its hand-out, restores the standing review work, and is next-task eligible without an operator requeue", async () => {
     const client = makeClient();
@@ -348,32 +357,67 @@ describe("#1864 deferred done-like settlement retires the reporting hand-out", (
     // Stage 3 — the REAL next-task first-hand-out stamp CAS (#1211 pin)
     // matches the restored row: the generation is undispatched, so the
     // hand-out (and only the hand-out) stamps it. No operator requeue
-    // anywhere in this chain.
-    const stamp = await client.prFixQueueItem.updateMany({
-      where: {
-        id: ITEM_ID,
-        generation: GENERATION + 1,
-        status: "QUEUED",
-        AND: [
-          {
-            OR: [
-              { dispatchedGeneration: null },
-              { dispatchedGeneration: { not: GENERATION + 1 } },
-            ],
-          },
-          {
-            OR: [{ ciParkState: null }, { ciParkState: { not: "active" } }],
-          },
-        ],
-      },
-      data: {
-        dispatchedAt: new Date(Date.UTC(2026, 11, 13, 17, 0, 0)),
-        dispatchedGeneration: GENERATION + 1,
-        postDispatchEvidenceKeys: [],
-      },
-    });
-    expect(stamp.count, "the restored row is hand-out eligible").toBe(1);
+    // anywhere in this chain. The stamp is the PRODUCTION helper the
+    // next-task route calls, not a copy of its predicate (#1866 review).
+    const stamped = await stampPrFixDispatch(client, { id: ITEM_ID, generation: GENERATION + 1 });
+    expect(stamped, "the restored row is hand-out eligible").toBe(true);
     expect(row.dispatchedGeneration).toBe(GENERATION + 1);
+  });
+
+  it("the restored row clears the PRODUCTION dispatch gates — ownership/claimant, REBASE lane, per-agent skip (#1866 review)", async () => {
+    const client = makeClient();
+    const row = seedIncidentRow(client);
+
+    const report = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
+    expect(report.action).toBe("deferred");
+    const cleared = await clearResolvedConflictItems(client, {
+      repoFullName: REPO,
+      prNumber: PR,
+      mergeable: "MERGEABLE",
+      headSha: HEAD_AFTER,
+    });
+    expect(cleared, "the restore writer gate passes").toBe(true);
+
+    // The ownership/claimant gate the next-task route decides on (#1569/#1615).
+    // With no declared PR-fix worker identity space the HUMAN-OWNED
+    // classification is unavailable (fail-open), so the row is offerable.
+    const ownershipRow = {
+      id: row.id,
+      repo: row.repo,
+      pr: row.pr,
+      generation: row.generation,
+      lane: row.lane,
+      issue: row.issue,
+      author: row.author,
+      claimant: row.claimant,
+      claimantSource: row.claimantSource,
+      fixType: row.attemptType ?? row.type,
+    };
+    expect(evaluatePrFixHandoutOwnership(ownershipRow, "enforce", new Set()).decision).toBe("eligible");
+    // The same gate with a declared space that does not name the PR-author
+    // claimant: the row is HUMAN-OWNED and every mode refuses it (#1615).
+    const humanOwned = evaluatePrFixHandoutOwnership(ownershipRow, "enforce", new Set(["some-other-agent"]));
+    expect(humanOwned.decision).toBe("refuse");
+    expect(humanOwned.refusal).toBe("human-owned");
+    // The claimant inside the declared space: offerable again.
+    expect(evaluatePrFixHandoutOwnership(ownershipRow, "enforce", new Set(["itsmiso-ai"])).decision).toBe("eligible");
+
+    // The per-agent skip (#1133): the released hand-out no longer suppresses
+    // this agent at the restored generation.
+    expect(agentAlreadyHanded({ agentHandouts: row.agentHandouts, generation: row.generation }, AGENT)).toBe(false);
+
+    // The REBASE lane admission (#1327): the restored row is fix work again,
+    // the lane holds no live rebase hand-out, and the rebase worker pool is
+    // fail-closed — only a named agent may hold the mechanical lane.
+    expect(row.type).toBe("REVIEW_FEEDBACK");
+    expect(await hasInFlightRebaseHandout(client)).toBe(false);
+    vi.stubEnv("DISPATCH_REBASE_AGENTS", "rebot");
+    expect(isRebaseLaneAgent(AGENT)).toBe(true);
+    expect(isRebaseLaneAgent("stranger")).toBe(false);
+
+    // And the production dispatch stamp applies to the restored generation.
+    expect(await stampPrFixDispatch(client, { id: row.id, generation: row.generation })).toBe(true);
+    expect(row.dispatchedGeneration).toBe(row.generation);
   });
 
   it("keeps another agent's live hand-out (and the stamps) when the reporting agent defers — the #1842 ownership fence stays closed", async () => {
@@ -470,11 +514,17 @@ describe("#1864 deferred done-like settlement retires the reporting hand-out", (
 // #1866 review: the released row is dispatchable again, so the deferred
 // settlement must be bounded — otherwise a PR whose merge state never
 // verifies is re-dispatched at the same generation round after round, burning
-// one worker attempt each time.
+// one worker attempt each time. The bound is the queue's consecutive-stagnation
+// budget (#1543) and it follows the SAME progress rule every sibling consumer
+// applies: a settlement that observed the head advancing past the attempt's
+// baseline proves progress and RESETS the budget; one that observed no
+// movement consumes a unit, and the cap parks the row.
 describe("#1866 review: the deferred settlement is bounded", () => {
   it("consumes one unit of the row's no-progress budget and stays dispatchable", async () => {
     const client = makeClient();
-    const row = seedIncidentRow(client);
+    // The observed head did not move past the attempt's baseline: the
+    // settlement proved no progress, so it consumes the budget.
+    const row = seedIncidentRow(client, { headSha: HEAD_BEFORE });
 
     const report = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
     expect(report.action).toBe("deferred");
@@ -483,9 +533,24 @@ describe("#1866 review: the deferred settlement is bounded", () => {
     expect(row.dispatchedGeneration).toBeNull();
   });
 
+  it("spends no budget when the settlement observed real progress (the live rebase case)", async () => {
+    const client = makeClient();
+    // The rebase published, so the observed head advanced past the attempt's
+    // baseline: proven progress resets the budget instead of consuming it,
+    // exactly like the failed report and the enqueue. A row whose worker
+    // really advanced the head must never be parked as no-progress.
+    const row = seedIncidentRow(client, { stagnationCount: maxPrFixStagnation() - 1 });
+
+    const report = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
+    expect(report.action).toBe("deferred");
+    expect(row.stagnationCount, "proven progress resets the budget").toBe(0);
+    expect(row.status, "a progressing row stays dispatchable").toBe("QUEUED");
+    expect(row.outcome).toBeNull();
+  });
+
   it("parks the row instead of re-dispatching it once the budget is exhausted", async () => {
     const client = makeClient();
-    const row = seedIncidentRow(client, { stagnationCount: maxPrFixStagnation() - 1 });
+    const row = seedIncidentRow(client, { stagnationCount: maxPrFixStagnation() - 1, headSha: HEAD_BEFORE });
 
     const report = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
     expect(report.action).toBe("parked");
@@ -501,6 +566,7 @@ describe("#1866 review: the deferred settlement is bounded", () => {
   it("consumes no budget while another live hand-out keeps the row pinned", async () => {
     const client = makeClient();
     const row = seedIncidentRow(client, {
+      headSha: HEAD_BEFORE,
       agentHandouts: [agentHandoutToken(AGENT, GENERATION), agentHandoutToken("ally", GENERATION)],
       handoutReceipts: [
         handoutReceipt(TOKEN, AGENT, GENERATION),
@@ -516,7 +582,7 @@ describe("#1866 review: the deferred settlement is bounded", () => {
 
   it("a replayed deferred report ends no live attempt and consumes no budget", async () => {
     const client = makeClient();
-    const row = seedIncidentRow(client);
+    const row = seedIncidentRow(client, { headSha: HEAD_BEFORE });
 
     const first = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
     expect(first.action).toBe("deferred");

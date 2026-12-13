@@ -422,7 +422,7 @@ QUEUED → IGNORED (deliberately skipped)
 
 ### Stagnation guard
 
-The loop stop is a consecutive-stagnation budget, not a lifetime attempt count (#1543). `PR_FIX_MAX_STAGNATION` (default 5) bounds how many attempts IN A ROW may end without authoritative progress before the item parks as `PARKED` with outcome `no_progress`; it never adds the `needs-human` label. Progress is proven only from durable source state: the observed PR head advancing past the consumed attempt's baseline (`attemptHeadSha`, with the legacy `headSha` fallback). A proven progress event resets the stagnation count to 0, so a head-advancing reviewer/fixer loop iterates for as many rounds as it needs. A deferred done-like settlement counts as one of those attempts: it ends without a verified settlement and never opens a fresh attempt, so it consumes the budget it does not reset (#1866). Evidence that lands while the item is already `QUEUED`, such as the other inline comments of the same review, is the same attempt and never counts. `fixAttempts` still counts every dispatched attempt for telemetry and attempt-chain reporting; it is no longer a stop condition. The retired `PR_FIX_MAX_ATTEMPTS` env is no longer read. `POST /api/pr-fix-queue/requeue` resets both the attempt count and the stagnation count.
+The loop stop is a consecutive-stagnation budget, not a lifetime attempt count (#1543). `PR_FIX_MAX_STAGNATION` (default 5) bounds how many attempts IN A ROW may end without authoritative progress before the item parks as `PARKED` with outcome `no_progress`; it never adds the `needs-human` label. Progress is proven only from durable source state: the observed PR head advancing past the consumed attempt's baseline (`attemptHeadSha`, with the legacy `headSha` fallback). A proven progress event resets the stagnation count to 0, so a head-advancing reviewer/fixer loop iterates for as many rounds as it needs. A deferred done-like settlement counts as one of those attempts: it ends without a verified settlement and never opens a fresh attempt, so it follows the same progress rule as every other consumer — a settlement that observed the PR head advancing past the attempt's baseline proves progress and RESETS the count, while one that observed no movement consumes a unit of the budget (#1866). Evidence that lands while the item is already `QUEUED`, such as the other inline comments of the same review, is the same attempt and never counts. `fixAttempts` still counts every dispatched attempt for telemetry and attempt-chain reporting; it is no longer a stop condition. The retired `PR_FIX_MAX_ATTEMPTS` env is no longer read. `POST /api/pr-fix-queue/requeue` resets both the attempt count and the stagnation count.
 
 ## Outcome classification
 
@@ -548,18 +548,19 @@ as the `pr-fix-sweep` job:
   at the generation. It is not a weakening of the #1842 fence or #1419: no
   pass clears a hand-out it does not hold.
 - **A deferred done-like settlement is bounded (#1866).** The released row is
-  dispatchable again, so the deferral consumes one unit of the row's
+  dispatchable again, so the deferral is bounded by the row's
   consecutive-stagnation budget (#1543) — the queue's only bounded loop stop.
-  A deferred attempt ends WITHOUT a verified settlement and, unlike a failed
-  report, never opens a fresh attempt, so the budget it consumes is not reset
-  by the attempt's own head movement: without the bound, a PR whose merge
-  state never verifies (a conflict the fix lane cannot clear, a mergeability
-  GitHub never computes) is re-dispatched at the same generation round after
-  round, burning one worker attempt each time. At the cap the row parks
-  (`PARKED`/`no_progress`, surfaced to the operator) instead of being
-  re-dispatched — the same shape every other exhausted-budget park uses. The
-  budget is consumed only when the deferral actually re-armed the row (while
-  another live hand-out keeps the stamps, the row stays pinned and no
+  A deferred attempt ends WITHOUT a verified settlement, so it consumes the
+  budget on the same terms every other consumer does: a settlement that observed
+  the PR head advancing past the attempt's baseline proves progress and RESETS
+  the count, and one that observed no movement consumes a unit. Without the
+  bound, a PR whose merge state never verifies (a conflict the fix lane cannot
+  clear, a mergeability GitHub never computes) is re-dispatched at the same
+  generation round after round, burning one worker attempt each time. At the cap
+  the row parks (`PARKED`/`no_progress`, surfaced to the operator) instead of
+  being re-dispatched — the same shape every other exhausted-budget park uses.
+  The budget is consumed only when the deferral actually re-armed the row
+  (while another live hand-out keeps the stamps, the row stays pinned and no
   re-dispatch can happen), and only by a report that ended a LIVE attempt (a
   replay, a token-less or rotated report, and a lost release race retire
   nothing and spend nothing).

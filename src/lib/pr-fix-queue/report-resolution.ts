@@ -902,12 +902,25 @@ async function releaseDeferredReportHandout(
  *
  * The queue's one bounded loop stop is the consecutive-stagnation budget
  * (#1543), and a deferred attempt is exactly what it counts: the attempt ended
- * WITHOUT a verified settlement, and — unlike a failed report — it never opens
- * a fresh attempt, so the budget it consumes is not reset by the attempt's own
- * head movement. The deferral therefore consumes one unit of that budget, and
- * at the cap the row parks (PARKED/`no_progress`, operator-visible) instead of
- * being re-dispatched again — the same shape every other exhausted-budget park
- * uses.
+ * WITHOUT a verified settlement. The deferral therefore consumes one unit of
+ * that budget, and at the cap the row parks (PARKED/`no_progress`,
+ * operator-visible) instead of being re-dispatched again — the same shape every
+ * other exhausted-budget park uses.
+ *
+ * The budget follows the SAME progress rule every sibling consumer applies (the
+ * failed report at report-resolution.ts:648, the enqueue at enqueue.ts:610):
+ * progress is proven only from durable source state — the observed PR head
+ * advancing past the attempt's baseline (`attemptHeadSha`, legacy `headSha`
+ * fallback) — and a settlement that observed that movement RESETS the count
+ * instead of consuming it. A deferred settlement whose head did NOT move
+ * consumes one unit; one that observed real progress spends nothing, so a row
+ * whose worker actually advanced the head (the live rebase case) is never
+ * parked as non-reactivatable no-progress.
+ *
+ * The attempt's baseline is deliberately NOT re-based here: `attemptHeadSha` is
+ * the #1074 head-moved guard's baseline for THIS attempt, and moving it would
+ * make the next attempt's FIXED settlement refuse a fix that was already
+ * published.
  *
  * The budget is consumed only when the deferral actually re-armed the row:
  * while another live hand-out keeps the stamps (#1842), the row stays pinned,
@@ -932,7 +945,12 @@ async function accountDeferredAttemptBudget(
   if (fresh.dispatchedGeneration != null && fresh.dispatchedGeneration === fresh.generation) {
     return { parked: false, stagnationCount: null };
   }
-  const nextStagnation = (fresh.stagnationCount ?? 0) + 1;
+  // #1866 review: the same progress rule the failed report (report-resolution.ts:648)
+  // and the enqueue (enqueue.ts:610) apply — a settlement that observed the
+  // head advancing past the attempt's baseline proves progress and RESETS the
+  // budget; one that observed no movement consumes a unit.
+  const headAdvanced = attemptHeadAdvanced(fresh.headSha, fresh.attemptHeadSha ?? fresh.headSha);
+  const nextStagnation = headAdvanced ? 0 : (fresh.stagnationCount ?? 0) + 1;
   if (nextStagnation < maxPrFixStagnation()) {
     const { count } = await client.prFixQueueItem.updateMany({
       where: { id: fresh.id, status: "QUEUED", generation: fresh.generation },
@@ -940,7 +958,7 @@ async function accountDeferredAttemptBudget(
     });
     return { parked: false, stagnationCount: count === 1 ? nextStagnation : null };
   }
-  const parkNote = `The PR's merge state could not be verified in ${nextStagnation} consecutive deferred settlements (PR_FIX_MAX_STAGNATION=${maxPrFixStagnation()}); the item's no-progress budget is exhausted, so it is parked instead of re-dispatched (PR #1866).`;
+  const parkNote = `The PR's merge state could not be verified in ${nextStagnation} consecutive deferred settlements without head advancement (PR_FIX_MAX_STAGNATION=${maxPrFixStagnation()}); the item's no-progress budget is exhausted, so it is parked instead of re-dispatched (PR #1866).`;
   const parkedRow = await client.$transaction(async (tx) => {
     const { count } = await tx.prFixQueueItem.updateMany({
       where: { id: fresh.id, status: "QUEUED", generation: fresh.generation },

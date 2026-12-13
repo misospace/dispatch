@@ -188,6 +188,60 @@ export function agentAlreadyHanded(
 }
 
 /**
+ * The dispatch stamp of a hand-out (#1211): the FIRST hand-out of a generation
+ * records that generation in `dispatchedGeneration`/`dispatchedAt`, and that
+ * stamp is what every later reader treats as "this generation is out with a
+ * worker" — the first-hand-out pin below, the reclaim sweep, the #1817 restore
+ * writer gate, and the per-agent skip.
+ *
+ * The stamp is a compare-and-swap on the facts it may only set:
+ * - the row is still `QUEUED` at the stamped generation;
+ * - the generation is NOT already stamped (first hand-out only): a re-hand-out
+ *   of a still-QUEUED generation must not re-stamp it, and must not clear the
+ *   post-dispatch evidence list (#1249);
+ * - no active CI park deferral holds the row (#495). Prisma's `{ not: "active" }`
+ *   does not match NULL (SQL `<>` semantics), so the guard is composed
+ *   explicitly: never-recorded (null) and released rows pass.
+ *
+ * The stamp carries NO lane: the dispatched lane (`attemptType`) rides the
+ * hand-out append, so the stamp can never name a lane without an issued
+ * hand-out to back it.
+ *
+ * Returns whether the stamp was applied — `true` only for the first hand-out
+ * of that generation, which is what makes the caller stamp the evidence
+ * watermark (#1249).
+ */
+export async function stampPrFixDispatch(
+  client: PrFixQueueClient,
+  input: { id: string; generation: number; now?: Date },
+): Promise<boolean> {
+  const { count } = await client.prFixQueueItem.updateMany({
+    where: {
+      id: input.id,
+      generation: input.generation,
+      status: "QUEUED",
+      AND: [
+        {
+          OR: [
+            { dispatchedGeneration: null },
+            { dispatchedGeneration: { not: input.generation } },
+          ],
+        },
+        {
+          OR: [{ ciParkState: null }, { ciParkState: { not: "active" } }],
+        },
+      ],
+    },
+    data: {
+      dispatchedAt: input.now ?? new Date(),
+      dispatchedGeneration: input.generation,
+      postDispatchEvidenceKeys: [],
+    },
+  });
+  return count === 1;
+}
+
+/**
  * Release the reporting agent's hand-out records from a settled pr-fix item
  * (#1340). When a report settles the attempt (a `blocked` report that marks
  * the row BLOCKED or PARKED) or finds the row already settled, the attempt
