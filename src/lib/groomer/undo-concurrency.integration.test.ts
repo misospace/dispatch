@@ -29,7 +29,7 @@ import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { GUARD_OVERRIDE_MIN_AGE_MS, withIssueMutationGuard } from "@/lib/issue-mutation-guard";
 import { makePrismaApplicationStore } from "./mutation-applier";
-import { makeUndoStore, undoMutationGuard } from "./undo-store";
+import { makeUndoStore, undoMutationGuard, UNDO_RECEIPT_SCAN_LIMIT } from "./undo-store";
 import { undoGroomingApplication, type UndoGitHub } from "./undo";
 
 const enabled = process.env.RUN_DB_INTEGRATION === "1" && Boolean(process.env.DATABASE_URL);
@@ -698,5 +698,58 @@ suite("undo concurrency against a real PostgreSQL", () => {
     const application = await prisma.groomingApplication.findUnique({ where: { applicationKey: "it-uc-key-undone" } });
     expect(application?.status).toBe("undone");
     expect(recordedLabelStep(application?.steps)).toBe("undone");
+  });
+
+  it("degrades a receipt past the bounded scan page to one reconciliation row (#1738 review)", async () => {
+    const row = await issue(14, { currentLane: "backlog" });
+    await seedLandedMutation(row, "it-uc-key-capped", "uc-run-capped");
+    const receipt = {
+      actor: "operator",
+      action: "groomer_undo",
+      repoFullName: REPO,
+      issueNumber: row.number,
+      issueId: row.id,
+      beforeLabels: [],
+      afterLabels: [],
+      success: true,
+      errorMessage: null,
+      notes: JSON.stringify({ applicationKey: "it-uc-key-capped", outcome: "complete" }),
+      createdAt: new Date(T0),
+    };
+    await prisma.auditLog.create({ data: receipt });
+    // A full page of newer same-key rows (failed attempts, which never count
+    // as a receipt) pushes the real receipt out of the capped page.
+    for (let i = 0; i < UNDO_RECEIPT_SCAN_LIMIT; i += 1) {
+      await prisma.auditLog.create({
+        data: {
+          ...receipt,
+          success: false,
+          errorMessage: "attempt failed",
+          notes: JSON.stringify({ applicationKey: "it-uc-key-capped", outcome: "failed" }),
+          createdAt: new Date(T0 + 1_000 + i),
+        },
+      });
+    }
+    const { github, calls } = fakeGitHub({ labels: ["status/backlog"] });
+
+    const result = await undoGroomingApplication(deps(github), {
+      applicationKey: "it-uc-key-capped",
+      actor: "operator",
+    });
+
+    expect(result.status).toBe("completed");
+    if (result.status !== "completed") return;
+    // The missed receipt is the conservative case: the undo still writes
+    // nothing, and the reconciliation row records the at-target state again.
+    expect(result.outcome).toBe("already_undone");
+    expect(calls).toEqual([]);
+    expect(result.auditLogId).not.toBeNull();
+    const audits = await prisma.auditLog.findMany({
+      where: { action: "groomer_undo", issueId: row.id },
+      orderBy: { createdAt: "asc" },
+    });
+    expect(audits).toHaveLength(UNDO_RECEIPT_SCAN_LIMIT + 2);
+    const reconciliation = JSON.parse(String(audits[audits.length - 1]?.notes));
+    expect(reconciliation).toMatchObject({ applicationKey: "it-uc-key-capped", outcome: "already_undone", reconciled: true });
   });
 });

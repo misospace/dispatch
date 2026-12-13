@@ -104,13 +104,40 @@ describe("POST /api/groomer/applications/[applicationKey]/undo", () => {
     ["drift", 409],
     ["labels_unavailable", 503],
   ] as const)("maps the %s refusal to HTTP %i", async (reason, status) => {
-    mocks.undoGroomingApplication.mockResolvedValue({ status: "refused", reason, message: "refused" });
+    mocks.undoGroomingApplication.mockResolvedValue({
+      status: "refused",
+      reason,
+      message: "refused",
+      application: null,
+    });
     const response = await POST(request(), context);
     expect(response.status).toBe(status);
     const body = await response.json();
     expect(body.error).toBe("refused");
     expect(body.outcome).toBe("refused");
     expect(body.reason).toBe(reason);
+    expect(body.applicationKey).toBe("abc123");
+    expect(body.repoFullName).toBeNull();
+    expect(body.issueNumber).toBeNull();
+  });
+
+  it("names the refused application's repo and issue (#1738 review)", async () => {
+    mocks.undoGroomingApplication.mockResolvedValue({
+      status: "refused",
+      reason: "drift",
+      message: "refused",
+      application: { repoFullName: "org/repo", issueNumber: 42 },
+    });
+    const response = await POST(request(), context);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: "refused",
+      outcome: "refused",
+      reason: "drift",
+      applicationKey: "abc123",
+      repoFullName: "org/repo",
+      issueNumber: 42,
+    });
   });
 
   it("returns the undo result on success", async () => {

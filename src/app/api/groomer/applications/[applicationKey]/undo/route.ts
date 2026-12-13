@@ -77,8 +77,17 @@ export async function POST(
     );
 
     if (result.status === "refused") {
+      // Same identity fields the undo-preview refusal carries (#1738 review),
+      // so an operator can see which application was refused without a lookup.
       return NextResponse.json(
-        { error: result.message, outcome: "refused", reason: result.reason },
+        {
+          error: result.message,
+          outcome: "refused",
+          reason: result.reason,
+          applicationKey,
+          repoFullName: result.application?.repoFullName ?? null,
+          issueNumber: result.application?.issueNumber ?? null,
+        },
         { status: REFUSAL_STATUS[result.reason] },
       );
     }

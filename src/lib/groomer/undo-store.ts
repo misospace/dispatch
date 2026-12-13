@@ -11,6 +11,14 @@ import { prisma } from "@/lib/prisma";
 import { makePrismaApplicationStore, resolveLatestLandingRunId } from "./mutation-applier";
 import type { UndoGitHub, UndoIssueRestoreResult, UndoMutationGuard, UndoStore } from "./undo";
 
+/**
+ * Maximum undo-audit rows one receipt lookup reads (#1738 review). A key's own
+ * receipt rows are few, so the page bound costs nothing in practice; a receipt
+ * past the page only re-records a reconciliation row, never a second mutation.
+ * The matching index is tracked separately (dispatch#1857).
+ */
+export const UNDO_RECEIPT_SCAN_LIMIT = 100;
+
 export function makeUndoStore(client: typeof prisma): UndoStore {
   return {
     async findApplication(applicationKey) {
@@ -111,13 +119,15 @@ export function makeUndoStore(client: typeof prisma): UndoStore {
       return row.id;
     },
     async listUndoAuditNotes(issueId, applicationKey) {
-      // Keyed to the application, not bounded to a recency window (#1738
-      // review): the key's receipt stays findable however many other undo
-      // rows the issue has accumulated. The substring filter only narrows
-      // candidates — the caller parses each row and compares the key exactly.
+      // Keyed to the application (#1738 review): the substring filter narrows
+      // to the key's own rows, and a recency window of the issue's rows alone
+      // would lose the receipt under a pile of newer undo audits. The page is
+      // capped, and the degradation past the cap is conservative — a repeat
+      // undo records a reconciliation row again, never a second mutation.
       const rows = await client.auditLog.findMany({
         where: { action: "groomer_undo", issueId, notes: { contains: applicationKey } },
         orderBy: { createdAt: "desc" },
+        take: UNDO_RECEIPT_SCAN_LIMIT,
         select: { notes: true },
       });
       return rows.map((row) => row.notes);

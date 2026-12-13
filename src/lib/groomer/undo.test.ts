@@ -924,6 +924,8 @@ describe("undoGroomingApplication", () => {
     expect(result.status).toBe("refused");
     if (result.status !== "refused") return;
     expect(result.reason).toBe("unknown_application");
+    // No row matched, so the refusal cannot name a repo or issue (#1738 review).
+    expect(result.application).toBeNull();
   });
 
   it("refuses while another worker holds the issue", async () => {
@@ -1005,6 +1007,9 @@ describe("undoGroomingApplication", () => {
     expect(result.status).toBe("refused");
     if (result.status !== "refused") return;
     expect(result.reason).toBe("busy");
+    // The refusal names the application it resolved, so the operator can see
+    // which repo and issue it concerns (#1738 review).
+    expect(result.application).toEqual({ repoFullName: "org/repo", issueNumber: 42 });
   });
 
   it("refuses when the undo lock cannot be taken", async () => {

@@ -136,9 +136,10 @@ export interface UndoStore {
   createAuditLog(entry: UndoAuditEntry): Promise<string>;
   /**
    * The notes of the issue's `groomer_undo` audit rows that name this
-   * application key, newest first. The scan is keyed to the application, not
-   * bounded to the issue's newest rows: a receipt older than a recency window
-   * would otherwise be missed and reconciled a second time (#1738 review).
+   * application key, newest first, from a capped page. The scan is keyed to the
+   * application rather than a recency window of the issue's rows, so the
+   * receipt is not missed under a pile of newer undo audits, and a receipt past
+   * the page only re-records a reconciliation row (#1738 review).
    */
   listUndoAuditNotes(issueId: string, applicationKey: string): Promise<Array<string | null>>;
   findActiveLeases(issueId: string): Promise<Array<{ agentName?: string | null }>>;
@@ -256,7 +257,17 @@ export type UndoServiceResult =
       repoFullName: string;
       issueNumber: number;
     }
-  | { status: "refused"; reason: UndoRefusalReason; message: string };
+  | {
+      status: "refused";
+      reason: UndoRefusalReason;
+      message: string;
+      /**
+       * The application the key resolved to, so an operator told about a
+       * refusal can see which repo and issue it concerns (the same shape the
+       * preview route answers with). Null when the key matched no row.
+       */
+      application: { repoFullName: string; issueNumber: number } | null;
+    };
 
 /** The persisted reason columns, in the order the undo restores them. */
 const REASON_FIELDS: readonly UndoReasonField[] = ["needsInfoReason", "blockedReason", "notReadyReason"];
@@ -732,8 +743,16 @@ export interface UndoServiceInput {
   note?: string | null;
 }
 
-function refused(reason: UndoRefusalReason, message: string): UndoServiceResult {
-  return { status: "refused", reason, message };
+function refused(
+  reason: UndoRefusalReason,
+  message: string,
+  application: { repoFullName: string; issueNumber: number } | null,
+): UndoServiceResult {
+  return { status: "refused", reason, message, application };
+}
+
+function applicationOf(record: UndoApplicationRecord): { repoFullName: string; issueNumber: number } {
+  return { repoFullName: record.repoFullName, issueNumber: record.issueNumber };
 }
 
 /**
@@ -765,12 +784,12 @@ export async function undoGroomingApplication(
 ): Promise<UndoServiceResult> {
   const now = deps.now ?? (() => new Date());
   const record = await deps.store.findApplication(input.applicationKey);
-  if (!record) return refused("unknown_application", "No grooming application found for that key");
+  if (!record) return refused("unknown_application", "No grooming application found for that key", null);
 
   if (record.status === "in_progress") {
     const updatedAt = record.updatedAt ? new Date(record.updatedAt).getTime() : NaN;
     if (Number.isFinite(updatedAt) && now().getTime() - updatedAt < ACTIVE_CLAIM_MS) {
-      return refused("busy", "Another attempt holds this application key");
+      return refused("busy", "Another attempt holds this application key", applicationOf(record));
     }
   }
 
@@ -782,6 +801,7 @@ export async function undoGroomingApplication(
     return refused(
       "unsupported_mutation_class",
       "This application landed decomposition or closure; its structural effects are not undoable",
+      applicationOf(record),
     );
   }
 
@@ -789,7 +809,7 @@ export async function undoGroomingApplication(
     undoUnderGuard(deps, record, input, fence),
   );
   if (guarded.status === "busy") {
-    return refused("busy", "Another issue mutation holds this issue");
+    return refused("busy", "Another issue mutation holds this issue", applicationOf(record));
   }
   return guarded.value;
 }
@@ -805,7 +825,7 @@ async function undoUnderGuard(
   // a live holder may still write labels or local state underneath it, and a
   // holder that crashed within its lease window may resume.
   if (leases.length > 0) {
-    return refused("issue_claimed", "The issue holds an active worker or groomer lease");
+    return refused("issue_claimed", "The issue holds an active worker or groomer lease", applicationOf(record));
   }
 
   const claimed = await deps.applicationStore.claimUndo(input.applicationKey, {
@@ -816,7 +836,7 @@ async function undoUnderGuard(
     attempts: record.attempts,
     updatedAt: record.updatedAt,
   });
-  if (!claimed) return refused("busy", "Another undo attempt holds this application key");
+  if (!claimed) return refused("busy", "Another undo attempt holds this application key", applicationOf(record));
 
   // The attempt version this undo's claim took (`claimUndo` increments it),
   // which the release is fenced to.
@@ -828,31 +848,33 @@ async function undoUnderGuard(
   try {
     const liveLabels = await deps.github.fetchLabels(record.repoFullName, record.issueNumber);
     const liveIssue = await deps.store.readIssue(record.issueId);
-    if (!liveIssue) return refused("issue_missing", "The issue this application targeted no longer exists");
+    if (!liveIssue) {
+      return refused("issue_missing", "The issue this application targeted no longer exists", applicationOf(record));
+    }
 
     const latestLandingRunId = await deps.store.latestLandingRunId(input.applicationKey);
     const rows = await deps.store.listSnapshots(input.applicationKey);
     const usable = selectConsumableSnapshots(rows, latestLandingRunId);
     if (usable.length === 0) {
-      return refused("no_inverse", "No undo snapshot is available for this application key");
+      return refused("no_inverse", "No undo snapshot is available for this application key", applicationOf(record));
     }
 
     const plan = planUndo({ snapshots: usable, liveLabels, liveIssue });
     if (plan.state === "unsupported") {
-      return refused("unsupported_mutation_class", "This mutation class cannot be undone");
+      return refused("unsupported_mutation_class", "This mutation class cannot be undone", applicationOf(record));
     }
     if (plan.state === "unavailable") {
       return plan.reason === "labels_unavailable"
-        ? refused("labels_unavailable", "The live labels could not be read")
-        : refused("no_inverse", "No undo snapshot is available for this application key");
+        ? refused("labels_unavailable", "The live labels could not be read", applicationOf(record))
+        : refused("no_inverse", "No undo snapshot is available for this application key", applicationOf(record));
     }
     if (plan.state === "drift") {
-      return refused("drift", "Live state drifted from the applied mutation; undo refused");
+      return refused("drift", "Live state drifted from the applied mutation; undo refused", applicationOf(record));
     }
     // Unreachable while planUndo's contract holds — an unreadable label set
     // is refused as `unavailable` above — so fail closed if it ever changes.
     if (liveLabels === null) {
-      return refused("labels_unavailable", "The live labels could not be read");
+      return refused("labels_unavailable", "The live labels could not be read", applicationOf(record));
     }
     if (plan.state === "already-undone") {
       // Every dimension with a snapshot is at its pre-state: the mutation is
