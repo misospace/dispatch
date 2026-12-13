@@ -1480,7 +1480,9 @@ export async function ingestMergeConflict(
  * conflict-clearing sweep is its only automatic release (the prerequisite
  * completed → the row returns to the review lane, or settles when no review
  * work stands). The deferred baseline is the marker: only a deferred
- * settlement records one.
+ * settlement records one, and a deferral that observed no head records the
+ * "unknown" placeholder instead of NULL, so the marker survives an
+ * unobserved head (report-resolution.ts `UNOBSERVED_DEFERRED_HEAD`).
  */
 function isDeferredPrFixPark(row: {
   status?: string | null;

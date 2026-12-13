@@ -875,6 +875,14 @@ interface DeferredSettlementOutcome {
 // #1866: the two reasons a deferred settlement parks its row.
 const PARK_REASON_REBASE_LANE =
   "the mechanical rebase lane gets one attempt per DIRTY episode (#1327), so the deferred rebase attempt is parked instead of re-running the rebase on the same episode";
+
+// #1866 review: the deferred REBASE park's marker when the deferral observed
+// no head at all. The conflict-clearing sweep recognizes a deferred park by
+// this marker (`isDeferredPrFixPark`), so NULL would leave the fail-closed
+// park unreleasable but for an operator requeue. "unknown" is the domain's
+// existing unprovable-head placeholder (`attemptHeadAdvanced` refuses it),
+// and every fresh attempt clears the column, so it cannot outlive the park.
+const UNOBSERVED_DEFERRED_HEAD = "unknown";
 const parkReasonBudgetExhausted = (stagnationCount: number): string =>
   `the no-progress budget is exhausted after ${stagnationCount} unverified settlements, so the row is parked instead of re-dispatched`;
 
@@ -1015,6 +1023,9 @@ async function accountDeferredAttemptBudget(
   // head advancing past the baseline proves progress and RESETS the budget;
   // one that observed no movement consumes a unit.
   const headAdvanced = attemptHeadAdvanced(observedHead, baseline);
+  // Intentional coupling: the #1817 flip reads this #1543 counter as its
+  // "already burned an attempt" guard, and a deferred settlement ended an
+  // attempt without verified progress, so it legitimately counts.
   const nextStagnation = headAdvanced ? 0 : (fresh.stagnationCount ?? 0) + 1;
   // #1327: the DISPATCHED lane the ended attempt ran as (`attemptType`), not
   // the row's mutable type — enqueue overwrites the type on every
@@ -1045,8 +1056,10 @@ async function accountDeferredAttemptBudget(
           disposedEvidence: null,
           // #1866: the head observed at this deferral — the deferred baseline
           // the row's budget measures against, and the marker the
-          // conflict-clearing sweep reads to recognize a deferred park.
-          deferredHeadSha: observedHead,
+          // conflict-clearing sweep reads to recognize a deferred park. An
+          // unobserved head still records the placeholder so the marker
+          // survives (the sweep's only automatic release).
+          deferredHeadSha: observedHead ?? UNOBSERVED_DEFERRED_HEAD,
           // #1119: the attempt ended without a verified settlement, so its
           // post-dispatch evidence list dies with it (the durable ledger keeps
           // the evidence itself).

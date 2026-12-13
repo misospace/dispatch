@@ -745,4 +745,32 @@ describe("#1866 review: a deferred REBASE attempt ends the mechanical lane's epi
     expect(row.status, "the rebase episode settled").toBe("FIXED");
     expect(row.conflictState ?? null).toBeNull();
   });
+
+  it("records the sweep marker even when the deferral observed no head, and the sweep releases the park", async () => {
+    const client = makeClient();
+    // No observable head anywhere: the merge-state read at the deferral
+    // carries none (the default mock) and the row itself never carried one.
+    const row = seedIncidentRow(client, { headSha: null });
+
+    const report = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
+    expect(report.action).toBe("parked");
+    expect(row.status).toBe("PARKED");
+    expect(row.outcome).toBe("infra_failure");
+    // #1866 review: the park marker is what `isDeferredPrFixPark` reads, so
+    // an unobserved head must still record one — a NULL marker would leave
+    // the fail-closed park unreleasable but for an operator requeue.
+    expect(row.deferredHeadSha, "the park marker survives an unobserved head").not.toBeNull();
+
+    const cleared = await clearResolvedConflictItems(client, {
+      repoFullName: REPO,
+      prNumber: PR,
+      mergeable: "MERGEABLE",
+      headSha: HEAD_AFTER,
+    });
+    expect(cleared, "the conflict clearing releases the deferred park").toBe(true);
+    expect(row.status, "the row returns to the queue").toBe("QUEUED");
+    expect(row.type, "the remaining fix work is eligible again").toBe("REVIEW_FEEDBACK");
+    expect(row.deferredHeadSha, "the fresh attempt has no deferred baseline").toBeNull();
+    expect(row.conflictState ?? null).toBeNull();
+  });
 });

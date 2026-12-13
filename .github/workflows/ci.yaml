@@ -362,8 +362,10 @@ jobs:
       # Scope: the migration touches PrFixQueueItem only, so the structural
       # comparison covers that table only.
       #
-      # Ordering: this migration is the LAST one that touches PrFixQueueItem,
-      # so it can be marked applied on its own.
+      # Ordering: the marked migration is NOT the last one that touches
+      # PrFixQueueItem (the #1866 deferred-head-sha migration is), but that
+      # later migration adds only its own column and never reads the demotion
+      # columns, so the first deploy runs it safely on the rewound copy.
       - name: Create the production copy for the demotion-deferral migration
         run: echo 'CREATE DATABASE dispatch_production_copy_prfix_demotion;' | npx prisma db execute --stdin
       - name: Verify the demotion-deferral migration on a copy of the production schema
@@ -378,6 +380,37 @@ jobs:
           npm run db:deploy
           npx prisma db execute --file scripts/verify-add-pr-fix-demotion-deferral-migration.sql
           npx prisma db execute --file scripts/verify-pr-fix-queue-item-structure-demotion-deferral.sql
+      # The #1866 deferred-head-sha migration against a COPY OF THE
+      # PRODUCTION SCHEMA: the database already carries the production schema
+      # and production-shaped PrFixQueueItem rows, rewound to the
+      # pre-migration state, so the migration is exercised the way a
+      # production instance would run it — real rows in the table, not an
+      # empty database. The verification proves the one additive column
+      # landed, the pre-existing rows survived with their values intact, and
+      # the marker back-fills nothing: a pre-existing row keeps a NULL
+      # deferredHeadSha, because the column records an OBSERVED deferral
+      # baseline and a back-filled value would hand every legacy PR-fix row a
+      # deferral that was never observed.
+      #
+      # Scope: the migration touches PrFixQueueItem only, so the structural
+      # comparison covers that table only.
+      #
+      # Ordering: this migration is the LAST one that touches PrFixQueueItem,
+      # so it can be marked applied on its own.
+      - name: Create the production copy for the deferred-head-sha migration
+        run: echo 'CREATE DATABASE dispatch_production_copy_prfix_deferred_head;' | npx prisma db execute --stdin
+      - name: Verify the deferred-head-sha migration on a copy of the production schema
+        env:
+          DATABASE_URL: "postgresql://test:test@localhost:5432/dispatch_production_copy_prfix_deferred_head"
+        run: |
+          npx prisma migrate resolve --applied 20261213210000_add_pr_fix_deferred_head_sha
+          npm run db:deploy
+          npx prisma db execute --file scripts/seed-production-copy-pr-fix-queue.sql
+          npx prisma db execute --file scripts/snapshot-pr-fix-queue-item-structure-deferred-head-sha.sql
+          npx prisma db execute --file scripts/revert-add-pr-fix-deferred-head-sha-migration.sql
+          npm run db:deploy
+          npx prisma db execute --file scripts/verify-add-pr-fix-deferred-head-sha-migration.sql
+          npx prisma db execute --file scripts/verify-pr-fix-queue-item-structure-deferred-head-sha.sql
       # The #1736 grooming-undo-snapshot migration against a COPY OF THE
       # PRODUCTION SCHEMA, including the #1770 review migration that adds the
       # durable invalidation column and landing receipt. Both migrations are
