@@ -36,7 +36,7 @@ const enabled = process.env.RUN_DB_INTEGRATION === "1" && Boolean(process.env.DA
 const suite = enabled ? describe : describe.skip;
 
 const REPO = "it-groomer/undo-concurrency";
-const KEY = "it-key-1";
+const KEY = "it-uc-key-1";
 const T0 = new Date("2026-01-01T00:00:00.000Z").getTime();
 
 interface FakeGithubOptions {
@@ -139,16 +139,16 @@ suite("undo concurrency against a real PostgreSQL", () => {
 
   /**
    * The standard landed mutation: labels status/backlog → status/ready and
-   * lane backlog → normal, both receipt-stamped by run-1 under KEY.
+   * lane backlog → normal, both receipt-stamped by uc-run-1 under KEY.
    */
   async function seedLandedMutation(row: { id: string; number: number }) {
     await makeApplication(row);
-    await makeLandedRun(row, "run-1", T0, KEY);
+    await makeLandedRun(row, "uc-run-1", T0, KEY);
     await prisma.groomingUndoSnapshot.createMany({
       data: [
         {
           applicationKey: KEY,
-          groomingRunId: "run-1",
+          groomingRunId: "uc-run-1",
           issueId: row.id,
           repoFullName: REPO,
           issueNumber: row.number,
@@ -159,7 +159,7 @@ suite("undo concurrency against a real PostgreSQL", () => {
         },
         {
           applicationKey: KEY,
-          groomingRunId: "run-1",
+          groomingRunId: "uc-run-1",
           issueId: row.id,
           repoFullName: REPO,
           issueNumber: row.number,
@@ -267,7 +267,7 @@ suite("undo concurrency against a real PostgreSQL", () => {
       labels: ["status/ready"],
       postWriteLabels: ["status/backlog"],
       onRemoveLabel: async () => {
-        await makeLandedRun(row, "run-2", T0 + 60_000, KEY);
+        await makeLandedRun(row, "uc-run-2", T0 + 60_000, KEY);
       },
     });
 
@@ -404,11 +404,11 @@ suite("undo concurrency against a real PostgreSQL", () => {
   it("refuses an application that recorded a landed close from its own steps record", async () => {
     const row = await issue(7, { currentLane: "normal" });
     await makeApplication(row, { close: { status: "applied" }, done_label: { status: "applied" } });
-    await makeLandedRun(row, "run-1", T0, KEY);
+    await makeLandedRun(row, "uc-run-1", T0, KEY);
     await prisma.groomingUndoSnapshot.create({
       data: {
         applicationKey: KEY,
-        groomingRunId: "run-1",
+        groomingRunId: "uc-run-1",
         issueId: row.id,
         repoFullName: REPO,
         issueNumber: row.number,
@@ -431,12 +431,12 @@ suite("undo concurrency against a real PostgreSQL", () => {
   it("reconciles the already-undone state durably, once", async () => {
     const row = await issue(8, { currentLane: "backlog" });
     await makeApplication(row);
-    await makeLandedRun(row, "run-1", T0, KEY);
+    await makeLandedRun(row, "uc-run-1", T0, KEY);
     await prisma.groomingUndoSnapshot.createMany({
       data: [
         {
           applicationKey: KEY,
-          groomingRunId: "run-1",
+          groomingRunId: "uc-run-1",
           issueId: row.id,
           repoFullName: REPO,
           issueNumber: row.number,
@@ -447,7 +447,7 @@ suite("undo concurrency against a real PostgreSQL", () => {
         },
         {
           applicationKey: KEY,
-          groomingRunId: "run-1",
+          groomingRunId: "uc-run-1",
           issueId: row.id,
           repoFullName: REPO,
           issueNumber: row.number,
@@ -531,12 +531,12 @@ suite("undo concurrency against a real PostgreSQL", () => {
   it("finds the undo receipt however many older audit rows the issue has (#1738 review)", async () => {
     const row = await issue(10, { currentLane: "backlog" });
     await makeApplication(row);
-    await makeLandedRun(row, "run-1", T0, KEY);
+    await makeLandedRun(row, "uc-run-1", T0, KEY);
     await prisma.groomingUndoSnapshot.createMany({
       data: [
         {
           applicationKey: KEY,
-          groomingRunId: "run-1",
+          groomingRunId: "uc-run-1",
           issueId: row.id,
           repoFullName: REPO,
           issueNumber: row.number,
@@ -547,7 +547,7 @@ suite("undo concurrency against a real PostgreSQL", () => {
         },
         {
           applicationKey: KEY,
-          groomingRunId: "run-1",
+          groomingRunId: "uc-run-1",
           issueId: row.id,
           repoFullName: REPO,
           issueNumber: row.number,
