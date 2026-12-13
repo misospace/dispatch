@@ -17,13 +17,27 @@ vi.mock("@/lib/prisma", () => ({
   prisma: {},
 }));
 
-vi.mock("@/lib/pr-fix-queue", () => ({
-  parseRequeuePrFixInput: mocks.parseRequeuePrFixInput,
-  requeuePrFixItem: mocks.requeuePrFixItem,
-  isPrFixRepoArchived: mocks.isPrFixRepoArchived,
-}));
+vi.mock("@/lib/pr-fix-queue", () => {
+  // Stands in for the lib's confirmation-refusal class so the route's
+  // instanceof check exercises the real error contract.
+  class PrFixRequeueConfirmationRequiredError extends Error {
+    readonly snapshotToken: string;
+    constructor(message: string, snapshotToken: string) {
+      super(message);
+      this.name = "PrFixRequeueConfirmationRequiredError";
+      this.snapshotToken = snapshotToken;
+    }
+  }
+  return {
+    parseRequeuePrFixInput: mocks.parseRequeuePrFixInput,
+    requeuePrFixItem: mocks.requeuePrFixItem,
+    isPrFixRepoArchived: mocks.isPrFixRepoArchived,
+    PrFixRequeueConfirmationRequiredError,
+  };
+});
 
 import { POST } from "./route";
+import { PrFixRequeueConfirmationRequiredError } from "@/lib/pr-fix-queue";
 import { resetAuthCaches } from "@/lib/auth";
 
 // Cast Request as NextRequest for type compatibility in tests
@@ -161,11 +175,9 @@ describe("POST /api/pr-fix-queue/requeue", () => {
   it("surfaces the confirmation refusal's snapshot fingerprint as a structured field (#1849)", async () => {
     const snapshot = "0123456789abcdef".repeat(4);
     mocks.requeuePrFixItem.mockRejectedValue(
-      Object.assign(
-        new Error(
-          "Cannot requeue: generation 3 was handed out held by worker@3; releasing a handed-out generation requires explicit confirmation that its writer is dead — send confirmWriterDead: true",
-        ),
-        { snapshotToken: snapshot },
+      new PrFixRequeueConfirmationRequiredError(
+        "Cannot requeue: generation 3 was handed out held by worker@3; releasing a handed-out generation requires explicit confirmation that its writer is dead — send confirmWriterDead: true",
+        snapshot,
       ),
     );
 
@@ -175,6 +187,23 @@ describe("POST /api/pr-fix-queue/requeue", () => {
     const body = await res.json();
     expect(body.error).toContain("requires explicit confirmation that its writer is dead");
     expect(body.confirmSnapshot).toBe(snapshot);
+  });
+
+  it("does not surface confirmSnapshot for an unrelated error carrying a snapshotToken property (#1849)", async () => {
+    // Only the lib's confirmation-refusal class earns the structured field; a
+    // lookalike property on any other error must not fake a confirmation refusal.
+    mocks.requeuePrFixItem.mockRejectedValue(
+      Object.assign(new Error("Cannot requeue: upstream PR is merged or closed"), {
+        snapshotToken: "0123456789abcdef".repeat(4),
+      }),
+    );
+
+    const res = await postRequest({ repo: "org/repo", pr: 42 });
+
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    expect(body.error).toBe("Cannot requeue: upstream PR is merged or closed");
+    expect(body).not.toHaveProperty("confirmSnapshot");
   });
 
   it("passes an echoed snapshotToken through to the lib (#1849)", async () => {

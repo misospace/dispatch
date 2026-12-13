@@ -3,7 +3,7 @@ import { PrFixLane } from "@/types";
 import { surfacePrFixRequeued } from "../pr-fix-surfacing";
 import { resolveIngestionClaimant } from "../pr-fix-ownership";
 import { type PrFixQueueClient } from "./client";
-import { normalizeQueueRepo } from "./shared";
+import { normalizeQueueRepo, prFixHandedOutAtCurrentGeneration } from "./shared";
 import { rebaseExecutorClaimantExclusion } from "./lane-admission";
 import { type RequeuePrFixInput } from "./inputs";
 import { linkedIssueEscalationClassified, releaseLaneFromParentClass } from "./escalation-lane";
@@ -90,10 +90,7 @@ export async function requeuePrFixItem(client: PrFixQueueClient, rawInput: Reque
     // out stays refused (it needs no release, and releasing it would consume
     // an attempt for work that was never dispatched), and so does one whose
     // stamp names an OLDER generation — that stamp died with its generation.
-    const handedOutAtCurrentGeneration =
-      existing.status === "QUEUED" &&
-      existing.dispatchedGeneration != null &&
-      existing.dispatchedGeneration === existing.generation;
+    const handedOutAtCurrentGeneration = prFixHandedOutAtCurrentGeneration(existing);
     if (
       existing.status !== "BLOCKED" &&
       existing.status !== "PARKED" &&

@@ -7,6 +7,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { AlertTriangle, ExternalLink, PauseCircle, RefreshCw } from "lucide-react";
+import { prFixHandedOutAtCurrentGeneration } from "@/lib/pr-fix-queue/shared";
 
 interface PrFixItem {
   id: string;
@@ -43,11 +44,6 @@ interface PrFixItem {
   // #1840: a QUEUED row stamped at its current generation is the operator-releasable hand-out shape.
   generation?: number;
   dispatchedGeneration?: number | null;
-}
-
-// Mirrors the API's #1840 gate; the API stays the enforcement point.
-function handedOutAtCurrentGeneration(item: PrFixItem): boolean {
-  return item.status === "QUEUED" && item.dispatchedGeneration != null && item.dispatchedGeneration === item.generation;
 }
 
 const PARKED_OUTCOME_LABELS: Record<string, string> = {
@@ -476,7 +472,7 @@ export default function PrFixQueuePage() {
                 {queued.map((item) => (
                   <TableRow key={item.id}>
                     <TableCell>
-                      {handedOutAtCurrentGeneration(item) && (
+                      {prFixHandedOutAtCurrentGeneration(item) && (
                         <Button
                           size="sm"
                           variant="outline"
