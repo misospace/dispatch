@@ -123,10 +123,14 @@ suite("undo concurrency against a real PostgreSQL", () => {
     });
   }
 
-  async function makeApplication(row: { id: string; number: number }, steps: Prisma.InputJsonValue = {}) {
+  async function makeApplication(
+    row: { id: string; number: number },
+    steps: Prisma.InputJsonValue = {},
+    applicationKey = KEY,
+  ) {
     return prisma.groomingApplication.create({
       data: {
-        applicationKey: KEY,
+        applicationKey,
         issueId: row.id,
         repoFullName: REPO,
         issueNumber: row.number,
@@ -139,16 +143,18 @@ suite("undo concurrency against a real PostgreSQL", () => {
 
   /**
    * The standard landed mutation: labels status/backlog → status/ready and
-   * lane backlog → normal, both receipt-stamped by uc-run-1 under KEY.
+   * lane backlog → normal, both receipt-stamped by uc-run-1 under KEY. The
+   * application row records the landed label write, so an undo that reverses
+   * it has something to un-record.
    */
-  async function seedLandedMutation(row: { id: string; number: number }) {
-    await makeApplication(row);
-    await makeLandedRun(row, "uc-run-1", T0, KEY);
+  async function seedLandedMutation(row: { id: string; number: number }, applicationKey = KEY, runId = "uc-run-1") {
+    await makeApplication(row, { labels: { status: "applied" } }, applicationKey);
+    await makeLandedRun(row, runId, T0, applicationKey);
     await prisma.groomingUndoSnapshot.createMany({
       data: [
         {
-          applicationKey: KEY,
-          groomingRunId: "uc-run-1",
+          applicationKey,
+          groomingRunId: runId,
           issueId: row.id,
           repoFullName: REPO,
           issueNumber: row.number,
@@ -158,8 +164,8 @@ suite("undo concurrency against a real PostgreSQL", () => {
           labelsAfter: ["status/ready"],
         },
         {
-          applicationKey: KEY,
-          groomingRunId: "uc-run-1",
+          applicationKey,
+          groomingRunId: runId,
           issueId: row.id,
           repoFullName: REPO,
           issueNumber: row.number,
@@ -170,6 +176,18 @@ suite("undo concurrency against a real PostgreSQL", () => {
         },
       ],
     });
+  }
+
+  /**
+   * The recorded label step's status on an application row, read the way the
+   * applier reads it: an unreadable record has no status, never a guess.
+   */
+  function recordedLabelStep(steps: Prisma.JsonValue | null | undefined): string | null {
+    if (!steps || typeof steps !== "object" || Array.isArray(steps)) return null;
+    const labels = (steps as Record<string, unknown>).labels;
+    if (!labels || typeof labels !== "object" || Array.isArray(labels)) return null;
+    const status = (labels as Record<string, unknown>).status;
+    return typeof status === "string" ? status : null;
   }
 
   beforeEach(async () => {
@@ -219,8 +237,12 @@ suite("undo concurrency against a real PostgreSQL", () => {
     const after = await prisma.issue.findUnique({ where: { id: row.id }, select: { currentLane: true } });
     expect(after?.currentLane).toBe("backlog");
     const application = await prisma.groomingApplication.findUnique({ where: { applicationKey: KEY } });
-    expect(application?.status).toBe("applied");
+    // The mutation is reversed, so the row must stop claiming it is in
+    // effect: a later same-key application re-applies it instead of replaying
+    // it (#1738 review).
+    expect(application?.status).toBe("undone");
     expect(application?.attempts).toBe(2);
+    expect(recordedLabelStep(application?.steps)).toBe("undone");
     const audit = await prisma.auditLog.findFirst({ where: { action: "groomer_undo", repoFullName: REPO } });
     expect(audit).toMatchObject({ success: true, beforeLabels: ["status/ready"], afterLabels: ["status/backlog"] });
   });
@@ -256,6 +278,9 @@ suite("undo concurrency against a real PostgreSQL", () => {
     // The key lock released normally: no successor was involved.
     const application = await prisma.groomingApplication.findUnique({ where: { applicationKey: KEY } });
     expect(application?.status).toBe("applied");
+    // The mutation is only half reversed, so the row keeps claiming the label
+    // write landed.
+    expect(recordedLabelStep(application?.steps)).toBe("applied");
   });
 
   it("refuses the locked restore when the landing receipt advanced mid-undo", async () => {
@@ -604,5 +629,73 @@ suite("undo concurrency against a real PostgreSQL", () => {
     expect(calls).toEqual([]);
     const audits = await prisma.auditLog.findMany({ where: { action: "groomer_undo", repoFullName: REPO } });
     expect(audits).toHaveLength(52);
+  });
+
+  it("records the reversed mutation durably: a complete undo leaves the row undone (#1738 review)", async () => {
+    const row = await issue(11, { currentLane: "normal" });
+    await seedLandedMutation(row, "it-uc-key-complete", "uc-run-complete");
+    const { github } = fakeGitHub({ labels: ["status/ready"], postWriteLabels: ["status/backlog"] });
+
+    const result = await undoGroomingApplication(deps(github), {
+      applicationKey: "it-uc-key-complete",
+      actor: "operator",
+    });
+
+    expect(result.status).toBe("completed");
+    if (result.status !== "completed") return;
+    expect(result.outcome).toBe("complete");
+    const application = await prisma.groomingApplication.findUnique({ where: { applicationKey: "it-uc-key-complete" } });
+    // The mutation is reversed: the row must stop claiming it is in effect,
+    // and its recorded label write must no longer claim to have landed —
+    // otherwise a later same-key application replays it and skips the labels.
+    expect(application?.status).toBe("undone");
+    expect(recordedLabelStep(application?.steps)).toBe("undone");
+  });
+
+  it("keeps the row applied when a partial undo landed only the labels (#1738 review)", async () => {
+    const row = await issue(12, { currentLane: "normal" });
+    await seedLandedMutation(row, "it-uc-key-partial", "uc-run-partial");
+    // A concurrent writer moves the lane while the undo is in its GitHub
+    // phase: the locked restore refuses, so the undo lands only the labels.
+    const { github } = fakeGitHub({
+      labels: ["status/ready"],
+      postWriteLabels: ["status/backlog"],
+      onRemoveLabel: async () => {
+        await prisma.issue.update({ where: { id: row.id }, data: { currentLane: "escalated" } });
+      },
+    });
+
+    const result = await undoGroomingApplication(deps(github), {
+      applicationKey: "it-uc-key-partial",
+      actor: "operator",
+    });
+
+    expect(result.status).toBe("completed");
+    if (result.status !== "completed") return;
+    expect(result.outcome).toBe("partial");
+    const application = await prisma.groomingApplication.findUnique({ where: { applicationKey: "it-uc-key-partial" } });
+    // The mutation is only half reversed, so the row keeps claiming it and
+    // keeps its recorded label write.
+    expect(application?.status).toBe("applied");
+    expect(recordedLabelStep(application?.steps)).toBe("applied");
+  });
+
+  it("leaves the row undone when the state was already undone (#1738 review)", async () => {
+    const row = await issue(13, { currentLane: "backlog" });
+    await seedLandedMutation(row, "it-uc-key-undone", "uc-run-undone");
+    // The mutation is not in effect, so the row must not claim that it is.
+    const { github } = fakeGitHub({ labels: ["status/backlog"] });
+
+    const result = await undoGroomingApplication(deps(github), {
+      applicationKey: "it-uc-key-undone",
+      actor: "operator",
+    });
+
+    expect(result.status).toBe("completed");
+    if (result.status !== "completed") return;
+    expect(result.outcome).toBe("already_undone");
+    const application = await prisma.groomingApplication.findUnique({ where: { applicationKey: "it-uc-key-undone" } });
+    expect(application?.status).toBe("undone");
+    expect(recordedLabelStep(application?.steps)).toBe("undone");
   });
 });

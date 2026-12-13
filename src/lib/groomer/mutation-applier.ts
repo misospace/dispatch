@@ -618,8 +618,18 @@ export type ApplyStep = (typeof APPLY_STEPS)[number];
  * - skipped: deliberately not written (comment cooldown).
  * - failed: the write failed; later steps were not attempted.
  * - not_attempted: an earlier step failed.
+ * - undone: written by an earlier attempt of this key and reversed by an
+ *   operator undo; a later attempt writes it again instead of replaying it.
  */
-export type ApplyStepStatus = "applied" | "replayed" | "noop" | "skipped" | "held" | "failed" | "not_attempted";
+export type ApplyStepStatus =
+  | "applied"
+  | "replayed"
+  | "noop"
+  | "skipped"
+  | "held"
+  | "failed"
+  | "not_attempted"
+  | "undone";
 
 /** A created-or-reused child issue, auditable from the run and the parent. */
 export interface ChildIssueLink {
@@ -883,6 +893,19 @@ export function resolveLatestLandingRunId(
   return newest.id;
 }
 
+/**
+ * What an undo hands back to the application key when it releases the lock
+ * (dispatch#1738): the status the key returns to, and — for an undo that
+ * reversed the mutation — the recorded steps that must no longer claim the
+ * reversed write landed.
+ */
+export interface UndoApplicationRelease {
+  /** The status the key returns to: its pre-undo status, or `undone`. */
+  status: string;
+  /** The recorded steps, when the undo changed what the row claims landed. */
+  steps?: ApplySteps;
+}
+
 export interface ApplicationStore {
   /** The record for a key, if one exists. Read-only (dry runs use it). */
   find(applicationKey: string): Promise<ApplicationRecord | null>;
@@ -910,14 +933,15 @@ export interface ApplicationStore {
    */
   claimUndo(applicationKey: string, seen: ApplicationRecord): Promise<boolean>;
   /**
-   * Release the undo lock, restoring the key's pre-undo status — fenced to
-   * the attempt version the undo's own `claimUndo` took (`claimUndo`
-   * increments `attempts`, so the holder knows it exactly). A successor
-   * that claimed the key in the meantime (its CAS bumped `attempts`, or its
-   * `save` moved the status) matches nothing here, so a stale undo never
-   * overwrites the successor's state.
+   * Release the undo lock, restoring the key's pre-undo status — or the status
+   * that records a reversed mutation — fenced to the attempt version the
+   * undo's own `claimUndo` took (`claimUndo` increments `attempts`, so the
+   * holder knows it exactly). A successor that claimed the key in the
+   * meantime (its CAS bumped `attempts`, or its `save` moved the status)
+   * matches nothing here, so a stale undo never overwrites the successor's
+   * state.
    */
-  releaseUndo(applicationKey: string, preStatus: string, heldAttempts: number): Promise<void>;
+  releaseUndo(applicationKey: string, release: UndoApplicationRelease, heldAttempts: number): Promise<void>;
   /** Whether a hosted-groomer comment was recorded on this issue since `since`. */
   hasRecentComment(issueId: string, since: Date): Promise<boolean>;
   /**
@@ -1037,6 +1061,27 @@ export function readSteps(value: unknown): ApplySteps {
 
 function landed(result: ApplyStepResult | undefined): boolean {
   return result?.status === "applied" || result?.status === "replayed";
+}
+
+/**
+ * The application status a completed undo leaves behind (dispatch#1738): the
+ * mutation is reversed, so the row must not claim it is in effect. A later
+ * same-key application re-applies the mutation instead of taking the replay
+ * path (which skips every write because the key was "already applied").
+ */
+export const UNDONE_APPLICATION_STATUS = "undone";
+
+/**
+ * The recorded steps of an application whose label write an operator undo
+ * reversed (dispatch#1738): the label step is no longer landed, so a later
+ * same-key application writes the labels again instead of replaying them.
+ * Every other recorded step stays landed — the undo reverses the labels, not
+ * the comment or the content enrichment, so those are never written twice.
+ */
+export function undoneApplicationSteps(steps: unknown): ApplySteps {
+  const recorded = readSteps(steps);
+  if (!recorded.labels || !landed(recorded.labels)) return recorded;
+  return { ...recorded, labels: { ...recorded.labels, status: "undone" } };
 }
 
 export interface CommentGateInput {
@@ -1660,14 +1705,17 @@ export function makePrismaApplicationStore(client: ApplicationStoreClient): Appl
       });
       return count > 0;
     },
-    async releaseUndo(applicationKey, preStatus, heldAttempts) {
-      // Only the status, and only while the key still carries the attempt
-      // version this undo's claim took: the applier's step record must
-      // survive the undo, and a successor that resumed or re-claimed the key
-      // in the meantime keeps its own state (its bump matches no row here).
+    async releaseUndo(applicationKey, release, heldAttempts) {
+      // Only the status (and the steps a completed undo changed), and only
+      // while the key still carries the attempt version this undo's claim
+      // took: the applier's step record must survive the undo, and a
+      // successor that resumed or re-claimed the key in the meantime keeps
+      // its own state (its bump matches no row here).
+      const data: Record<string, unknown> = { status: release.status };
+      if (release.steps) data.steps = release.steps;
       await delegate.updateMany({
         where: { applicationKey, status: "in_progress", attempts: heldAttempts },
-        data: { status: preStatus },
+        data,
       });
     },
     async hasRecentComment(issueId, since) {

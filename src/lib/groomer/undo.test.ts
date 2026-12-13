@@ -18,7 +18,7 @@ import {
   type UndoSnapshotRow,
   type UndoStore,
 } from "./undo";
-import type { ApplicationStore } from "./mutation-applier";
+import type { ApplicationStore, ApplySteps } from "./mutation-applier";
 
 const KEY = "app-key-1";
 const RUN_ID = "run-1";
@@ -155,7 +155,10 @@ function fakeGitHub(options: {
 }
 
 function fakeApplicationStore(initial: { status: string; attempts: number }) {
-  const state = { status: initial.status, attempts: initial.attempts };
+  const state: { status: string; attempts: number; steps?: ApplySteps } = {
+    status: initial.status,
+    attempts: initial.attempts,
+  };
   const released: string[] = [];
   const missed: string[] = [];
   let claimable = true;
@@ -171,15 +174,16 @@ function fakeApplicationStore(initial: { status: string; attempts: number }) {
       state.attempts += 1;
       return true;
     },
-    releaseUndo: async (_key, preStatus, heldAttempts) => {
+    releaseUndo: async (_key, release, heldAttempts) => {
       // The fenced release: it lands only while the key still carries the
       // attempt version this undo's claim took.
       if (state.status !== "in_progress" || state.attempts !== heldAttempts) {
-        missed.push(preStatus);
+        missed.push(release.status);
         return;
       }
-      released.push(preStatus);
-      state.status = preStatus;
+      released.push(release.status);
+      state.status = release.status;
+      if (release.steps) state.steps = release.steps;
     },
     hasRecentComment: async () => false,
     claimChild: async () => ({ existing: null }),
@@ -1041,7 +1045,10 @@ describe("undoGroomingApplication", () => {
 
     // `in_progress` is the state an application attempt reads as busy.
     expect(statusDuringWrite).toEqual(["in_progress", "in_progress"]);
-    expect(application.state.status).toBe("applied");
+    // The undo reversed the mutation, so the row no longer claims it is in
+    // effect: a later same-key application re-applies it instead of replaying
+    // it (#1738 review).
+    expect(application.state.status).toBe("undone");
   });
 
   it("releases the lock fenced to the undo's own attempt version", async () => {
@@ -1054,9 +1061,9 @@ describe("undoGroomingApplication", () => {
       { applicationKey: KEY, actor: "operator" },
     );
 
-    expect(application.released).toEqual(["applied"]);
+    expect(application.released).toEqual(["undone"]);
     expect(application.missed).toEqual([]);
-    expect(application.state.status).toBe("applied");
+    expect(application.state.status).toBe("undone");
     expect(application.state.attempts).toBe(2);
   });
 
@@ -1079,9 +1086,96 @@ describe("undoGroomingApplication", () => {
     );
 
     expect(application.released).toEqual([]);
-    expect(application.missed).toEqual(["applied"]);
+    expect(application.missed).toEqual(["undone"]);
     expect(application.state.status).toBe("in_progress");
     expect(application.state.attempts).toBe(3);
+  });
+
+  it("leaves the application row claiming no mutation after a complete undo", async () => {
+    // The row must stop claiming the mutation is in effect: its status says
+    // so and its recorded label write is no longer landed, so a later
+    // same-key application writes the labels again instead of replaying them.
+    const { store } = fakeStore({ record: defaultRecord({ steps: { labels: { status: "applied" } } }) });
+    const { github } = fakeGitHub({ postWriteLabels: ["status/backlog"] });
+    const application = fakeApplicationStore({ status: "applied", attempts: 1 });
+
+    const result = await undoGroomingApplication(
+      { store, github, applicationStore: application.store, mutationGuard: fakeMutationGuard() },
+      { applicationKey: KEY, actor: "operator" },
+    );
+
+    expect(result.status).toBe("completed");
+    if (result.status !== "completed") return;
+    expect(result.outcome).toBe("complete");
+    expect(application.released).toEqual(["undone"]);
+    expect(application.state.status).toBe("undone");
+    expect(application.state.steps?.labels?.status).toBe("undone");
+  });
+
+  it("keeps the application row claiming the mutation after an undo that landed nothing", async () => {
+    // Nothing landed: the mutation is still in effect, so the key keeps its
+    // pre-undo status and its recorded steps stay as they were.
+    const { store } = fakeStore({ record: defaultRecord({ steps: { labels: { status: "applied" } } }) });
+    const { github } = fakeGitHub({ failOnCall: 1, postWriteLabels: ["status/ready"] });
+    const application = fakeApplicationStore({ status: "applied", attempts: 1 });
+
+    const result = await undoGroomingApplication(
+      { store, github, applicationStore: application.store, mutationGuard: fakeMutationGuard() },
+      { applicationKey: KEY, actor: "operator" },
+    );
+
+    expect(result.status).toBe("completed");
+    if (result.status !== "completed") return;
+    expect(result.outcome).toBe("failed");
+    expect(application.released).toEqual(["applied"]);
+    expect(application.state.status).toBe("applied");
+    expect(application.state.steps).toBeUndefined();
+  });
+
+  it("keeps the application row claiming the mutation after a partial undo", async () => {
+    // The label write landed but the local restore was refused: the mutation
+    // is only half reversed, so the row keeps claiming it.
+    const { store } = fakeStore({
+      record: defaultRecord({ steps: { labels: { status: "applied" } } }),
+      restoreResult: { status: "refused", reason: "drift" },
+    });
+    const { github } = fakeGitHub({ postWriteLabels: ["status/backlog"] });
+    const application = fakeApplicationStore({ status: "applied", attempts: 1 });
+
+    const result = await undoGroomingApplication(
+      { store, github, applicationStore: application.store, mutationGuard: fakeMutationGuard() },
+      { applicationKey: KEY, actor: "operator" },
+    );
+
+    expect(result.status).toBe("completed");
+    if (result.status !== "completed") return;
+    expect(result.outcome).toBe("partial");
+    expect(application.released).toEqual(["applied"]);
+    expect(application.state.status).toBe("applied");
+    expect(application.state.steps).toBeUndefined();
+  });
+
+  it("releases the key as undone when the state was already undone", async () => {
+    // The mutation is not in effect, so the row must not claim that it is —
+    // whether or not the missing receipt had to be reconciled.
+    const { store } = fakeStore({
+      record: defaultRecord({ steps: { labels: { status: "applied" } } }),
+      issue: { currentLane: "backlog", needsInfoReason: null, blockedReason: null, notReadyReason: null },
+    });
+    const { github } = fakeGitHub({ labels: ["status/backlog"] });
+    const application = fakeApplicationStore({ status: "applied", attempts: 1 });
+
+    const result = await undoGroomingApplication(
+      { store, github, applicationStore: application.store, mutationGuard: fakeMutationGuard() },
+      { applicationKey: KEY, actor: "operator" },
+    );
+
+    expect(result.status).toBe("completed");
+    if (result.status !== "completed") return;
+    expect(result.outcome).toBe("already_undone");
+    expect(application.released).toEqual(["undone"]);
+    expect(application.state.status).toBe("undone");
+    expect(application.state.steps?.labels?.status).toBe("undone");
   });
 
   it("reports a partial outcome when a label write fails", async () => {
@@ -1176,9 +1270,20 @@ describe("hasLandedStructuralStep", () => {
 
 describe("undoAuditReceiptExists", () => {
   it("matches the application key in the audit notes and fails closed on unreadable rows", () => {
-    expect(undoAuditReceiptExists([JSON.stringify({ applicationKey: KEY })], KEY)).toBe(true);
-    expect(undoAuditReceiptExists([JSON.stringify({ applicationKey: "other" })], KEY)).toBe(false);
+    expect(undoAuditReceiptExists([JSON.stringify({ applicationKey: KEY, outcome: "complete" })], KEY)).toBe(true);
+    expect(undoAuditReceiptExists([JSON.stringify({ applicationKey: KEY, outcome: "already_undone" })], KEY)).toBe(true);
+    expect(undoAuditReceiptExists([JSON.stringify({ applicationKey: "other", outcome: "complete" })], KEY)).toBe(false);
     expect(undoAuditReceiptExists([null, "not json", "{}"], KEY)).toBe(false);
     expect(undoAuditReceiptExists([], KEY)).toBe(false);
+  });
+
+  it("never counts an unsettled attempt as a receipt (#1738 review)", () => {
+    // A failed or partial attempt wrote a row naming the key, but it proves
+    // nothing about the state: it must never suppress the durable
+    // reconciliation of an already-undone state.
+    expect(undoAuditReceiptExists([JSON.stringify({ applicationKey: KEY, outcome: "failed" })], KEY)).toBe(false);
+    expect(undoAuditReceiptExists([JSON.stringify({ applicationKey: KEY, outcome: "partial" })], KEY)).toBe(false);
+    // A row without an outcome is not a settled undo either.
+    expect(undoAuditReceiptExists([JSON.stringify({ applicationKey: KEY })], KEY)).toBe(false);
   });
 });

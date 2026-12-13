@@ -25,7 +25,10 @@ import {
   ACTIVE_CLAIM_MS,
   readSteps,
   undoSnapshotIsConsumable,
+  undoneApplicationSteps,
+  UNDONE_APPLICATION_STATUS,
   type ApplicationStore,
+  type UndoApplicationRelease,
   type UndoReasonField,
   type UndoStepName,
 } from "./mutation-applier";
@@ -224,6 +227,13 @@ export interface UndoExecution {
   outcome: UndoOutcome;
   steps: UndoStepResult[];
   auditLogId: string | null;
+  /**
+   * Whether the undo's inverse landed: every planned write succeeded. It is
+   * independent of the audit row's fate — a failed audit write downgrades the
+   * reported outcome, but the mutation is still reversed, so the application
+   * row must stop claiming it is in effect (dispatch#1738 review).
+   */
+  reversed: boolean;
 }
 
 export type UndoServiceResult =
@@ -317,17 +327,22 @@ export function hasLandedStructuralStep(steps: unknown): boolean {
 
 /**
  * Whether any of the issue's `groomer_undo` audit rows naming this
- * application key carries its receipt — a completed undo's durable record.
- * The store's scan is keyed to the application (never a recency window), the
- * notes column is free text, so each row's JSON is parsed and anything
- * unreadable fails closed (it never counts as a receipt).
+ * application key carries its receipt — a settled undo's durable record.
+ * Only a settled outcome counts (dispatch#1738 review): a failed or partial
+ * attempt wrote a row too, and it proves nothing about the state, so it must
+ * never stand in for the receipt and suppress the durable reconciliation of an
+ * already-undone state. The store's scan is keyed to the application (never a
+ * recency window), the notes column is free text, so each row's JSON is
+ * parsed and anything unreadable fails closed (it never counts as a receipt).
  */
 export function undoAuditReceiptExists(notes: Array<string | null>, applicationKey: string): boolean {
   return notes.some((entry) => {
     if (!entry) return false;
     try {
-      const parsed = JSON.parse(entry) as { applicationKey?: unknown };
-      return parsed !== null && typeof parsed === "object" && parsed.applicationKey === applicationKey;
+      const parsed = JSON.parse(entry) as { applicationKey?: unknown; outcome?: unknown };
+      if (parsed === null || typeof parsed !== "object") return false;
+      if (parsed.applicationKey !== applicationKey) return false;
+      return parsed.outcome === "complete" || parsed.outcome === "already_undone";
     } catch {
       return false;
     }
@@ -617,6 +632,9 @@ export async function applyUndo(input: UndoExecutionInput): Promise<UndoExecutio
 
   const steps = STEP_ORDER.filter((stepName) => results.has(stepName)).map((stepName) => results.get(stepName)!);
   const outcome: UndoOutcome = failed ? (wroteAnything ? "partial" : "failed") : "complete";
+  // The inverse landed when no write failed: the mutation is reversed, whether
+  // or not the audit row below can be written.
+  const reversed = !failed;
 
   const auditEntry: UndoAuditEntry = {
     actor: input.actor,
@@ -650,10 +668,10 @@ export async function applyUndo(input: UndoExecutionInput): Promise<UndoExecutio
     // at target reconciles the missing receipt durably (see the service).
     console.error("Groomer undo audit write failed:", error);
     steps.push({ step: "audit", status: "failed", detail: errorMessage(error) });
-    return { outcome: outcome === "complete" ? "partial" : outcome, steps, auditLogId: null };
+    return { outcome: outcome === "complete" ? "partial" : outcome, steps, auditLogId: null, reversed };
   }
 
-  return { outcome, steps, auditLogId };
+  return { outcome, steps, auditLogId, reversed };
 }
 
 function reasonField(stepName: UndoStepName): UndoReasonField {
@@ -691,8 +709,13 @@ function refused(reason: UndoRefusalReason, message: string): UndoServiceResult 
  * compare-and-swap is taken on top of that: the key is held `in_progress`
  * while the undo writes, so a concurrent grooming attempt on the same key
  * reads it as busy and refuses. The lock is always released fenced to the
- * attempt version this undo took, with the key's pre-undo status: the undo is
- * recorded in the audit log, and the application keeps its replay semantics.
+ * attempt version this undo took. An undo that reversed the mutation releases
+ * the key as `undone` with the reversed label write no longer recorded as
+ * landed: the row must not claim a mutation is in effect that no longer is,
+ * or a later same-key application would take the replay path and skip
+ * re-applying it (dispatch#1738 review). An undo that did not reverse the
+ * mutation releases the key with its pre-undo status, and the application
+ * keeps its replay semantics.
  */
 export async function undoGroomingApplication(
   deps: UndoServiceDeps,
@@ -756,6 +779,10 @@ async function undoUnderGuard(
   // The attempt version this undo's claim took (`claimUndo` increments it),
   // which the release is fenced to.
   const heldAttempts = record.attempts + 1;
+  // What the key returns to when the lock is released: its pre-undo status,
+  // unless the undo reversed the mutation — then the row must stop claiming
+  // the mutation is in effect (dispatch#1738 review).
+  let release: UndoApplicationRelease = { status: record.status };
   try {
     const liveLabels = await deps.github.fetchLabels(record.repoFullName, record.issueNumber);
     const liveIssue = await deps.store.readIssue(record.issueId);
@@ -786,6 +813,9 @@ async function undoUnderGuard(
       return refused("labels_unavailable", "The live labels could not be read");
     }
     if (plan.state === "already-undone") {
+      // Every dimension with a snapshot is at its pre-state: the mutation is
+      // not in effect, so the row must not claim that it is.
+      release = undoneRelease(record);
       return await reconcileAlreadyUndone(deps, record, liveLabels, input);
     }
 
@@ -805,6 +835,10 @@ async function undoUnderGuard(
       landingRunId: latestLandingRunId,
     });
 
+    // The inverse landed: the mutation is reversed, so the application row
+    // must stop claiming it is in effect.
+    if (execution.reversed) release = undoneRelease(record);
+
     return {
       status: "completed",
       outcome: execution.outcome,
@@ -817,8 +851,18 @@ async function undoUnderGuard(
   } finally {
     // Fenced to the attempt version this undo took: a successor that claimed
     // the key in the meantime keeps its own status.
-    await deps.applicationStore.releaseUndo(input.applicationKey, record.status, heldAttempts);
+    await deps.applicationStore.releaseUndo(input.applicationKey, release, heldAttempts);
   }
+}
+
+/**
+ * The release a reversed undo hands back (dispatch#1738 review): the key's
+ * status no longer claims the mutation is in effect, and its recorded label
+ * write is no longer landed, so a later same-key application re-applies the
+ * mutation instead of taking the replay path and skipping it.
+ */
+function undoneRelease(record: UndoApplicationRecord): UndoApplicationRelease {
+  return { status: UNDONE_APPLICATION_STATUS, steps: undoneApplicationSteps(record.steps) };
 }
 
 /**
