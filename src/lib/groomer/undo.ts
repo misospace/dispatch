@@ -135,11 +135,11 @@ export interface UndoStore {
   restoreIssue(restore: UndoIssueRestore): Promise<UndoIssueRestoreResult>;
   createAuditLog(entry: UndoAuditEntry): Promise<string>;
   /**
-   * The notes of the issue's `groomer_undo` audit rows that name this
-   * application key, newest first, from a capped page. The scan is keyed to the
-   * application rather than a recency window of the issue's rows, so the
-   * receipt is not missed under a pile of newer undo audits, and a receipt past
-   * the page only re-records a reconciliation row (#1738 review).
+   * The notes of the issue's `groomer_undo` audit rows that carry a settled
+   * receipt for this application key, newest first. The store filters to the
+   * exact receipt prefix (never a recency window or an any-row page a pile of
+   * failed attempts could crowd out), so a repeat undo finds the receipt and
+   * writes nothing; anything unreadable fails closed (#1738 review).
    */
   listUndoAuditNotes(issueId: string, applicationKey: string): Promise<Array<string | null>>;
   findActiveLeases(issueId: string): Promise<Array<{ agentName?: string | null }>>;

@@ -12,12 +12,27 @@ import { makePrismaApplicationStore, resolveLatestLandingRunId } from "./mutatio
 import type { UndoGitHub, UndoIssueRestoreResult, UndoMutationGuard, UndoStore } from "./undo";
 
 /**
- * Maximum undo-audit rows one receipt lookup reads (#1738 review). A key's own
- * receipt rows are few, so the page bound costs nothing in practice; a receipt
- * past the page only re-records a reconciliation row, never a second mutation.
- * The matching index is tracked separately (dispatch#1857).
+ * Hard bound on rows one receipt lookup reads (#1738 review). The query filter
+ * already matches only settled-receipt rows, so the page bound is a ceiling
+ * against pathological data, not the thing that can hide a receipt. The
+ * matching index is tracked separately (dispatch#1857).
  */
 export const UNDO_RECEIPT_SCAN_LIMIT = 100;
+
+/**
+ * The exact substring a settled undo receipt's notes JSON starts with. Both
+ * writers of `groomer_undo` rows — the executor and the reconciliation —
+ * serialize `applicationKey` first and `outcome` second, so this matches only
+ * this key's settled rows. Failed and partial attempts (whose free-text note
+ * cannot match: quotes inside a JSON string value are escaped) never crowd a
+ * receipt out of the page, and a repeat undo can still find it (#1738 review).
+ * If a future writer ever reorders these keys, the match goes silent in the
+ * safe direction: a missed receipt only re-records a reconciliation row, never
+ * a second mutation.
+ */
+function settledReceiptNeedle(applicationKey: string, outcome: "complete" | "already_undone"): string {
+  return `"applicationKey":"${applicationKey}","outcome":"${outcome}"`;
+}
 
 export function makeUndoStore(client: typeof prisma): UndoStore {
   return {
@@ -119,13 +134,21 @@ export function makeUndoStore(client: typeof prisma): UndoStore {
       return row.id;
     },
     async listUndoAuditNotes(issueId, applicationKey) {
-      // Keyed to the application (#1738 review): the substring filter narrows
-      // to the key's own rows, and a recency window of the issue's rows alone
-      // would lose the receipt under a pile of newer undo audits. The page is
-      // capped, and the degradation past the cap is conservative — a repeat
-      // undo records a reconciliation row again, never a second mutation.
+      // Settled receipts only (#1738 review): the filter matches the exact
+      // receipt prefix of this key's complete/already_undone rows, so a pile
+      // of newer failed attempts cannot push a real receipt past the page and
+      // a repeat undo converges to already_undone without writing anything.
+      // The keyed page stays newest-first, and the reader still parses and
+      // verifies each row, failing closed on anything unreadable.
       const rows = await client.auditLog.findMany({
-        where: { action: "groomer_undo", issueId, notes: { contains: applicationKey } },
+        where: {
+          action: "groomer_undo",
+          issueId,
+          OR: [
+            { notes: { contains: settledReceiptNeedle(applicationKey, "complete") } },
+            { notes: { contains: settledReceiptNeedle(applicationKey, "already_undone") } },
+          ],
+        },
         orderBy: { createdAt: "desc" },
         take: UNDO_RECEIPT_SCAN_LIMIT,
         select: { notes: true },

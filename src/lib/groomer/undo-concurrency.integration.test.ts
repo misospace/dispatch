@@ -700,7 +700,7 @@ suite("undo concurrency against a real PostgreSQL", () => {
     expect(recordedLabelStep(application?.steps)).toBe("undone");
   });
 
-  it("degrades a receipt past the bounded scan page to one reconciliation row (#1738 review)", async () => {
+  it("finds a settled receipt under a pile of newer failed attempts (#1738 review)", async () => {
     const row = await issue(14, { currentLane: "backlog" });
     await seedLandedMutation(row, "it-uc-key-capped", "uc-run-capped");
     const receipt = {
@@ -717,15 +717,20 @@ suite("undo concurrency against a real PostgreSQL", () => {
       createdAt: new Date(T0),
     };
     await prisma.auditLog.create({ data: receipt });
-    // A full page of newer same-key rows (failed attempts, which never count
-    // as a receipt) pushes the real receipt out of the capped page.
-    for (let i = 0; i < UNDO_RECEIPT_SCAN_LIMIT; i += 1) {
+    // More failed attempts than the scan page bound (which never count as a
+    // receipt): the settled-receipt filter matches only the receipt row, so no
+    // pile can crowd it out of the page.
+    for (let i = 0; i < UNDO_RECEIPT_SCAN_LIMIT + 5; i += 1) {
       await prisma.auditLog.create({
         data: {
           ...receipt,
           success: false,
           errorMessage: "attempt failed",
-          notes: JSON.stringify({ applicationKey: "it-uc-key-capped", outcome: "failed" }),
+          notes: JSON.stringify({
+            applicationKey: "it-uc-key-capped",
+            outcome: "failed",
+            note: `failed attempt ${i}`,
+          }),
           createdAt: new Date(T0 + 1_000 + i),
         },
       });
@@ -739,17 +744,14 @@ suite("undo concurrency against a real PostgreSQL", () => {
 
     expect(result.status).toBe("completed");
     if (result.status !== "completed") return;
-    // The missed receipt is the conservative case: the undo still writes
-    // nothing, and the reconciliation row records the at-target state again.
+    // The receipt is found under the pile: the repeat is a pure idempotent
+    // already_undone — no forge call and no new audit row.
     expect(result.outcome).toBe("already_undone");
     expect(calls).toEqual([]);
-    expect(result.auditLogId).not.toBeNull();
+    expect(result.auditLogId).toBeNull();
     const audits = await prisma.auditLog.findMany({
       where: { action: "groomer_undo", issueId: row.id },
-      orderBy: { createdAt: "asc" },
     });
-    expect(audits).toHaveLength(UNDO_RECEIPT_SCAN_LIMIT + 2);
-    const reconciliation = JSON.parse(String(audits[audits.length - 1]?.notes));
-    expect(reconciliation).toMatchObject({ applicationKey: "it-uc-key-capped", outcome: "already_undone", reconciled: true });
+    expect(audits).toHaveLength(UNDO_RECEIPT_SCAN_LIMIT + 6);
   });
 });
