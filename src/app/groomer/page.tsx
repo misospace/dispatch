@@ -8,7 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { ExternalLink, Play, RefreshCw, Loader2, AlertCircle, CheckCircle2, Hash, GitBranch, MessageSquareWarning, ChevronRight, ChevronDown, ShieldAlert, Pin, Link2 } from "lucide-react";
+import { ExternalLink, Play, RefreshCw, Loader2, AlertCircle, CheckCircle2, Hash, GitBranch, MessageSquareWarning, ChevronRight, ChevronDown, ShieldAlert, Pin, Link2, Undo2 } from "lucide-react";
 import type { GroomingRunView } from "@/lib/groomer/run-view";
 
 interface PendingReplyRow {
@@ -77,6 +77,266 @@ function preconditionBadge(view: GroomingRunView) {
   if (view.precondition.ok === true) return <Badge className="bg-green-100 text-green-700">preconditions ok</Badge>;
   if (view.precondition.ok === false) return <Badge className="bg-red-100 text-red-700">preconditions failed</Badge>;
   return null;
+}
+
+interface UndoPreviewDimension {
+  stepName: string;
+  field: string;
+  state: string;
+  current: string[] | string | null;
+  removals: string[];
+  additions: string[];
+  restore: string | null;
+}
+
+interface UndoStepResult {
+  step: string;
+  status: string;
+  detail?: string;
+}
+
+interface UndoOutcomePanel {
+  tone: "ok" | "warn" | "bad";
+  headline: string;
+  detail: string | null;
+  steps: UndoStepResult[];
+}
+
+function UndoStateBadge({ state }: { state: string }) {
+  const cls =
+    state === "at-source"
+      ? "bg-amber-100 text-amber-800"
+      : state === "drift"
+        ? "bg-red-100 text-red-700"
+        : "bg-muted text-muted-foreground";
+  return <Badge className={cls}>{state}</Badge>;
+}
+
+function UndoDimensionList({ dimensions }: { dimensions: UndoPreviewDimension[] }) {
+  if (dimensions.length === 0) {
+    return <p className="text-xs text-muted-foreground">No field-level detail was computed.</p>;
+  }
+  return (
+    <ul className="text-xs space-y-1" data-testid="undo-dimensions">
+      {dimensions.map((dimension) => (
+        <li key={`${dimension.stepName}:${dimension.field}`} className="flex flex-wrap items-center gap-2">
+          <span className="font-medium">{dimension.field}</span>
+          <UndoStateBadge state={dimension.state} />
+          {dimension.field === "labels" ? (
+            <>
+              {dimension.removals.length > 0 && (
+                <span className="text-muted-foreground">removes: {dimension.removals.join(", ")}</span>
+              )}
+              {dimension.additions.length > 0 && (
+                <span className="text-muted-foreground">restores: {dimension.additions.join(", ")}</span>
+              )}
+              {dimension.removals.length === 0 && dimension.additions.length === 0 && (
+                <span className="text-muted-foreground">nothing to change</span>
+              )}
+            </>
+          ) : (
+            <span className="text-muted-foreground">restore: {dimension.restore ?? "(empty)"}</span>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/**
+ * Undo control for one landed grooming application (#1739). Preview first,
+ * confirm on the per-field diff, then execute; the preview endpoint decides
+ * undoability, so the control never second-guesses it.
+ */
+function UndoControl({ applicationKey }: { applicationKey: string }) {
+  const [phase, setPhase] = useState<"idle" | "previewing" | "refused" | "confirming" | "executing" | "done">("idle");
+  const [refusal, setRefusal] = useState<{ reason: string | null; message: string; dimensions: UndoPreviewDimension[] } | null>(null);
+  const [dimensions, setDimensions] = useState<UndoPreviewDimension[]>([]);
+  const [outcome, setOutcome] = useState<UndoOutcomePanel | null>(null);
+
+  async function handlePreview() {
+    setPhase("previewing");
+    setRefusal(null);
+    setOutcome(null);
+    try {
+      const res = await authedFetch(`/api/groomer/applications/${encodeURIComponent(applicationKey)}/undo-preview`);
+      const data = await res.json().catch(() => null);
+      if (res.ok && data && data.undoable === true) {
+        setDimensions(Array.isArray(data.dimensions) ? data.dimensions : []);
+        setPhase("confirming");
+        return;
+      }
+      setRefusal({
+        reason: typeof data?.reason === "string" ? data.reason : null,
+        message:
+          (typeof data?.message === "string" && data.message) ||
+          (typeof data?.error === "string" && data.error) ||
+          "The undo could not be previewed.",
+        dimensions: Array.isArray(data?.dimensions) ? data.dimensions : [],
+      });
+      setPhase("refused");
+    } catch (err) {
+      setRefusal({
+        reason: null,
+        message: err instanceof Error ? err.message : "The undo could not be previewed.",
+        dimensions: [],
+      });
+      setPhase("refused");
+    }
+  }
+
+  async function handleExecute() {
+    setPhase("executing");
+    setOutcome(null);
+    try {
+      const res = await authedFetch(`/api/groomer/applications/${encodeURIComponent(applicationKey)}/undo`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json().catch(() => null);
+      const steps = Array.isArray(data?.steps) ? data.steps : [];
+      if (res.ok) {
+        const value = typeof data?.outcome === "string" ? data.outcome : "unknown";
+        setOutcome({
+          tone: "ok",
+          headline:
+            value === "already_undone"
+              ? "The recorded pre-state is already in place; nothing was written."
+              : "Undo complete.",
+          detail: null,
+          steps,
+        });
+      } else if (data?.outcome === "partial") {
+        setOutcome({
+          tone: "warn",
+          headline: (typeof data?.error === "string" && data.error) || "Undo partially applied.",
+          detail: "Part of the inverse landed. A retry recomputes from the live state; it never compounds.",
+          steps,
+        });
+      } else if (data?.outcome === "refused") {
+        setOutcome({
+          tone: "bad",
+          headline: (typeof data?.error === "string" && data.error) || "Undo refused.",
+          detail: typeof data?.reason === "string" ? `reason: ${data.reason}` : null,
+          steps,
+        });
+      } else {
+        setOutcome({
+          tone: "bad",
+          headline: (typeof data?.error === "string" && data.error) || "Undo did not complete.",
+          detail: null,
+          steps,
+        });
+      }
+      setPhase("done");
+    } catch (err) {
+      setOutcome({
+        tone: "bad",
+        headline: err instanceof Error ? err.message : "Undo failed.",
+        detail: null,
+        steps: [],
+      });
+      setPhase("done");
+    }
+  }
+
+  function reset() {
+    setPhase("idle");
+    setRefusal(null);
+    setDimensions([]);
+    setOutcome(null);
+  }
+
+  return (
+    <div className="mt-3 border-t pt-3" data-testid="undo-control">
+      {phase === "idle" && (
+        <Button size="sm" variant="outline" onClick={() => void handlePreview()}>
+          <Undo2 className="h-3.5 w-3.5" />
+          Undo&hellip;
+        </Button>
+      )}
+      {phase === "previewing" && (
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          Reading the recorded pre-state and the live issue&hellip;
+        </div>
+      )}
+      {phase === "refused" && refusal && (
+        <div className="space-y-2" data-testid="undo-refusal">
+          <div className="flex items-start gap-2 text-xs text-destructive">
+            <AlertCircle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+            <span>
+              {refusal.message}
+              {refusal.reason && <span className="text-muted-foreground"> (reason: {refusal.reason})</span>}
+            </span>
+          </div>
+          {refusal.dimensions.length > 0 && <UndoDimensionList dimensions={refusal.dimensions} />}
+          <Button size="sm" variant="ghost" onClick={reset}>
+            Close
+          </Button>
+        </div>
+      )}
+      {phase === "confirming" && (
+        <div className="space-y-2" data-testid="undo-confirm">
+          <div className="text-xs font-medium">
+            Undo this application? The diff below is the exact inverse the undo would apply.
+          </div>
+          <UndoDimensionList dimensions={dimensions} />
+          <div className="flex gap-2">
+            <Button size="sm" onClick={() => void handleExecute()}>
+              Confirm undo
+            </Button>
+            <Button size="sm" variant="ghost" onClick={reset}>
+              Cancel
+            </Button>
+          </div>
+        </div>
+      )}
+      {phase === "executing" && (
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          Applying the inverse&hellip;
+        </div>
+      )}
+      {phase === "done" && outcome && (
+        <div className="space-y-2" data-testid="undo-result">
+          <div
+            className={`flex items-start gap-2 text-xs ${
+              outcome.tone === "ok"
+                ? "text-green-700"
+                : outcome.tone === "warn"
+                  ? "text-amber-800"
+                  : "text-destructive"
+            }`}
+          >
+            {outcome.tone === "ok" ? (
+              <CheckCircle2 className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+            ) : (
+              <AlertCircle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+            )}
+            <span>
+              {outcome.headline}
+              {outcome.detail && <span className="text-muted-foreground"> {outcome.detail}</span>}
+            </span>
+          </div>
+          {outcome.steps.length > 0 && (
+            <ul className="text-xs text-muted-foreground" data-testid="undo-steps">
+              {outcome.steps.map((step, index) => (
+                <li key={index}>
+                  {step.step}: {step.status}
+                  {step.detail ? ` — ${step.detail}` : ""}
+                </li>
+              ))}
+            </ul>
+          )}
+          <Button size="sm" variant="ghost" onClick={reset}>
+            Close
+          </Button>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function RunEvidencePanel({ run }: { run: GroomingRunRow }) {
@@ -216,6 +476,9 @@ function RunEvidencePanel({ run }: { run: GroomingRunRow }) {
             </div>
           )}
         </div>
+        {view.application.applicationKey && (
+          <UndoControl applicationKey={view.application.applicationKey} />
+        )}
       </div>
 
       <div>

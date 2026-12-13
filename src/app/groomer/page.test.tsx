@@ -369,4 +369,179 @@ describe("Hosted Groomer history page", () => {
     expect(screen.getByText("blocked")).toBeInTheDocument();
     expect(screen.getByText("legacy")).toBeInTheDocument();
   });
+
+  function mockFlow(opts: {
+    view?: Record<string, unknown>;
+    previewOk: boolean;
+    previewBody: Record<string, unknown>;
+    undoOk?: boolean;
+    undoBody?: Record<string, unknown>;
+  }) {
+    mockAuthedFetch.mockImplementation((url: string) => {
+      const target = String(url);
+      if (target.includes("/api/groomer/runs")) {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve([baseRun({ view: opts.view ?? appliedView() })]) });
+      }
+      if (target.includes("/undo-preview")) {
+        return Promise.resolve({ ok: opts.previewOk, json: () => Promise.resolve(opts.previewBody) });
+      }
+      if (target.includes("/undo")) {
+        return Promise.resolve({
+          ok: opts.undoOk ?? true,
+          json: () => Promise.resolve(opts.undoBody ?? { outcome: "complete", steps: [], auditLogId: "audit-1" }),
+        });
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve([]) });
+    });
+  }
+
+  async function expandRunAndOpenUndo() {
+    render(<GroomerHistoryPage />);
+    fireEvent.click(await screen.findByText(/org\/repo#42/));
+    const panel = await screen.findByTestId("run-evidence-panel");
+    fireEvent.click(within(panel).getByRole("button", { name: /Undo/ }));
+    return panel;
+  }
+
+  it("previews an undo, shows the per-field diff, and executes on confirmation", async () => {
+    mockFlow({
+      previewOk: true,
+      previewBody: {
+        applicationKey: "key-1",
+        repoFullName: "org/repo",
+        issueNumber: 42,
+        undoable: true,
+        reason: null,
+        message: null,
+        dimensions: [
+          { stepName: "labels", field: "labels", state: "at-source", current: ["status/ready"], removals: ["status/ready"], additions: ["status/backlog"], restore: null },
+          { stepName: "lane", field: "currentLane", state: "at-source", current: "local", removals: [], additions: [], restore: "backlog" },
+        ],
+      },
+      undoBody: {
+        outcome: "complete",
+        steps: [
+          { step: "labels", status: "applied" },
+          { step: "lane", status: "applied" },
+        ],
+        auditLogId: "audit-1",
+      },
+    });
+
+    await expandRunAndOpenUndo();
+
+    const confirm = await screen.findByTestId("undo-confirm");
+    expect(confirm).toHaveTextContent("removes: status/ready");
+    expect(confirm).toHaveTextContent("restores: status/backlog");
+    expect(confirm).toHaveTextContent("restore: backlog");
+    expect(within(confirm).getAllByText("at-source")).toHaveLength(2);
+
+    fireEvent.click(within(confirm).getByRole("button", { name: "Confirm undo" }));
+
+    const result = await screen.findByTestId("undo-result");
+    expect(result).toHaveTextContent("Undo complete.");
+    expect(result).toHaveTextContent("labels: applied");
+    expect(result).toHaveTextContent("lane: applied");
+  });
+
+  it("sends no execute request when the operator cancels the confirmation", async () => {
+    mockFlow({
+      previewOk: true,
+      previewBody: {
+        undoable: true,
+        reason: null,
+        message: null,
+        dimensions: [{ stepName: "labels", field: "labels", state: "at-source", current: [], removals: ["status/ready"], additions: ["status/backlog"], restore: null }],
+      },
+    });
+
+    await expandRunAndOpenUndo();
+
+    const confirm = await screen.findByTestId("undo-confirm");
+    fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+
+    expect(await screen.findByRole("button", { name: /Undo/ })).toBeInTheDocument();
+    const executed = mockAuthedFetch.mock.calls.some(([url, options]) => {
+      const target = String(url);
+      return target.includes("/undo") && !target.includes("/undo-preview") && (options as RequestInit | undefined)?.method === "POST";
+    });
+    expect(executed).toBe(false);
+  });
+
+  it("shows the refusal reason instead of a diff when the preview refuses", async () => {
+    mockFlow({
+      previewOk: false,
+      previewBody: {
+        error: "the live state no longer matches the recorded post-state",
+        outcome: "refused",
+        applicationKey: "key-1",
+        repoFullName: "org/repo",
+        issueNumber: 42,
+        undoable: false,
+        reason: "stale",
+        message: "the live state no longer matches the recorded post-state",
+        dimensions: [{ stepName: "labels", field: "labels", state: "drift", current: ["status/ready", "human/added"], removals: [], additions: [], restore: null }],
+      },
+    });
+
+    await expandRunAndOpenUndo();
+
+    const refusal = await screen.findByTestId("undo-refusal");
+    expect(refusal).toHaveTextContent("the live state no longer matches the recorded post-state");
+    expect(refusal).toHaveTextContent("reason: stale");
+    expect(refusal).toHaveTextContent("drift");
+    expect(within(refusal).queryByRole("button", { name: "Confirm undo" })).toBeNull();
+  });
+
+  it("reports a partial undo truthfully with the steps that landed", async () => {
+    mockFlow({
+      previewOk: true,
+      previewBody: {
+        undoable: true,
+        reason: null,
+        message: null,
+        dimensions: [{ stepName: "labels", field: "labels", state: "at-source", current: [], removals: ["status/ready"], additions: ["status/backlog"], restore: null }],
+      },
+      undoOk: false,
+      undoBody: {
+        error: "Undo partially applied",
+        applicationKey: "key-1",
+        outcome: "partial",
+        repoFullName: "org/repo",
+        issueNumber: 42,
+        steps: [
+          { step: "labels", status: "applied" },
+          { step: "lane", status: "failed", detail: "github write failed" },
+        ],
+        auditLogId: "audit-2",
+      },
+    });
+
+    await expandRunAndOpenUndo();
+
+    const confirm = await screen.findByTestId("undo-confirm");
+    fireEvent.click(within(confirm).getByRole("button", { name: "Confirm undo" }));
+
+    const result = await screen.findByTestId("undo-result");
+    expect(result).toHaveTextContent("Undo partially applied");
+    expect(result).toHaveTextContent("A retry recomputes from the live state; it never compounds.");
+    expect(result).toHaveTextContent("labels: applied");
+    expect(result).toHaveTextContent("lane: failed — github write failed");
+  });
+
+  it("shows no undo control for a run whose application view carries no key", async () => {
+    mockFlow({
+      view: appliedView({
+        application: { applicationKey: null, applyOutcome: null, replayed: false, freshApplication: false, applicationCount: null, lastApplicationAt: null },
+      }),
+      previewOk: true,
+      previewBody: { undoable: true, reason: null, message: null, dimensions: [] },
+    });
+
+    render(<GroomerHistoryPage />);
+    fireEvent.click(await screen.findByText(/org\/repo#42/));
+    const panel = await screen.findByTestId("run-evidence-panel");
+
+    expect(within(panel).queryByTestId("undo-control")).toBeNull();
+  });
 });
