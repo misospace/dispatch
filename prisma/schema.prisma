@@ -843,12 +843,18 @@ model AuditLog {
   createdAt    DateTime @default(now())
 
   @@index([repoFullName])
+  // Kept despite the #1857 composite below covering issueId via its
+  // leftmost prefix: this narrower index stays the cheaper choice for
+  // issueId FK checks and issue-scoped reads.
   @@index([issueId])
   @@index([createdAt])
   // #1363: the reconciler's per-pass annotation dedupe reads the latest
   // annotation per (actor, action, issue) on every examined candidate; this
   // keeps that lookup a single ordered seek as the log grows.
   @@index([actor, action, issueId, createdAt(sort: Desc)])
+  // #1857: the undo receipt lookup seeks an issue's rows for one action,
+  // newest first; this composite index keeps that read bounded as the log grows.
+  @@index([issueId, action, createdAt(sort: Desc)])
 }
 
 model IssueLane {

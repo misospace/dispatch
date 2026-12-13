@@ -106,6 +106,17 @@ provenance value. These digests are what the version tags resolved to when the
 provenance file was written; because the tags are mutable, re-read them if you need to
 confirm what they point to now.
 
+## Migration lock windows during deploy
+
+`prisma migrate deploy` runs each migration in one transaction. A migration that takes a table lock blocks writes to that table while it builds. Reads are not blocked. An ordinary `CREATE INDEX` takes such a lock. Prisma Migrate cannot run `CREATE INDEX CONCURRENTLY`, because that command is forbidden inside a transaction block.
+
+The window lands differently on each deploy path:
+
+- Docker entrypoint: migrations run before the server process starts. No application traffic waits on the lock.
+- Helm chart: the `pre-install`/`pre-upgrade` migrate Job (`charts/dispatch/templates/migrate-job.yaml`) runs before the new replicas replace the old ones. The old replicas keep serving, so writes to a locked table pause for the duration of the build.
+
+dispatch#1857 is one example. It adds `(issueId, action, createdAt DESC)` to `AuditLog` with an ordinary `CREATE INDEX`. On a Helm upgrade, `AuditLog` writes pause while that index builds. Before you upgrade to a release whose migrations touch a large table, read the migration SQL under `prisma/migrations/` for a table lock, and plan the upgrade around the pause.
+
 ## Accepting an upstream release
 
 Accepting a release is an operator decision, and the checks above are its evidence.

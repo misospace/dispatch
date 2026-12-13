@@ -113,6 +113,8 @@ jobs:
         uses: ./.github/actions/setup-node
       - name: Deploy migrations against an empty database
         run: npm run db:deploy
+      - name: Verify the undo-receipt audit index
+        run: npx prisma db execute --file scripts/verify-audit-undo-receipt-index.sql
       - name: Verify current-lane indexes
         run: npx prisma db execute --file scripts/verify-current-lane-indexes.sql
       - name: Create production compatibility database
@@ -124,6 +126,7 @@ jobs:
           npx prisma db execute --file scripts/seed-applied-current-lane-migration.sql
           npm run db:deploy
           npx prisma db execute --file scripts/verify-current-lane-indexes.sql
+          npx prisma db execute --file scripts/verify-audit-undo-receipt-index.sql
       # The #1459 rotation migration against a COPY OF THE PRODUCTION SCHEMA:
       # a database that already carries the production schema and
       # production-shaped rows, rewound to the pre-migration state, so the
