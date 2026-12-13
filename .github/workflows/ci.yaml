@@ -113,8 +113,21 @@ jobs:
         uses: ./.github/actions/setup-node
       - name: Deploy migrations against an empty database
         run: npm run db:deploy
+      - name: Verify the undo-receipt audit index
+        run: npx prisma db execute --file scripts/verify-audit-undo-receipt-index.sql
       - name: Verify current-lane indexes
         run: npx prisma db execute --file scripts/verify-current-lane-indexes.sql
+      # The #1860 defaults reconciliation over the FULL replay: the earlier
+      # migrations still CREATE the four drifted defaults, so this CI assertion
+      # only passes if the DROP DEFAULT statements ran. The Prisma schema never
+      # declared them; every writer supplies the value (or Prisma stamps
+      # @updatedAt), so a re-appearing default means drift returned. The same
+      # script pins the schema-side half: the three TIMESTAMPTZ(6) columns the
+      # @db.Timestamptz(6) annotations describe. Unlike the production-copy
+      # replays below, this runs on the empty database only: DROP DEFAULT is
+      # metadata-only and cannot fail on data shape.
+      - name: Verify the lane/guard defaults and timestamp shape (#1860)
+        run: npx prisma db execute --file scripts/verify-reconcile-lane-guard-defaults-migration.sql
       - name: Create production compatibility database
         run: echo 'CREATE DATABASE dispatch_production;' | npx prisma db execute --stdin
       - name: Verify production migration compatibility
@@ -124,6 +137,7 @@ jobs:
           npx prisma db execute --file scripts/seed-applied-current-lane-migration.sql
           npm run db:deploy
           npx prisma db execute --file scripts/verify-current-lane-indexes.sql
+          npx prisma db execute --file scripts/verify-audit-undo-receipt-index.sql
       # The #1459 rotation migration against a COPY OF THE PRODUCTION SCHEMA:
       # a database that already carries the production schema and
       # production-shaped rows, rewound to the pre-migration state, so the
@@ -386,6 +400,36 @@ jobs:
           npx prisma db execute --file scripts/revert-add-grooming-undo-snapshot-migration.sql
           npm run db:deploy
           npx prisma db execute --file scripts/verify-add-grooming-undo-snapshot-migration.sql
+      # The #1859 index-reconciliation migration against a COPY OF THE
+      # PRODUCTION SCHEMA: the database already carries the production schema
+      # and production-shaped AgentRun/Lease rows, rewound to the
+      # pre-migration state, so the migration is exercised the way a
+      # production instance would run it — real rows in the indexed tables,
+      # not an empty database. The verification proves the five indexes the
+      # schema declares landed with the exact columns declared, and that the
+      # pre-existing rows survived with their values intact. The migration is
+      # additive only (five CREATE INDEX, no drops or type changes), so the
+      # rewind is just the migration record: the exercise removes it and the
+      # next deploy runs the migration for the first time against the seeded
+      # rows.
+      - name: Create the production copy for the indexes migration
+        run: echo 'CREATE DATABASE dispatch_production_copy_indexes;' | npx prisma db execute --stdin
+      - name: Verify the indexes migration on a copy of the production schema
+        env:
+          DATABASE_URL: "postgresql://test:test@localhost:5432/dispatch_production_copy_indexes"
+        run: |
+          # Mark the indexes migration as applied WITHOUT running it: the
+          # deploy below then applies every OTHER migration and leaves the
+          # five indexes absent. The migration itself runs later, for the
+          # FIRST time, against the seeded production-shaped rows. This
+          # requires the indexes migration to be the LAST migration in the
+          # set: no later migration may depend on the indexes it skips.
+          npx prisma migrate resolve --applied 20261213120000_reconcile_agent_run_lease_indexes
+          npm run db:deploy
+          npx prisma db execute --file scripts/seed-production-copy-agent-run-lease.sql
+          npx prisma db execute --file scripts/revert-reconcile-agent-run-lease-indexes-migration.sql
+          npm run db:deploy
+          npx prisma db execute --file scripts/verify-reconcile-agent-run-lease-indexes-migration.sql
 
   database-integration:
     name: Database integration
@@ -458,7 +502,12 @@ jobs:
       # review). The #1736 undo-snapshot suite joins it for the same class
       # of reason: the FOR UPDATE pre-state read, the landing-receipt
       # ordering, and tombstone durability are transaction-level database
-      # guarantees, and only a real PostgreSQL can prove them.
+      # guarantees, and only a real PostgreSQL can prove them. The #1738
+      # undo-concurrency suite joins it for the same class reason: the undo's
+      # issue-mutation-guard serialization against a concurrent claim, the
+      # locked restore's column revalidation and landing-receipt fence, and
+      # the attempt-version-fenced lock release are row-lock and CAS
+      # guarantees that only a real PostgreSQL can prove.
       #
       # The reap test runs in its OWN vitest invocation, FIRST, against the
       # freshly migrated database. The pass reads every ACTIVE PrFixQueueItem
@@ -478,7 +527,7 @@ jobs:
       - name: Concurrency and idempotency against a real PostgreSQL
         env:
           RUN_DB_INTEGRATION: "1"
-        run: npx vitest run src/lib/sync-lock.integration.test.ts "src/app/api/agents/[agentName]/tasks/report/route.integration.test.ts" src/lib/groomer/apply.integration.test.ts src/lib/groomer/blocked-reconciliation.integration.test.ts src/lib/groomer/stale-replay.integration.test.ts src/lib/pr-fix-external-wait.integration.test.ts src/lib/issue-mutation-guard.integration.test.ts src/lib/agent-work.integration.test.ts src/lib/pr-fix-rebase-type.integration.test.ts src/lib/lease-expiry-recovery.integration.test.ts src/lib/attempt-requeue-fence.integration.test.ts src/lib/pr-fix-handout-lane-fence.integration.test.ts src/lib/pr-fix-queue/escalation-demotion.integration.test.ts src/lib/issue-sync-delete.integration.test.ts src/app/api/issues/prune-closed/route.integration.test.ts src/lib/groomer/undo-snapshots.integration.test.ts
+        run: npx vitest run src/lib/sync-lock.integration.test.ts "src/app/api/agents/[agentName]/tasks/report/route.integration.test.ts" src/lib/groomer/apply.integration.test.ts src/lib/groomer/blocked-reconciliation.integration.test.ts src/lib/groomer/stale-replay.integration.test.ts src/lib/pr-fix-external-wait.integration.test.ts src/lib/issue-mutation-guard.integration.test.ts src/lib/agent-work.integration.test.ts src/lib/pr-fix-rebase-type.integration.test.ts src/lib/lease-expiry-recovery.integration.test.ts src/lib/attempt-requeue-fence.integration.test.ts src/lib/pr-fix-handout-lane-fence.integration.test.ts src/lib/pr-fix-queue/escalation-demotion.integration.test.ts src/lib/issue-sync-delete.integration.test.ts src/app/api/issues/prune-closed/route.integration.test.ts src/lib/groomer/undo-snapshots.integration.test.ts src/lib/groomer/undo-concurrency.integration.test.ts
 
   coverage:
     name: Coverage
