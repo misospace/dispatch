@@ -90,6 +90,11 @@ export class DispatchClientError extends Error {
   constructor(
     message: string,
     public readonly statusCode: number | null = null,
+    /**
+     * #1840: the writer-death refusal's opaque snapshot fingerprint. The
+     * operator echoes it back as `snapshotToken` on the confirmed retry.
+     */
+    public readonly confirmSnapshot: string | null = null,
   ) {
     super(message);
     this.name = "DispatchClientError";
@@ -149,13 +154,18 @@ async function mcJson<T>(path: string, options: RequestInit): Promise<T> {
 
   if (!response.ok) {
     let errorMessage: string;
+    let confirmSnapshot: string | null = null;
     try {
-      const body = JSON.parse(text) as { error?: string };
+      const body = JSON.parse(text) as { error?: string; confirmSnapshot?: string };
       errorMessage = body.error || text;
+      // #1840: a writer-death refusal ships the snapshot fingerprint beside the message.
+      if (typeof body.confirmSnapshot === "string" && body.confirmSnapshot !== "") {
+        confirmSnapshot = body.confirmSnapshot;
+      }
     } catch {
       errorMessage = text || `HTTP ${response.status}`;
     }
-    throw new DispatchClientError(errorMessage, response.status);
+    throw new DispatchClientError(errorMessage, response.status, confirmSnapshot);
   }
 
   if (!text) {
@@ -346,6 +356,11 @@ export async function requeuePrFix(input: {
   isPrMergedOrClosed?: boolean;
   note?: string | null;
   confirmWriterDead?: boolean;
+  /**
+   * #1840: the opaque snapshot fingerprint from the writer-death refusal. The
+   * confirmed retry echoes it, so the release acts on the named hand-out state.
+   */
+  snapshotToken?: string;
 }): Promise<unknown> {
   return mcJson<unknown>("/api/pr-fix-queue/requeue", {
     method: "POST",
