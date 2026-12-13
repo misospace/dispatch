@@ -10,9 +10,8 @@ vi.mock("@/lib/client-auth", () => ({
   authedFetch: mockAuthedFetch,
 }));
 
-// #1849: the API's refusal for releasing a handed-out generation without
-// `confirmWriterDead`, verbatim from `requeuePrFixItem` (#1840 branch), plus
-// the structured hand-out snapshot fingerprint the refusal names (#1849 review).
+// The API's verbatim refusal for releasing a handed-out generation without
+// `confirmWriterDead` (#1840 contract), plus the snapshot fingerprint it names.
 const WRITER_DEATH_REFUSAL =
   "Cannot requeue: generation 7 was handed out held by agent/alpha; releasing a handed-out generation requires explicit confirmation that its writer is dead — send confirmWriterDead: true";
 const REFUSAL_SNAPSHOT = "0123456789abcdef".repeat(4);
@@ -163,22 +162,19 @@ describe("PR Fix Queue page", () => {
 
       await waitFor(() => expect(requeueBodies).toHaveLength(2));
       expect(requeueBodies[1].confirmWriterDead).toBe(true);
-      // #1849 review: the confirm retry echoes the refusal's snapshot fingerprint
-      // so the server can prove the hand-out did not rotate under the prompt.
+      // The retry echoes the refusal's snapshot so the server can prove no rotation.
       expect(requeueBodies[1].snapshotToken).toBe(REFUSAL_SNAPSHOT);
       expect(requeueBodies[1].repo).toBe("org/repo");
       expect(requeueBodies[1].pr).toBe(42);
-      // #1849 review: the distinct note separates the confirmed release in the queue history.
+      // The distinct note separates the confirmed release in the queue history.
       expect(requeueBodies[0].note).toBe("requeue from queue page");
       expect(requeueBodies[1].note).toBe("writer-death confirmed release from queue page");
       await waitFor(() => expect(screen.queryByText(WRITER_DEATH_REFUSAL)).not.toBeInTheDocument());
     });
 
     it("re-prompts with the fresh snapshot when the confirmed retry reports a stale-snapshot mismatch", async () => {
-      // #1849 review: the hand-out rotated between the refusal and the confirm
-      // click. The server refuses the stale token and names a fresh snapshot;
-      // the page must re-park the prompt (never release on the old one) and the
-      // next confirm must echo the FRESH token.
+      // The hand-out rotated between refusal and confirm click: the page must
+      // re-park the prompt on the fresh snapshot, never release on the old one.
       const requeueBodies = mockFlow([
         { ok: false, error: WRITER_DEATH_REFUSAL, confirmSnapshot: REFUSAL_SNAPSHOT },
         { ok: false, error: STALE_SNAPSHOT_REFUSAL, confirmSnapshot: ROTATED_SNAPSHOT },
@@ -303,11 +299,6 @@ describe("PR Fix Queue page", () => {
     });
 
     it("keys the prompt on the structured confirmSnapshot field, not the refusal prose", async () => {
-      // #1849 review: the prompt triggers on the API's structured
-      // `confirmSnapshot` field, so any reword of the refusal sentence keeps
-      // the flow intact. A refusal that names `confirmWriterDead` in prose but
-      // carries no structured snapshot degrades to the plain error banner —
-      // the client never releases without the server's snapshot contract.
       const rewordedRefusal =
         "Cannot requeue: generation 7 is held by agent/alpha; send confirmWriterDead=true to release it";
       const requeueBodies = mockFlow([{ ok: false, error: rewordedRefusal, confirmSnapshot: REFUSAL_SNAPSHOT }, { ok: true }]);
@@ -327,9 +318,6 @@ describe("PR Fix Queue page", () => {
     });
 
     it("degrades to the plain error banner when the refusal carries no structured snapshot", async () => {
-      // #1849 review: without the `confirmSnapshot` field there is no snapshot
-      // to echo, so the flow must not offer a confirm path — the verbatim
-      // refusal stays visible as a banner and the operator can act via the API.
       const proseOnlyRefusal =
         "Cannot requeue: generation 7 is held by agent/alpha; send confirmWriterDead=true to release it";
       const requeueBodies = mockFlow([{ ok: false, error: proseOnlyRefusal }]);

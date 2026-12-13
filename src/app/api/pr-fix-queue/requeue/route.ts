@@ -34,10 +34,8 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ item });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Failed to requeue pr-fix item";
-    // #1849 review: the confirmation refusal carries the hand-out snapshot
-    // fingerprint as a structured field (the lib's error `snapshotToken`
-    // property), so the queue page echoes an exact snapshot instead of parsing
-    // the refusal prose.
+    // The confirmation refusal's snapshot fingerprint rides as a structured
+    // field, so the queue page echoes an exact snapshot instead of parsing prose.
     const snapshotToken = err instanceof Error ? (err as { snapshotToken?: unknown }).snapshotToken : undefined;
     if (typeof snapshotToken === "string" && snapshotToken !== "") {
       return NextResponse.json({ error: message, confirmSnapshot: snapshotToken }, { status: 400 });

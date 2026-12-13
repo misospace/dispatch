@@ -40,24 +40,12 @@ interface PrFixItem {
   // re-ingestion, an operator requeue, or a maintainer claimant repair
   // resolves it. Shown as blocked-with-reason on an otherwise-QUEUED row.
   claimantAmbiguous?: boolean;
-  // #1849/#1840: dispatch stamp vs current generation; a QUEUED row whose stamp
-  // names its current generation is the operator-releasable hand-out shape.
+  // #1840: a QUEUED row stamped at its current generation is the operator-releasable hand-out shape.
   generation?: number;
   dispatchedGeneration?: number | null;
 }
 
-// #1849 review: the confirmation prompt keys on the API's structured
-// `confirmSnapshot` response field — the opaque hand-out snapshot fingerprint
-// the refusal names — not on the refusal's prose. The fingerprint pins the
-// confirm retry to the exact generation and hand-out arrays the operator saw;
-// the server refuses a stale one and re-issues a fresh fingerprint, so a
-// prompt can never release a hand-out that rotated underneath it. A server
-// that stops sending the field degrades the flow to the plain refusal banner
-// (visible to the operator, who can still act through the API); the client
-// never releases without the operator's explicit confirm click.
-
-// #1849 review: mirrors the API's #1840 gate — only a QUEUED row stamped at its
-// current generation can produce the writer-death refusal; the API stays the enforcement point.
+// Mirrors the API's #1840 gate; the API stays the enforcement point.
 function handedOutAtCurrentGeneration(item: PrFixItem): boolean {
   return item.status === "QUEUED" && item.dispatchedGeneration != null && item.dispatchedGeneration === item.generation;
 }
@@ -82,13 +70,12 @@ function prTitle(item: PrFixItem): string {
   return item.title ?? `${item.repo}#${item.pr}`;
 }
 
-// #1849 review: the per-row identity used for the in-flight requeue guard and
-// its "Requeueing…" affordance, so concurrent requeues never share state.
+// Shared per-row identity for the in-flight guard, error banners and confirmations.
 function requeueKey(item: PrFixItem): string {
   return `${item.repo}#${item.pr}`;
 }
 
-// #1849 review: per-row record dismissal; identity-preserving when the key is absent.
+// Per-row record dismissal; identity-preserving when the key is absent.
 function withoutKey<T>(prev: Record<string, T>, key: string): Record<string, T> {
   if (!(key in prev)) return prev;
   const next = { ...prev };
@@ -113,17 +100,11 @@ export default function PrFixQueuePage() {
   const [items, setItems] = useState<PrFixItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  // #1849 review: per-key in-flight state so concurrent requeues of different rows keep their own "Requeueing…".
+  // Per-row requeue state keyed by `requeueKey`; concurrent rows never share in-flight, banner or confirmation state.
   const [requeueingKeys, setRequeueingKeys] = useState<Set<string>>(new Set());
-  // #1849 review: per-row failure banners (requeueKey), so one row's refusal never clears or overwrites another row's.
   const [requeueErrors, setRequeueErrors] = useState<Record<string, string>>({});
-  // #1849 review: pending writer-death confirmations keyed per row (requeueKey),
-  // so one row's requeue never clears another row's pending confirmation. The
-  // snapshot token pins the confirm retry to the hand-out state this prompt named.
   const [requeueConfirms, setRequeueConfirms] = useState<Record<string, { item: PrFixItem; message: string; snapshotToken: string }>>({});
-  // #1849 review: synchronous per-key in-flight guard — a fast double activation
-  // can reach the handler twice before React re-renders, and the second call must
-  // not fire a second release of the same row.
+  // Synchronous guard: a fast double activation can reach the handler twice before React re-renders.
   const requeueInFlight = useRef<Set<string>>(new Set());
 
   const fetchData = useCallback(async () => {
@@ -147,7 +128,6 @@ export default function PrFixQueuePage() {
     fetchData();
   }, [fetchData]);
 
-  // #1849 review: dismissal touches only the named row's entry, for confirmations and error banners alike.
   const dismissRequeueConfirm = useCallback(
     (key: string) => setRequeueConfirms((prev) => withoutKey(prev, key)),
     [],
@@ -185,11 +165,9 @@ export default function PrFixQueuePage() {
             repo: item.repo,
             pr: item.pr,
             isPrMergedOrClosed,
-            // #1849 review: a distinct note keeps the confirmed release identifiable in the queue history.
+            // A distinct note keeps the confirmed release identifiable in the queue history.
             note: confirmation ? "writer-death confirmed release from queue page" : "requeue from queue page",
-            // #1849: only the operator-confirmed retry carries the field; a
-            // plain requeue never pre-arms the release. The echoed snapshot
-            // token binds the release to the hand-out state the prompt named.
+            // Only the confirmed retry carries these; the snapshot binds the release to the state the prompt named.
             ...(confirmation ? { confirmWriterDead: true, snapshotToken: confirmation.snapshotToken } : {}),
           }),
         });
@@ -198,9 +176,7 @@ export default function PrFixQueuePage() {
           const confirmSnapshot = typeof data?.confirmSnapshot === "string" && data.confirmSnapshot !== "" ? data.confirmSnapshot : null;
           const message = data?.error || "Failed to requeue";
           if (confirmSnapshot) {
-            // #1849 review: a confirmation refusal (initial or stale-snapshot)
-            // re-parks this row's prompt with the snapshot the server just
-            // named; anything else is a plain per-row failure banner.
+            // A confirmation refusal re-parks this row's prompt with the snapshot the server just named.
             setRequeueConfirms((prev) => ({ ...prev, [key]: { item, message, snapshotToken: confirmSnapshot } }));
           } else {
             throw new Error(message);
@@ -279,7 +255,7 @@ export default function PrFixQueuePage() {
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-3">
-            {/* #1849: shown verbatim so the operator confirms the exact holders the API named. */}
+            {/* Shown verbatim so the operator confirms the exact holders the API named. */}
             <p className="text-sm">{confirm.message}</p>
             <p className="text-sm text-muted-foreground">
               This generation was handed to a worker. Confirm only if that worker

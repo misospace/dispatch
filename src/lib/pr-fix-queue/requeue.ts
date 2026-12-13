@@ -11,14 +11,10 @@ import { freshAttemptGeneration } from "./handout";
 import { classifyPrFixAttemptWriter } from "./attempt-writer";
 
 /**
- * #1849 review: opaque snapshot fingerprint of the hand-out state a
- * confirmation refusal named — generation, dispatch stamp and the exact
- * hand-out/receipt/ack arrays. The confirm-then-retry flow echoes it back so
- * a release can only ever act on the state the operator actually saw: a
- * generation change or a same-generation receipt rotation between the refusal
- * and the confirmation fails the comparison instead of releasing the NEW
- * holder on the OLD confirmation. Digest only — raw receipt tokens are never
- * exposed through it.
+ * Opaque fingerprint of the hand-out state a writer-death confirmation refusal
+ * named: generation, dispatch stamp, and the exact hand-out/receipt/ack arrays.
+ * The confirm-then-retry echoes it, so a release can only ever act on the state
+ * the operator actually saw. Digest only — raw receipt tokens are never exposed.
  */
 export function prFixHandoutSnapshotToken(row: {
   generation: number;
@@ -43,10 +39,9 @@ export function prFixHandoutSnapshotToken(row: {
 }
 
 /**
- * #1849 review: the confirmation refusal carries the snapshot fingerprint the
- * operator's confirm retry must echo. The requeue route surfaces it as the
- * structured `confirmSnapshot` response field (detected by the `snapshotToken`
- * property here), so the client never has to parse the refusal prose.
+ * The writer-death confirmation refusal; carries the snapshot fingerprint the
+ * confirm retry must echo. The requeue route surfaces it as the structured
+ * `confirmSnapshot` response field.
  */
 export class PrFixRequeueConfirmationRequiredError extends Error {
   readonly snapshotToken: string;
@@ -146,14 +141,9 @@ export async function requeuePrFixItem(client: PrFixQueueClient, rawInput: Reque
         prFixHandoutSnapshotToken(handoutSnapshot),
       );
     }
-    // #1849 review: the CAS below pins the arrays THIS request read; it cannot
-    // cover a hand-out that rotated between the refusal and the confirmation.
-    // The echoed snapshot closes that gap: a confirm retry whose fingerprint
-    // no longer matches the row's current hand-out refuses and re-issues a
-    // fresh fingerprint, so the operator confirms the CURRENT holders. A
-    // caller that sends no snapshot keeps the explicit API/MCP operator path
-    // (the confirmation is the operator's own deliberate act, unmediated by a
-    // prompt naming a snapshot).
+    // The CAS below pins only the arrays THIS request read; the echoed snapshot
+    // binds the release to the hand-out state the operator confirmed, so a prompt
+    // that outlived a receipt rotation can never release the new holder.
     if (handedOutAtCurrentGeneration && input.snapshotToken) {
       const current = prFixHandoutSnapshotToken(handoutSnapshot);
       if (input.snapshotToken !== current) {

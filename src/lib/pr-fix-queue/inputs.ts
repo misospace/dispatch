@@ -204,12 +204,10 @@ export interface RequeuePrFixInput {
    */
   confirmWriterDead?: boolean;
   /**
-   * #1849 review: the opaque hand-out snapshot fingerprint
-   * (`prFixHandoutSnapshotToken`) the confirmation refusal named. When present
-   * alongside `confirmWriterDead` it must match the row's CURRENT hand-out
-   * state, or the release refuses and re-issues a fresh fingerprint — so a
-   * stale prompt can never release a rotated holder. Optional: an absent
-   * snapshot keeps the explicit API/MCP operator confirmation path unchanged.
+   * The opaque hand-out snapshot fingerprint (`prFixHandoutSnapshotToken`) the
+   * confirmation refusal named; with `confirmWriterDead` it must match the
+   * row's CURRENT hand-out state or the release refuses and re-issues a fresh
+   * fingerprint. Optional — absent keeps the explicit API/MCP operator path.
    */
   snapshotToken?: string;
 }

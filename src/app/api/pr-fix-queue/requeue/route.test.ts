@@ -159,9 +159,6 @@ describe("POST /api/pr-fix-queue/requeue", () => {
   });
 
   it("surfaces the confirmation refusal's snapshot fingerprint as a structured field (#1849)", async () => {
-    // #1849 review: the lib's confirmation refusal carries the hand-out
-    // snapshot fingerprint; the route must expose it as `confirmSnapshot` so
-    // the queue page can echo it instead of parsing the refusal prose.
     const snapshot = "0123456789abcdef".repeat(4);
     mocks.requeuePrFixItem.mockRejectedValue(
       Object.assign(
