@@ -353,6 +353,66 @@ describe("planUndoPreview", () => {
     expect(preview.message).toBe("the recorded mutation touched state this preview cannot invert");
   });
 
+  it("refuses an application that landed a decomposition", () => {
+    const preview = planUndoPreview({
+      application: { ...APPLICATION, steps: { children: { status: "applied" }, labels: { status: "applied" } } },
+      runs: LANDING_RUNS,
+      snapshots: [LABELS_SNAPSHOT],
+      liveLabels: ["priority/p2", "status/ready"],
+      liveIssue: LIVE_ISSUE,
+    });
+
+    expect(preview.undoable).toBe(false);
+    expect(preview.reason).toBe("unsupported_mutation_class");
+    expect(preview.message).toBe(
+      "This application landed decomposition or closure; its structural effects are not undoable",
+    );
+    expect(preview.dimensions).toEqual([]);
+  });
+
+  it("refuses an application that landed a closure", () => {
+    const preview = planUndoPreview({
+      application: { ...APPLICATION, steps: { close: { status: "applied" } } },
+      runs: LANDING_RUNS,
+      snapshots: [LABELS_SNAPSHOT],
+      liveLabels: ["priority/p2", "status/ready"],
+      liveIssue: LIVE_ISSUE,
+    });
+
+    expect(preview.undoable).toBe(false);
+    expect(preview.reason).toBe("unsupported_mutation_class");
+  });
+
+  it("refuses a failed children step whose children landed before the failure", () => {
+    const preview = planUndoPreview({
+      application: {
+        ...APPLICATION,
+        steps: { children: { status: "failed", children: { created: [{ number: 7 }], reused: [] } } },
+      },
+      runs: LANDING_RUNS,
+      snapshots: [LABELS_SNAPSHOT],
+      liveLabels: ["priority/p2", "status/ready"],
+      liveIssue: LIVE_ISSUE,
+    });
+
+    expect(preview.reason).toBe("unsupported_mutation_class");
+  });
+
+  it("still previews a run whose structural step landed nothing", () => {
+    const preview = planUndoPreview({
+      application: {
+        ...APPLICATION,
+        steps: { children: { status: "failed", children: { created: [], reused: [] } }, close: { status: "noop" } },
+      },
+      runs: LANDING_RUNS,
+      snapshots: [LABELS_SNAPSHOT],
+      liveLabels: ["priority/p2", "status/ready"],
+      liveIssue: LIVE_ISSUE,
+    });
+
+    expect(preview.undoable).toBe(true);
+  });
+
   it("refuses when the live labels cannot be read", () => {
     const preview = planUndoPreview({
       application: APPLICATION,
