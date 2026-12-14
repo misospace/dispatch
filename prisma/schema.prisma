@@ -285,6 +285,17 @@ model PrFixQueueItem {
   // captured when the attempt becomes dispatchable. The FIXED guard compares
   // the PR head against this baseline, not the mutable enqueue-time headSha.
   attemptHeadSha           String?
+  // Head observed at the LAST deferred settlement (#1866): the baseline the
+  // deferred settlement's no-progress budget measures movement against. The
+  // attempt baseline (`attemptHeadSha`) cannot serve there: the deferred
+  // attempt is the one that produced the head, so the comparison against it is
+  // permanently "advanced" and the budget never accumulates. This column
+  // moves with every deferral, so consecutive deferrals measure the head
+  // movement BETWEEN them. Null = no deferral observation on record; the
+  // deferred REBASE park records the "unknown" placeholder instead when no
+  // head was observable, so its conflict-clearing-sweep marker survives.
+  // Cleared by every fresh attempt (`freshAttemptGeneration`).
+  deferredHeadSha          String?
   // The PR-fix lane this attempt was handed out as (#1327): stamped with the
   // first hand-out of each generation. The row's `type` is mutable — every
   // re-enqueue overwrites it, mid-attempt included — so the terminal rebase

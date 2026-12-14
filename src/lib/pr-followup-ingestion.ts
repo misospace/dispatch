@@ -1473,6 +1473,28 @@ export async function ingestMergeConflict(
 }
 
 /**
+ * #1866: whether a row is a DEFERRED PARK — the row a deferred settlement
+ * left behind when the mechanical rebase lane's one attempt for a DIRTY
+ * episode ended without a verified merge state (#1327). The park is
+ * fail-closed (`infra_failure`), so PR evidence never reopens it; the
+ * conflict-clearing sweep is its only automatic release (the prerequisite
+ * completed → the row returns to the review lane, or settles when no review
+ * work stands). This identity — not the row's conflict marker or mutable
+ * type — is the sweep's release trigger, so a park on a marker-less pure
+ * rebase row releases like any other. The deferred baseline is the marker:
+ * only a deferred settlement records one, and a deferral that observed no
+ * head records the "unknown" placeholder instead of NULL, so the marker
+ * survives an unobserved head (report-resolution.ts `UNOBSERVED_DEFERRED_HEAD`).
+ */
+function isDeferredPrFixPark(row: {
+  status?: string | null;
+  outcome?: string | null;
+  deferredHeadSha?: string | null;
+}): boolean {
+  return row.status === "PARKED" && row.outcome === "infra_failure" && row.deferredHeadSha != null;
+}
+
+/**
  * #1817 review: whether a row's dispatch records name a writer at its CURRENT
  * generation. A stale `dispatchedGeneration` (older than `generation`) died
  * with its generation — every fresh-attempt writer clears the hand-out records
@@ -1595,6 +1617,11 @@ function restoreReviewLaneWrite(
     staleDisposition: false,
     disposedAt: null,
     disposedEvidence: null,
+    // #1866: the restored row is QUEUED, so it carries no disposition — a
+    // released deferred park must not keep its fail-closed outcome on a
+    // dispatchable row.
+    outcome: null,
+    decisionDetail: null,
     attemptHeadSha: observedHeadSha ?? existing.headSha ?? null,
   };
 }
@@ -1723,8 +1750,21 @@ export async function clearResolvedConflictItems(
   const isReviewMarkerRow = existing.type === "REVIEW_FEEDBACK";
   const isPrerequisiteRebaseRow =
     existing.type === "REBASE" && existing.conflictState === "CONFLICTING";
-  if (isReviewMarkerRow || isPrerequisiteRebaseRow) {
+  // #1866 review: the deferred park's release keys on the park ITSELF, not on
+  // the row's marker or mutable type. The park fires on ANY REBASE-lane
+  // deferral (report-resolution keys it on `attemptType`), and a pure rebase
+  // row (the merge-conflict ingestion path never stamps the marker) or a row
+  // retyped mid-attempt carries no prerequisite marker — gating the release
+  // on the marker would strand exactly those parks behind an operator requeue.
+  // `isDeferredPrFixPark` is the park's identity (PARKED + infra_failure +
+  // recorded deferred head), so it is the release trigger too.
+  const deferredPark = isDeferredPrFixPark(existing);
+  if (isReviewMarkerRow || isPrerequisiteRebaseRow || deferredPark) {
     if (
+      // A deferred park is releasable WITHOUT a marker (the park's identity is
+      // the marker); every other row in this branch exists to clear one, and
+      // a row carrying no marker has nothing to clear.
+      !deferredPark &&
       existing.conflictState == null &&
       existing.conflictHeadSha == null &&
       existing.conflictFlaggedAt == null
@@ -1739,12 +1779,15 @@ export async function clearResolvedConflictItems(
         // the reviewer's own later review at the observed head superseded is
         // done, and restoring it would re-dispatch resolved work. An unreadable
         // forge (`liveReviews` absent) keeps every finding standing — the
-        // restore defers to the durable evidence, never clears on it. Only the
-        // prerequisite row (a REBASE row carrying a live CONFLICTING marker) is
-        // a restore candidate; the REVIEW_FEEDBACK marker row is not re-routed.
+        // restore defers to the durable evidence, never clears on it. The
+        // prerequisite row (a REBASE row carrying a live CONFLICTING marker)
+        // and any deferred park are restore candidates; a plain REVIEW_FEEDBACK
+        // marker row is not re-routed.
         //
-        // A held row (BLOCKED / PARKED / WAITING_EXTERNAL) is never re-routed:
-        // the marker clear leaves its status and type alone.
+        // A held row (BLOCKED / PARKED / WAITING_EXTERNAL) is never re-routed
+        // — the one exception is a deferred park, whose release IS the
+        // re-route (#1866) — a plain marker clear leaves its status and type
+        // alone.
         //
         // A FIXED row restores too: the rebase prerequisite COMPLETES the
         // rebase, and the row settles FIXED on that report — but the review
@@ -1758,17 +1801,30 @@ export async function clearResolvedConflictItems(
         // restores only when verified undispatched — any current dispatch
         // evidence defers, telemetry included (#1842) — see
         // `restoreWriterMayProceed`.
-        const ledger = isPrerequisiteRebaseRow ? await readReviewEvidenceRows(tx, existing.id) : [];
+        const ledger =
+          isPrerequisiteRebaseRow || deferredPark ? await readReviewEvidenceRows(tx, existing.id) : [];
         const reconciliation = reconcileReviewEvidence({
           headSha: opts.headSha ?? null,
           ledger,
           liveReviews: opts.liveReviews ?? null,
         });
         const reviewWorkStands = ledger.length > 0 && reconciliation.verdict !== "cleared";
+        // #1866: a DEFERRED PARK is the row a deferred settlement left behind
+        // when the mechanical rebase lane's one attempt for a DIRTY episode
+        // ended without a verified merge state (#1327). It is fail-closed, so
+        // PR evidence never reopens it — the conflict clearing IS the
+        // prerequisite's success, and this sweep is its only automatic
+        // release: the row returns to the review lane (or settles, when no
+        // review work stands) exactly like a QUEUED row does. The park's
+        // identity is hoisted above the branch, so the release reaches the
+        // parks whose row carries no conflict marker too.
         const restoreCandidate =
-          isPrerequisiteRebaseRow &&
-          (existing.status === "QUEUED" || existing.status === "FIXED") &&
-          reviewWorkStands;
+          reviewWorkStands &&
+          (deferredPark ||
+            (isPrerequisiteRebaseRow && (existing.status === "QUEUED" || existing.status === "FIXED")));
+        // A deferred park with NO standing review work settles here: the
+        // prerequisite completed, so the rebase episode is done.
+        const settleDeferredPark = deferredPark && !reviewWorkStands;
         // #1817 review: on a restore candidate the marker clear and the
         // restore are ONE decision — when the writer gate defers, BOTH defer.
         // The marker stays while the row waits for its attempt to settle (or
@@ -1785,7 +1841,7 @@ export async function clearResolvedConflictItems(
             // status moved off the one this observation saw) must miss the
             // pin: a restore never resurrects a settled attempt. The dispatch
             // pins fence an intervening hand-out/ack/transfer (#1817 review).
-            ...(restoreReviewLane ? { status: existing.status, ...restoreCasPins(existing) } : {}),
+            ...(restoreReviewLane || settleDeferredPark ? { status: existing.status, ...restoreCasPins(existing) } : {}),
             conflictState: existing.conflictState,
             conflictHeadSha: existing.conflictHeadSha,
             conflictFlaggedAt: existing.conflictFlaggedAt,
@@ -1795,6 +1851,20 @@ export async function clearResolvedConflictItems(
             conflictHeadSha: null,
             conflictFlaggedAt: null,
             ...(restoreReviewLane ? restoreReviewLaneWrite(existing, opts.headSha) : {}),
+            // #1866: the deferred park's prerequisite completed and no review
+            // work stands — the rebase episode is done. The disposition dies
+            // with the park (the same reset every FIXED settlement makes).
+            ...(settleDeferredPark
+              ? {
+                  status: "FIXED",
+                  attemptEvidenceWatermark: null,
+                  outcome: null,
+                  decisionDetail: null,
+                  disposedAt: null,
+                  disposedEvidence: null,
+                  staleDisposition: false,
+                }
+              : {}),
           },
         });
         // Stale observation: a newer conflict stamped the marker under us (or
@@ -1835,12 +1905,16 @@ export async function clearResolvedConflictItems(
           data: {
             itemId: existing.id,
             action: "mark",
-            status: restoreReviewLane ? "QUEUED" : existing.status,
+            status: restoreReviewLane ? "QUEUED" : settleDeferredPark ? "FIXED" : existing.status,
             note: restoreReviewLane
-              ? `PR is now ${opts.mergeable} — the review work is restored to the review lane after its rebase prerequisite cleared (#1817).`
-              : isPrerequisiteRebaseRow
-                ? `PR is now ${opts.mergeable} — the rebase prerequisite's conflict flag cleared; the row keeps its state (#1817).`
-                : `PR is now ${opts.mergeable} — review-feedback conflict flag cleared (#1689).`,
+              ? deferredPark
+                ? `PR is now ${opts.mergeable} — the deferred rebase attempt's prerequisite cleared; the review work is restored to the review lane (#1817, #1866).`
+                : `PR is now ${opts.mergeable} — the review work is restored to the review lane after its rebase prerequisite cleared (#1817).`
+              : settleDeferredPark
+                ? `PR is now ${opts.mergeable} — the deferred rebase attempt's prerequisite cleared and no review work stands; the rebase episode settles (#1866).`
+                : isPrerequisiteRebaseRow
+                  ? `PR is now ${opts.mergeable} — the rebase prerequisite's conflict flag cleared; the row keeps its state (#1817).`
+                  : `PR is now ${opts.mergeable} — review-feedback conflict flag cleared (#1689).`,
           },
         });
         return true;

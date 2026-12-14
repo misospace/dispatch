@@ -750,6 +750,12 @@ describe("model_repair clears the stale transferred flag and re-anchors headSha 
     expect(row.status).toBe("QUEUED");
     expect(row.generation).toBe(GENERATION + 1);
     expect(row.semanticConflict).toEqual(EXPECTED_CONTEXT);
+    // #1864: the fresh REBASE attempt starts undispatched. The consumed
+    // mechanical hand-out's stamp must not survive into it, or the model
+    // worker's poll would read the row as already handed out at its own
+    // generation and the model phase would never run.
+    expect(row.dispatchedGeneration).toBeNull();
+    expect(row.dispatchedAt).toBeNull();
   });
 
   it("A2: the MODEL worker's refusal of the same episode transfers (the flag clear unblocks the fallback)", async () => {

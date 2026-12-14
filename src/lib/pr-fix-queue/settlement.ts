@@ -459,6 +459,10 @@ export async function markPrFixItem(
     // #1253: disposition audit stamp (operational park).
     data.disposedAt = new Date();
     data.disposedEvidence = null;
+    // #1866 review: a generic park sheds the deferred-park marker — left on a
+    // fail-closed park it would read as a deferred park (`isDeferredPrFixPark`)
+    // and let a MERGEABLE observation reopen a hold #1253 says PR evidence never reopens.
+    data.deferredHeadSha = null;
   } else if (nextStatus === "QUEUED") {
     // #1503 review: releasing a hold back to the dispatchable loop re-derives
     // the authoritative classification from the linked issue, mirroring

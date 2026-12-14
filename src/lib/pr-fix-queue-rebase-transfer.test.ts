@@ -445,6 +445,11 @@ describe("transferRebaseEpisodeToFix (#1675)", () => {
     expect(row.handoutReceipts).toEqual([]);
     expect(row.agentHandouts).toEqual([]);
     expect(row.handoutAcks).toEqual([]);
+    // #1864: the dispatch stamp is released with the hand-out it named. A
+    // transferred row that kept a current-generation stamp read as "already
+    // handed out at this generation" and never re-dispatched for its fix work.
+    expect(row.dispatchedGeneration).toBeNull();
+    expect(row.dispatchedAt).toBeNull();
     // The durable episode record.
     expect(row.rebaseEpisodeTransferred).toBe(true);
     expect(row.rebaseEpisodeId).toBe(rebaseEpisodeIdentity(REPO, PR, BRANCH, HEAD));
