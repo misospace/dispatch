@@ -1011,6 +1011,28 @@ async function accountDeferredAttemptBudget(
   if (fresh.dispatchedGeneration != null && fresh.dispatchedGeneration === fresh.generation) {
     return { parked: false, stagnationCount: null, parkReason: null };
   }
+  // #1866 review (concurrency): every write below is a CAS against the FULL
+  // read set — the undispatched stamp, the hand-out/ack/receipt/evidence
+  // arrays, and the budget baseline. A next-task poll that stamps and appends
+  // a new live hand-out at the same generation between this read and the write
+  // breaks the pin, so the deferral can never park the successor's live
+  // attempt or erase its hand-out records (#1842 exact-issuance fence). A lost
+  // pin is a no-op: the row moved on and owns its own accounting.
+  const deferredWritePin = {
+    id: fresh.id,
+    status: "QUEUED" as const,
+    generation: fresh.generation,
+    dispatchedGeneration: fresh.dispatchedGeneration,
+    agentHandouts: { equals: fresh.agentHandouts },
+    handoutReceipts: { equals: fresh.handoutReceipts },
+    handoutAcks: { equals: fresh.handoutAcks },
+    handoutAckTimes: { equals: fresh.handoutAckTimes },
+    postDispatchEvidenceKeys: { equals: fresh.postDispatchEvidenceKeys },
+    stagnationCount: fresh.stagnationCount,
+    deferredHeadSha: fresh.deferredHeadSha,
+    attemptHeadSha: fresh.attemptHeadSha,
+    headSha: fresh.headSha,
+  };
   // The head observed AT THIS DEFERRAL: the live forge head (the merge-state
   // read carries it), falling back to the row's last observed head.
   const observedHead = observedHeadSha ?? fresh.headSha ?? null;
@@ -1042,7 +1064,7 @@ async function accountDeferredAttemptBudget(
       "The mechanical rebase attempt ended without a verified merge state; the rebase lane gets one attempt per DIRTY episode (#1327), so the item is parked instead of re-running the rebase on the same episode. The conflict-clearing sweep returns it to the review lane once the PR's merge state verifies (PR #1866).";
     const parkedRow = await client.$transaction(async (tx) => {
       const { count } = await tx.prFixQueueItem.updateMany({
-        where: { id: fresh.id, status: "QUEUED", generation: fresh.generation },
+        where: deferredWritePin,
         data: {
           status: "PARKED",
           // #1503: an operational park never demotes the exclusive lane.
@@ -1097,7 +1119,7 @@ async function accountDeferredAttemptBudget(
   }
   if (nextStagnation < maxPrFixStagnation()) {
     const { count } = await client.prFixQueueItem.updateMany({
-      where: { id: fresh.id, status: "QUEUED", generation: fresh.generation },
+      where: deferredWritePin,
       data: {
         stagnationCount: nextStagnation,
         // #1866: the baseline moves with the deferral, so the NEXT deferral
@@ -1110,7 +1132,7 @@ async function accountDeferredAttemptBudget(
   const parkNote = `The PR's merge state could not be verified in ${nextStagnation} consecutive deferred settlements without head advancement (PR_FIX_MAX_STAGNATION=${maxPrFixStagnation()}); the item's no-progress budget is exhausted, so it is parked instead of re-dispatched (PR #1866).`;
   const parkedRow = await client.$transaction(async (tx) => {
     const { count } = await tx.prFixQueueItem.updateMany({
-      where: { id: fresh.id, status: "QUEUED", generation: fresh.generation },
+      where: deferredWritePin,
       data: {
         status: "PARKED",
         // #1503: an operational park never demotes the exclusive lane.

@@ -929,3 +929,127 @@ describe("#1866 review: a generic fail-closed park is not a deferred park", () =
     expect(row.outcome, "the fail-closed disposition stands").toBe("infra_failure");
   });
 });
+
+// #1866 review (concurrency): the deferred budget accounting reads the row,
+// then writes — and a next-task poll can stamp the row and append a fresh live
+// hand-out at the SAME generation in that read→write gap. The accounting's
+// writes are CAS pins against the full read set (undispatched stamp, the
+// hand-out/ack/receipt/evidence arrays, and the budget baseline), so the lost
+// race is a no-op: the deferral can never park a successor's live attempt or
+// erase its hand-out records (#1842 exact-issuance fence). These regressions
+// interleave a same-generation issuance and a concurrent budget change between
+// the accounting's read and its write, and assert the successor survives.
+describe("#1866 review: the deferred accounting never writes over a same-generation successor", () => {
+  // The ordinary fix lane: the budget path, not the rebase lane's episode rule.
+  function seedFixLaneRow(client: ReturnType<typeof makeClient>, overrides: Record<string, unknown> = {}) {
+    return seedIncidentRow(client, {
+      type: "REVIEW_FEEDBACK",
+      attemptType: "REVIEW_FEEDBACK",
+      conflictState: null,
+      conflictHeadSha: null,
+      conflictFlaggedAt: null,
+      ...overrides,
+    });
+  }
+
+  /**
+   * Arms a one-shot concurrent write that lands in the deferred accounting's
+   * read→write gap. The accounting's read (`findUnique`) and its CAS write
+   * (`updateMany`) are separate statements; the hook fires on the FIRST
+   * `updateMany` whose where carries `status: QUEUED` at GENERATION — the
+   * accounting's own write (the hand-out release's where carries no `status`)
+   * — applies `concurrent` to the row first, then lets the pin evaluate
+   * against the mutated row. `concurrent` must REASSIGN arrays (never push) so
+   * the snapshot the accounting read stays distinct from the mutated row, the
+   * way a real snapshot read would.
+   */
+  function armInterleavedWrite(client: ReturnType<typeof makeClient>, concurrent: () => void): void {
+    const delegate = client.prFixQueueItem as any;
+    const original = delegate.updateMany.bind(delegate);
+    let armed = true;
+    delegate.updateMany = async (args: any) => {
+      if (armed && args?.where?.status === "QUEUED" && args?.where?.generation === GENERATION) {
+        armed = false;
+        concurrent();
+      }
+      return original(args);
+    };
+  }
+
+  // The net effect of a next-task re-dispatch landing after the release: the
+  // stamp is re-applied and a fresh successor hand-out/receipt appended at the
+  // same generation.
+  function issueSuccessor(row: any, token: string, agent = "successor") {
+    row.dispatchedGeneration = GENERATION;
+    row.dispatchedAt = new Date();
+    row.agentHandouts = [...row.agentHandouts, agentHandoutToken(agent, GENERATION)];
+    row.handoutReceipts = [...row.handoutReceipts, handoutReceipt(token, agent, GENERATION)];
+    row.postDispatchEvidenceKeys = [];
+  }
+
+  it("a same-generation re-issuance in the gap leaves the deferred REBASE park from erasing the successor's hand-out", async () => {
+    const client = makeClient();
+    const row = seedIncidentRow(client);
+    const successorToken = "hnd_c0ffee00000001";
+
+    armInterleavedWrite(client, () => issueSuccessor(row, successorToken));
+    const report = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
+
+    expect(report.action, "the lost pin defers instead of parking over the successor").toBe("deferred");
+    expect(row.status, "the successor's live attempt is not parked").toBe("QUEUED");
+    expect(row.outcome, "no fail-closed park landed on the successor").toBeNull();
+    expect(row.dispatchedGeneration, "the successor's stamp survives").toBe(GENERATION);
+    expect(row.agentHandouts, "the successor's hand-out is not erased").toContain(
+      agentHandoutToken("successor", GENERATION),
+    );
+    expect(row.handoutReceipts, "the successor's receipt is not erased").toContain(
+      handoutReceipt(successorToken, "successor", GENERATION),
+    );
+  });
+
+  it("a same-generation re-issuance in the gap does not let the no-progress park park a newly issued live attempt", async () => {
+    const client = makeClient();
+    const row = seedFixLaneRow(client, {
+      stagnationCount: maxPrFixStagnation() - 1,
+      headSha: HEAD_AFTER,
+      deferredHeadSha: HEAD_AFTER,
+    });
+    const successorToken = "hnd_c0ffee00000002";
+
+    armInterleavedWrite(client, () => issueSuccessor(row, successorToken));
+    const report = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
+
+    expect(report.action, "the lost pin defers instead of parking the successor").toBe("deferred");
+    expect(row.status, "the newly issued live attempt is not parked").toBe("QUEUED");
+    expect(row.outcome, "no no-progress park landed on the successor").toBeNull();
+    expect(row.agentHandouts, "the successor's hand-out survives").toContain(
+      agentHandoutToken("successor", GENERATION),
+    );
+    expect(row.handoutReceipts, "the successor's receipt survives").toContain(
+      handoutReceipt(successorToken, "successor", GENERATION),
+    );
+  });
+
+  it("a concurrent budget change in the gap is preserved, not clobbered by the deferred write", async () => {
+    const client = makeClient();
+    const row = seedFixLaneRow(client, {
+      headSha: HEAD_AFTER,
+      stagnationCount: 0,
+      deferredHeadSha: null,
+    });
+
+    // A concurrent deferral (or enqueue) moves the budget baseline between the
+    // accounting's read and its write.
+    armInterleavedWrite(client, () => {
+      row.stagnationCount = 2;
+      row.deferredHeadSha = HEAD_NEXT;
+    });
+
+    const report = await resolvePrFixFromAgentReport(rebaseSuccessReport(client));
+
+    expect(report.action).toBe("deferred");
+    expect(row.stagnationCount, "the concurrent budget change is preserved").toBe(2);
+    expect(row.deferredHeadSha, "the concurrent baseline is preserved").toBe(HEAD_NEXT);
+    expect(row.status, "the row stays dispatchable").toBe("QUEUED");
+  });
+});
