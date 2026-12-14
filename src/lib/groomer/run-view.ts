@@ -16,6 +16,7 @@
 
 import { isObj, str, type Obj } from "@/lib/json-guards";
 import { summarizeGroomingOutput } from "./plan-summary";
+import { stepsLandedStructuralWork } from "./structural-steps";
 
 /**
  * Bounded identity of one persisted evidence source. Repository sources
@@ -96,6 +97,19 @@ export interface GroomingRunApplicationView {
   freshApplication: boolean;
   applicationCount: number | null;
   lastApplicationAt: string | null;
+  /**
+   * The newest application row's status, or null when the run carries no
+   * application row. This is the application's *current* state, unlike
+   * `applyOutcome`, which records what the run's own attempt did: a settled
+   * undo leaves `undone` while `applyOutcome` still reads `applied` (#1739).
+   */
+  applicationStatus: string | null;
+  /**
+   * True when the application landed a decomposition or a closure (#1738).
+   * Those effects are outside what an undo can invert, so a read-side consumer
+   * must not offer one; the undo service applies the same rule and refuses.
+   */
+  structuralLanding: boolean;
 }
 
 /**
@@ -368,15 +382,18 @@ function applicationView(
   run: Obj,
   applicationKey: unknown,
   applyOutcome: unknown,
+  appliedMutations: Obj | null,
 ): GroomingRunApplicationView {
   const countFromCount =
     isObj(run._count) && typeof run._count.applications === "number" ? run._count.applications : null;
   const applications = Array.isArray(run.applications) ? run.applications.filter(isObj) : [];
   const countFromRows = applications.length > 0 ? applications.length : null;
-  let lastApplicationAt: string | null = null;
+  // Newest row by its own createdAt, so a serialized copy that lost the query's
+  // ordering still projects the current state. The same row carries the status.
+  let newest: { application: Obj; createdAt: string | null } | null = null;
   for (const application of applications) {
     const createdAt = dateStr(application.createdAt);
-    if (createdAt && (!lastApplicationAt || createdAt > lastApplicationAt)) lastApplicationAt = createdAt;
+    if (newest === null || (createdAt ?? "") > (newest.createdAt ?? "")) newest = { application, createdAt };
   }
   return {
     applicationKey: str(applicationKey),
@@ -384,7 +401,11 @@ function applicationView(
     replayed: applyOutcome === "replayed",
     freshApplication: applyOutcome === "applied",
     applicationCount: countFromCount ?? countFromRows,
-    lastApplicationAt,
+    lastApplicationAt: newest?.createdAt ?? null,
+    applicationStatus: newest !== null ? str(newest.application.status) : null,
+    // The applier's own recorded steps, which is what the undo service reads
+    // when it refuses a landed decomposition or closure.
+    structuralLanding: stepsLandedStructuralWork(appliedMutations?.steps),
   };
 }
 
@@ -591,7 +612,7 @@ export function buildGroomingRunView(run: unknown): GroomingRunView {
       row.preconditionFailures,
       row.applyOutcome ?? (mutationPlan !== null ? mutationPlan.applyOutcome : undefined),
     ),
-    application: applicationView(row, row.applicationKey ?? (mutationPlan !== null ? mutationPlan.applicationKey : undefined), row.applyOutcome ?? (mutationPlan !== null ? mutationPlan.applyOutcome : undefined)),
+    application: applicationView(row, row.applicationKey ?? (mutationPlan !== null ? mutationPlan.applicationKey : undefined), row.applyOutcome ?? (mutationPlan !== null ? mutationPlan.applyOutcome : undefined), appliedMutations),
     decision: {
       close: closeDecision(mutationPlan, validatedOutput),
       readyPromotion: readyPromotionDecision(validatedOutput),

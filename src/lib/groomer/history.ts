@@ -138,9 +138,13 @@ export async function listGroomingRuns(
       issue: { select: { title: true, state: true } },
       agentRun: true,
       _count: { select: { applications: true } },
-      // Latest application only: the list view needs `lastApplicationAt`;
-      // full application rows stay on the detail API.
-      applications: { orderBy: { createdAt: "desc" }, take: 1, select: { createdAt: true } },
+      // Latest application only: the list view needs `lastApplicationAt` and the
+      // application's current `status` (an undo settles it as `undone`, #1739);
+      // full application rows stay on the detail API. No top-level `select`:
+      // with one the row would lose the other scalars the operator view reads —
+      // `appliedMutations` among them, which is what marks a landed
+      // decomposition or closure as not undoable.
+      applications: { orderBy: { createdAt: "desc" }, take: 1, select: { createdAt: true, status: true } },
     },
   }).then((rows) => rows.map((row: any) => serializeGroomingRunSummary(row)));
 }
