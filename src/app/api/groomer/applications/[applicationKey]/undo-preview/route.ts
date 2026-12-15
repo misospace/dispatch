@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { errorResponse, handleApiError } from "@/lib/api-errors";
-import { authorizeGroomerRequest } from "@/lib/auth";
+import { authErrorResponse, authorizeGroomerRequest } from "@/lib/auth";
 import {
   planUndoPreview,
   resolveUndoPreviewLocalState,
@@ -60,12 +60,7 @@ export async function GET(
   { params }: { params: Promise<{ applicationKey: string }> },
 ) {
   const auth = await authorizeGroomerRequest(request);
-  if (!auth.authorized) {
-    return errorResponse(
-      "Forbidden: this endpoint requires a maintainer token (DISPATCH_AGENT_TOKEN); worker tokens (DISPATCH_WORKER_TOKEN) are restricted",
-      403,
-    );
-  }
+  if (!auth.authorized) return authErrorResponse(auth);
 
   const limited = enforceRateLimit(`groomer/undo-preview:${auth.throttleKey}`, {
     limit: 30,
