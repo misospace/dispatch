@@ -13,7 +13,9 @@ import {
   enqueuePrFixItem,
   evaluatePrFixHandoutOwnership,
   invalidateStaleAgentLabelClaimants,
+  isRebaseLaneAgent,
   listQueuedPrFixItems,
+  parseRebaseDualRoleAgentPool,
   prFixOwnershipMode,
   prFixWorkerAgentIdentitySet,
   rebaseExecutorAgentNames,
@@ -197,6 +199,7 @@ const ENQUEUE_INPUT = {
 afterEach(() => {
   delete process.env.DISPATCH_PR_FIX_OWNERSHIP_MODE;
   delete process.env.DISPATCH_REBASE_AGENTS;
+  delete process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS;
   delete process.env.DISPATCH_PR_FIX_AGENTS;
 });
 
@@ -248,6 +251,154 @@ describe("rebaseExecutorAgentNames / rebaseExecutorClaimantExclusion (#1615)", (
       expect(rebaseExecutorClaimantExclusion("  ")).toBeUndefined();
     } finally {
       delete process.env.DISPATCH_REBASE_AGENTS;
+    }
+  });
+});
+
+describe("#1701: dual-role pool (DISPATCH_REBASE_DUAL_ROLE_AGENTS)", () => {
+  it("parses like the executor pool; a bare * is the unrestricted opt-in", () => {
+    expect(parseRebaseDualRoleAgentPool(undefined)).toEqual(new Set());
+    expect(parseRebaseDualRoleAgentPool("  ")).toEqual(new Set());
+    expect(parseRebaseDualRoleAgentPool("Courier-Dual, other\nthird")).toEqual(
+      new Set(["courier-dual", "other", "third"]),
+    );
+    expect(parseRebaseDualRoleAgentPool("*")).toBeNull();
+  });
+
+  it("an unset dual-role pool leaves the executor set byte-for-byte unchanged", () => {
+    process.env.DISPATCH_REBASE_AGENTS = "courier-rebase, other";
+    try {
+      expect(rebaseExecutorAgentNames()).toEqual(new Set(["courier-rebase", "other"]));
+      expect(rebaseExecutorClaimantExclusion("OTHER")?.excludeClaimantNames).toEqual(
+        new Set(["courier-rebase", "other"]),
+      );
+    } finally {
+      delete process.env.DISPATCH_REBASE_AGENTS;
+    }
+  });
+
+  it("subtracts dual-role names from the executor set and the non-REBASE exclusion", () => {
+    process.env.DISPATCH_REBASE_AGENTS = "courier-rebase, courier-dual";
+    process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS = "Courier-Dual";
+    try {
+      expect(rebaseExecutorAgentNames()).toEqual(new Set(["courier-rebase"]));
+      expect(rebaseExecutorClaimantExclusion("OTHER")?.excludeClaimantNames).toEqual(new Set(["courier-rebase"]));
+      // The REBASE lane and absent lanes never exclude, marked or not.
+      expect(rebaseExecutorClaimantExclusion("REBASE")).toBeUndefined();
+      expect(rebaseExecutorClaimantExclusion(null)).toBeUndefined();
+    } finally {
+      delete process.env.DISPATCH_REBASE_AGENTS;
+      delete process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS;
+    }
+  });
+
+  it("a bare * dual-role pool declares no dedicated executor at all", () => {
+    process.env.DISPATCH_REBASE_AGENTS = "courier-rebase";
+    process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS = "*";
+    try {
+      expect(rebaseExecutorAgentNames().size).toBe(0);
+      expect(rebaseExecutorClaimantExclusion("OTHER")).toBeUndefined();
+    } finally {
+      delete process.env.DISPATCH_REBASE_AGENTS;
+      delete process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS;
+    }
+  });
+
+  it("grants REBASE lane eligibility to a dual-role name outside the executor pool", () => {
+    process.env.DISPATCH_REBASE_AGENTS = "courier-rebase";
+    process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS = "courier-dual";
+    try {
+      expect(isRebaseLaneAgent("courier-dual")).toBe(true);
+      expect(isRebaseLaneAgent("courier-rebase")).toBe(true);
+      // Fail-closed still holds for a name in neither pool.
+      expect(isRebaseLaneAgent("stranger")).toBe(false);
+    } finally {
+      delete process.env.DISPATCH_REBASE_AGENTS;
+      delete process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS;
+    }
+  });
+
+  it("hands out a dual-role claimant on a non-REBASE item in EVERY mode", () => {
+    process.env.DISPATCH_REBASE_AGENTS = "courier-rebase";
+    process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS = "courier-dual";
+    try {
+      const dualRole = {
+        repo: "org/repo", pr: 1, claimant: "courier-dual", claimantSource: "agent-label",
+        lane: "NORMAL", fixType: "REVIEW_FEEDBACK",
+      };
+      for (const mode of ["enforce", "audit", "off"] as const) {
+        expect(evaluatePrFixHandoutOwnership(dualRole, mode, new Set())).toEqual(
+          expect.objectContaining({ decision: "eligible", refusal: null }),
+        );
+      }
+      // The unmarked pool member on the same row is still refused.
+      const dedicated = { ...dualRole, claimant: "courier-rebase" };
+      expect(evaluatePrFixHandoutOwnership(dedicated, "enforce", new Set())).toEqual(
+        expect.objectContaining({ decision: "refuse", refusal: "rebase-executor-claimant" }),
+      );
+    } finally {
+      delete process.env.DISPATCH_REBASE_AGENTS;
+      delete process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS;
+    }
+  });
+
+  it("enqueue resolves a dual-role agent label as claimant on a non-REBASE item", async () => {
+    process.env.DISPATCH_REBASE_AGENTS = "courier-rebase";
+    process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS = "courier-dual";
+    try {
+      const client = makeClient(null, { issueRow: { id: "iss-1", labels: ["agent/courier-dual"] } });
+      await enqueuePrFixItem(client, { ...ENQUEUE_INPUT, issue: 7 });
+      // The dual-role name is ownership evidence: it resolves instead of
+      // falling through to "missing" the way an unmarked executor label does.
+      expect(client.row.claimant).toBe("courier-dual");
+      expect(client.row.claimantSource).toBe("agent-label");
+    } finally {
+      delete process.env.DISPATCH_REBASE_AGENTS;
+      delete process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS;
+    }
+  });
+
+  it("backfill resolves a dual-role agent label on a non-REBASE row", async () => {
+    process.env.DISPATCH_REBASE_AGENTS = "courier-rebase";
+    process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS = "courier-dual";
+    try {
+      const row = makeQueueRow({ claimant: null, claimantSource: null });
+      const client = makeClient(row, { issueRow: { id: "iss-1", labels: ["agent/courier-dual"] } });
+      const result = await backfillPrFixClaimant(client, {
+        id: "item-1", repo: "org/repo", issue: 7, author: "bot", claimant: null, fixType: "OTHER",
+      });
+      expect(result).toEqual({ claimant: "courier-dual", claimantSource: "agent-label" });
+      expect(client.row.claimant).toBe("courier-dual");
+    } finally {
+      delete process.env.DISPATCH_REBASE_AGENTS;
+      delete process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS;
+    }
+  });
+
+  it("materialization and operator requeue keep a dual-role claimant on non-REBASE rows", async () => {
+    process.env.DISPATCH_REBASE_AGENTS = "courier-rebase";
+    process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS = "courier-dual";
+    try {
+      const { item } = await createLinkedPrFixItem(makeClient(null, { issueRow: { id: "iss-1", labels: ["agent/courier-dual"] } }), {
+        repo: "org/repo",
+        pr: 99,
+        issue: 7,
+        lane: "NORMAL",
+        reason: "linked follow-up",
+        feedback: ["r"],
+        evidenceKey: "linked-health:7:x",
+      });
+      expect(item.claimant).toBe("courier-dual");
+      expect(item.claimantSource).toBe("agent-label");
+
+      const row = makeQueueRow({ status: "BLOCKED", lane: "NEEDS_HUMAN", issue: 7, claimant: null, claimantSource: "missing" });
+      const client = makeClient(row, { issueRow: { id: "iss-1", labels: ["agent/courier-dual"] } });
+      await requeuePrFixItem(client, { repo: "org/repo", pr: 42 });
+      expect(client.row.claimant).toBe("courier-dual");
+      expect(client.row.claimantSource).toBe("agent-label");
+    } finally {
+      delete process.env.DISPATCH_REBASE_AGENTS;
+      delete process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS;
     }
   });
 });

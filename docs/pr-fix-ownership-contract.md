@@ -146,6 +146,17 @@ Two rules keep the pool off non-REBASE items:
 
 A bare `*` in `DISPATCH_REBASE_AGENTS` is a lane-eligibility opt-in only. It declares no executor names and excludes nothing from claimant resolution.
 
+### Dual-role agents (#1701)
+
+`DISPATCH_REBASE_AGENTS` once carried two meanings at the same time: a listed name was lane-eligible for `REBASE` hand-outs (#1327), and the same name marked a dedicated rebase executor subject to the two rules above. An ordinary owning-lane connector that also rebases could not be named without its own repair work becoming un-routable.
+
+`DISPATCH_REBASE_DUAL_ROLE_AGENTS` separates the two meanings per name. A name marked dual-role is granted `REBASE` lane-eligibility WITHOUT the dedicated-executor claimant exclusion:
+
+1. At claimant resolution the dual-role name is ownership evidence like any other — neither rule 1 nor rule 2 applies to it. Its `agent/<name>` label and any live lease it holds resolve as the claimant on non-REBASE items, and it never filters into `missing`/`ambiguous`.
+2. At the hand-out gate its recorded claimant on a non-REBASE row is ownable: the `rebase-executor-claimant` arm never refuses it, in every rollout mode.
+
+The dual-role pool is a lane-eligibility source of its own: a name listed there may receive `REBASE` hand-outs even when it is not in `DISPATCH_REBASE_AGENTS`. A name in both pools keeps its lane eligibility and drops the executor exclusion. Parse rules match the rebase pool (comma or whitespace separated, case-insensitive); a bare `*` is the explicit unrestricted opt-in (every name is dual-role, so no name is excluded as a dedicated executor). Unset or empty declares no dual-role names, and every configuration that does not set the variable behaves exactly as before #1701.
+
 ## Companion rollout note
 
 A consuming client enforces its own claimant-to-lane bindings using this evidence. Dispatch deliberately does not.

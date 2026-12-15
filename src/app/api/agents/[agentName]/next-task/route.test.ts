@@ -497,6 +497,7 @@ describe("GET /api/agents/[agentName]/next-task", () => {
 
     afterEach(() => {
       delete process.env.DISPATCH_REBASE_AGENTS;
+      delete process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS;
     });
 
     it("defers REBASE for an agent outside the configured local pool", async () => {
@@ -535,6 +536,42 @@ describe("GET /api/agents/[agentName]/next-task", () => {
       // the hand-out still runs inside the advisory-lock transaction.
       expect(mocks.prFixTxSurfaces).toContain("findMany");
       expect(mocks.prFixTxSurfaces).toContain("updateMany");
+    });
+
+    it("#1701: hands REBASE to a dual-role agent that is not in the executor pool", async () => {
+      // The dual-role companion is a lane-eligibility source of its own: a
+      // name declared there receives REBASE hand-outs without being listed
+      // in DISPATCH_REBASE_AGENTS — and without the dedicated-executor
+      // claimant exclusion (the ownership suites cover the claimant side).
+      process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS = "example-agent";
+      const row = rebaseRow();
+      rowMocks(row);
+
+      const body = await (await GET(request(capableExclusionUrl()), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })).json();
+      expect(body.type).toBe("followup-pr");
+      expect(body.prFixItem.fixType).toBe("REBASE");
+      expect(body.prFixItem.id).toBe(row.id);
+      // The hand-out still runs inside the serialized admission transaction.
+      expect(mocks.prFixTxSurfaces).toContain("updateMany");
+    });
+
+    it("#1701: an agent in neither pool still defers the REBASE candidate", async () => {
+      // Both pools declared, the polling agent in neither: fail-closed
+      // stays intact — the candidate defers for an eligible poll.
+      process.env.DISPATCH_REBASE_AGENTS = "local-coder";
+      process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS = "dual-coder";
+      const row = rebaseRow();
+      rowMocks(row);
+
+      const body = await (await GET(request(capableExclusionUrl()), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })).json();
+      expect(body.shouldRun).toBe(false);
+      expect(body.prFixItem).toBeUndefined();
+      expect(mocks.prFixUpdateMany).not.toHaveBeenCalled();
+      expect(row.agentHandouts).toEqual([]);
     });
 
     it("still dispatches ordinary fix work for an agent outside the pool", async () => {
@@ -4506,6 +4543,51 @@ describe("GET next-task PR-fix ownership evidence (#1569)", () => {
   function handoutWrites() {
     return mocks.prFixUpdateMany.mock.calls.map(([args]: any) => args);
   }
+
+  it("#1701: hands out a row whose recorded claimant is a dual-role agent", async () => {
+    // A dual-role name keeps REBASE lane eligibility but is NOT a dedicated
+    // executor, so its recorded claimant on a non-REBASE row is ownable:
+    // the #1615 rebase-executor arm must not refuse it.
+    process.env.DISPATCH_REBASE_AGENTS = "courier-rebase";
+    process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS = "courier-dual";
+    try {
+      const row = ownershipRow(63, { claimant: "courier-dual", claimantSource: "agent-label" });
+      mocks.prFixFindMany.mockResolvedValue([row]);
+      scriptConfirmed(row);
+      const body = await (
+        await GET(request("/api/agents/example-agent/next-task?lane=local"), {
+          params: Promise.resolve({ agentName: "example-agent" }),
+        })
+      ).json();
+      expect(body.type).toBe("followup-pr");
+      expect(body.prFixItem.id).toBe(row.id);
+      expect(body.prFixItem.originalClaimant).toBe("courier-dual");
+    } finally {
+      delete process.env.DISPATCH_REBASE_AGENTS;
+      delete process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS;
+    }
+  });
+
+  it("#1701: still refuses an unmarked rebase-executor claimant on a non-REBASE row", async () => {
+    // The dual-role mark on ANOTHER name does not weaken the #1615 arm for
+    // the unmarked dedicated executor.
+    process.env.DISPATCH_REBASE_AGENTS = "courier-rebase";
+    process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS = "courier-dual";
+    try {
+      const row = ownershipRow(64, { claimant: "courier-rebase", claimantSource: "agent-label" });
+      mocks.prFixFindMany.mockResolvedValue([row]);
+      scriptConfirmed(row);
+      const body = await (
+        await GET(request("/api/agents/example-agent/next-task?lane=local"), {
+          params: Promise.resolve({ agentName: "example-agent" }),
+        })
+      ).json();
+      expect(body.type).toBe("idle");
+    } finally {
+      delete process.env.DISPATCH_REBASE_AGENTS;
+      delete process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS;
+    }
+  });
 
   it("ships the versioned ownership evidence block to a capability-granted poll", async () => {
     const row = ownershipRow(50, { claimant: "worker-7", claimantSource: "agent-label" });
