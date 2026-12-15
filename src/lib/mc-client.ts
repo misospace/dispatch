@@ -639,7 +639,16 @@ export async function claimWork(
     }
   }
 
-  await claimIssue(repoFullName, issueNumber, resolvedAgent, options?.force);
+  // #1881: a lost claim response may still have committed — report the claim as possibly live, with recovery paths.
+  try {
+    await claimIssue(repoFullName, issueNumber, resolvedAgent, options?.force);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new DispatchClientError(
+      `Claim attempt for issue #${issueNumber} in ${repoFullName} failed: ${reason}. The client cannot prove the claim request did not commit server-side, so the issue may remain claimed by ${resolvedAgent}. Retry claim_work (an idempotent refresh, preserving the attempt token) or unclaim_issue to release the claim.`,
+      error instanceof DispatchClientError ? error.statusCode : null,
+    );
+  }
 
   // #1875: a failed status update leaves the claim committed — report it
   // explicitly instead of assuming nothing changed. Deliberately no
