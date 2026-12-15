@@ -129,7 +129,9 @@ export type PrFixOwnershipRefusal = "unresolved" | "human-owned" | "rebase-execu
  *   does not normalize to REBASE (any other value, known type or not).
  *   Resolution keeps the pool off new rows (see `ClaimantResolutionOptions`);
  *   this arm stops an already-recorded poison claimant from re-entering the
- *   decline loop.
+ *   decline loop. #1701: a dual-role pool member (`DISPATCH_REBASE_DUAL_ROLE_AGENTS`)
+ *   is not a dedicated executor — `rebaseExecutorAgentNames` subtracts it, so
+ *   its recorded claimant is ownable here and at resolution.
  * Both arms refuse in EVERY rollout mode, exactly like the unresolved arm.
  */
 export function evaluatePrFixHandoutOwnership(

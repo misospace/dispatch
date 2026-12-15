@@ -1,5 +1,5 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
-import { createLinkedPrFixItem, enqueuePrFixItem, hasInFlightRebaseHandout, withRebaseLaneAdmission, withHandoutLaneExclusivityFence, linkedIssueEscalationClassified, REBASE_LANE_ADVISORY_LOCK_KEY, normalizeQueueRepo, listQueuedPrFixItems, markPrFixItem, toAgentQueuePrFixItem, reconcileStalePrFixItems, requeuePrFixItem, buildPrFixBlockedContext, parseMarkPrFixInput, parseEnqueuePrFixInput, resolvePrFixFromAgentReport, ackPrFixHandout, parseAckPrFixHandoutInput, reclaimStalePrFixHandouts, prFixHandoutTimeoutMs, maxPrFixReclaims, prFixAckLivenessMs, DEFAULT_PR_FIX_ACK_LIVENESS_MS, agentAlreadyHanded, isRebaseLaneAgent, parseRebaseAgentPool, enforcePrFixHandoutLaneExclusivity, DEFAULT_PR_FIX_HANDOUT_TIMEOUT_MS, DEFAULT_PR_FIX_MAX_RECLAIMS, PrFixQueueClient, type MarkPrFixResult } from "./pr-fix-queue";
+import { createLinkedPrFixItem, enqueuePrFixItem, hasInFlightRebaseHandout, withRebaseLaneAdmission, withHandoutLaneExclusivityFence, linkedIssueEscalationClassified, REBASE_LANE_ADVISORY_LOCK_KEY, normalizeQueueRepo, listQueuedPrFixItems, markPrFixItem, toAgentQueuePrFixItem, reconcileStalePrFixItems, requeuePrFixItem, buildPrFixBlockedContext, parseMarkPrFixInput, parseEnqueuePrFixInput, resolvePrFixFromAgentReport, ackPrFixHandout, parseAckPrFixHandoutInput, reclaimStalePrFixHandouts, prFixHandoutTimeoutMs, maxPrFixReclaims, prFixAckLivenessMs, DEFAULT_PR_FIX_ACK_LIVENESS_MS, agentAlreadyHanded, isRebaseLaneAgent, parseRebaseAgentPool, parseRebaseDualRoleAgentPool, enforcePrFixHandoutLaneExclusivity, DEFAULT_PR_FIX_HANDOUT_TIMEOUT_MS, DEFAULT_PR_FIX_MAX_RECLAIMS, PrFixQueueClient, type MarkPrFixResult } from "./pr-fix-queue";
 
 function mutatedItem(result: MarkPrFixResult): any {
   if (!result.mutated) throw new Error(`expected mutation, got ${result.reason}`);
@@ -6073,6 +6073,7 @@ describe("fresh attempts drop the previous attempt's dispatched lane (#1327 revi
 describe("rebase worker pool eligibility (DISPATCH_REBASE_AGENTS, #1327)", () => {
   afterEach(() => {
     delete process.env.DISPATCH_REBASE_AGENTS;
+    delete process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS;
   });
 
   it("unset is fail-closed: no agent is eligible", () => {
@@ -6107,6 +6108,36 @@ describe("rebase worker pool eligibility (DISPATCH_REBASE_AGENTS, #1327)", () =>
     process.env.DISPATCH_REBASE_AGENTS = "   ";
     expect(parseRebaseAgentPool("   ")).toEqual(new Set());
     expect(isRebaseLaneAgent("local-coder")).toBe(false);
+  });
+
+  it("#1701: the dual-role pool is a lane-eligibility source of its own", () => {
+    // The companion grants REBASE lane eligibility to a named agent WITHOUT
+    // the dedicated-executor claimant exclusion; the name need not be in
+    // DISPATCH_REBASE_AGENTS at all.
+    delete process.env.DISPATCH_REBASE_AGENTS;
+    process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS = "Dual-Coder, other\nthird";
+    expect(parseRebaseDualRoleAgentPool("Dual-Coder, other\nthird")).toEqual(
+      new Set(["dual-coder", "other", "third"]),
+    );
+    expect(isRebaseLaneAgent("  DUAL-CODER ")).toBe(true);
+    expect(isRebaseLaneAgent("local-coder")).toBe(false);
+  });
+
+  it("#1701: an unset or empty dual-role pool changes nothing", () => {
+    process.env.DISPATCH_REBASE_AGENTS = "local-coder";
+    process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS = "   ";
+    expect(isRebaseLaneAgent("local-coder")).toBe(true);
+    expect(isRebaseLaneAgent("anyone")).toBe(false);
+    delete process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS;
+    expect(isRebaseLaneAgent("local-coder")).toBe(true);
+    expect(isRebaseLaneAgent("anyone")).toBe(false);
+  });
+
+  it("#1701: a bare * dual-role pool is the explicit unrestricted opt-in", () => {
+    delete process.env.DISPATCH_REBASE_AGENTS;
+    process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS = "*";
+    expect(parseRebaseDualRoleAgentPool("*")).toBeNull();
+    expect(isRebaseLaneAgent("anyone")).toBe(true);
   });
 });
 

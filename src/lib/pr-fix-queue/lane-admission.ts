@@ -38,10 +38,22 @@ export function parseRebaseAgentPool(raw: string | undefined): Set<string> | nul
   return new Set(names);
 }
 
-/** Whether `agentName` may receive a REBASE lane hand-out (see `parseRebaseAgentPool`). */
+/**
+ * Whether `agentName` may receive a REBASE lane hand-out (see
+ * `parseRebaseAgentPool`). #1701: lane eligibility is the mechanical pool
+ * (`DISPATCH_REBASE_AGENTS`) UNION the dual-role pool
+ * (`DISPATCH_REBASE_DUAL_ROLE_AGENTS`) — a name declared dual-role is
+ * eligible here but is NOT a dedicated executor (see
+ * `rebaseExecutorAgentNames`). A bare `*` on either pool is the explicit
+ * unrestricted opt-in.
+ */
 export function isRebaseLaneAgent(agentName: string): boolean {
   const pool = parseRebaseAgentPool(process.env.DISPATCH_REBASE_AGENTS);
-  return pool === null || pool.has(agentName.trim().toLowerCase());
+  if (pool === null) return true;
+  const name = agentName.trim().toLowerCase();
+  if (pool.has(name)) return true;
+  const dualRole = parseRebaseDualRoleAgentPool(process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS);
+  return dualRole === null || dualRole.has(name);
 }
 
 /**
@@ -101,15 +113,16 @@ export function rebaseModelWorkerPoolDeclared(
 
 /**
  * Whether ANY agent could ever be granted a model-assisted REBASE hand-out
- * (#1676 review). A model worker needs BOTH pools: `DISPATCH_REBASE_AGENTS`
- * gates every REBASE hand-out and the model pool only widens what an eligible
- * hand-out may do, so a model pool that names nobody, or that names only agents
- * the mechanical pool excludes, leaves the model phase unreachable for every
- * poll. Distinct from `rebaseModelWorkerPoolDeclared` (a deployment-level
- * "is a worker named?" question the settlement router asks before it spends the
- * parent read) — this one asks whether the operator's two pools still have a
- * worker in common, which is what separates a deferral that waits for a poller
- * from a hold that waits for the operator.
+ * (#1676 review). A model worker needs BOTH a lane-eligible mechanical pool
+ * and the model pool: `DISPATCH_REBASE_AGENTS` (plus the #1701 dual-role
+ * pool) gates every REBASE hand-out and the model pool only widens what an
+ * eligible hand-out may do, so a model pool that names nobody, or that names
+ * only agents no mechanical pool admits, leaves the model phase unreachable
+ * for every poll. Distinct from `rebaseModelWorkerPoolDeclared` (a
+ * deployment-level "is a worker named?" question the settlement router asks
+ * before it spends the parent read) — this one asks whether the operator's
+ * pools still have a worker in common, which is what separates a deferral
+ * that waits for a poller from a hold that waits for the operator.
  */
 export function rebaseModelWorkerReachable(): boolean {
   const modelPool = parseRebaseModelAgentPool(process.env.DISPATCH_REBASE_MODEL_AGENTS);
@@ -117,10 +130,37 @@ export function rebaseModelWorkerReachable(): boolean {
   if (modelPool === null) return true;
   const rebasePool = parseRebaseAgentPool(process.env.DISPATCH_REBASE_AGENTS);
   if (rebasePool === null) return true;
+  const dualRole = parseRebaseDualRoleAgentPool(process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS);
+  if (dualRole === null) return true;
   for (const name of modelPool) {
-    if (rebasePool.has(name)) return true;
+    if (rebasePool.has(name) || dualRole.has(name)) return true;
   }
   return false;
+}
+
+/**
+ * #1701: the operator-declared DUAL-ROLE pool (`DISPATCH_REBASE_DUAL_ROLE_AGENTS`).
+ * A name listed here is granted `REBASE` lane eligibility WITHOUT the
+ * dedicated-executor claimant exclusion: it may receive REBASE hand-outs,
+ * claimant resolution never filters its name, and the hand-out gate's
+ * `rebase-executor-claimant` arm never refuses its recorded claimant on a
+ * non-REBASE PR-fix row (the `human-owned` arm is unaffected). It lets an
+ * ordinary owning-lane connector do rebases without its own fix work
+ * becoming un-routable.
+ *
+ * Parse rules match `parseRebaseAgentPool` exactly (comma or whitespace
+ * separated, case-insensitive). A bare `*` value is the explicit
+ * unrestricted opt-in — every name is dual-role, so no name is excluded as
+ * a dedicated executor. Unset or empty declares no dual-role names, and
+ * every existing configuration stays byte-for-byte unchanged.
+ */
+export function parseRebaseDualRoleAgentPool(raw: string | undefined): Set<string> | null {
+  if (raw?.trim() === "*") return null;
+  const names = (raw ?? "")
+    .split(/[\s,]+/)
+    .map((name) => name.trim().toLowerCase())
+    .filter(Boolean);
+  return new Set(names);
 }
 
 /**
@@ -134,11 +174,22 @@ export function rebaseModelWorkerReachable(): boolean {
  * the rebase lane); it does not declare that every agent name is a rebase
  * executor, so it yields an empty set here — no name is excluded from
  * claimant resolution on a wildcard.
+ *
+ * #1701: a name marked dual-role (`DISPATCH_REBASE_DUAL_ROLE_AGENTS`) is
+ * subtracted from this set — it keeps its REBASE lane eligibility but owns
+ * ordinary fix work, so its name stays ownership evidence and its recorded
+ * claimant is not refused on non-REBASE rows. A bare `*` marker pool marks
+ * every name dual-role (empty set); unset marks nobody (the pool unchanged).
  */
 export function rebaseExecutorAgentNames(
   raw: string | undefined = process.env.DISPATCH_REBASE_AGENTS,
+  dualRoleRaw: string | undefined = process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS,
 ): ReadonlySet<string> {
-  return parseRebaseAgentPool(raw) ?? new Set();
+  const pool = parseRebaseAgentPool(raw) ?? new Set();
+  const dualRole = parseRebaseDualRoleAgentPool(dualRoleRaw);
+  if (dualRole === null) return new Set();
+  if (dualRole.size === 0) return pool;
+  return new Set([...pool].filter((name) => !dualRole.has(name)));
 }
 
 /**
