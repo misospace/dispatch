@@ -2,6 +2,7 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import ts from "typescript";
 
 // Vitest runs tests from the project root, so `process.cwd()` is the
 // repository root regardless of where the test file lives.
@@ -152,19 +153,50 @@ describe("Dockerfile MCP image import closure (#1875)", () => {
     return sources;
   }
 
-  /** Local (non-package) import specifiers of a source file. */
-  function localImports(file: string): string[] {
-    const body = readFileSync(file, "utf8");
+  /**
+   * Local (non-package) import specifiers of a source file's text. Parsed as
+   * TypeScript so only real code counts: a specifier inside a comment or a
+   * string literal (e.g. a commented-out import) is not an import and must not
+   * become a phantom COPY requirement.
+   */
+  function localImportsIn(fileName: string, body: string): string[] {
+    const sourceFile = ts.createSourceFile(
+      fileName,
+      body,
+      ts.ScriptTarget.Latest,
+      true,
+      fileName.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+    );
     const specifiers: string[] = [];
-    const re = /(?:\bfrom\s*|\bimport\s*\()\s*"([^"]+)"/g;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(body)) !== null) {
-      const spec = m[1];
-      if (spec.startsWith("@/") || spec.startsWith("./") || spec.startsWith("../")) {
-        specifiers.push(spec);
+    const visit = (node: ts.Node): void => {
+      if (ts.isStringLiteral(node)) {
+        const parent = node.parent;
+        const isModuleSpecifier =
+          (ts.isImportDeclaration(parent) || ts.isExportDeclaration(parent)) &&
+          parent.moduleSpecifier === node;
+        const isDynamicImport =
+          ts.isCallExpression(parent) &&
+          parent.expression.kind === ts.SyntaxKind.ImportKeyword &&
+          parent.arguments[0] === node;
+        const isImportTypeArgument =
+          ts.isLiteralTypeNode(parent) &&
+          ts.isImportTypeNode(parent.parent) &&
+          parent.parent.argument === parent;
+        if (isModuleSpecifier || isDynamicImport || isImportTypeArgument) {
+          specifiers.push(node.text);
+        }
       }
-    }
-    return specifiers;
+      ts.forEachChild(node, visit);
+    };
+    ts.forEachChild(sourceFile, visit);
+    return specifiers.filter(
+      (spec) => spec.startsWith("@/") || spec.startsWith("./") || spec.startsWith("../"),
+    );
+  }
+
+  /** Local (non-package) import specifiers of a source file on disk. */
+  function localImports(file: string): string[] {
+    return localImportsIn(file, readFileSync(file, "utf8"));
   }
 
   /** Candidate repo-relative paths a specifier could resolve to, if the file existed. */
@@ -194,6 +226,23 @@ describe("Dockerfile MCP image import closure (#1875)", () => {
       }
     }
     expect(missing, "MCP image import closure must be complete").toEqual([]);
+  });
+
+  it("ignores specifiers that appear only in comments or string literals", () => {
+    const body = [
+      '// import { STATUS_LABELS } from "@/ghost";',
+      '/* export { x } from "@/also-ghost"; */',
+      'const doc = "call isValidLane() from \\"@/lib/lane-config\\" today";',
+      'import { getClaimableLanes } from "./lane-config";',
+      'const mod = import("./dynamic-target");',
+      'type Repo = import("./repo-types").Repo;',
+      'import { z } from "zod";',
+    ].join("\n");
+    expect(localImportsIn("fixture.ts", body)).toEqual([
+      "./lane-config",
+      "./dynamic-target",
+      "./repo-types",
+    ]);
   });
 });
 
