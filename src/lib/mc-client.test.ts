@@ -62,6 +62,31 @@ function stalledFetch(): typeof fetch {
     });
 }
 
+// Headers arrive, then the body stalls: fetch resolves, but `text()` stays
+// pending until the signal aborts (#1876 body-read finding).
+function stalledBodyFetch(): typeof fetch {
+  return (_input, init) => {
+    const signal = init?.signal;
+    if (!signal) {
+      return Promise.reject(new Error("fetch called without a signal"));
+    }
+    const response = {
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      text: () =>
+        new Promise<string>((_resolve, reject) => {
+          if (signal.aborted) {
+            reject(signal.reason);
+            return;
+          }
+          signal.addEventListener("abort", () => reject(signal.reason));
+        }),
+    };
+    return Promise.resolve(response as unknown as Response);
+  };
+}
+
 describe("getDispatchConfig", () => {
   beforeEach(async () => {
     clearEnv();
@@ -861,11 +886,72 @@ describe("mcFetch timeout (#1876)", () => {
     ).rejects.toThrow(/timed out after 1000ms.*DISPATCH_MCP_TIMEOUT_MS/);
   });
 
+  it("rejects a headers-then-stall body with the same clear timeout error", async () => {
+    const { listIssues } = await import("./mc-client");
+    process.env.DISPATCH_MCP_TIMEOUT_MS = "10"; // floored to 1000ms
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(stalledBodyFetch());
+
+    await expect(listIssues()).rejects.toThrow(
+      /timed out after 1000ms.*DISPATCH_MCP_TIMEOUT_MS/,
+    );
+  });
+
+  it("rethrows a non-timeout body failure unchanged", async () => {
+    const { listIssues } = await import("./mc-client");
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      ({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: () => Promise.reject(new TypeError("terminated")),
+      }) as unknown as Response,
+    );
+
+    await expect(listIssues()).rejects.toThrow(/terminated/);
+  });
+
   it("propagates a resolve timeout as a timeout, not a 'not found after refresh' 404", async () => {
     const { claimWork } = await import("./mc-client");
     process.env.DISPATCH_MCP_TIMEOUT_MS = "10"; // floored to 1000ms
 
     vi.spyOn(globalThis, "fetch").mockImplementation(stalledFetch());
+
+    await expect(claimWork("org/repo", 42, "test-agent")).rejects.toThrow(
+      /timed out after 1000ms.*DISPATCH_MCP_TIMEOUT_MS/,
+    );
+  });
+
+  it("propagates a timeout in the retry's second resolve, not a 'not found after refresh' 404", async () => {
+    const { claimWork } = await import("./mc-client");
+    process.env.DISPATCH_MCP_TIMEOUT_MS = "10"; // floored to 1000ms
+
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "created", error: null }),
+    ); // best-effort pre-claim refresh
+    fetchMock.mockResolvedValueOnce(jsonResponse([])); // first resolve: cache miss (404)
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "created", error: null }),
+    ); // second-chance refresh
+    fetchMock.mockImplementation(stalledFetch()); // second resolve stalls
+
+    await expect(claimWork("org/repo", 42, "test-agent")).rejects.toThrow(
+      /timed out after 1000ms.*DISPATCH_MCP_TIMEOUT_MS/,
+    );
+  });
+
+  it("propagates a timeout in the retry's second-chance refresh, not a 'not found after refresh' 404", async () => {
+    const { claimWork } = await import("./mc-client");
+    process.env.DISPATCH_MCP_TIMEOUT_MS = "10"; // floored to 1000ms
+
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "created", error: null }),
+    ); // best-effort pre-claim refresh
+    fetchMock.mockResolvedValueOnce(jsonResponse([])); // first resolve: cache miss (404)
+    fetchMock.mockImplementation(stalledFetch()); // second-chance refresh stalls
 
     await expect(claimWork("org/repo", 42, "test-agent")).rejects.toThrow(
       /timed out after 1000ms.*DISPATCH_MCP_TIMEOUT_MS/,

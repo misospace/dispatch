@@ -131,6 +131,16 @@ export function mcFetchTimeoutMs(): number {
   return Math.max(raw, MCP_FETCH_TIMEOUT_FLOOR_MS);
 }
 
+/**
+ * #1876: read `name` off a thrown value without `instanceof Error` — abort
+ * failures arrive as `DOMException` (`TimeoutError`, `AbortError`), which does
+ * not subclass `Error` in every runtime (jsdom included).
+ */
+function thrownName(error: unknown): string {
+  const name = (error as { name?: unknown } | null | undefined)?.name;
+  return typeof name === "string" ? name : "";
+}
+
 export async function mcFetch(path: string, options: RequestInit): Promise<Response> {
   const { baseUrl, token } = getDispatchConfig();
   const url = `${baseUrl}${path}`;
@@ -169,7 +179,21 @@ export async function mcFetch(path: string, options: RequestInit): Promise<Respo
 
 async function mcJson<T>(path: string, options: RequestInit): Promise<T> {
   const response = await mcFetch(path, options);
-  const text = await response.text();
+
+  // #1876: fetch resolves when headers arrive, so the bound must stay armed
+  // through body consumption. The composed signal aborts with `TimeoutError`
+  // only when our bound fired; a caller cancel keeps its own reason.
+  let text: string;
+  try {
+    text = await response.text();
+  } catch (error) {
+    if (thrownName(error) === "TimeoutError" && !options.signal?.aborted) {
+      throw new DispatchClientError(
+        `Dispatch request ${path} timed out after ${mcFetchTimeoutMs()}ms (DISPATCH_MCP_TIMEOUT_MS).`,
+      );
+    }
+    throw error;
+  }
 
   if (!response.ok) {
     let errorMessage: string;
@@ -453,7 +477,12 @@ export async function claimWork(
       await refreshIssue(repoFullName, issueNumber);
       refreshSucceeded = true;
       resolved = await resolveIssue(repoFullName, issueNumber);
-    } catch {
+    } catch (error) {
+      // #1876: only a second genuine 404 earns the "not found after refresh"
+      // message; a timeout (statusCode null) or other error propagates.
+      if (!(error instanceof DispatchClientError) || error.statusCode !== 404) {
+        throw error;
+      }
       throw new DispatchClientError(
         `Issue #${issueNumber} not found in ${repoFullName} after refresh. The issue may not exist or the repo may not be tracked.`,
         404,
