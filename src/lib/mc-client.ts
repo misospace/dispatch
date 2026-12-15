@@ -131,7 +131,7 @@ export function mcFetchTimeoutMs(): number {
   return Math.max(raw, MCP_FETCH_TIMEOUT_FLOOR_MS);
 }
 
-async function mcFetch(path: string, options: RequestInit): Promise<Response> {
+export async function mcFetch(path: string, options: RequestInit): Promise<Response> {
   const { baseUrl, token } = getDispatchConfig();
   const url = `${baseUrl}${path}`;
 
@@ -443,7 +443,9 @@ export async function claimWork(
   try {
     resolved = await resolveIssue(repoFullName, issueNumber);
   } catch (error) {
-    if (!refreshEnabled || !(error instanceof DispatchClientError)) {
+    // #1876: only a cache-miss 404 earns the refresh-and-retry; a timeout
+    // (statusCode null) or other error propagates unchanged, not as a 404.
+    if (!refreshEnabled || !(error instanceof DispatchClientError) || error.statusCode !== 404) {
       throw error;
     }
 

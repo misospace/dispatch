@@ -49,6 +49,19 @@ function errorResponse(message: string, status = 500) {
   });
 }
 
+// A fetch that never settles until its signal aborts — models a stalled server.
+function stalledFetch(): typeof fetch {
+  return (_input, init) =>
+    new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal;
+      if (!signal) {
+        reject(new Error("fetch called without a signal"));
+        return;
+      }
+      signal.addEventListener("abort", () => reject(signal.reason));
+    });
+}
+
 describe("getDispatchConfig", () => {
   beforeEach(async () => {
     clearEnv();
@@ -813,19 +826,48 @@ describe("mcFetch timeout (#1876)", () => {
     const { listIssues } = await import("./mc-client");
     process.env.DISPATCH_MCP_TIMEOUT_MS = "10"; // floored to 1000ms
 
-    vi.spyOn(globalThis, "fetch").mockImplementation(
-      (_url, init) =>
-        new Promise<Response>((_resolve, reject) => {
-          const signal = init?.signal;
-          if (!signal) {
-            reject(new Error("fetch called without a signal"));
-            return;
-          }
-          signal.addEventListener("abort", () => reject(signal.reason));
-        }),
-    );
+    vi.spyOn(globalThis, "fetch").mockImplementation(stalledFetch());
 
     await expect(listIssues()).rejects.toThrow(
+      /timed out after 1000ms.*DISPATCH_MCP_TIMEOUT_MS/,
+    );
+  });
+
+  it("composes a caller-supplied signal with the timeout instead of dropping it", async () => {
+    const { mcFetch } = await import("./mc-client");
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse([]));
+    const controller = new AbortController();
+
+    await mcFetch("/api/issues", { method: "GET", signal: controller.signal });
+
+    const init = vi.mocked(fetch).mock.calls[0][1] as RequestInit;
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+    // Composed via AbortSignal.any, not a pass-through of the caller's signal.
+    expect(init.signal).not.toBe(controller.signal);
+    // The caller's cancellation is wired into the composed signal, not dropped.
+    controller.abort();
+    expect(init.signal?.aborted).toBe(true);
+  });
+
+  it("still enforces the timeout bound when a caller signal is supplied", async () => {
+    const { mcFetch } = await import("./mc-client");
+    process.env.DISPATCH_MCP_TIMEOUT_MS = "10"; // floored to 1000ms
+    const controller = new AbortController();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(stalledFetch());
+
+    await expect(
+      mcFetch("/api/issues", { method: "GET", signal: controller.signal }),
+    ).rejects.toThrow(/timed out after 1000ms.*DISPATCH_MCP_TIMEOUT_MS/);
+  });
+
+  it("propagates a resolve timeout as a timeout, not a 'not found after refresh' 404", async () => {
+    const { claimWork } = await import("./mc-client");
+    process.env.DISPATCH_MCP_TIMEOUT_MS = "10"; // floored to 1000ms
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(stalledFetch());
+
+    await expect(claimWork("org/repo", 42, "test-agent")).rejects.toThrow(
       /timed out after 1000ms.*DISPATCH_MCP_TIMEOUT_MS/,
     );
   });
