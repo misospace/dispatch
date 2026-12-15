@@ -385,12 +385,11 @@ describe("claimWorkHandler", () => {
       repository: { fullName: "org/repo" },
     };
 
-    // claimWork: pre-claim refresh + resolveIssue 3 times + POST claim + POST status = 6 fetch calls
+    // claimWork: pre-claim refresh + resolveIssue 2 times + POST claim + POST status = 5 fetch calls
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     fetchSpy
       .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // refresh (pre-claim, #1037)
       .mockResolvedValueOnce(jsonResponse([issue])) // resolve (claimWork)
-      .mockResolvedValueOnce(jsonResponse([issue])) // resolve (claimIssue -> resolveIssue)
       .mockResolvedValueOnce(jsonResponse({ success: true, labels: [] }))       // POST claim
       .mockResolvedValueOnce(jsonResponse([issue])); // resolve (setIssueStatus)
     fetchSpy.mockResolvedValueOnce(
@@ -415,27 +414,6 @@ describe("claimWorkHandler", () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     fetchSpy
       .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // refresh (pre-claim, #1037)
-      .mockResolvedValueOnce(
-        jsonResponse([
-          {
-            id: "issue-cuid-1",
-            number: 42,
-            title: "Fix the thing",
-            body: null,
-            state: "open",
-            url: "https://github.com/org/repo/issues/42",
-            labels: [],
-            assignees: [],
-            commentsCount: 0,
-            createdAt: new Date(),
-            updatedAt: new Date(),
-            closedAt: null,
-            lastSyncedAt: new Date(),
-            currentLane: "local",
-            repository: { fullName: "org/repo" },
-          },
-        ]),
-      )
       .mockResolvedValueOnce(
         jsonResponse([
           {
@@ -514,27 +492,6 @@ describe("claimWorkHandler", () => {
           },
         ]),
       )
-      .mockResolvedValueOnce(
-        jsonResponse([
-          {
-            id: "issue-cuid-1",
-            number: 42,
-            title: "Fix the thing",
-            body: null,
-            state: "open",
-            url: "https://github.com/org/repo/issues/42",
-            labels: [],
-            assignees: [],
-            commentsCount: 0,
-            createdAt: new Date(),
-            updatedAt: new Date(),
-            closedAt: null,
-            lastSyncedAt: new Date(),
-            currentLane: "local",
-            repository: { fullName: "org/repo" },
-          },
-        ]),
-      )
       .mockResolvedValueOnce(jsonResponse({ success: true, labels: [] }))
       .mockResolvedValueOnce(
         jsonResponse([
@@ -561,7 +518,7 @@ describe("claimWorkHandler", () => {
 
     await claimWorkHandler(makeArgs({ repoFullName: "org/repo", issueNumber: 42, agentName: "test-agent", force: true }));
 
-    const call = (vi.mocked(fetch).mock.calls[3] as [string, RequestInit])[1];
+    const call = (vi.mocked(fetch).mock.calls[2] as [string, RequestInit])[1];
     const body = JSON.parse(call.body as string) as Record<string, unknown>;
     expect(body.force).toBe(true);
   });
@@ -569,27 +526,6 @@ describe("claimWorkHandler", () => {
   it("passes refreshBeforeClaim through to client", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     fetchSpy
-      .mockResolvedValueOnce(
-        jsonResponse([
-          {
-            id: "issue-cuid-1",
-            number: 42,
-            title: "Fix the thing",
-            body: null,
-            state: "open",
-            url: "https://github.com/org/repo/issues/42",
-            labels: [],
-            assignees: [],
-            commentsCount: 0,
-            createdAt: new Date(),
-            updatedAt: new Date(),
-            closedAt: null,
-            lastSyncedAt: new Date(),
-            currentLane: "local",
-            repository: { fullName: "org/repo" },
-          },
-        ]),
-      )
       .mockResolvedValueOnce(
         jsonResponse([
           {
@@ -638,8 +574,8 @@ describe("claimWorkHandler", () => {
     await claimWorkHandler(makeArgs({ repoFullName: "org/repo", issueNumber: 42, agentName: "test-agent", refreshBeforeClaim: false }));
 
     // With refreshBeforeClaim: false and issue already found, should complete without refresh calls
-    // Total calls: resolve + resolve(inside claim) + claim POST + resolve(inside setStatus) + status POST = 5
-    expect(fetchSpy).toHaveBeenCalledTimes(5);
+    // Total calls: resolve + claim POST + resolve(inside setStatus) + status POST = 4
+    expect(fetchSpy).toHaveBeenCalledTimes(4);
   });
 
   it("returns error when agentName is missing and DISPATCH_AGENT_NAME not set", async () => {
@@ -697,7 +633,6 @@ describe("claimWorkHandler", () => {
     fetchSpy
       .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // refresh (pre-claim, #1037)
       .mockResolvedValueOnce(jsonResponse([issue])) // resolve (claimWork)
-      .mockResolvedValueOnce(jsonResponse([issue])) // resolve (claimIssue -> resolveIssue)
       .mockResolvedValueOnce(jsonResponse({ success: true, labels: [] }))       // POST claim
       .mockResolvedValueOnce(jsonResponse([issue])); // resolve (setIssueStatus)
     fetchSpy.mockResolvedValueOnce(
@@ -710,11 +645,54 @@ describe("claimWorkHandler", () => {
     const parsed = JSON.parse(result.content[0].text as string);
     expect(parsed.resolvedAgentName).toBe("env-agent");
     expect(parsed.taskContract).toContain("Agent: env-agent");
-    // Verify the claim request used env-agent (call 3: refresh, resolve, resolve, POST claim)
-    const call = vi.mocked(fetch).mock.calls[3] as [string, RequestInit];
+    // Verify the claim request used env-agent (call 2: refresh, resolve, POST claim)
+    const call = vi.mocked(fetch).mock.calls[2] as [string, RequestInit];
     const body = JSON.parse(call[1].body as string);
     expect(body.agentName).toBe("env-agent");
     delete process.env.DISPATCH_AGENT_NAME;
+  });
+
+  it("returns an isError tool result when the claim POST response is lost", async () => {
+    const issue = {
+      id: "issue-cuid-1",
+      number: 42,
+      title: "Fix the thing",
+      body: null,
+      state: "open",
+      url: "https://github.com/org/repo/issues/42",
+      labels: ["priority/p1", "status/backlog"],
+      assignees: [],
+      commentsCount: 0,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      closedAt: null,
+      lastSyncedAt: new Date(),
+      currentLane: "local",
+      repository: { fullName: "org/repo" },
+    };
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    fetchSpy
+      .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // refresh (pre-claim, #1037)
+      .mockResolvedValueOnce(jsonResponse([issue])) // resolve (claimWork)
+      .mockRejectedValueOnce(new Error("socket hang up")); // claim POST sent, response lost
+
+    // A lost claim response must surface as an isError tool result, not a
+    // rethrown transport exception (wrapToolCall only translates
+    // DispatchClientError; claimWork wraps the unproven-outcome failure).
+    const result = await claimWorkHandler(makeArgs({ repoFullName: "org/repo", issueNumber: 42, agentName: "test-agent" }));
+
+    expect(result.isError).toBe(true);
+    expect(result.content).toHaveLength(1);
+    expect(result.content[0].text).toContain("Error:");
+    expect(result.content[0].text).toContain("socket hang up");
+    expect(result.content[0].text).toContain("cannot prove");
+    expect(result.content[0].text).toContain("may remain claimed by test-agent");
+    expect(result.content[0].text).toContain("claim_work");
+    expect(result.content[0].text).toContain("unclaim_issue");
+    // The status update must not run when the claim outcome is unconfirmed.
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+    expect(fetchSpy.mock.calls.some((c) => String(c[0]).includes("/api/issues/status"))).toBe(false);
   });
 });
 
