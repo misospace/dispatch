@@ -438,6 +438,9 @@ describe("claimWork", () => {
     expect(result.taskContract).toContain("[Task Contract]");
     expect(result.taskContract).toContain("#42");
     expect(result.taskContract).toContain("org/repo");
+    // #1875: the contract prints the post-transition labels, same as result.labels
+    expect(result.taskContract).toContain("Labels: priority/p1, agent/test-agent, status/in-progress");
+    expect(result.taskContract).not.toContain("status/backlog");
     expect(fetchMock).toHaveBeenCalledTimes(6);
   });
 

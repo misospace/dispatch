@@ -488,7 +488,7 @@ Issue: ${resolved.title}
 URL: ${resolved.url}
 Lane: ${resolved.lane || getClaimableLanes()[0]?.id || "local"}
 Status: ${status}
-Labels: ${resolved.labels.join(", ") || "none"}
+Labels: ${statusResult.labels.join(", ") || "none"}
 Agent: ${resolvedAgent}
 ${refreshSucceeded ? "\nNote: Issue was refreshed from GitHub before claiming (was not in cache).\n" : ""}
 
