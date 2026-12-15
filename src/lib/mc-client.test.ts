@@ -555,6 +555,47 @@ describe("claimWork", () => {
     const body = JSON.parse(call[1].body as string);
     expect(body.agentName).toBe("env-agent");
   });
+
+  it("reports a possibly-committed claim when the claim POST response is lost", async () => {
+    const { claimWork, DispatchClientError: ClaimWorkClientError } = await import("./mc-client");
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    fetchSpy
+      .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // refresh (best-effort)
+      .mockResolvedValueOnce(jsonResponse([mockIssue]))  // resolve
+      .mockResolvedValueOnce(jsonResponse([mockIssue]))  // resolve (inside claimIssue)
+      .mockRejectedValueOnce(new Error("socket hang up")); // claim POST sent, response lost
+
+    const error = await claimWork("org/repo", 42, "test-agent").catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ClaimWorkClientError);
+    const message = (error as Error).message;
+    expect(message).toContain("socket hang up");
+    expect(message).toContain("cannot prove");
+    expect(message).toContain("may remain claimed by test-agent");
+    expect(message).toContain("claim_work");
+    expect(message).toContain("unclaim_issue");
+    // The status update must not run when the claim outcome is unconfirmed.
+    expect(fetchSpy).toHaveBeenCalledTimes(4);
+    expect(fetchSpy.mock.calls.some((c) => String(c[0]).includes("/api/issues/status"))).toBe(false);
+  });
+
+  it("keeps the status code and reports the possibly-committed claim when the claim POST fails with an HTTP error", async () => {
+    const { claimWork, DispatchClientError: ClaimWorkClientError } = await import("./mc-client");
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    fetchSpy
+      .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // refresh (best-effort)
+      .mockResolvedValueOnce(jsonResponse([mockIssue]))  // resolve
+      .mockResolvedValueOnce(jsonResponse([mockIssue]))  // resolve (inside claimIssue)
+      .mockResolvedValueOnce(errorResponse("Conflict: issue already claimed by another agent", 409)); // claim POST rejected
+
+    const error = await claimWork("org/repo", 42, "test-agent").catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ClaimWorkClientError);
+    expect((error as InstanceType<typeof ClaimWorkClientError>).statusCode).toBe(409);
+    const message = (error as Error).message;
+    expect(message).toContain("Conflict: issue already claimed by another agent");
+    expect(message).toContain("may remain claimed by test-agent");
+  });
 });
 
 describe("claimWork with refreshBeforeClaim", () => {

@@ -435,7 +435,17 @@ export async function claimWork(
     }
   }
 
-  await claimIssue(repoFullName, issueNumber, resolvedAgent, options?.force);
+  // #1881: a lost claim response may still have committed — report the claim as possibly live, with recovery paths.
+  try {
+    await claimIssue(repoFullName, issueNumber, resolvedAgent, options?.force);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new DispatchClientError(
+      `Claim attempt for issue #${issueNumber} in ${repoFullName} failed: ${reason}. The client cannot prove the claim request did not commit server-side, so the issue may remain claimed by ${resolvedAgent}. Retry claim_work (an idempotent refresh, preserving the attempt token) or unclaim_issue to release the claim.`,
+      error instanceof DispatchClientError ? error.statusCode : null,
+    );
+  }
+
   await setIssueStatus(repoFullName, issueNumber, status, resolvedAgent);
 
   const taskContract = `[Task Contract] Work on issue #${issueNumber} in ${repoFullName}.
