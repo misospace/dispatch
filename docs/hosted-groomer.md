@@ -556,7 +556,7 @@ The path parameter is the `applicationKey` of the `GroomingApplication` row that
 
 Only a maintainer credential can call the endpoint. A worker token receives `403`; an anonymous or invalid-credential caller receives `401`.
 
-The middleware answers `401` to an anonymous API request before the route runs when the instance runs with `DISPATCH_AUTH_MODE=basic`. That gate applies to every API route in the repository. The `oidc`, `disabled` and unset modes let the request reach the route, and the route answers `401` to an anonymous or invalid-credential caller and `403` to a worker-tier token.
+The middleware answers `401` to an anonymous API request before the route runs when the instance runs with `DISPATCH_AUTH_MODE=basic`. That gate applies to every API route in the repository. The `oidc` and unset modes let the request reach the route, and the route answers `401` to an anonymous or invalid-credential caller and `403` to a worker-tier token. An auth-disabled instance (`DISPATCH_AUTH_MODE=disabled`) accepts every caller as a maintainer operator, so the route answers neither `401` nor `403` there.
 
 The response lists one dimension for each field that the mutation touched:
 
