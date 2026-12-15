@@ -104,20 +104,6 @@ export async function readReviewEvidenceRows(
 }
 
 /**
- * Whether the item's durable ledger still holds at least one ACTIONABLE
- * review / review_comment identity (#1817) — the premise for routing a
- * conflicted review row's prerequisite through the mechanical lane, and for
- * restoring it afterwards.
- */
-export async function holdsActionableReviewEvidence(
-  tx: PrFixQueueClient,
-  itemId: string,
-): Promise<boolean> {
-  const rows = await readReviewEvidenceRows(tx, itemId);
-  return rows.some((row) => row.actionable);
-}
-
-/**
  * Upsert the ledger row for a NEW transition, claiming `sequence` (the value
  * the incrementing item write assigned from the same snapshot). Only called
  * when the (identity, version) pair actually changed — re-recording a stored
