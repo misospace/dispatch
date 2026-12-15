@@ -224,6 +224,7 @@ export async function claimWorkHandler(args: ExtraArgs): Promise<ToolResult> {
         status: (args.status as string) ?? "in-progress",
         force: args.force as boolean | undefined,
         refreshBeforeClaim: args.refreshBeforeClaim as boolean | undefined,
+        blockedReason: args.blockedReason as string | undefined,
       },
     ),
   );
@@ -491,7 +492,13 @@ export function createServer(): McpServerType {
         status: z
           .string()
           .optional()
-          .describe("Status to set after claiming (default: 'in-progress')"),
+          .describe(
+            "Status to set after claiming (default: 'in-progress'). Accepted: backlog, ready, in-progress, in-review, blocked, done. Invalid values and 'blocked' without a blockedReason are rejected before the claim is sent.",
+          ),
+        blockedReason: z
+          .string()
+          .optional()
+          .describe("Required when status is 'blocked'; explain the blocking condition. Rejected before the claim is sent if missing."),
         force: z
           .boolean()
           .optional()

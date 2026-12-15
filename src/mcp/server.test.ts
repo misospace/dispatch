@@ -394,7 +394,11 @@ describe("claimWorkHandler", () => {
       .mockResolvedValueOnce(jsonResponse({ success: true, labels: [] }))       // POST claim
       .mockResolvedValueOnce(jsonResponse([issue])); // resolve (setIssueStatus)
     fetchSpy.mockResolvedValueOnce(
-      jsonResponse({ success: true, status: "status/in-progress", labels: [] }),
+      jsonResponse({
+        success: true,
+        status: "status/in-progress",
+        labels: ["priority/p1", "agent/test-agent", "status/in-progress"],
+      }),
     ); // POST status
 
     const result = await claimWorkHandler(makeArgs({ repoFullName: "org/repo", issueNumber: 42, agentName: "test-agent" }));
@@ -407,6 +411,8 @@ describe("claimWorkHandler", () => {
     expect(parsed.issueNumber).toBe(42);
     expect(parsed.title).toBe("Fix the thing");
     expect(parsed.status).toBe("in-progress");
+    // #1875: post-transition labels from the status call, not the pre-claim snapshot
+    expect(parsed.labels).toEqual(["priority/p1", "agent/test-agent", "status/in-progress"]);
     expect(parsed.taskContract).toContain("[Task Contract]");
     expect(parsed.taskContract).toContain("#42");
   });
@@ -715,6 +721,99 @@ describe("claimWorkHandler", () => {
     const body = JSON.parse(call[1].body as string);
     expect(body.agentName).toBe("env-agent");
     delete process.env.DISPATCH_AGENT_NAME;
+  });
+
+  it("rejects an invalid status before any network call (#1875)", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    const result = await claimWorkHandler(makeArgs({ repoFullName: "org/repo", issueNumber: 42, agentName: "test-agent", status: "in_progress" }));
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("Invalid status");
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("rejects blocked without a blockedReason before any network call (#1875)", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    const result = await claimWorkHandler(makeArgs({ repoFullName: "org/repo", issueNumber: 42, agentName: "test-agent", status: "blocked" }));
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("blockedReason");
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("forwards blockedReason to the status call (#1875)", async () => {
+    const issue = {
+      id: "issue-cuid-1",
+      number: 42,
+      title: "Fix the thing",
+      body: null,
+      state: "open",
+      url: "https://github.com/org/repo/issues/42",
+      labels: ["priority/p1"],
+      assignees: [],
+      commentsCount: 0,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      closedAt: null,
+      lastSyncedAt: new Date(),
+      currentLane: "local",
+      repository: { fullName: "org/repo" },
+    };
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    fetchSpy
+      .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // refresh (pre-claim, #1037)
+      .mockResolvedValueOnce(jsonResponse([issue])) // resolve (claimWork)
+      .mockResolvedValueOnce(jsonResponse([issue])) // resolve (claimIssue -> resolveIssue)
+      .mockResolvedValueOnce(jsonResponse({ success: true, labels: [] }))       // POST claim
+      .mockResolvedValueOnce(jsonResponse([issue])); // resolve (setIssueStatus)
+    fetchSpy.mockResolvedValueOnce(
+      jsonResponse({ success: true, status: "status/blocked", labels: ["status/blocked"] }),
+    ); // POST status
+
+    const result = await claimWorkHandler(makeArgs({ repoFullName: "org/repo", issueNumber: 42, agentName: "test-agent", status: "blocked", blockedReason: "Waiting on API team" }));
+
+    expect(result.isError).toBeUndefined();
+    const body = JSON.parse((vi.mocked(fetch).mock.calls[5] as [string, RequestInit])[1].body as string);
+    expect(body.status).toBe("blocked");
+    expect(body.blockedReason).toBe("Waiting on API team");
+  });
+
+  it("reports the released claim when the status update fails (#1875)", async () => {
+    const issue = {
+      id: "issue-cuid-1",
+      number: 42,
+      title: "Fix the thing",
+      body: null,
+      state: "open",
+      url: "https://github.com/org/repo/issues/42",
+      labels: ["priority/p1"],
+      assignees: [],
+      commentsCount: 0,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      closedAt: null,
+      lastSyncedAt: new Date(),
+      currentLane: "local",
+      repository: { fullName: "org/repo" },
+    };
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    fetchSpy
+      .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // refresh (pre-claim, #1037)
+      .mockResolvedValueOnce(jsonResponse([issue])) // resolve (claimWork)
+      .mockResolvedValueOnce(jsonResponse([issue])) // resolve (claimIssue -> resolveIssue)
+      .mockResolvedValueOnce(jsonResponse({ success: true, labels: [] }))       // POST claim
+      .mockResolvedValueOnce(jsonResponse([issue])) // resolve (setIssueStatus)
+      .mockResolvedValueOnce(errorResponse("Could not verify live GitHub labels", 503)); // POST status fails
+    fetchSpy
+      .mockResolvedValueOnce(jsonResponse([issue])) // resolve (unclaimIssue -> resolveIssue)
+      .mockResolvedValueOnce(jsonResponse({ success: true, labels: [] })); // POST unclaim
+
+    const result = await claimWorkHandler(makeArgs({ repoFullName: "org/repo", issueNumber: 42, agentName: "test-agent" }));
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("claim was released");
   });
 });
 

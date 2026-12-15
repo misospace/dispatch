@@ -98,6 +98,10 @@ export class DispatchClientError extends Error {
 
 import { getDispatchUrl, getDispatchAgentToken, getDispatchAgentName } from "./dispatch-env";
 import { getClaimableLanes } from "./lane-config";
+import { STATUS_LABELS } from "@/types";
+
+// Bare status values claimWork forwards to /api/issues/status (#1875).
+const CLAIM_WORK_STATUSES = STATUS_LABELS.map((label) => label.replace(/^status\//, ""));
 
 export function getDispatchConfig(): { baseUrl: string; token: string } {
   const baseUrl = getDispatchUrl();
@@ -389,7 +393,7 @@ export async function claimWork(
   repoFullName: string,
   issueNumber: number,
   agentName: string | undefined,
-  options?: { status?: string; force?: boolean; refreshBeforeClaim?: boolean },
+  options?: { status?: string; force?: boolean; refreshBeforeClaim?: boolean; blockedReason?: string },
 ): Promise<ClaimWorkResult> {
   const resolvedAgent = resolveAgentName(agentName);
   if (!resolvedAgent) {
@@ -398,6 +402,20 @@ export async function claimWork(
 
   const refreshEnabled = options?.refreshBeforeClaim ?? true;
   const status = options?.status ?? "in-progress";
+
+  // #1875: validate before any network call so a rejected status never leaves a live claim behind.
+  if (!CLAIM_WORK_STATUSES.includes(status)) {
+    throw new DispatchClientError(
+      `Invalid status '${status}'. Allowed: ${CLAIM_WORK_STATUSES.join(", ")}.`,
+      400,
+    );
+  }
+  if (status === "blocked" && !options?.blockedReason?.trim()) {
+    throw new DispatchClientError(
+      "status 'blocked' requires a non-empty blockedReason.",
+      400,
+    );
+  }
 
   let resolved: ResolveIssueResult;
   let refreshSucceeded = false;
@@ -436,7 +454,33 @@ export async function claimWork(
   }
 
   await claimIssue(repoFullName, issueNumber, resolvedAgent, options?.force);
-  await setIssueStatus(repoFullName, issueNumber, status, resolvedAgent);
+
+  // #1875: a failed status update must not strand a live claim — release best-effort, then report the claim state.
+  let statusResult: SetStatusResult;
+  try {
+    statusResult = await setIssueStatus(
+      repoFullName,
+      issueNumber,
+      status,
+      resolvedAgent,
+      options?.blockedReason,
+    );
+  } catch (error) {
+    let released = false;
+    try {
+      await unclaimIssue(repoFullName, issueNumber, resolvedAgent);
+      released = true;
+    } catch {
+      // best-effort: a failed release must not mask the status error
+    }
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new DispatchClientError(
+      released
+        ? `Claimed issue #${issueNumber} in ${repoFullName}, but setting status '${status}' failed: ${reason}. The claim was released — the issue is not left claimed.`
+        : `Claimed issue #${issueNumber} in ${repoFullName}, but setting status '${status}' failed: ${reason}. The issue remains claimed by ${resolvedAgent} — release it before retrying.`,
+      error instanceof DispatchClientError ? error.statusCode : null,
+    );
+  }
 
   const taskContract = `[Task Contract] Work on issue #${issueNumber} in ${repoFullName}.
 
@@ -460,7 +504,8 @@ Scope of work:
     issueNumber: resolved.issueNumber,
     title: resolved.title,
     url: resolved.url,
-    labels: resolved.labels,
+    // #1875: post-transition labels from the status call, not the pre-claim snapshot.
+    labels: statusResult.labels,
     lane: resolved.lane,
     status,
     taskContract,
