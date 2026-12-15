@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 // Vitest runs tests from the project root, so `process.cwd()` is the
 // repository root regardless of where the test file lives.
@@ -125,6 +125,75 @@ describe("Dockerfile MCP image wiring", () => {
       mcpDeps,
       "mcp-deps stage must not set ENV DATABASE_URL (belt for issue #533)",
     ).not.toMatch(/^ENV\s+DATABASE_URL\b/m);
+  });
+});
+
+/**
+ * Regression tests for issue #1875: the MCP image ships only the server's
+ * import closure, copied file by file. When `mc-client.ts` gained an
+ * `@/types` import the build broke because `src/types/index.ts` was not in
+ * the COPY set. These tests statically resolve every local import of the
+ * copied files and require each to resolve to a file in the same set, so a
+ * new import outside the closure fails here instead of in the image build.
+ */
+describe("Dockerfile MCP image import closure (#1875)", () => {
+  /** Repo-relative source paths of context-copied TypeScript files in a stage. */
+  function copiedTsSources(stageBody: string): string[] {
+    const sources: string[] = [];
+    for (const line of stageBody.split("\n")) {
+      const match = line.match(/^\s*COPY\s+(--\S+\s+)?(.+)$/);
+      if (!match || match[1]) continue; // skip FROM-flag lines (--from=...)
+      const tokens = match[2].trim().split(/\s+/);
+      if (tokens.length < 2) continue;
+      for (const src of tokens.slice(0, -1)) {
+        if (/\.(ts|tsx)$/.test(src)) sources.push(src);
+      }
+    }
+    return sources;
+  }
+
+  /** Local (non-package) import specifiers of a source file. */
+  function localImports(file: string): string[] {
+    const body = readFileSync(file, "utf8");
+    const specifiers: string[] = [];
+    const re = /(?:\bfrom\s*|\bimport\s*\()\s*"([^"]+)"/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(body)) !== null) {
+      const spec = m[1];
+      if (spec.startsWith("@/") || spec.startsWith("./") || spec.startsWith("../")) {
+        specifiers.push(spec);
+      }
+    }
+    return specifiers;
+  }
+
+  /** Candidate repo-relative paths a specifier could resolve to, if the file existed. */
+  function resolveCandidates(fromFile: string, specifier: string): string[] {
+    const base = specifier.startsWith("@/")
+      ? `src/${specifier.slice(2)}`
+      : join(dirname(fromFile), specifier);
+    const normalized = base.replace(/\.js$/, "");
+    return [base, `${normalized}.ts`, `${normalized}.tsx`, `${normalized}/index.ts`];
+  }
+
+  it("copies every file the MCP image's local imports resolve to", () => {
+    const stages = splitIntoStages(readDockerfile());
+    const mcp = stages.get("mcp");
+    expect(mcp, "expected a `mcp` stage in the Dockerfile").toBeDefined();
+
+    const copied = new Set(copiedTsSources(mcp!));
+    expect(copied.size).toBeGreaterThan(0);
+
+    const missing: string[] = [];
+    for (const src of copied) {
+      for (const spec of localImports(src)) {
+        const candidates = resolveCandidates(src, spec);
+        if (!candidates.some((candidate) => copied.has(candidate))) {
+          missing.push(`${src} imports '${spec}' -> ${candidates[0]} (not in the mcp COPY set)`);
+        }
+      }
+    }
+    expect(missing, "MCP image import closure must be complete").toEqual([]);
   });
 });
 

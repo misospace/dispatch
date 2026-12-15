@@ -468,8 +468,8 @@ export async function claimWork(
   } catch (error) {
     let released = false;
     try {
-      await unclaimIssue(repoFullName, issueNumber, resolvedAgent);
-      released = true;
+      const releaseResult = await unclaimIssue(repoFullName, issueNumber, resolvedAgent);
+      released = releaseResult.success === true;
     } catch {
       // best-effort: a failed release must not mask the status error
     }
