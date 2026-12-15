@@ -565,7 +565,7 @@ describe("claimWork", () => {
   });
 });
 
-describe("claimWork status validation and compensation (#1875)", () => {
+describe("claimWork status validation and partial-failure reporting (#1875)", () => {
   beforeEach(async () => {
     clearEnv();
     setEnv();
@@ -627,7 +627,7 @@ describe("claimWork status validation and compensation (#1875)", () => {
     expect(body.blockedReason).toBe("Waiting on API team");
   });
 
-  it("releases the claim when the status update fails", async () => {
+  it("reports the committed claim when the status update fails and issues no unclaim (#1875)", async () => {
     const { claimWork } = await import("./mc-client");
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     fetchSpy
@@ -637,55 +637,20 @@ describe("claimWork status validation and compensation (#1875)", () => {
       .mockResolvedValueOnce(jsonResponse({ success: true, labels: [] })) // claim
       .mockResolvedValueOnce(jsonResponse([mockIssue])) // resolve (inside setIssueStatus)
       .mockResolvedValueOnce(errorResponse("Could not verify live GitHub labels", 503)); // status fails
-    fetchSpy
-      .mockResolvedValueOnce(jsonResponse([mockIssue])) // resolve (inside unclaimIssue)
-      .mockResolvedValueOnce(jsonResponse({ success: true, labels: [] })); // unclaim POST
 
     await expect(
       claimWork("org/repo", 42, "test-agent", { status: "in-review" }),
-    ).rejects.toThrow(/Could not verify live GitHub labels.*claim was released/s);
+    ).rejects.toThrow(/Could not verify live GitHub labels.*remains claimed by test-agent/s);
 
-    const unclaimCall = vi.mocked(fetch).mock.calls[7] as [string];
-    expect(unclaimCall[0]).toContain("/api/issues/unclaim");
+    // The client cannot prove this call minted the claim, so it must never
+    // issue a compensating unclaim (review: unfenced release risk).
+    const unclaimCalls = vi.mocked(fetch).mock.calls.filter((call) =>
+      (call[0] as string).includes("/api/issues/unclaim"),
+    );
+    expect(unclaimCalls).toHaveLength(0);
   });
 
-  it("reports the issue remains claimed when the compensating unclaim fails", async () => {
-    const { claimWork } = await import("./mc-client");
-    const fetchSpy = vi.spyOn(globalThis, "fetch");
-    fetchSpy
-      .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // refresh (best-effort)
-      .mockResolvedValueOnce(jsonResponse([mockIssue])) // resolve
-      .mockResolvedValueOnce(jsonResponse([mockIssue])) // resolve (inside claimIssue)
-      .mockResolvedValueOnce(jsonResponse({ success: true, labels: [] })) // claim
-      .mockResolvedValueOnce(jsonResponse([mockIssue])) // resolve (inside setIssueStatus)
-      .mockResolvedValueOnce(errorResponse("Could not verify live GitHub labels", 503)); // status fails
-    fetchSpy.mockResolvedValueOnce(errorResponse("unclaim failed", 500)); // resolve (inside unclaimIssue) fails
-
-    await expect(
-      claimWork("org/repo", 42, "test-agent", { status: "in-review" }),
-    ).rejects.toThrow(/remains claimed by test-agent/);
-  });
-
-  it("reports the issue remains claimed when the unclaim response is not success", async () => {
-    const { claimWork } = await import("./mc-client");
-    const fetchSpy = vi.spyOn(globalThis, "fetch");
-    fetchSpy
-      .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // refresh (best-effort)
-      .mockResolvedValueOnce(jsonResponse([mockIssue])) // resolve
-      .mockResolvedValueOnce(jsonResponse([mockIssue])) // resolve (inside claimIssue)
-      .mockResolvedValueOnce(jsonResponse({ success: true, labels: [] })) // claim
-      .mockResolvedValueOnce(jsonResponse([mockIssue])) // resolve (inside setIssueStatus)
-      .mockResolvedValueOnce(errorResponse("Could not verify live GitHub labels", 503)); // status fails
-    fetchSpy
-      .mockResolvedValueOnce(jsonResponse([mockIssue])) // resolve (inside unclaimIssue)
-      .mockResolvedValueOnce(jsonResponse({ success: false, labels: [] })); // unclaim POST answers success: false
-
-    await expect(
-      claimWork("org/repo", 42, "test-agent", { status: "in-review" }),
-    ).rejects.toThrow(/remains claimed by test-agent/);
-  });
-
-  it("does not compensate a renewal claim (agent already owned the issue)", async () => {
+  it("never compensates a renewal claim either (agent already owned the issue)", async () => {
     const { claimWork } = await import("./mc-client");
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     const ownedIssue = {
@@ -704,7 +669,6 @@ describe("claimWork status validation and compensation (#1875)", () => {
       claimWork("org/repo", 42, "test-agent", { status: "in-review" }),
     ).rejects.toThrow(/remains claimed by test-agent/);
 
-    // Verify no unclaim call was made (compensation skipped for renewal)
     const unclaimCalls = vi.mocked(fetch).mock.calls.filter((call) =>
       (call[0] as string).includes("/api/issues/unclaim"),
     );

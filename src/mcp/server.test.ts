@@ -780,7 +780,7 @@ describe("claimWorkHandler", () => {
     expect(body.blockedReason).toBe("Waiting on API team");
   });
 
-  it("reports the released claim when the status update fails (#1875)", async () => {
+  it("reports the committed claim when the status update fails (#1875)", async () => {
     const issue = {
       id: "issue-cuid-1",
       number: 42,
@@ -806,14 +806,16 @@ describe("claimWorkHandler", () => {
       .mockResolvedValueOnce(jsonResponse({ success: true, labels: [] }))       // POST claim
       .mockResolvedValueOnce(jsonResponse([issue])) // resolve (setIssueStatus)
       .mockResolvedValueOnce(errorResponse("Could not verify live GitHub labels", 503)); // POST status fails
-    fetchSpy
-      .mockResolvedValueOnce(jsonResponse([issue])) // resolve (unclaimIssue -> resolveIssue)
-      .mockResolvedValueOnce(jsonResponse({ success: true, labels: [] })); // POST unclaim
 
     const result = await claimWorkHandler(makeArgs({ repoFullName: "org/repo", issueNumber: 42, agentName: "test-agent" }));
 
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain("claim was released");
+    expect(result.content[0].text).toContain("remains claimed by test-agent");
+
+    const unclaimCalls = vi.mocked(fetch).mock.calls.filter((call) =>
+      (call[0] as string).includes("/api/issues/unclaim"),
+    );
+    expect(unclaimCalls).toHaveLength(0);
   });
 });
 
