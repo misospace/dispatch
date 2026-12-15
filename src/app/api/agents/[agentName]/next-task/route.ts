@@ -697,7 +697,7 @@ export async function GET(
       if (rebaseModelDeferredCount === 0) return null;
       const deferred = `${rebaseModelDeferredCount} model-required rebase candidate${rebaseModelDeferredCount === 1 ? "" : "s"} deferred: not authorized for model-assisted rebase on this poll (${REBASE_MODEL_EXECUTOR_CAPABILITY}:${REBASE_MODEL_EXECUTOR_CAPABILITY_VERSION} + DISPATCH_REBASE_MODEL_AGENTS, or the parent classification gates the model-capable path, #1674)`;
       if (modelPhaseStalledCount === 0) return deferred;
-      return `${deferred}; ${modelPhaseStalledCount} of them hold a model phase NO poll can be granted (the parent verifies frontier-classified or its linked Issue row is absent, or DISPATCH_REBASE_MODEL_AGENTS names no agent that is also in DISPATCH_REBASE_AGENTS): an OPERATOR hold, because the ordinary fix-pr fallback is reached only by a model-authorized refusal and never runs by itself here. Name a worker in both pools or take the decision with POST /api/pr-fix-queue/mark — Dispatch records no model failure and moves no ownership for it (#1676)`;
+      return `${deferred}; ${modelPhaseStalledCount} of them hold a model phase NO poll can be granted (the parent verifies frontier-classified or its linked Issue row is absent, or DISPATCH_REBASE_MODEL_AGENTS names no agent that is also in a REBASE lane-eligibility pool (DISPATCH_REBASE_AGENTS or DISPATCH_REBASE_DUAL_ROLE_AGENTS)): an OPERATOR hold, because the ordinary fix-pr fallback is reached only by a model-authorized refusal and never runs by itself here. Name a worker in both pools or take the decision with POST /api/pr-fix-queue/mark — Dispatch records no model failure and moves no ownership for it (#1676)`;
     };
 
     // The caller's lane decides whether it may consume PR-fix work at all
@@ -1266,8 +1266,9 @@ export async function GET(
           // #1327 review: the rebase worker pool is local-only by contract —
           // git is its tool surface and it must not consume paid cloud
           // capacity. Dispatch has no model/runner knowledge of agents, so
-          // the pool is operator-declared via `DISPATCH_REBASE_AGENTS`; an
-          // agent outside the pool defers the candidate (transient — the
+          // the pool is operator-declared via `DISPATCH_REBASE_AGENTS` plus
+          // the #1701 dual-role pool `DISPATCH_REBASE_DUAL_ROLE_AGENTS`; an
+          // agent outside both defers the candidate (transient — the
           // next eligible poll hands it out) instead of entering the lane
           // admission at all. The check is config-only and precedes the
           // advisory lock, so ineligible polls never contend on the lane
@@ -1275,7 +1276,7 @@ export async function GET(
           // QUEUED until the operator names workers — and a bare `*` value
           // is the explicit unrestricted opt-in.
           if (!isRebaseLaneAgent(agentName)) {
-            console.info(`[next-task-pr-fix] deferring REBASE ${candidate.repo}#${candidate.pr}: agent ${agentName} is not in the rebase worker pool (DISPATCH_REBASE_AGENTS, #1327)`);
+            console.info(`[next-task-pr-fix] deferring REBASE ${candidate.repo}#${candidate.pr}: agent ${agentName} is not in the rebase worker pool (DISPATCH_REBASE_AGENTS or the dual-role pool DISPATCH_REBASE_DUAL_ROLE_AGENTS, #1327/#1701)`);
             return null;
           }
           // #1674: a model-REQUIRED item (it carries a bounded
@@ -1473,7 +1474,7 @@ export async function GET(
     if (rebaseOnly) {
       if (!isRebaseLaneAgent(agentName)) {
         return respond(createIdleTask(
-          `Rebase-only intake refused: agent ${agentName} is not in the rebase worker pool (DISPATCH_REBASE_AGENTS)`,
+          `Rebase-only intake refused: agent ${agentName} is not in the rebase worker pool (DISPATCH_REBASE_AGENTS or DISPATCH_REBASE_DUAL_ROLE_AGENTS)`,
           { intake: intakeAck },
         ));
       }

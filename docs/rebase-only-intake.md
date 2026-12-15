@@ -361,7 +361,7 @@ The scope does not depend on the request's lane. A rebase item is mechanical wor
 
 When no eligible item exists, the response is an idle task with the reason `No rebase work available (rebase-only intake)`. When the lane holds an eligible item that this poll did not hand out, the reason names the count: `No rebase work available (rebase-only intake; 1 rebase candidate deferred)`. A deferred candidate is not "no work".
 
-A rebase-only poll from an agent outside the rebase worker pool returns an idle task with the reason `Rebase-only intake refused: agent <name> is not in the rebase worker pool (DISPATCH_REBASE_AGENTS)`.
+A rebase-only poll from an agent outside the rebase worker pool returns an idle task with the reason `Rebase-only intake refused: agent <name> is not in the rebase worker pool (DISPATCH_REBASE_AGENTS or DISPATCH_REBASE_DUAL_ROLE_AGENTS)`.
 
 ## The three REBASE hand-out preconditions
 

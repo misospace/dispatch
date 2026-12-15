@@ -142,10 +142,11 @@ export function rebaseModelWorkerReachable(): boolean {
  * #1701: the operator-declared DUAL-ROLE pool (`DISPATCH_REBASE_DUAL_ROLE_AGENTS`).
  * A name listed here is granted `REBASE` lane eligibility WITHOUT the
  * dedicated-executor claimant exclusion: it may receive REBASE hand-outs,
- * claimant resolution never filters its name, and the hand-out gate never
- * refuses its recorded claimant on a non-REBASE row. It lets an ordinary
- * owning-lane connector do rebases without its own fix work becoming
- * un-routable.
+ * claimant resolution never filters its name, and the hand-out gate's
+ * `rebase-executor-claimant` arm never refuses its recorded claimant on a
+ * non-REBASE PR-fix row (the `human-owned` arm is unaffected). It lets an
+ * ordinary owning-lane connector do rebases without its own fix work
+ * becoming un-routable.
  *
  * Parse rules match `parseRebaseAgentPool` exactly (comma or whitespace
  * separated, case-insensitive). A bare `*` value is the explicit
