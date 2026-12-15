@@ -1,4 +1,4 @@
-import { describe, expect, it, vi, beforeEach } from "vitest";
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import {
   DispatchClientError,
 } from "./mc-client";
@@ -769,6 +769,65 @@ describe("DispatchClientError", () => {
   it("defaults statusCode to null", () => {
     const err = new DispatchClientError("oops");
     expect(err.statusCode).toBeNull();
+  });
+});
+
+describe("mcFetch timeout (#1876)", () => {
+  beforeEach(async () => {
+    clearEnv();
+    setEnv();
+    vi.resetModules();
+    await import("./mc-client");
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    delete process.env.DISPATCH_MCP_TIMEOUT_MS;
+  });
+
+  it("mcFetchTimeoutMs defaults to 30000 and is floored at 1000", async () => {
+    const { mcFetchTimeoutMs } = await import("./mc-client");
+    expect(mcFetchTimeoutMs()).toBe(30_000);
+    process.env.DISPATCH_MCP_TIMEOUT_MS = "10";
+    expect(mcFetchTimeoutMs()).toBe(1_000);
+    process.env.DISPATCH_MCP_TIMEOUT_MS = "45000";
+    expect(mcFetchTimeoutMs()).toBe(45_000);
+    process.env.DISPATCH_MCP_TIMEOUT_MS = "not-a-number";
+    expect(mcFetchTimeoutMs()).toBe(30_000);
+    process.env.DISPATCH_MCP_TIMEOUT_MS = "0";
+    expect(mcFetchTimeoutMs()).toBe(30_000);
+  });
+
+  it("passes an AbortSignal on every outgoing request", async () => {
+    const { listIssues } = await import("./mc-client");
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse([]));
+
+    await listIssues();
+
+    const init = vi.mocked(fetch).mock.calls[0][1] as RequestInit;
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects a stalled request with a clear timeout error at the configured bound", async () => {
+    const { listIssues } = await import("./mc-client");
+    process.env.DISPATCH_MCP_TIMEOUT_MS = "10"; // floored to 1000ms
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      (_url, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal;
+          if (!signal) {
+            reject(new Error("fetch called without a signal"));
+            return;
+          }
+          signal.addEventListener("abort", () => reject(signal.reason));
+        }),
+    );
+
+    await expect(listIssues()).rejects.toThrow(
+      /timed out after 1000ms.*DISPATCH_MCP_TIMEOUT_MS/,
+    );
   });
 });
 

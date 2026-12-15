@@ -121,6 +121,16 @@ export function getDispatchConfig(): { baseUrl: string; token: string } {
   };
 }
 
+const DEFAULT_MCP_FETCH_TIMEOUT_MS = 30_000;
+const MCP_FETCH_TIMEOUT_FLOOR_MS = 1_000;
+
+/** #1876: per-request bound on every Dispatch HTTP call, configurable via `DISPATCH_MCP_TIMEOUT_MS` (floored at 1s). */
+export function mcFetchTimeoutMs(): number {
+  const raw = Number(process.env.DISPATCH_MCP_TIMEOUT_MS);
+  if (!Number.isFinite(raw) || raw <= 0) return DEFAULT_MCP_FETCH_TIMEOUT_MS;
+  return Math.max(raw, MCP_FETCH_TIMEOUT_FLOOR_MS);
+}
+
 async function mcFetch(path: string, options: RequestInit): Promise<Response> {
   const { baseUrl, token } = getDispatchConfig();
   const url = `${baseUrl}${path}`;
@@ -135,12 +145,26 @@ async function mcFetch(path: string, options: RequestInit): Promise<Response> {
     headers.Authorization = `Bearer ${token}`;
   }
 
-  const response = await fetch(url, {
-    ...options,
-    headers,
-  });
+  // #1876: bound every request so a stalled Dispatch connection cannot hang the
+  // MCP server; composed with any caller-supplied signal.
+  const timeoutMs = mcFetchTimeoutMs();
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signals = options.signal ? [options.signal, timeoutSignal] : [timeoutSignal];
 
-  return response;
+  try {
+    return await fetch(url, {
+      ...options,
+      headers,
+      signal: AbortSignal.any(signals),
+    });
+  } catch (error) {
+    if (timeoutSignal.aborted) {
+      throw new DispatchClientError(
+        `Dispatch request ${path} timed out after ${timeoutMs}ms (DISPATCH_MCP_TIMEOUT_MS).`,
+      );
+    }
+    throw error;
+  }
 }
 
 async function mcJson<T>(path: string, options: RequestInit): Promise<T> {
