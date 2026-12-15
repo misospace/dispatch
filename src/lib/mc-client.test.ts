@@ -684,6 +684,32 @@ describe("claimWork status validation and compensation (#1875)", () => {
       claimWork("org/repo", 42, "test-agent", { status: "in-review" }),
     ).rejects.toThrow(/remains claimed by test-agent/);
   });
+
+  it("does not compensate a renewal claim (agent already owned the issue)", async () => {
+    const { claimWork } = await import("./mc-client");
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const ownedIssue = {
+      ...mockIssue,
+      labels: ["priority/p1", "status/in-progress", "agent/test-agent"],
+    };
+    fetchSpy
+      .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // refresh (best-effort)
+      .mockResolvedValueOnce(jsonResponse([ownedIssue])) // resolve (agent already owns)
+      .mockResolvedValueOnce(jsonResponse([ownedIssue])) // resolve (inside claimIssue)
+      .mockResolvedValueOnce(jsonResponse({ success: true, labels: [] })) // claim (renewal)
+      .mockResolvedValueOnce(jsonResponse([ownedIssue])) // resolve (inside setIssueStatus)
+      .mockResolvedValueOnce(errorResponse("Could not verify live GitHub labels", 503)); // status fails
+
+    await expect(
+      claimWork("org/repo", 42, "test-agent", { status: "in-review" }),
+    ).rejects.toThrow(/remains claimed by test-agent/);
+
+    // Verify no unclaim call was made (compensation skipped for renewal)
+    const unclaimCalls = vi.mocked(fetch).mock.calls.filter((call) =>
+      (call[0] as string).includes("/api/issues/unclaim"),
+    );
+    expect(unclaimCalls).toHaveLength(0);
+  });
 });
 
 describe("claimWork with refreshBeforeClaim", () => {

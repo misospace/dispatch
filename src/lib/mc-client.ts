@@ -466,12 +466,20 @@ export async function claimWork(
       options?.blockedReason,
     );
   } catch (error) {
+    // #1875: only compensate a claim this call freshly minted. A re-claim of an
+    // issue the agent already owned is a renewal; compensating it would remove
+    // the existing live worker's ownership (the unclaim route checks agent
+    // identity, not attempt token). When the claim cannot be proved fresh, report
+    // the partial failure without rollback.
+    const alreadyOwned = resolved.labels.includes(`agent/${resolvedAgent}`);
     let released = false;
-    try {
-      const releaseResult = await unclaimIssue(repoFullName, issueNumber, resolvedAgent);
-      released = releaseResult.success === true;
-    } catch {
-      // best-effort: a failed release must not mask the status error
+    if (!alreadyOwned) {
+      try {
+        const releaseResult = await unclaimIssue(repoFullName, issueNumber, resolvedAgent);
+        released = releaseResult.success === true;
+      } catch {
+        // best-effort: a failed release must not mask the status error
+      }
     }
     const reason = error instanceof Error ? error.message : String(error);
     throw new DispatchClientError(
