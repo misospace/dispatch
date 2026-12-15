@@ -108,8 +108,16 @@ describe("GET /api/groomer/applications/[applicationKey]/undo-preview", () => {
   it("refuses an anonymous caller", async () => {
     const res = await GET(request({ includeAuth: false }), { params: params() });
 
-    expect(res.status).toBe(403);
-    expect((await res.json()).error).toBe(FORBIDDEN_MESSAGE);
+    expect(res.status).toBe(401);
+    expect((await res.json()).error).toBe("Unauthorized");
+    expect(mocks.findApplication).not.toHaveBeenCalled();
+  });
+
+  it("refuses an invalid credential", async () => {
+    const res = await GET(request({ token: "not-a-valid-token" }), { params: params() });
+
+    expect(res.status).toBe(401);
+    expect((await res.json()).error).toBe("Unauthorized");
     expect(mocks.findApplication).not.toHaveBeenCalled();
   });
 
