@@ -100,8 +100,8 @@ import { getDispatchUrl, getDispatchAgentToken, getDispatchAgentName } from "./d
 import { getClaimableLanes } from "./lane-config";
 import { STATUS_LABELS } from "@/types";
 
-// Bare status values claimWork forwards to /api/issues/status (#1875).
-const CLAIM_WORK_STATUSES = STATUS_LABELS.map((label) => label.replace(/^status\//, ""));
+// Bare status values claimWork forwards to /api/issues/status (#1875); the MCP claim_work status enum derives from this.
+export const CLAIM_WORK_STATUSES = STATUS_LABELS.map((label) => label.replace(/^status\//, ""));
 
 export function getDispatchConfig(): { baseUrl: string; token: string } {
   const baseUrl = getDispatchUrl();

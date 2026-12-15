@@ -5,6 +5,7 @@ import { z } from "zod";
 import {
   claimIssue,
   claimWork,
+  CLAIM_WORK_STATUSES,
   unclaimIssue,
   getQueue,
   listIssues,
@@ -490,7 +491,7 @@ export function createServer(): McpServerType {
         issueNumber: z.number().int().positive().describe("GitHub issue number"),
         agentName: z.string().optional().describe("Agent identifier claiming the work. Falls back to DISPATCH_AGENT_NAME env var if omitted. Required unless DISPATCH_AGENT_NAME is set."),
         status: z
-          .string()
+          .enum(CLAIM_WORK_STATUSES)
           .optional()
           .describe(
             "Status to set after claiming (default: 'in-progress'). Accepted: backlog, ready, in-progress, in-review, blocked, done. Invalid values and 'blocked' without a blockedReason are rejected before the claim is sent.",

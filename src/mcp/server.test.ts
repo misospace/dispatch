@@ -898,6 +898,21 @@ describe("createServer", () => {
     // McpServer has a `server` property that is the underlying Server
     expect((server as unknown as { server: unknown }).server).toBeDefined();
   });
+
+  it("registers claim_work with an inputSchema that refuses statuses outside the board status set", () => {
+    const server = createServer() as unknown as {
+      _registeredTools: Record<string, { inputSchema: { safeParse(value: unknown): { success: boolean } } }>;
+    };
+    const schema = server._registeredTools["claim_work"]?.inputSchema;
+    expect(schema).toBeDefined();
+    const base = { repoFullName: "org/repo", issueNumber: 1 };
+    const parse = (value: unknown) => schema?.safeParse(value).success;
+    expect(parse({ ...base, status: "in-progress" })).toBe(true);
+    expect(parse({ ...base, status: "blocked" })).toBe(true);
+    expect(parse(base)).toBe(true);
+    expect(parse({ ...base, status: "nope" })).toBe(false);
+    expect(parse({ ...base, status: "in_progress" })).toBe(false);
+  });
 });
 
 describe("startup DISPATCH_AGENT_NAME warning", () => {
