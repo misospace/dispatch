@@ -358,6 +358,25 @@ export async function resolveIssue(
   };
 }
 
+async function postClaimIssue(
+  repoFullName: string,
+  issueNumber: number,
+  issueId: string,
+  agentName: string | undefined,
+  force: boolean | undefined,
+): Promise<ClaimIssueResult> {
+  return mcJson<ClaimIssueResult>("/api/issues/claim", {
+    method: "POST",
+    body: JSON.stringify({
+      issueId,
+      repoFullName,
+      issueNumber,
+      agentName,
+      force: force ?? false,
+    }),
+  });
+}
+
 export async function claimIssue(
   repoFullName: string,
   issueNumber: number,
@@ -366,16 +385,7 @@ export async function claimIssue(
 ): Promise<ClaimIssueResult> {
   const resolved = await resolveIssue(repoFullName, issueNumber);
 
-  return mcJson<ClaimIssueResult>("/api/issues/claim", {
-    method: "POST",
-    body: JSON.stringify({
-      issueId: resolved.issueId,
-      repoFullName,
-      issueNumber,
-      agentName,
-      force: force ?? false,
-    }),
-  });
+  return postClaimIssue(repoFullName, issueNumber, resolved.issueId, agentName, force);
 }
 
 export async function unclaimIssue(
@@ -639,10 +649,16 @@ export async function claimWork(
     }
   }
 
-  // #1881: a lost claim response may still have committed — report the claim as possibly live, with recovery paths.
+  // #1881: only the claim POST can leave the commit state unproven — a lost
+  // response may still have committed server-side. Definite 4xx rejections
+  // prove the claim did not commit, so they pass through with the server's
+  // own (accurate) message; transport failures and 5xx get the hedged report.
   try {
-    await claimIssue(repoFullName, issueNumber, resolvedAgent, options?.force);
+    await postClaimIssue(repoFullName, issueNumber, resolved.issueId, resolvedAgent, options?.force);
   } catch (error) {
+    if (error instanceof DispatchClientError && error.statusCode !== null && error.statusCode < 500) {
+      throw error;
+    }
     const reason = error instanceof Error ? error.message : String(error);
     throw new DispatchClientError(
       `Claim attempt for issue #${issueNumber} in ${repoFullName} failed: ${reason}. The client cannot prove the claim request did not commit server-side, so the issue may remain claimed by ${resolvedAgent}. Retry claim_work (an idempotent refresh, preserving the attempt token) or unclaim_issue to release the claim.`,

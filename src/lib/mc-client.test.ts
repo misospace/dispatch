@@ -443,15 +443,14 @@ describe("claimWork", () => {
 
   it("resolves, claims, and sets status in sequence", async () => {
     const { claimWork } = await import("./mc-client");
-    // claimWork refreshes best-effort (#1037) then calls resolveIssue 3 times
-    // (once directly + once inside claimIssue + once inside setIssueStatus)
+    // claimWork refreshes best-effort (#1037) then calls resolveIssue 2 times
+    // (once directly + once inside setIssueStatus)
     // plus one POST to /api/issues/claim and one POST to /api/issues/status
-    // = 6 fetch calls total
+    // = 5 fetch calls total
     const fetchMock = vi.spyOn(globalThis, "fetch");
     fetchMock
       .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // refresh (best-effort)
       .mockResolvedValueOnce(jsonResponse([mockIssue]))  // resolve (claimWork)
-      .mockResolvedValueOnce(jsonResponse([mockIssue]))  // resolve (claimIssue -> resolveIssue)
       .mockResolvedValueOnce(jsonResponse({ success: true, labels: [] }))         // POST /api/issues/claim
       .mockResolvedValueOnce(jsonResponse([mockIssue])); // resolve (setIssueStatus -> resolveIssue)
     fetchMock.mockResolvedValueOnce(
@@ -479,7 +478,7 @@ describe("claimWork", () => {
     // #1875: the contract prints the post-transition labels, same as result.labels
     expect(result.taskContract).toContain("Labels: priority/p1, agent/test-agent, status/in-progress");
     expect(result.taskContract).not.toContain("status/backlog");
-    expect(fetchMock).toHaveBeenCalledTimes(6);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
   });
 
   it("uses custom status when provided", async () => {
@@ -488,7 +487,6 @@ describe("claimWork", () => {
     fetchSpy
       .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // refresh (best-effort)
       .mockResolvedValueOnce(jsonResponse([mockIssue]))  // resolve
-      .mockResolvedValueOnce(jsonResponse([mockIssue]))  // resolve (inside claimIssue)
       .mockResolvedValueOnce(jsonResponse({ success: true, labels: [] }))         // claim
       .mockResolvedValueOnce(jsonResponse([mockIssue])); // resolve (inside setIssueStatus)
     fetchSpy.mockResolvedValueOnce(
@@ -498,7 +496,7 @@ describe("claimWork", () => {
     const result = await claimWork("org/repo", 42, "test-agent", { status: "in-review" });
 
     expect(result.status).toBe("in-review");
-    const call = vi.mocked(fetch).mock.calls[5] as [string, RequestInit];
+    const call = vi.mocked(fetch).mock.calls[4] as [string, RequestInit];
     const body = JSON.parse(call[1].body as string);
     expect(body.status).toBe("in-review");
   });
@@ -509,14 +507,13 @@ describe("claimWork", () => {
     fetchSpy
       .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // refresh (best-effort)
       .mockResolvedValueOnce(jsonResponse([mockIssue]))  // resolve
-      .mockResolvedValueOnce(jsonResponse([mockIssue]))  // resolve (inside claimIssue)
       .mockResolvedValueOnce(jsonResponse({ success: true, labels: [] }))         // claim
       .mockResolvedValueOnce(jsonResponse([mockIssue])); // resolve (inside setIssueStatus)
     fetchSpy.mockResolvedValueOnce(jsonResponse({ success: true, status: "", labels: [] })); // set status
 
     await claimWork("org/repo", 42, "test-agent", { force: true });
 
-    const call = vi.mocked(fetch).mock.calls[3] as [string, RequestInit];
+    const call = vi.mocked(fetch).mock.calls[2] as [string, RequestInit];
     const body = JSON.parse(call[1].body as string);
     expect(body.force).toBe(true);
   });
@@ -524,12 +521,11 @@ describe("claimWork", () => {
   it("includes lane in task contract", async () => {
     const { claimWork } = await import("./mc-client");
     const escalatedIssue = { ...mockIssue, currentLane: "frontier" };
-    // claimWork refreshes (best-effort) + calls resolveIssue 3 times + POST claim + POST status = 6 fetch calls
+    // claimWork refreshes (best-effort) + calls resolveIssue 2 times + POST claim + POST status = 5 fetch calls
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     fetchSpy
       .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // refresh (best-effort)
       .mockResolvedValueOnce(jsonResponse([escalatedIssue]))  // resolve
-      .mockResolvedValueOnce(jsonResponse([escalatedIssue])); // resolve (inside claimIssue)
     fetchSpy.mockResolvedValueOnce(jsonResponse({ success: true, labels: [] })); // claim
     fetchSpy.mockResolvedValueOnce(jsonResponse([escalatedIssue])); // resolve (inside setIssueStatus)
     fetchSpy.mockResolvedValueOnce(jsonResponse({ success: true, status: "", labels: [] })); // set status
@@ -544,7 +540,6 @@ describe("claimWork", () => {
     fetchSpy
       .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // refresh (best-effort)
       .mockResolvedValueOnce(jsonResponse([mockIssue]))  // resolve
-      .mockResolvedValueOnce(jsonResponse([mockIssue]))  // resolve (inside claimIssue)
       .mockResolvedValueOnce(jsonResponse({ success: true, labels: [] }))         // claim
       .mockResolvedValueOnce(jsonResponse([mockIssue])); // resolve (inside setIssueStatus)
     fetchSpy.mockResolvedValueOnce(jsonResponse({ success: true, status: "", labels: [] })); // set status
@@ -558,7 +553,6 @@ describe("claimWork", () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     fetchSpy
       .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // refresh (best-effort)
-      .mockResolvedValueOnce(jsonResponse([mockIssue]))
       .mockResolvedValueOnce(jsonResponse([mockIssue]))
       .mockResolvedValueOnce(jsonResponse({ success: true, labels: [] }))
       .mockResolvedValueOnce(jsonResponse([mockIssue]));
@@ -587,7 +581,6 @@ describe("claimWork", () => {
     fetchSpy
       .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // refresh (best-effort)
       .mockResolvedValueOnce(jsonResponse([mockIssue]))  // resolve
-      .mockResolvedValueOnce(jsonResponse([mockIssue]))  // resolve (inside claimIssue)
       .mockResolvedValueOnce(jsonResponse({ success: true, labels: [] }))         // claim
       .mockResolvedValueOnce(jsonResponse([mockIssue])); // resolve (inside setIssueStatus)
     fetchSpy.mockResolvedValueOnce(jsonResponse({ success: true, status: "", labels: [] })); // set status
@@ -597,7 +590,7 @@ describe("claimWork", () => {
     expect(result.resolvedAgentName).toBe("env-agent");
     expect(result.taskContract).toContain("Agent: env-agent");
     // Verify the claim request used the env agent name
-    const call = vi.mocked(fetch).mock.calls[3] as [string, RequestInit];
+    const call = vi.mocked(fetch).mock.calls[2] as [string, RequestInit];
     const body = JSON.parse(call[1].body as string);
     expect(body.agentName).toBe("env-agent");
   });
@@ -608,7 +601,6 @@ describe("claimWork", () => {
     fetchSpy
       .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // refresh (best-effort)
       .mockResolvedValueOnce(jsonResponse([mockIssue]))  // resolve
-      .mockResolvedValueOnce(jsonResponse([mockIssue]))  // resolve (inside claimIssue)
       .mockRejectedValueOnce(new Error("socket hang up")); // claim POST sent, response lost
 
     const error = await claimWork("org/repo", 42, "test-agent").catch((e: unknown) => e);
@@ -621,17 +613,37 @@ describe("claimWork", () => {
     expect(message).toContain("claim_work");
     expect(message).toContain("unclaim_issue");
     // The status update must not run when the claim outcome is unconfirmed.
-    expect(fetchSpy).toHaveBeenCalledTimes(4);
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
     expect(fetchSpy.mock.calls.some((c) => String(c[0]).includes("/api/issues/status"))).toBe(false);
   });
 
-  it("keeps the status code and reports the possibly-committed claim when the claim POST fails with an HTTP error", async () => {
+  it("reports a possibly-committed claim and keeps the status code when the claim POST fails with a 5xx", async () => {
     const { claimWork, DispatchClientError: ClaimWorkClientError } = await import("./mc-client");
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     fetchSpy
       .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // refresh (best-effort)
       .mockResolvedValueOnce(jsonResponse([mockIssue]))  // resolve
-      .mockResolvedValueOnce(jsonResponse([mockIssue]))  // resolve (inside claimIssue)
+      .mockResolvedValueOnce(errorResponse("Failed to claim issue", 500)); // claim POST failed server-side
+
+    const error = await claimWork("org/repo", 42, "test-agent").catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ClaimWorkClientError);
+    expect((error as InstanceType<typeof ClaimWorkClientError>).statusCode).toBe(500);
+    const message = (error as Error).message;
+    expect(message).toContain("Failed to claim issue");
+    expect(message).toContain("cannot prove");
+    expect(message).toContain("may remain claimed by test-agent");
+    expect(message).toContain("unclaim_issue");
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+    expect(fetchSpy.mock.calls.some((c) => String(c[0]).includes("/api/issues/status"))).toBe(false);
+  });
+
+  it("passes a definite 4xx claim rejection through unchanged", async () => {
+    const { claimWork, DispatchClientError: ClaimWorkClientError } = await import("./mc-client");
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    fetchSpy
+      .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // refresh (best-effort)
+      .mockResolvedValueOnce(jsonResponse([mockIssue]))  // resolve
       .mockResolvedValueOnce(errorResponse("Conflict: issue already claimed by another agent", 409)); // claim POST rejected
 
     const error = await claimWork("org/repo", 42, "test-agent").catch((e: unknown) => e);
@@ -640,7 +652,13 @@ describe("claimWork", () => {
     expect((error as InstanceType<typeof ClaimWorkClientError>).statusCode).toBe(409);
     const message = (error as Error).message;
     expect(message).toContain("Conflict: issue already claimed by another agent");
-    expect(message).toContain("may remain claimed by test-agent");
+    // A definite rejection did not commit the claim: no possibly-committed
+    // wording, and no unclaim steer (a same-agent unclaim of another agent's
+    // claim would 400).
+    expect(message).not.toContain("cannot prove");
+    expect(message).not.toContain("may remain claimed");
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+    expect(fetchSpy.mock.calls.some((c) => String(c[0]).includes("/api/issues/status"))).toBe(false);
   });
 });
 
@@ -692,7 +710,6 @@ describe("claimWork status validation and partial-failure reporting (#1875)", ()
     fetchSpy
       .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // refresh (best-effort)
       .mockResolvedValueOnce(jsonResponse([mockIssue])) // resolve
-      .mockResolvedValueOnce(jsonResponse([mockIssue])) // resolve (inside claimIssue)
       .mockResolvedValueOnce(jsonResponse({ success: true, labels: [] })) // claim
       .mockResolvedValueOnce(jsonResponse([mockIssue])); // resolve (inside setIssueStatus)
     fetchSpy.mockResolvedValueOnce(
@@ -701,7 +718,7 @@ describe("claimWork status validation and partial-failure reporting (#1875)", ()
 
     await claimWork("org/repo", 42, "test-agent", { status: "blocked", blockedReason: "Waiting on API team" });
 
-    const body = JSON.parse((vi.mocked(fetch).mock.calls[5] as [string, RequestInit])[1].body as string);
+    const body = JSON.parse((vi.mocked(fetch).mock.calls[4] as [string, RequestInit])[1].body as string);
     expect(body.status).toBe("blocked");
     expect(body.blockedReason).toBe("Waiting on API team");
   });
@@ -712,7 +729,6 @@ describe("claimWork status validation and partial-failure reporting (#1875)", ()
     fetchSpy
       .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // refresh (best-effort)
       .mockResolvedValueOnce(jsonResponse([mockIssue])) // resolve
-      .mockResolvedValueOnce(jsonResponse([mockIssue])) // resolve (inside claimIssue)
       .mockResolvedValueOnce(jsonResponse({ success: true, labels: [] })) // claim
       .mockResolvedValueOnce(jsonResponse([mockIssue])) // resolve (inside setIssueStatus)
       .mockResolvedValueOnce(errorResponse("Could not verify live GitHub labels", 503)); // status fails
@@ -739,7 +755,6 @@ describe("claimWork status validation and partial-failure reporting (#1875)", ()
     fetchSpy
       .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // refresh (best-effort)
       .mockResolvedValueOnce(jsonResponse([ownedIssue])) // resolve (agent already owns)
-      .mockResolvedValueOnce(jsonResponse([ownedIssue])) // resolve (inside claimIssue)
       .mockResolvedValueOnce(jsonResponse({ success: true, labels: [] })) // claim (renewal)
       .mockResolvedValueOnce(jsonResponse([ownedIssue])) // resolve (inside setIssueStatus)
       .mockResolvedValueOnce(errorResponse("Could not verify live GitHub labels", 503)); // status fails
@@ -779,8 +794,6 @@ describe("claimWork with refreshBeforeClaim", () => {
       jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "created", error: null }),
     );
     // Resolve after refresh succeeds
-    fetchMock.mockResolvedValueOnce(jsonResponse([mockIssue]));
-    // Resolve inside claimIssue
     fetchMock.mockResolvedValueOnce(jsonResponse([mockIssue]));
     // Claim POST
     fetchMock.mockResolvedValueOnce(jsonResponse({ success: true, labels: [] }));
@@ -827,7 +840,6 @@ describe("claimWork with refreshBeforeClaim", () => {
       jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "created", error: null }),
     ); // second-chance refresh succeeds
     fetchMock.mockResolvedValueOnce(jsonResponse([mockIssue])); // resolve after refresh
-    fetchMock.mockResolvedValueOnce(jsonResponse([mockIssue])); // resolve inside claimIssue
     fetchMock.mockResolvedValueOnce(jsonResponse({ success: true, labels: [] })); // claim
     fetchMock.mockResolvedValueOnce(jsonResponse([mockIssue])); // resolve inside setIssueStatus
     fetchMock.mockResolvedValueOnce(jsonResponse({ success: true, status: "", labels: [] })); // set status
@@ -842,7 +854,6 @@ describe("claimWork with refreshBeforeClaim", () => {
     fetchMock
       .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // refresh (first call)
       .mockResolvedValueOnce(jsonResponse([mockIssue])); // resolve
-    fetchMock.mockResolvedValueOnce(jsonResponse([mockIssue])); // resolve (inside claimIssue)
     fetchMock.mockResolvedValueOnce(jsonResponse({ success: true, labels: [] })); // claim
     fetchMock.mockResolvedValueOnce(jsonResponse([mockIssue])); // resolve (inside setIssueStatus)
     fetchMock.mockResolvedValueOnce(jsonResponse({ success: true, status: "", labels: [] })); // set status
@@ -862,7 +873,6 @@ describe("claimWork with refreshBeforeClaim", () => {
     fetchMock
       .mockResolvedValueOnce(errorResponse("GitHub unavailable", 500)) // refresh fails — swallowed
       .mockResolvedValueOnce(jsonResponse([mockIssue])); // resolve
-    fetchMock.mockResolvedValueOnce(jsonResponse([mockIssue])); // resolve (inside claimIssue)
     fetchMock.mockResolvedValueOnce(jsonResponse({ success: true, labels: [] })); // claim
     fetchMock.mockResolvedValueOnce(jsonResponse([mockIssue])); // resolve (inside setIssueStatus)
     fetchMock.mockResolvedValueOnce(jsonResponse({ success: true, status: "", labels: [] })); // set status
@@ -879,7 +889,6 @@ describe("claimWork with refreshBeforeClaim", () => {
       .mockResolvedValueOnce(errorResponse("server error", 500)) // first resolve: transient 500
       .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // retry refresh
       .mockResolvedValueOnce(jsonResponse([mockIssue])) // retry resolve
-      .mockResolvedValueOnce(jsonResponse([mockIssue])) // resolve (inside claimIssue)
       .mockResolvedValueOnce(jsonResponse({ success: true, labels: [] })); // claim
     fetchMock.mockResolvedValueOnce(jsonResponse([mockIssue])); // resolve (inside setIssueStatus)
     fetchMock.mockResolvedValueOnce(
@@ -889,7 +898,7 @@ describe("claimWork with refreshBeforeClaim", () => {
     const result = await claimWork("org/repo", 42, "test-agent");
 
     expect(result.issueId).toBe("issue-cuid-1");
-    expect(fetchMock).toHaveBeenCalledTimes(8);
+    expect(fetchMock).toHaveBeenCalledTimes(7);
   });
 
   it("surfaces a persistent 500 as itself, not a 'not found after refresh' 404 (#1876)", async () => {
