@@ -23,7 +23,7 @@ const { surfacingMocks, githubPrsMocks } = vi.hoisted(() => ({
     fetchPullRequestState: vi.fn(async (_repo: string, _pr: number): Promise<{ state: string | null; mergedAt: string | null }> => ({ state: null, mergedAt: null })),
     // #1871: the authoritative review-wait read. Default null (unreadable)
     // keeps every pre-#1871 test on the legacy #1119 actionability.
-    reviewWaitState: { current: null as null | { headSha: string; reviewDecision: string | null; checkStatus: "green" | "failing" | "unknown" } },
+    reviewWaitState: { current: null as null | { headSha: string; approvalAtHead: boolean | null; checkStatus: "green" | "failing" | "unknown" } },
     fetchPullRequestReviewWaitState: vi.fn(async (): Promise<any> => githubPrsMocks.reviewWaitState.current),
   },
 }));
@@ -2800,7 +2800,7 @@ describe("post-dispatch evidence reopens the attempt (#1119)", () => {
     expect(client.items[0].postDispatchEvidenceKeys).toEqual(["review:2@H1"]);
     // The forge accepts the candidate: the review-owned wait proof is about to
     // hold (APPROVED + green at the candidate head).
-    githubPrsMocks.reviewWaitState.current = { headSha: "H2", reviewDecision: "APPROVED", checkStatus: "green" };
+    githubPrsMocks.reviewWaitState.current = { headSha: "H2", approvalAtHead: true, checkStatus: "green" };
     githubPrsMocks.fetchPullRequestHeadSha.mockResolvedValue("H2");
 
     // Fresh feedback AT the candidate head lands in the read→write gap, right

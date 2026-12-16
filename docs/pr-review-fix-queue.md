@@ -276,11 +276,19 @@ evidence as work; the #1866 incident had the same shape here.
   positively proven (`reviewWaitProofHolds` in
   `src/lib/pr-fix-queue/evidence.ts`): the settling attempt published a
   candidate (its observed head advanced past the attempt baseline); the
-  authoritative head is readable; its derived review decision (the
-  newest-per-reviewer `deriveReviewDecision` rule, read through
-  `fetchPullRequestReviewWaitState`) is `APPROVED`; CI at that head is green (no
-  failing check run, none in flight); and no review/comment entry names the
-  current head or an unrecorded head. The authoritative read runs OUTSIDE any
+  authoritative head is readable; an approval at that head stands as the
+  effective review disposition (`approvalAtHead`, read through
+  `fetchPullRequestReviewWaitState`) — the NEWEST disposition-bearing review
+  (APPROVED / CHANGES_REQUESTED, ordered by `submitted_at` then id) is an
+  APPROVED review submitted at that head; CI at that head is green (no failing
+  check run, none in flight); and no review/comment entry names the current head
+  or an unrecorded head. The approval fact is deliberately NOT the aggregate
+  `deriveReviewDecision` rule: that rule lets a standing changes-request from
+  ANY reviewer mask an approval at the candidate head, which is exactly the
+  #1866 shape the wait exists to retire. A stale `CHANGES_REQUESTED` at an older
+  head is not the newest disposition, so it does not block the wait; a
+  changes-request newer than the approval (a current changes-request) is the
+  newest disposition, so it does. The authoritative read runs OUTSIDE any
   transaction, is bounded, and fails closed: an unreadable state is no proof and
   the entries keep their #1119 as-is actionability.
 - **The settled row records the wait.** When the proof suppresses the entries,
@@ -292,13 +300,14 @@ evidence as work; the #1866 incident had the same shape here.
 - **New work still reopens.** Genuine new actionable review feedback, comments
   at the current head, or failing required checks reopen work on the current
   head. The proof never fires when an entry names the current head or an
-  unrecorded head, when the derived decision is not `APPROVED`, when CI is not
-  proven green, when the attempt published no candidate, or when the
-  authoritative state cannot be read. A reviewer approval at the candidate head
-  — the withdrawal of the stale request — is exactly the shape the wait retires;
-  a fresh changes-requested is not. Evidence that lands while the settlement is
-  in flight re-decides the proof on the fresh row: the gap reopen wins and the
-  held wait never absorbs it.
+  unrecorded head, when no approval at the current head stands as the effective
+  disposition (a current changes-request, an approval only at an older head, or
+  no disposition at all), when CI is not proven green, when the attempt
+  published no candidate, or when the authoritative state cannot be read. A
+  reviewer approval at the candidate head — the withdrawal of the stale request —
+  is exactly the shape the wait retires; a fresh changes-requested is not.
+  Evidence that lands while the settlement is in flight re-decides the proof on
+  the fresh row: the gap reopen wins and the held wait never absorbs it.
 
 ## Endpoints
 

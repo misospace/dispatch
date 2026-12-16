@@ -13,6 +13,7 @@ import {
   fetchPullRequestListingEvidence,
   fetchPullRequestMergeState,
   fetchPullRequestPresence,
+  fetchPullRequestReviewWaitState,
   fetchPullRequestState,
   fetchPullRequests,
   type GithubPR,
@@ -59,6 +60,13 @@ function prRecord(number: number, createdAt: string) {
 
 function review(login: string, state: string, submittedAt: string) {
   return { user: { login }, state, submitted_at: submittedAt };
+}
+
+// #1871: a review record carrying the fields `fetchPullRequestReviewWaitState`
+// derives the approval-at-head fact from (id for the tie-break, commit_id for
+// the current-head check).
+function waitReview(id: number, login: string, state: string, submittedAt: string, commitId: string) {
+  return { id, user: { login }, state, submitted_at: submittedAt, commit_id: commitId };
 }
 
 beforeAll(() => {
@@ -294,6 +302,178 @@ describe("fetchPullRequestHealthSignals (#1784)", () => {
     await expect(fetchPullRequestHealthSignals("org/repo", 42)).resolves.toEqual({
       reviewDecision: null,
       mergeStateStatus: "clean",
+    });
+  });
+});
+
+describe("fetchPullRequestReviewWaitState (#1871)", () => {
+  // The three legs: head detail, reviews, and check-runs at the head.
+  function mockWaitState(opts: {
+    headSha?: string | null;
+    headStatus?: number;
+    reviews?: unknown;
+    reviewsStatus?: number;
+    checkRuns?: unknown;
+    checkStatus?: number;
+  }) {
+    const {
+      headSha = "bbb2",
+      headStatus = 200,
+      reviews = [],
+      reviewsStatus = 200,
+      checkRuns = [],
+      checkStatus = 200,
+    } = opts;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes("/reviews")) {
+        return reviewsStatus === 200 ? jsonResponse(200, reviews) : jsonResponse(reviewsStatus, { message: "forbidden" });
+      }
+      if (url.includes("/check-runs")) {
+        return checkStatus === 200 ? jsonResponse(200, { check_runs: checkRuns }) : jsonResponse(checkStatus, { message: "forbidden" });
+      }
+      return headStatus === 200 ? jsonResponse(200, { head: { sha: headSha } }) : jsonResponse(headStatus, { message: "not found" });
+    });
+  }
+
+  it("reports the live head, the approval-at-head fact, and the CI verdict", async () => {
+    mockWaitState({ headSha: "bbb2", reviews: [], checkRuns: [] });
+
+    await expect(fetchPullRequestReviewWaitState("org/repo", 42)).resolves.toEqual({
+      headSha: "bbb2",
+      approvalAtHead: false,
+      checkStatus: "green",
+    });
+  });
+
+  it("returns null when the head itself is unreadable", async () => {
+    mockWaitState({ headStatus: 404 });
+
+    await expect(fetchPullRequestReviewWaitState("org/repo", 42)).resolves.toBeNull();
+  });
+
+  // The blocker fix: the aggregate decision lets a standing changes-request from
+  // any reviewer mask an approval at the candidate head. The wait's approval fact
+  // must not.
+  it("a stale changes-request at an older head does NOT block an approval at the current head", async () => {
+    mockWaitState({
+      headSha: "bbb2",
+      reviews: [
+        waitReview(100, "human-reviewer", "CHANGES_REQUESTED", T1, "aaa1"),
+        waitReview(200, "saffron[bot]", "APPROVED", T2, "bbb2"),
+      ],
+      checkRuns: [],
+    });
+
+    await expect(fetchPullRequestReviewWaitState("org/repo", 42)).resolves.toMatchObject({
+      headSha: "bbb2",
+      approvalAtHead: true,
+    });
+  });
+
+  it("a changes-request NEWER than the approval blocks it (a current changes-request)", async () => {
+    mockWaitState({
+      headSha: "bbb2",
+      reviews: [
+        waitReview(200, "saffron[bot]", "APPROVED", T1, "bbb2"),
+        waitReview(300, "human-reviewer", "CHANGES_REQUESTED", T2, "bbb2"),
+      ],
+      checkRuns: [],
+    });
+
+    await expect(fetchPullRequestReviewWaitState("org/repo", 42)).resolves.toMatchObject({
+      approvalAtHead: false,
+    });
+  });
+
+  it("an approval at an OLDER head does not prove the wait (the candidate is unapproved)", async () => {
+    mockWaitState({
+      headSha: "bbb2",
+      reviews: [waitReview(100, "saffron[bot]", "APPROVED", T1, "aaa1")],
+      checkRuns: [],
+    });
+
+    await expect(fetchPullRequestReviewWaitState("org/repo", 42)).resolves.toMatchObject({
+      approvalAtHead: false,
+    });
+  });
+
+  it("a reviewer's own later approval withdraws their earlier changes-request", async () => {
+    mockWaitState({
+      headSha: "bbb2",
+      reviews: [
+        waitReview(100, "human-reviewer", "CHANGES_REQUESTED", T1, "bbb2"),
+        waitReview(200, "human-reviewer", "APPROVED", T2, "bbb2"),
+      ],
+      checkRuns: [],
+    });
+
+    await expect(fetchPullRequestReviewWaitState("org/repo", 42)).resolves.toMatchObject({
+      approvalAtHead: true,
+    });
+  });
+
+  it("a reviewer's own later changes-request after an approval blocks it", async () => {
+    mockWaitState({
+      headSha: "bbb2",
+      reviews: [
+        waitReview(200, "human-reviewer", "APPROVED", T1, "bbb2"),
+        waitReview(300, "human-reviewer", "CHANGES_REQUESTED", T2, "bbb2"),
+      ],
+      checkRuns: [],
+    });
+
+    await expect(fetchPullRequestReviewWaitState("org/repo", 42)).resolves.toMatchObject({
+      approvalAtHead: false,
+    });
+  });
+
+  it("non-disposition reviews (COMMENTED / DISMISSED) never decide the approval fact", async () => {
+    mockWaitState({
+      headSha: "bbb2",
+      reviews: [
+        waitReview(100, "human-reviewer", "COMMENTED", T1, "bbb2"),
+        waitReview(200, "saffron[bot]", "DISMISSED", T2, "bbb2"),
+      ],
+      checkRuns: [],
+    });
+
+    await expect(fetchPullRequestReviewWaitState("org/repo", 42)).resolves.toMatchObject({
+      approvalAtHead: false,
+    });
+  });
+
+  it("maps a failing reviews leg to approvalAtHead=null while head and CI still resolve", async () => {
+    mockWaitState({ headSha: "bbb2", reviewsStatus: 403, checkRuns: [] });
+
+    await expect(fetchPullRequestReviewWaitState("org/repo", 42)).resolves.toEqual({
+      headSha: "bbb2",
+      approvalAtHead: null,
+      checkStatus: "green",
+    });
+  });
+
+  it("reports a failing CI verdict at the head", async () => {
+    mockWaitState({
+      headSha: "bbb2",
+      reviews: [waitReview(200, "saffron[bot]", "APPROVED", T1, "bbb2")],
+      checkRuns: [{ status: "completed", conclusion: "failure" }],
+    });
+
+    await expect(fetchPullRequestReviewWaitState("org/repo", 42)).resolves.toMatchObject({
+      approvalAtHead: true,
+      checkStatus: "failing",
+    });
+  });
+
+  it("reports an in-flight check run as unknown CI (green is not proven by absence)", async () => {
+    mockWaitState({
+      headSha: "bbb2",
+      reviews: [],
+      checkRuns: [{ status: "in_progress", conclusion: null }],
+    });
+
+    await expect(fetchPullRequestReviewWaitState("org/repo", 42)).resolves.toMatchObject({
+      checkStatus: "unknown",
     });
   });
 });

@@ -21,7 +21,7 @@ const headShaMock = vi.hoisted(() => ({ current: "bbb2" }));
 // every pre-#1871 test on the legacy #1119 as-is actionability; the #1871
 // section sets it per test.
 const reviewWaitStateMock = vi.hoisted(() => ({
-  current: null as null | { headSha: string; reviewDecision: string | null; checkStatus: "green" | "failing" | "unknown" },
+  current: null as null | { headSha: string; approvalAtHead: boolean | null; checkStatus: "green" | "failing" | "unknown" },
 }));
 vi.mock("./github-prs", () => ({
   fetchPullRequestMergeState: vi.fn(async () => "CLEAN"),
@@ -1255,7 +1255,7 @@ describe("addressed review feedback and the review-owned wait (#1871)", () => {
     // The worker publishes the candidate.
     await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
     headShaMock.current = "bbb2";
-    reviewWaitStateMock.current = { headSha: "bbb2", reviewDecision: "APPROVED", checkStatus: "green" };
+    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: true, checkStatus: "green" };
 
     const result = settled(
       await markPrFixItem(client, { repo: "acme/widgets", pr: 7, status: "FIXED", expectedGeneration: 1 } as any),
@@ -1280,7 +1280,7 @@ describe("addressed review feedback and the review-owned wait (#1871)", () => {
     await enqueuePrFixItem(client, { ...baseInput, ...reviewEvidence("r2"), feedback: "more changes" });
     await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
     headShaMock.current = "bbb2";
-    reviewWaitStateMock.current = { headSha: "bbb2", reviewDecision: "CHANGES_REQUESTED", checkStatus: "green" };
+    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: false, checkStatus: "green" };
 
     const result = settled(
       await markPrFixItem(client, { repo: "acme/widgets", pr: 7, status: "FIXED", expectedGeneration: 1 } as any),
@@ -1303,7 +1303,7 @@ describe("addressed review feedback and the review-owned wait (#1871)", () => {
     });
     expect(client.items[0].postDispatchEvidenceKeys).toEqual(["review:acme/widgets#7:r2@bbb2"]);
     headShaMock.current = "bbb2";
-    reviewWaitStateMock.current = { headSha: "bbb2", reviewDecision: "APPROVED", checkStatus: "green" };
+    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: true, checkStatus: "green" };
 
     const result = settled(
       await markPrFixItem(client, { repo: "acme/widgets", pr: 7, status: "FIXED", expectedGeneration: 1 } as any),
@@ -1319,7 +1319,7 @@ describe("addressed review feedback and the review-owned wait (#1871)", () => {
     await enqueuePrFixItem(client, { ...baseInput, ...reviewEvidence("r2"), feedback: "more changes" });
     await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
     headShaMock.current = "bbb2";
-    reviewWaitStateMock.current = { headSha: "bbb2", reviewDecision: "APPROVED", checkStatus: "failing" };
+    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: true, checkStatus: "failing" };
 
     const result = settled(
       await markPrFixItem(client, { repo: "acme/widgets", pr: 7, status: "FIXED", expectedGeneration: 1 } as any),
@@ -1347,7 +1347,7 @@ describe("addressed review feedback and the review-owned wait (#1871)", () => {
     headShaMock.current = "bbb2";
     // The live read is green; the recorded entry still names the current head,
     // and the check-entry rule outranks the review proof.
-    reviewWaitStateMock.current = { headSha: "bbb2", reviewDecision: "APPROVED", checkStatus: "green" };
+    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: true, checkStatus: "green" };
 
     const result = settled(
       await markPrFixItem(client, { repo: "acme/widgets", pr: 7, status: "FIXED", expectedGeneration: 1 } as any),

@@ -815,21 +815,76 @@ export async function fetchPullRequestCheckStatus(
 export interface PullRequestReviewWaitState {
   /** The PR's live head at read time. */
   headSha: string;
-  /** The derived aggregate review decision (newest per reviewer, the
-   * `deriveReviewDecision` rule): "APPROVED", "CHANGES_REQUESTED", or null
-   * when no remaining review carries a disposition or the read failed. */
-  reviewDecision: string | null;
+  /** #1871: whether an approval at `headSha` stands as the effective review
+   *  disposition for the review-owned wait — the NEWEST disposition-bearing
+   *  review (APPROVED / CHANGES_REQUESTED, ordered by submittedAt then id) is
+   *  an APPROVED review submitted at this head. A stale CHANGES_REQUESTED at
+   *  an older head is not the newest disposition, so it does NOT block the
+   *  wait; a CHANGES_REQUESTED newer than the approval (a current
+   *  changes-request) is the newest disposition, so it does. `null` when the
+   *  review read failed — the wait fails closed. This is deliberately NOT the
+   *  aggregate `deriveReviewDecision` rule: that rule lets a standing
+   *  changes-request from any reviewer mask an approval at the candidate head,
+   *  which is exactly the #1866 shape the wait exists to retire. */
+  approvalAtHead: boolean | null;
   /** The tri-state CI verdict at `headSha`. */
   checkStatus: PullRequestCheckStatus;
 }
 
 /**
+ * #1871: the review-owned wait's approval fact. The wait retires addressed
+ * feedback when an approval at the candidate head stands as the effective
+ * disposition: the NEWEST disposition-bearing review (APPROVED /
+ * CHANGES_REQUESTED, ordered by submittedAt then id — the same convention
+ * `review-reconciliation` and `deriveBlockingReview` use) is an APPROVED
+ * review submitted at `headSha`.
+ *
+ * A stale CHANGES_REQUESTED at an older head is not the newest disposition, so
+ * it does not block the wait (the #1866 shape: the human has not re-reviewed
+ * since the candidate). A CHANGES_REQUESTED newer than the approval — a current
+ * changes-request — is the newest disposition, so it does block. Only
+ * APPROVED/CHANGES_REQUESTED carry a disposition; a COMMENTED/PENDING/DISMISSED
+ * review never decides. `null` when the review read failed, so the caller fails
+ * closed.
+ */
+function deriveApprovalAtHead(
+  reviews: PullRequestReview[] | null,
+  headSha: string,
+): boolean | null {
+  if (!reviews) return null;
+  const head = headSha.trim().toLowerCase();
+  let newest: { approved: boolean; commitId: string; submittedAt: number; id: number } | null = null;
+  for (const review of reviews) {
+    const state = (review.state ?? "").trim().toUpperCase();
+    if (state !== "APPROVED" && state !== "CHANGES_REQUESTED") continue;
+    const parsed = review.submittedAt ? Date.parse(review.submittedAt) : NaN;
+    const submittedAt = Number.isFinite(parsed) ? parsed : 0;
+    const id = review.id ?? 0;
+    if (
+      !newest ||
+      submittedAt > newest.submittedAt ||
+      (submittedAt === newest.submittedAt && id > newest.id)
+    ) {
+      newest = {
+        approved: state === "APPROVED",
+        commitId: (review.commitId ?? "").trim().toLowerCase(),
+        submittedAt,
+        id,
+      };
+    }
+  }
+  if (!newest) return false;
+  return newest.approved && newest.commitId === head;
+}
+
+/**
  * #1871: the authoritative state a review-owned wait is proved against, read
  * in one bounded pass for the caller to use OUTSIDE any transaction: the live
- * head, the derived review decision, and the CI verdict at that head. Null
- * when the head itself is unreadable — every fact downstream of it would be
- * unproven, and the caller fails closed (an unreadable state never suppresses
- * work). Never throws: every read degrades to null/"unknown" on its own.
+ * head, whether an approval at that head stands as the effective disposition,
+ * and the CI verdict at that head. Null when the head itself is unreadable —
+ * every fact downstream of it would be unproven, and the caller fails closed
+ * (an unreadable state never suppresses work). Never throws: every read
+ * degrades to null/"unknown"/false on its own.
  */
 export async function fetchPullRequestReviewWaitState(
   repoFullName: string,
@@ -843,15 +898,7 @@ export async function fetchPullRequestReviewWaitState(
   ]);
   return {
     headSha,
-    reviewDecision: reviews
-      ? deriveReviewDecision(
-          reviews.map((review) => ({
-            user: review.user ? { login: review.user } : null,
-            state: review.state ?? undefined,
-            submitted_at: review.submittedAt ?? undefined,
-          })),
-        )
-      : null,
+    approvalAtHead: deriveApprovalAtHead(reviews, headSha),
     checkStatus,
   };
 }

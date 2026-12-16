@@ -314,8 +314,11 @@ export function hasReviewOrCommentEvidence(entries: readonly string[]): boolean 
  * review/comment entries ONLY when every fact is positively proven:
  * - the settling attempt published a candidate (the head advanced past the
  *   attempt's baseline);
- * - the authoritative head is readable, its derived review decision is
- *   APPROVED, and CI at that head is green (no failing check, none in flight);
+ * - the authoritative head is readable, an approval at that head stands as the
+ *   effective disposition (the newest disposition-bearing review is an APPROVED
+ *   review at that head — a stale changes-request at an older head does not
+ *   block it, a current changes-request does), and CI at that head is green
+ *   (no failing check, none in flight);
  * - no review/comment entry names the current head or an unrecorded head —
  *   feedback observed AT the candidate (or at a head we never recorded) is new
  *   work and must reopen.
@@ -330,7 +333,7 @@ function reviewWaitProofHolds(
   if (!context?.candidatePublished) return false;
   const authoritative = context.authoritative;
   if (!authoritative) return false;
-  if (authoritative.reviewDecision !== "APPROVED") return false;
+  if (authoritative.approvalAtHead !== true) return false;
   if (authoritative.checkStatus !== "green") return false;
   const reviewEntries = parsed.filter((entry) =>
     REVIEW_OR_COMMENT_EVENT_TYPES.has(entry.eventType),
