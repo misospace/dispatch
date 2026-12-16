@@ -304,11 +304,22 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // the evidence is useful, and it is the status flip that causes the
         // churn. New evidence flows through normally.
         //
-        // One exception (#940): a `FIXED` item whose PR head hasn't moved since
-        // enqueue must be reopened, because the FIXED tombstone is untrusted —
-        // a workload reported success without pushing a fix. This is the safety
-        // net for the case where markPrFixItem's head-SHA guard ran with
-        // missing data or before this re-detection loop kicked in.
+        // One exception (#940): a `FIXED` item whose PR head has not moved
+        // since its attempt's baseline must be reopened, because the FIXED
+        // tombstone is untrusted — a workload reported success without pushing
+        // a fix. This is the safety net for the case where markPrFixItem's
+        // head-SHA guard ran with missing data or before this re-detection
+        // loop kicked in.
+        //
+        // #1871: "not moved" is measured against the attempt's IMMUTABLE
+        // baseline (`attemptHeadSha`, legacy `headSha` fallback) — the same
+        // baseline the settlement-side head-moved guard uses — never against
+        // the mutable last-observed `headSha`. A FIXED row whose attempt
+        // published a candidate (the head advanced past the baseline) carries
+        // a trusted tombstone: comparing against `headSha` read "unchanged"
+        // one sweep after the worker's push (the last observation already
+        // named the candidate head) and re-dispatched the addressed feedback
+        // while the human re-review was pending.
         //
         // #1249: when the enqueue carries durable evidence fields, KNOWN means
         // the ledger holds this identity at an UNCHANGED version — not mere
@@ -344,11 +355,14 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         const isRepeatedText = !!ledgerView?.repeatedSignature && !ledgerView?.prior;
         const isNonActionableVersion = input.evidenceActionable === false;
         const isKnownEvidence = versionUnchanged || isRepeatedText || isNonActionableVersion;
+        // #1871: measured against the attempt's immutable baseline, never the
+        // mutable last-observed head (see the #940 note above).
+        const attemptBaseline = snapshot.attemptHeadSha ?? snapshot.headSha;
         const headShaUnchanged =
           snapshot.status === "FIXED" &&
-          !!snapshot.headSha &&
+          !!attemptBaseline &&
           typeof input.headSha === "string" &&
-          snapshot.headSha === input.headSha;
+          attemptBaseline === input.headSha;
         // #1303: the #940 net reopens on re-observed ACTIONABLE evidence only.
         // A non-actionable version of a known identity (`evidenceActionable
         // === false`, e.g. a re-read review in an APPROVED/DISMISSED/COMMENTED
@@ -1155,7 +1169,8 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // #1817: the audit trail must say WHY the row left the review lane.
         historyData.note = `CONFLICTING observation routed the row onto the mechanical REBASE lane (#1817): the row's review evidence is verifiably cleared (${decided.reviewReconciliation?.reason ?? "no standing findings"}).`;
       } else if (decided.reopenFixStale) {
-        historyData.note = `Reopened: PR head SHA unchanged since FIXED (${snapshot.headSha}); re-detected evidence on a no-progress tombstone (#940).`;
+        // #1871: the note names the baseline the head was measured against.
+        historyData.note = `Reopened: PR head unchanged since the attempt baseline (${snapshot.attemptHeadSha ?? snapshot.headSha}); re-detected evidence on a no-progress tombstone (#940, #1871).`;
       } else if (decided.statusNote && decided.recoveryNote) {
         // #1253: a cap-flipped reactivation carries BOTH notes — the
         // recovery rationale and the cap park — composed deterministically

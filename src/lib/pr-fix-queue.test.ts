@@ -21,6 +21,10 @@ const { surfacingMocks, githubPrsMocks } = vi.hoisted(() => ({
     fetchPullRequestMergeState: vi.fn(async (_repo: string, _pr: number): Promise<{ mergeableState: string | null; mergeable: boolean | null }> => ({ mergeableState: null, mergeable: null })),
     fetchPullRequestHeadSha: vi.fn(async (_repo: string, _pr: number): Promise<string | null> => null),
     fetchPullRequestState: vi.fn(async (_repo: string, _pr: number): Promise<{ state: string | null; mergedAt: string | null }> => ({ state: null, mergedAt: null })),
+    // #1871: the authoritative review-wait read. Default null (unreadable)
+    // keeps every pre-#1871 test on the legacy #1119 actionability.
+    reviewWaitState: { current: null as null | { headSha: string; reviewDecision: string | null; checkStatus: "green" | "failing" | "unknown" } },
+    fetchPullRequestReviewWaitState: vi.fn(async (): Promise<any> => githubPrsMocks.reviewWaitState.current),
   },
 }));
 
@@ -36,6 +40,7 @@ vi.mock("./github-prs", () => ({
   fetchPullRequestMergeState: githubPrsMocks.fetchPullRequestMergeState,
   fetchPullRequestHeadSha: githubPrsMocks.fetchPullRequestHeadSha,
   fetchPullRequestState: githubPrsMocks.fetchPullRequestState,
+  fetchPullRequestReviewWaitState: githubPrsMocks.fetchPullRequestReviewWaitState,
 }));
 
 // Interpret the Prisma atomic operations the queue uses: `{ increment: n }`
@@ -691,6 +696,7 @@ describe("work generation identity (#1044)", () => {
     surfacingMocks.surfacePrFixRequeued.mockResolvedValue({ labelRemoved: true, commentUpdated: true, errors: [] });
     githubPrsMocks.fetchPullRequestHeadSha.mockReset();
     githubPrsMocks.fetchPullRequestHeadSha.mockResolvedValue(null);
+    githubPrsMocks.reviewWaitState.current = null;
   });
 
   it("starts at generation 1 and stays stable across repeated reads of the same pending work", async () => {
@@ -2769,6 +2775,52 @@ describe("post-dispatch evidence reopens the attempt (#1119)", () => {
     expect(reopened.fixAttempts).toBe(2);
     expect(reopened.postDispatchEvidenceKeys).toEqual([]);
     // The gap-reopen note says the evidence landed mid-settlement.
+    expect(client.history.at(-1).note).toContain("in flight");
+  });
+
+  it("evidence landing in the settlement gap beats a held review-owned wait (#1871)", async () => {
+    await enqueuePrFixItem(client, {
+      repo: "org/repo", pr: 36, lane: "NORMAL", reason: "r", feedback: "f1",
+      evidenceKey: "review:1", headSha: "H1",
+    });
+    client.items[0].dispatchedGeneration = client.items[0].generation;
+    // The attempt publishes a candidate: sync observes the same evidence at
+    // the new head (known, sticky — the row's head moves, the generation does
+    // not).
+    await enqueuePrFixItem(client, {
+      repo: "org/repo", pr: 36, lane: "NORMAL", reason: "r", feedback: "f1",
+      evidenceKey: "review:1", headSha: "H2",
+    });
+    expect(client.items[0].headSha).toBe("H2");
+    // A post-dispatch review entry at the PRE-candidate head.
+    await enqueuePrFixItem(client, {
+      repo: "org/repo", pr: 36, lane: "NORMAL", reason: "r", feedback: "f2",
+      evidenceKey: "review:2", headSha: "H1",
+    });
+    expect(client.items[0].postDispatchEvidenceKeys).toEqual(["review:2@H1"]);
+    // The forge accepts the candidate: the review-owned wait proof is about to
+    // hold (APPROVED + green at the candidate head).
+    githubPrsMocks.reviewWaitState.current = { headSha: "H2", reviewDecision: "APPROVED", checkStatus: "green" };
+    githubPrsMocks.fetchPullRequestHeadSha.mockResolvedValue("H2");
+
+    // Fresh feedback AT the candidate head lands in the read→write gap, right
+    // before the guarded settlement write. The held wait must NOT absorb it:
+    // the re-decision re-reads the fresh keys, the entry at the current head
+    // defeats the proof, and the settlement reopens instead of retiring.
+    client.hooks.beforeUpdateMany = () => {
+      client.items[0].postDispatchEvidenceKeys = ["review:2@H1", "review:3@H2"];
+    };
+
+    const result = await markPrFixItem(client, {
+      repo: "org/repo", pr: 36, status: "FIXED",
+      expectedGeneration: 1,
+    });
+
+    expect(result.mutated).toBe(true);
+    const reopened = mutatedItem(result);
+    expect(reopened.status).toBe("QUEUED");
+    expect(reopened.generation).toBe(2);
+    expect(reopened.fixAttempts).toBe(2);
     expect(client.history.at(-1).note).toContain("in flight");
   });
 

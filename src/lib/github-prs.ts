@@ -778,6 +778,84 @@ export async function fetchPullRequestCheckFailures(repoFullName: string, ref: s
   }
 }
 
+export type PullRequestCheckStatus = "green" | "failing" | "unknown";
+
+/**
+ * #1871: the tri-state CI verdict for one commit ref. "failing" — a check run
+ * concluded with a failure conclusion; "unknown" — the read failed, the shape
+ * is unknown, or a run is still in flight (green is NOT proven by absence of
+ * a conclusion); "green" — the read succeeded and every check run concluded
+ * without a failure. An empty check-run set is vacuously green: there is no
+ * CI to wait for.
+ */
+export async function fetchPullRequestCheckStatus(
+  repoFullName: string,
+  ref: string,
+): Promise<PullRequestCheckStatus> {
+  const FAILURE_CONCLUSIONS = new Set(["failure", "cancelled", "timed_out", "action_required"]);
+  try {
+    const response = await fetchWithRetry(
+      `${GITHUB_API}/repos/${repoFullName}/commits/${encodeURIComponent(ref)}/check-runs?per_page=100`,
+      { headers: await getHeadersAsync() },
+    );
+    if (!response.ok) return "unknown";
+    const data = (await response.json()) as {
+      check_runs?: Array<{ status?: string | null; conclusion?: string | null }>;
+    };
+    for (const run of data.check_runs ?? []) {
+      if (FAILURE_CONCLUSIONS.has((run.conclusion ?? "").toLowerCase())) return "failing";
+      if (run.status !== "completed") return "unknown";
+    }
+    return "green";
+  } catch {
+    return "unknown";
+  }
+}
+
+export interface PullRequestReviewWaitState {
+  /** The PR's live head at read time. */
+  headSha: string;
+  /** The derived aggregate review decision (newest per reviewer, the
+   * `deriveReviewDecision` rule): "APPROVED", "CHANGES_REQUESTED", or null
+   * when no remaining review carries a disposition or the read failed. */
+  reviewDecision: string | null;
+  /** The tri-state CI verdict at `headSha`. */
+  checkStatus: PullRequestCheckStatus;
+}
+
+/**
+ * #1871: the authoritative state a review-owned wait is proved against, read
+ * in one bounded pass for the caller to use OUTSIDE any transaction: the live
+ * head, the derived review decision, and the CI verdict at that head. Null
+ * when the head itself is unreadable — every fact downstream of it would be
+ * unproven, and the caller fails closed (an unreadable state never suppresses
+ * work). Never throws: every read degrades to null/"unknown" on its own.
+ */
+export async function fetchPullRequestReviewWaitState(
+  repoFullName: string,
+  prNumber: number,
+): Promise<PullRequestReviewWaitState | null> {
+  const headSha = await fetchPullRequestHeadSha(repoFullName, prNumber);
+  if (!headSha) return null;
+  const [reviews, checkStatus] = await Promise.all([
+    fetchPullRequestReviews(repoFullName, prNumber),
+    fetchPullRequestCheckStatus(repoFullName, headSha),
+  ]);
+  return {
+    headSha,
+    reviewDecision: reviews
+      ? deriveReviewDecision(
+          reviews.map((review) => ({
+            user: review.user ? { login: review.user } : null,
+            state: review.state ?? undefined,
+            submitted_at: review.submittedAt ?? undefined,
+          })),
+        )
+      : null,
+    checkStatus,
+  };
+}
+
 /**
  * #1833: authoritative reviewer observation for a CHANGES_REQUESTED decision.
  * The hold fires only when EVERY pending changes-requested review (the same

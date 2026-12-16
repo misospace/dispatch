@@ -2,11 +2,20 @@ import { Prisma } from "@prisma/client";
 import { normalizePrFixStatus, PrFixStatus } from "@/types";
 import { surfacePrFixBlocked, surfacePrFixParked } from "../pr-fix-surfacing";
 import { parseExternalWaitInput } from "../pr-fix-external-wait";
+import { fetchPullRequestReviewWaitState } from "../github-prs";
 import { type PrFixQueueClient } from "./client";
 import { MAX_EVIDENCE_LENGTH, normalizeQueueRepo, resolvePrFixOutcome } from "./shared";
 import { alreadyAddressedHistoryNote, type MarkPrFixInput } from "./inputs";
 import { linkedIssueEscalationClassified, preserveEscalationLane, releaseLaneFromParentClass } from "./escalation-lane";
-import { buildPrFixBlockedContext, dropLedgerSupersededEntries, hasActionablePostDispatchEvidence, listDurablePostDispatchEntries } from "./evidence";
+import {
+  buildPrFixBlockedContext,
+  describeReviewWaitSuppression,
+  dropLedgerSupersededEntries,
+  hasActionablePostDispatchEvidence,
+  hasReviewOrCommentEvidence,
+  listDurablePostDispatchEntries,
+  type PostDispatchReopenContext,
+} from "./evidence";
 import { attemptHeadAdvanced, externalWaitCooldownMs, maxPrFixStagnation } from "./external-wait";
 import { retractNeedsHuman } from "./enqueue";
 import { assertPrHeadMovedForFix } from "./queue-read";
@@ -411,9 +420,31 @@ export async function markPrFixItem(
         Array.from(new Set([...(existing.postDispatchEvidenceKeys ?? []), ...durablePostDispatchEntries])),
       )
     : [];
+  // #1871: the review-owned wait context. The authoritative read runs
+  // OUTSIDE any transaction (like the gate's own head fetch) and only when it
+  // can decide anything: a FIXED settlement whose evidence set carries
+  // review/comment entries AND whose row observed head movement past the
+  // attempt baseline (without observed movement the attempt published no
+  // candidate, the proof can never hold, and no forge call is made). Fail
+  // closed: an unreadable state is null and the gate keeps the #1119 as-is
+  // actionability — an unreadable forge never suppresses work.
+  const buildReopenContext = async (row: any, entries: string[]): Promise<PostDispatchReopenContext | undefined> => {
+    if (!reopenEligible || entries.length === 0) return undefined;
+    if (!hasReviewOrCommentEvidence(entries)) return undefined;
+    const baseline = row.attemptHeadSha ?? row.headSha;
+    if (!attemptHeadAdvanced(row.headSha, baseline)) {
+      return { candidatePublished: false, authoritative: null };
+    }
+    const authoritative = await fetchPullRequestReviewWaitState(input.repo, input.pr);
+    return {
+      candidatePublished: attemptHeadAdvanced(authoritative?.headSha ?? null, baseline),
+      authoritative,
+    };
+  };
+  const initialReopenContext = await buildReopenContext(existing, settleEvidenceEntries);
   const reopenOnPostDispatch =
     reopenEligible &&
-    (await hasActionablePostDispatchEvidence(settleEvidenceEntries, input.repo, input.pr));
+    (await hasActionablePostDispatchEvidence(settleEvidenceEntries, input.repo, input.pr, initialReopenContext));
   // The initial reopen attempt can miss its keys/generation pin when evidence
   // is recorded between the check above and the write. That is not a
   // generation-mismatch: fall into the bounded re-decision loop below rather
@@ -792,7 +823,11 @@ export async function markPrFixItem(
     // (cleared below) rather than reopen. Only FIXED settlements can be
     // auto-released by fresh evidence; the head fetch is skipped for the
     // sticky pair so a never-released row never costs a GitHub round-trip.
-    if (reopenEligible && (await hasActionablePostDispatchEvidence(freshEntries, input.repo, input.pr))) {
+    // #1871: the re-decision rebuilds the review-owned wait context from the
+    // fresh row, so evidence that landed in the gap re-decides the proof too
+    // — a suppressed set that gains feedback at the current head reopens.
+    const freshReopenContext = await buildReopenContext(fresh, freshEntries);
+    if (reopenEligible && (await hasActionablePostDispatchEvidence(freshEntries, input.repo, input.pr, freshReopenContext))) {
       const reopened = await client.$transaction(async (tx) =>
         writeReopen(tx, fresh, " Post-dispatch evidence landed while this settlement was in flight."),
       );
@@ -831,7 +866,11 @@ export async function markPrFixItem(
           outcome: row.outcome ?? resolvePrFixOutcome(nextStatus, input.outcome),
           note: [
             input.alreadyAddressed ? alreadyAddressedHistoryNote(input) : input.note,
-            "Recorded post-dispatch evidence no longer applies (intermediate head); cleared (#1119).",
+            // #1871: a review-owned wait settle says WHY the recorded entries
+            // did not reopen; the #1119 canned note stands for every other
+            // no-reopen shape (stale check entries, empty set).
+            describeReviewWaitSuppression(freshEntries, freshReopenContext) ??
+              "Recorded post-dispatch evidence no longer applies (intermediate head); cleared (#1119).",
           ]
             .filter(Boolean)
             .join(" "),
