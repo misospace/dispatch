@@ -34,6 +34,7 @@ export function freshAttemptGeneration(): {
   dispatchedGeneration: null;
   dispatchedAt: null;
   deferredHeadSha: null;
+  reviewWaitHeadSha: null;
 } {
   // A fresh attempt has no hand-out yet, so it has no evidence snapshot: the
   // watermark resets alongside the post-dispatch list and dies only with the
@@ -79,6 +80,9 @@ export function freshAttemptGeneration(): {
     dispatchedGeneration: null,
     dispatchedAt: null,
     deferredHeadSha: null,
+    // #1871: a fresh attempt re-earns the review-owned wait on fresh proof —
+    // the prior generation's wait record must not carry over.
+    reviewWaitHeadSha: null,
   };
 }
 

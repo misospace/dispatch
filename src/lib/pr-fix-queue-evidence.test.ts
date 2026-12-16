@@ -793,6 +793,10 @@ describe("legacy fallback and snapshot lifecycle (#1249)", () => {
     // attempt measures its own progress against its own attempt baseline, and
     // an inherited deferred baseline would compare the new attempt against a
     // head that predates it.
+    //
+    // #1871: the review-owned wait record resets with the attempt too — a fresh
+    // attempt re-earns the wait on fresh proof; the prior generation's wait must
+    // not carry over to trust a new tombstone.
     expect(freshAttemptGeneration()).toEqual({
       generation: { increment: 1 },
       attemptEvidenceWatermark: null,
@@ -805,6 +809,7 @@ describe("legacy fallback and snapshot lifecycle (#1249)", () => {
       dispatchedGeneration: null,
       dispatchedAt: null,
       deferredHeadSha: null,
+      reviewWaitHeadSha: null,
     });
   });
 });

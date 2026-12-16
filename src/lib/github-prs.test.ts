@@ -64,9 +64,16 @@ function review(login: string, state: string, submittedAt: string) {
 
 // #1871: a review record carrying the fields `fetchPullRequestReviewWaitState`
 // derives the approval-at-head fact from (id for the tie-break, commit_id for
-// the current-head check).
-function waitReview(id: number, login: string, state: string, submittedAt: string, commitId: string) {
-  return { id, user: { login }, state, submitted_at: submittedAt, commit_id: commitId };
+// the current-head check, body for the #1833 handoff envelope).
+function waitReview(
+  id: number,
+  login: string,
+  state: string,
+  submittedAt: string,
+  commitId: string,
+  body?: string,
+) {
+  return { id, user: { login }, state, submitted_at: submittedAt, commit_id: commitId, body };
 }
 
 beforeAll(() => {
@@ -335,6 +342,37 @@ describe("fetchPullRequestReviewWaitState (#1871)", () => {
     });
   }
 
+  // #1871: the wait certifies only a CONFIGURED reviewer's APPROVED review whose
+  // body carries a valid #1833 current-head handoff with zero PR-owned signals
+  // (a hold). This is that zero-signal hold container bound to the head.
+  function approveHoldBody(headSha: string): string {
+    const doc = {
+      schema: "review-handoff/v1",
+      review_id: "r-approve",
+      head_sha: headSha,
+      verdict: "request_changes",
+      review_result: "partial",
+      required_checks: "incomplete",
+      items: [],
+      items_total: 0,
+      items_truncated: false,
+      unresolved_requirement_ids: [],
+      unresolved_required_checks: [],
+      unresolved_review_obligations: [],
+      derived_obligation_state: "unavailable",
+    };
+    return `<!-- ai-pr-reviewer-handoff:v1 -->\n\`\`\`json\n${JSON.stringify(doc)}\n\`\`\``;
+  }
+
+  // #1871: the approval fact certifies only a configured reviewer identity, so
+  // the approval-at-head tests configure the logins they exercise.
+  beforeEach(() => {
+    process.env.PR_REVIEWER_IDENTITIES = "saffron[bot],human-reviewer";
+  });
+  afterEach(() => {
+    delete process.env.PR_REVIEWER_IDENTITIES;
+  });
+
   it("reports the live head, the approval-at-head fact, and the CI verdict", async () => {
     mockWaitState({ headSha: "bbb2", reviews: [], checkRuns: [] });
 
@@ -342,6 +380,7 @@ describe("fetchPullRequestReviewWaitState (#1871)", () => {
       headSha: "bbb2",
       approvalAtHead: false,
       checkStatus: "green",
+      reviews: [],
     });
   });
 
@@ -359,7 +398,7 @@ describe("fetchPullRequestReviewWaitState (#1871)", () => {
       headSha: "bbb2",
       reviews: [
         waitReview(100, "human-reviewer", "CHANGES_REQUESTED", T1, "aaa1"),
-        waitReview(200, "saffron[bot]", "APPROVED", T2, "bbb2"),
+        waitReview(200, "saffron[bot]", "APPROVED", T2, "bbb2", approveHoldBody("bbb2")),
       ],
       checkRuns: [],
     });
@@ -402,7 +441,7 @@ describe("fetchPullRequestReviewWaitState (#1871)", () => {
       headSha: "bbb2",
       reviews: [
         waitReview(100, "human-reviewer", "CHANGES_REQUESTED", T1, "bbb2"),
-        waitReview(200, "human-reviewer", "APPROVED", T2, "bbb2"),
+        waitReview(200, "human-reviewer", "APPROVED", T2, "bbb2", approveHoldBody("bbb2")),
       ],
       checkRuns: [],
     });
@@ -449,13 +488,14 @@ describe("fetchPullRequestReviewWaitState (#1871)", () => {
       headSha: "bbb2",
       approvalAtHead: null,
       checkStatus: "green",
+      reviews: null,
     });
   });
 
   it("reports a failing CI verdict at the head", async () => {
     mockWaitState({
       headSha: "bbb2",
-      reviews: [waitReview(200, "saffron[bot]", "APPROVED", T1, "bbb2")],
+      reviews: [waitReview(200, "saffron[bot]", "APPROVED", T1, "bbb2", approveHoldBody("bbb2"))],
       checkRuns: [{ status: "completed", conclusion: "failure" }],
     });
 
