@@ -12,8 +12,8 @@ import {
   describeReviewWaitSuppression,
   dropLedgerSupersededEntries,
   hasActionablePostDispatchEvidence,
-  hasReviewOrCommentEvidence,
   listDurablePostDispatchEntries,
+  reviewWaitRecordHead,
   type PostDispatchReopenContext,
 } from "./evidence";
 import { attemptHeadAdvanced, externalWaitCooldownMs, maxPrFixStagnation } from "./external-wait";
@@ -422,15 +422,19 @@ export async function markPrFixItem(
     : [];
   // #1871: the review-owned wait context. The authoritative read runs
   // OUTSIDE any transaction (like the gate's own head fetch) and only when it
-  // can decide anything: a FIXED settlement whose evidence set carries
-  // review/comment entries AND whose row observed head movement past the
-  // attempt baseline (without observed movement the attempt published no
-  // candidate, the proof can never hold, and no forge call is made). Fail
-  // closed: an unreadable state is null and the gate keeps the #1119 as-is
-  // actionability — an unreadable forge never suppresses work.
-  const buildReopenContext = async (row: any, entries: string[]): Promise<PostDispatchReopenContext | undefined> => {
-    if (!reopenEligible || entries.length === 0) return undefined;
-    if (!hasReviewOrCommentEvidence(entries)) return undefined;
+  // can decide anything: a FIXED settlement whose row observed head movement
+  // past the attempt baseline (without observed movement the attempt published
+  // no candidate, the proof can never hold, and no forge call is made). The
+  // read feeds BOTH decisions: the reopen gate's suppression proof AND the
+  // `reviewWaitHeadSha` record the settled row writes — the record is the
+  // durable identity the enqueue #940 tombstone net reads, so it is evaluated
+  // even when the evidence set carries no review/comment entries (the #1866
+  // shape: the standing request predates the hand-out, and the wait retires
+  // the WORK, not the request). Fail closed: an unreadable state is no proof
+  // and no record — an unreadable forge never suppresses work and never mints
+  // a trusted tombstone.
+  const buildWaitContext = async (row: any): Promise<PostDispatchReopenContext | undefined> => {
+    if (!reopenEligible) return undefined;
     const baseline = row.attemptHeadSha ?? row.headSha;
     if (!attemptHeadAdvanced(row.headSha, baseline)) {
       return { candidatePublished: false, authoritative: null };
@@ -441,10 +445,19 @@ export async function markPrFixItem(
       authoritative,
     };
   };
-  const initialReopenContext = await buildReopenContext(existing, settleEvidenceEntries);
+  const initialWaitContext = await buildWaitContext(existing);
+  // #1871: the settled row records the review-owned wait on the SAME guarded
+  // write as the settlement — the candidate head the proof positively holds at.
+  // A FIXED settle whose proof does not hold records nothing (null), so a
+  // re-settle never carries an unproven wait forward.
+  const initialWaitRecordHead =
+    nextStatus === "FIXED" ? reviewWaitRecordHead(settleEvidenceEntries, initialWaitContext) : null;
+  if (nextStatus === "FIXED") {
+    data.reviewWaitHeadSha = initialWaitRecordHead;
+  }
   const reopenOnPostDispatch =
     reopenEligible &&
-    (await hasActionablePostDispatchEvidence(settleEvidenceEntries, input.repo, input.pr, initialReopenContext));
+    (await hasActionablePostDispatchEvidence(settleEvidenceEntries, input.repo, input.pr, initialWaitContext));
   // The initial reopen attempt can miss its keys/generation pin when evidence
   // is recorded between the check above and the write. That is not a
   // generation-mismatch: fall into the bounded re-decision loop below rather
@@ -547,6 +560,9 @@ export async function markPrFixItem(
     // Terminal: the recorded entries are moot; clear them (#1119). The
     // #1253 recovery bookkeeping dies with the item's active life too.
     data.postDispatchEvidenceKeys = [];
+    // #1871: a terminal disposition clears the review-owned wait record — a
+    // later requeue is a fresh attempt that re-earns it on fresh proof.
+    data.reviewWaitHeadSha = null;
     data.outcome = null;
     data.decisionDetail = null;
     data.staleDisposition = false;
@@ -771,7 +787,14 @@ export async function markPrFixItem(
           status: nextStatus,
           lane: row.lane,
           outcome: row.outcome ?? resolvePrFixOutcome(nextStatus, input.outcome),
-          note: input.alreadyAddressed ? alreadyAddressedHistoryNote(input) : input.note ?? undefined,
+          note: [
+            input.alreadyAddressed ? alreadyAddressedHistoryNote(input) : input.note,
+            // #1871: a settle that recorded the review-owned wait says WHY in
+            // its own history row; every other shape keeps the caller's note.
+            describeReviewWaitSuppression(settleEvidenceEntries, initialWaitContext),
+          ]
+            .filter(Boolean)
+            .join(" ") || undefined,
         },
       });
       return row;
@@ -826,7 +849,7 @@ export async function markPrFixItem(
     // #1871: the re-decision rebuilds the review-owned wait context from the
     // fresh row, so evidence that landed in the gap re-decides the proof too
     // — a suppressed set that gains feedback at the current head reopens.
-    const freshReopenContext = await buildReopenContext(fresh, freshEntries);
+    const freshReopenContext = await buildWaitContext(fresh);
     if (reopenEligible && (await hasActionablePostDispatchEvidence(freshEntries, input.repo, input.pr, freshReopenContext))) {
       const reopened = await client.$transaction(async (tx) =>
         writeReopen(tx, fresh, " Post-dispatch evidence landed while this settlement was in flight."),
@@ -853,7 +876,17 @@ export async function markPrFixItem(
           postDispatchEvidenceKeys: { equals: freshCacheKeys },
           ...stickySettlementStatusFilter,
         },
-        data: { ...data, postDispatchEvidenceKeys: [] },
+        data: {
+          ...data,
+          postDispatchEvidenceKeys: [],
+          // #1871: the re-decision re-earns the wait record from the fresh
+          // row and fresh entries — a proof that stopped holding in the gap
+          // writes no record, and one that newly holds writes its candidate
+          // head. Non-FIXED settles never touch the column.
+          ...(nextStatus === "FIXED"
+            ? { reviewWaitHeadSha: reviewWaitRecordHead(freshEntries, freshReopenContext) }
+            : {}),
+        },
       });
       if (count !== 1) return null;
       const row = await tx.prFixQueueItem.findUnique({ where: { id: fresh.id } });

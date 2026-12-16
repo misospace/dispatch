@@ -22,8 +22,25 @@ const { surfacingMocks, githubPrsMocks } = vi.hoisted(() => ({
     fetchPullRequestHeadSha: vi.fn(async (_repo: string, _pr: number): Promise<string | null> => null),
     fetchPullRequestState: vi.fn(async (_repo: string, _pr: number): Promise<{ state: string | null; mergedAt: string | null }> => ({ state: null, mergedAt: null })),
     // #1871: the authoritative review-wait read. Default null (unreadable)
-    // keeps every pre-#1871 test on the legacy #1119 actionability.
-    reviewWaitState: { current: null as null | { headSha: string; approvalAtHead: boolean | null; checkStatus: "green" | "failing" | "unknown" } },
+    // keeps every pre-#1871 test on the legacy #1119 actionability. `reviews`
+    // carries the live reviews the approval fact was derived from; the wait
+    // proof consumes a recorded review entry only when its owner superseded it
+    // at the candidate head, so an entry-consuming test must supply them.
+    reviewWaitState: {
+      current: null as null | {
+        headSha: string;
+        approvalAtHead: boolean | null;
+        checkStatus: "green" | "failing" | "unknown";
+        reviews?: Array<{
+          id: number | null;
+          user: string | null;
+          state: string | null;
+          submittedAt: string | null;
+          commitId: string | null;
+          body: string | null;
+        }> | null;
+      },
+    },
     fetchPullRequestReviewWaitState: vi.fn(async (): Promise<any> => githubPrsMocks.reviewWaitState.current),
   },
 }));
@@ -793,14 +810,18 @@ describe("work generation identity (#1044)", () => {
     expect(reopened.generation).toBe(2);
   });
 
-  it("keeps generation when known evidence is re-observed on a FIXED item whose head moved", async () => {
-    // A real fix landed — the FIXED tombstone is trusted and the #25
-    // anti-churn rule keeps the item resolved. No fresh work exists to
-    // identify, so the generation stays put.
+  it("keeps generation when known evidence is re-observed on a FIXED item whose head moved under a recorded wait", async () => {
+    // A real fix landed AND the settlement positively established the
+    // review-owned wait at the candidate head (the `reviewWaitHeadSha`
+    // record names the observed head): the FIXED tombstone is trusted and
+    // the #25 anti-churn rule keeps the item resolved. No fresh work exists
+    // to identify, so the generation stays put.
     await enqueuePrFixItem(client, {
       repo: "org/repo", pr: 13, lane: "NORMAL", reason: "r", feedback: "f", evidenceKey: "review:1", headSha: "oldsha",
     });
     await markPrFixItem(client, { repo: "org/repo", pr: 13, status: "FIXED" });
+    // The positively established wait names the observed head (#1871).
+    client.items[0].reviewWaitHeadSha = "newsha";
 
     const again = await enqueuePrFixItem(client, {
       repo: "org/repo", pr: 13, lane: "NORMAL", reason: "r", feedback: "f", evidenceKey: "review:1", headSha: "newsha",
@@ -1271,10 +1292,12 @@ describe("enqueuePrFixItem evidence dedupe", () => {
     expect(client.history.length).toBeGreaterThan(before);
   });
 
-  it("does NOT reopen a FIXED item whose head SHA has moved (a real fix happened)", async () => {
-    // The companion case: the FIXED tombstone is real — the workload pushed a
-    // commit and the PR head moved. The sync re-detecting the same evidence
-    // is the standard pinchflat#25 loop and must NOT resurrect the item.
+  it("does NOT reopen a FIXED item whose head SHA has moved under a recorded wait (a real fix happened)", async () => {
+    // The companion case: the workload pushed a commit AND the settlement
+    // positively established the review-owned wait at the candidate head
+    // (#1871 — a head move alone never makes the tombstone trusted). The
+    // sync re-detecting the same evidence is the standard pinchflat#25 loop
+    // and must NOT resurrect the item.
     const client = makeClient();
     const firstInput = {
       repo: "o/r", pr: 3, lane: "NORMAL", type: "REVIEW_FEEDBACK",
@@ -1282,6 +1305,8 @@ describe("enqueuePrFixItem evidence dedupe", () => {
     };
     await enqueuePrFixItem(client, firstInput);
     await markPrFixItem(client, { repo: "o/r", pr: 3, status: "FIXED" });
+    // The positively established wait names the observed head.
+    client.items[0].reviewWaitHeadSha = "newsha";
 
     // Same evidence, but head SHA is now different — the workload pushed.
     const reopened = await enqueuePrFixItem(client, { ...firstInput, headSha: "newsha" });
@@ -2401,6 +2426,7 @@ describe("post-dispatch evidence reopens the attempt (#1119)", () => {
     surfacingMocks.surfacePrFixUnblocked.mockResolvedValue({ labelRemoved: true, commentUpdated: true, errors: [] });
     githubPrsMocks.fetchPullRequestHeadSha.mockReset();
     githubPrsMocks.fetchPullRequestHeadSha.mockResolvedValue(null);
+    githubPrsMocks.reviewWaitState.current = null;
   });
 
   it("evidence arriving before hand-out stays the same attempt", async () => {
@@ -2781,7 +2807,7 @@ describe("post-dispatch evidence reopens the attempt (#1119)", () => {
   it("evidence landing in the settlement gap beats a held review-owned wait (#1871)", async () => {
     await enqueuePrFixItem(client, {
       repo: "org/repo", pr: 36, lane: "NORMAL", reason: "r", feedback: "f1",
-      evidenceKey: "review:1", headSha: "H1",
+      evidenceKey: "review:1", headSha: "aaaa1111",
     });
     client.items[0].dispatchedGeneration = client.items[0].generation;
     // The attempt publishes a candidate: sync observes the same evidence at
@@ -2789,26 +2815,45 @@ describe("post-dispatch evidence reopens the attempt (#1119)", () => {
     // not).
     await enqueuePrFixItem(client, {
       repo: "org/repo", pr: 36, lane: "NORMAL", reason: "r", feedback: "f1",
-      evidenceKey: "review:1", headSha: "H2",
+      evidenceKey: "review:1", headSha: "bbbb2222",
     });
-    expect(client.items[0].headSha).toBe("H2");
+    expect(client.items[0].headSha).toBe("bbbb2222");
     // A post-dispatch review entry at the PRE-candidate head.
     await enqueuePrFixItem(client, {
       repo: "org/repo", pr: 36, lane: "NORMAL", reason: "r", feedback: "f2",
-      evidenceKey: "review:2", headSha: "H1",
+      evidenceKey: "review:2", headSha: "aaaa1111",
     });
-    expect(client.items[0].postDispatchEvidenceKeys).toEqual(["review:2@H1"]);
+    expect(client.items[0].postDispatchEvidenceKeys).toEqual(["review:2@aaaa1111"]);
+    // Sync re-observes the candidate head (known, sticky — no new entry), so
+    // the row's observed head stands at the candidate while the recorded entry
+    // still names the pre-candidate head.
+    await enqueuePrFixItem(client, {
+      repo: "org/repo", pr: 36, lane: "NORMAL", reason: "r", feedback: "f1",
+      evidenceKey: "review:1", headSha: "bbbb2222",
+    });
+    expect(client.items[0].headSha).toBe("bbbb2222");
+    expect(client.items[0].postDispatchEvidenceKeys).toEqual(["review:2@aaaa1111"]);
     // The forge accepts the candidate: the review-owned wait proof is about to
-    // hold (APPROVED + green at the candidate head).
-    githubPrsMocks.reviewWaitState.current = { headSha: "H2", approvalAtHead: true, checkStatus: "green" };
-    githubPrsMocks.fetchPullRequestHeadSha.mockResolvedValue("H2");
+    // hold (APPROVED + green at the candidate head), and the recorded entry's
+    // review was superseded by its owner's own later review AT the candidate
+    // head — the only consumption proof the wait accepts (#1871 review).
+    githubPrsMocks.reviewWaitState.current = {
+      headSha: "bbbb2222",
+      approvalAtHead: true,
+      checkStatus: "green",
+      reviews: [
+        { id: 2, user: "reviewer-b", state: "CHANGES_REQUESTED", submittedAt: "2026-10-10T10:00:00Z", commitId: "aaaa1111", body: null },
+        { id: 21, user: "reviewer-b", state: "APPROVED", submittedAt: "2026-10-10T11:00:00Z", commitId: "bbbb2222", body: null },
+      ],
+    };
+    githubPrsMocks.fetchPullRequestHeadSha.mockResolvedValue("bbbb2222");
 
     // Fresh feedback AT the candidate head lands in the read→write gap, right
     // before the guarded settlement write. The held wait must NOT absorb it:
     // the re-decision re-reads the fresh keys, the entry at the current head
     // defeats the proof, and the settlement reopens instead of retiring.
     client.hooks.beforeUpdateMany = () => {
-      client.items[0].postDispatchEvidenceKeys = ["review:2@H1", "review:3@H2"];
+      client.items[0].postDispatchEvidenceKeys = ["review:2@aaaa1111", "review:3@bbbb2222"];
     };
 
     const result = await markPrFixItem(client, {

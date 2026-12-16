@@ -314,12 +314,14 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // #1871: "not moved" is measured against the attempt's IMMUTABLE
         // baseline (`attemptHeadSha`, legacy `headSha` fallback) — the same
         // baseline the settlement-side head-moved guard uses — never against
-        // the mutable last-observed `headSha`. A FIXED row whose attempt
-        // published a candidate (the head advanced past the baseline) carries
-        // a trusted tombstone: comparing against `headSha` read "unchanged"
-        // one sweep after the worker's push (the last observation already
-        // named the candidate head) and re-dispatched the addressed feedback
-        // while the human re-review was pending.
+        // the mutable last-observed `headSha`. A head move alone NEVER makes
+        // the tombstone trusted: an unrelated push, or a settlement without an
+        // authoritative approving review, must not permanently suppress
+        // recovery of known actionable evidence at the newer head. The FIXED
+        // row stays trusted ONLY while the settlement-recorded review-owned
+        // wait (`reviewWaitHeadSha`, written when the wait proof positively
+        // holds) names the observed head — and a reopened row re-earns the
+        // wait on fresh proof.
         //
         // #1249: when the enqueue carries durable evidence fields, KNOWN means
         // the ledger holds this identity at an UNCHANGED version — not mere
@@ -358,18 +360,31 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // #1871: measured against the attempt's immutable baseline, never the
         // mutable last-observed head (see the #940 note above).
         const attemptBaseline = snapshot.attemptHeadSha ?? snapshot.headSha;
-        const headShaUnchanged =
-          snapshot.status === "FIXED" &&
-          !!attemptBaseline &&
-          typeof input.headSha === "string" &&
-          attemptBaseline === input.headSha;
+        const observedHead = typeof input.headSha === "string" ? input.headSha : null;
+        const headMovedPastBaseline =
+          !!attemptBaseline && observedHead !== null && attemptBaseline !== observedHead;
+        // #1871 review: the tombstone is trusted ONLY while the
+        // settlement-recorded review-owned wait names the observed head —
+        // head movement alone is never proof the findings were addressed.
+        const waitRecordedAtObservedHead =
+          typeof snapshot.reviewWaitHeadSha === "string" &&
+          snapshot.reviewWaitHeadSha.length > 0 &&
+          observedHead !== null &&
+          snapshot.reviewWaitHeadSha === observedHead;
+        const trustedReviewWaitTombstone = headMovedPastBaseline && waitRecordedAtObservedHead;
         // #1303: the #940 net reopens on re-observed ACTIONABLE evidence only.
         // A non-actionable version of a known identity (`evidenceActionable
         // === false`, e.g. a re-read review in an APPROVED/DISMISSED/COMMENTED
         // state) at a FIXED/unchanged head falls through to the sticky
         // `isKnownEvidence` branch (control 4) — the tombstone stays closed.
         const reopenFixStale =
-          identityKnown && headShaUnchanged && !isConditionKind && !isNonActionableVersion;
+          snapshot.status === "FIXED" &&
+          !!attemptBaseline &&
+          observedHead !== null &&
+          identityKnown &&
+          !isConditionKind &&
+          !isNonActionableVersion &&
+          !trustedReviewWaitTombstone;
 
         // #1575: a REBASE conflict episode is closed by the conflict CLEARING
         // (`clearResolvedConflictItems`), not by an attempt settling. A re-read
@@ -1169,8 +1184,12 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // #1817: the audit trail must say WHY the row left the review lane.
         historyData.note = `CONFLICTING observation routed the row onto the mechanical REBASE lane (#1817): the row's review evidence is verifiably cleared (${decided.reviewReconciliation?.reason ?? "no standing findings"}).`;
       } else if (decided.reopenFixStale) {
-        // #1871: the note names the baseline the head was measured against.
-        historyData.note = `Reopened: PR head unchanged since the attempt baseline (${snapshot.attemptHeadSha ?? snapshot.headSha}); re-detected evidence on a no-progress tombstone (#940, #1871).`;
+        // #1871: the note names which arm reopened — the no-progress baseline
+        // (nothing was published) or the untrusted tombstone (the head moved,
+        // but no review-owned wait is recorded at the observed head).
+        historyData.note = attemptHeadAdvanced(input.headSha, snapshot.attemptHeadSha ?? snapshot.headSha)
+          ? `Reopened: no review-owned wait recorded at the observed head; re-detected evidence on an untrusted tombstone — head movement alone never retires known evidence (#940, #1871).`
+          : `Reopened: PR head unchanged since the attempt baseline (${snapshot.attemptHeadSha ?? snapshot.headSha}); re-detected evidence on a no-progress tombstone (#940, #1871).`;
       } else if (decided.statusNote && decided.recoveryNote) {
         // #1253: a cap-flipped reactivation carries BOTH notes — the
         // recovery rationale and the cap park — composed deterministically

@@ -1,7 +1,13 @@
 import { extractUrlsFromText } from "../pr-fix-surfacing";
-import { fetchPullRequestHeadSha, type PullRequestReviewWaitState } from "../github-prs";
+import { fetchPullRequestHeadSha, type PullRequestReview, type PullRequestReviewWaitState } from "../github-prs";
 import { isPrFixEvidenceKind, ledgerRowsToPostDispatchEntries, normalizeEvidenceContentSignature } from "../pr-fix-evidence";
-import { isReviewEvidenceKind, type ReviewEvidenceLedgerIdentity } from "./review-reconciliation";
+import {
+  identityObjectId,
+  isReviewEvidenceKind,
+  supersededByOwnersLaterReview,
+  type ReviewEvidenceLedgerIdentity,
+  type ReviewEvidenceLiveReview,
+} from "./review-reconciliation";
 import { type PrFixQueueClient } from "./client";
 import { laneLabel, parseEvidenceObservedAt } from "./shared";
 import { type EnqueuePrFixInput } from "./inputs";
@@ -288,7 +294,10 @@ function parsePostDispatchEvidenceEntry(entry: string): { eventType: string; hea
  * attempt published a candidate. `authoritative` is the bounded forge read the
  * caller fetched OUTSIDE any transaction (null: not read or unreadable — the
  * review-owned wait proof is then unavailable and review entries keep the
- * #1119 as-is actionability).
+ * #1119 as-is actionability). The same context feeds the wait RECORD: the
+ * settlement writes `reviewWaitHeadSha` on the FIXED row only when the record
+ * predicate below positively holds, and that record is the durable identity
+ * the enqueue #940 tombstone net reads.
  */
 export interface PostDispatchReopenContext {
   candidatePublished: boolean;
@@ -298,36 +307,51 @@ export interface PostDispatchReopenContext {
 /** The ledger/entry event kinds that carry reviewer findings (#1871). */
 const REVIEW_OR_COMMENT_EVENT_TYPES = new Set(["review", "review_comment", "comment"]);
 
-/**
- * Whether any entry is a review/comment kind — the only kinds the #1871
- * review-owned wait proof can suppress. The settlement uses this to decide
- * whether the authoritative read can change anything at all.
- */
-export function hasReviewOrCommentEvidence(entries: readonly string[]): boolean {
-  return entries.some((entry) =>
-    REVIEW_OR_COMMENT_EVENT_TYPES.has(parsePostDispatchEvidenceEntry(entry).eventType),
-  );
+/** Project one live forge review to the reconciliation's shape (#1871). */
+function toLiveReview(review: PullRequestReview): ReviewEvidenceLiveReview {
+  return {
+    id: review.id == null ? "" : String(review.id),
+    actorLogin: review.user,
+    state: review.state,
+    commitId: review.commitId,
+    submittedAt: review.submittedAt,
+  };
 }
 
 /**
- * #1871: the review-owned wait proof. It suppresses post-dispatch
- * review/comment entries ONLY when every fact is positively proven:
- * - the settling attempt published a candidate (the head advanced past the
- *   attempt's baseline);
- * - the authoritative head is readable, an approval at that head stands as the
- *   effective disposition (the newest disposition-bearing review is an APPROVED
- *   review at that head — a stale changes-request at an older head does not
- *   block it, a current changes-request does), and CI at that head is green
- *   (no failing check, none in flight);
- * - no review/comment entry names the current head or an unrecorded head —
- *   feedback observed AT the candidate (or at a head we never recorded) is new
- *   work and must reopen.
- * Every unproven fact keeps the entries actionable (#1119): the proof exists to
- * retire ADDRESSED feedback while the human re-review is pending, never to
- * silence a forge read failure or a fresh finding.
+ * Whether a post-dispatch entry's review is AUTHORITATIVELY consumed (#1871
+ * review): its review identity matches a live review whose OWN owner submitted
+ * a newer disposition-bearing review at the candidate head — the #1817
+ * supersession convention, never head inequality. Only a `review` identity can
+ * be matched: an inline thread (`review_comment`) or issue comment carries no
+ * review the owner can withdraw with a later review, so it is never consumable
+ * here and keeps reopening. Unreadable live reviews consume nothing.
  */
-function reviewWaitProofHolds(
-  parsed: ReadonlyArray<{ eventType: string; head: string }>,
+function entryReviewConsumed(
+  entry: { eventType: string; key: string },
+  liveReviews: readonly ReviewEvidenceLiveReview[],
+  headSha: string,
+): boolean {
+  if (entry.eventType !== "review") return false;
+  const objectId = identityObjectId(entry.key);
+  if (!objectId) return false;
+  const live = liveReviews.find((review) => review.id === objectId);
+  if (!live || !live.actorLogin) return false;
+  return supersededByOwnersLaterReview(live, liveReviews, headSha);
+}
+
+/**
+ * The wait facts every proof shape shares (#1871): the settling attempt
+ * published a candidate; the authoritative head is readable; an approval at
+ * that head stands as the effective disposition (a configured reviewer's
+ * newest disposition is an APPROVED review at that head with a valid #1833
+ * zero-signal envelope; a current changes-request blocks); CI at that head is
+ * green; and no review/comment entry names the current head or an unrecorded
+ * head — feedback AT the candidate is new work. Every unproven fact reads
+ * false: the proof fails closed and the entries keep their #1119 actionability.
+ */
+function reviewWaitFactsHold(
+  parsed: ReadonlyArray<{ eventType: string; head: string; key: string }>,
   context: PostDispatchReopenContext | undefined,
 ): boolean {
   if (!context?.candidatePublished) return false;
@@ -335,34 +359,101 @@ function reviewWaitProofHolds(
   if (!authoritative) return false;
   if (authoritative.approvalAtHead !== true) return false;
   if (authoritative.checkStatus !== "green") return false;
+  const head = authoritative.headSha.toLowerCase();
+  return !parsed.some(
+    (entry) =>
+      REVIEW_OR_COMMENT_EVENT_TYPES.has(entry.eventType) &&
+      (entry.head === "unknown" || entry.head.toLowerCase() === head),
+  );
+}
+
+/**
+ * #1871: the review-owned wait proof. It suppresses post-dispatch
+ * review/comment entries ONLY when every fact is positively proven:
+ * - the shared wait facts (`reviewWaitFactsHold`);
+ * - at least one review/comment entry exists to suppress;
+ * - EVERY remaining entry is authoritatively consumed: its review is
+ *   superseded by its owner's own later review at the candidate head (#1817
+ *   convention). A head move alone proves nothing — a comment that first
+ *   arrived after the hand-out may never have been seen by the worker, so
+ *   head inequality is never consumption proof (#1871 review).
+ * Every unproven fact keeps the entries actionable (#1119): the proof exists
+ * to retire ADDRESSED feedback while the human re-review is pending, never to
+ * silence a forge read failure or a fresh finding.
+ */
+function reviewWaitProofHolds(
+  parsed: ReadonlyArray<{ eventType: string; head: string; key: string }>,
+  context: PostDispatchReopenContext | undefined,
+): boolean {
+  if (!reviewWaitFactsHold(parsed, context)) return false;
+  const authoritative = context?.authoritative;
+  if (!authoritative) return false;
   const reviewEntries = parsed.filter((entry) =>
     REVIEW_OR_COMMENT_EVENT_TYPES.has(entry.eventType),
   );
   if (reviewEntries.length === 0) return false;
-  const head = authoritative.headSha.toLowerCase();
-  return !reviewEntries.some((entry) => entry.head === "unknown" || entry.head.toLowerCase() === head);
+  const liveReviews = authoritative.reviews
+    ? authoritative.reviews.map(toLiveReview)
+    : null;
+  if (!liveReviews) return false;
+  return reviewEntries.every((entry) =>
+    entryReviewConsumed(entry, liveReviews, authoritative.headSha),
+  );
 }
 
 /**
- * #1871: the deterministic audit reason for a settlement that landed while
- * review-owned-wait-suppressed post-dispatch review/comment entries were
- * recorded. Null when the proof does not suppress every review/comment entry
- * (the caller keeps the #1119 canned note). Pure: mirrors the gate's proof,
- * no reads.
+ * #1871: the candidate head a FIXED settlement records as its review-owned
+ * wait (`PrFixQueueItem.reviewWaitHeadSha`), or null when the record must not
+ * be written. The record predicate is the shared wait facts PLUS authoritative
+ * consumption of every recorded review/comment entry (vacuously true when none
+ * exist — the #1866 shape, where the standing request predates the hand-out
+ * and the wait retires the WORK, not the request). The enqueue #940 tombstone
+ * net reads the record: a FIXED row whose head moved past its attempt baseline
+ * is a trusted tombstone ONLY while the record names the observed head.
+ */
+export function reviewWaitRecordHead(
+  entries: readonly string[],
+  context: PostDispatchReopenContext | undefined,
+): string | null {
+  const parsed = entries.map((entry) => parsePostDispatchEvidenceEntry(entry));
+  if (!reviewWaitFactsHold(parsed, context)) return null;
+  const authoritative = context?.authoritative;
+  if (!authoritative) return null;
+  const reviewEntries = parsed.filter((entry) =>
+    REVIEW_OR_COMMENT_EVENT_TYPES.has(entry.eventType),
+  );
+  if (reviewEntries.length > 0) {
+    const liveReviews = authoritative.reviews
+      ? authoritative.reviews.map(toLiveReview)
+      : null;
+    if (!liveReviews) return null;
+    if (!reviewEntries.every((entry) => entryReviewConsumed(entry, liveReviews, authoritative.headSha))) {
+      return null;
+    }
+  }
+  return authoritative.headSha;
+}
+
+/**
+ * #1871: the deterministic audit reason for a settlement that recorded a
+ * review-owned wait. Null when the record predicate does not hold (the caller
+ * keeps the #1119 canned note for every other no-reopen shape). Pure: mirrors
+ * the gate's proof, no reads.
  */
 export function describeReviewWaitSuppression(
   entries: readonly string[],
   context: PostDispatchReopenContext | undefined,
 ): string | null {
-  if (entries.length === 0) return null;
-  const parsed = entries.map((entry) => parsePostDispatchEvidenceEntry(entry));
-  const reviewEntries = parsed.filter((entry) =>
-    REVIEW_OR_COMMENT_EVENT_TYPES.has(entry.eventType),
+  const head = reviewWaitRecordHead(entries, context);
+  if (!head) return null;
+  const reviewEntries = entries.filter((entry) =>
+    REVIEW_OR_COMMENT_EVENT_TYPES.has(parsePostDispatchEvidenceEntry(entry).eventType),
   );
-  if (reviewEntries.length === 0) return null;
-  if (!reviewWaitProofHolds(parsed, context)) return null;
-  const head = context?.authoritative?.headSha ?? "unknown";
-  return `Review-owned wait (#1871): the attempt published a candidate at head ${head}; the authoritative review decision is APPROVED with green CI and no review/comment entry names that head, so the ${reviewEntries.length} recorded entr${reviewEntries.length === 1 ? "y" : "ies"} predate the candidate and do not reopen it. Dispatch is intentionally not re-dispatching addressed feedback; a human re-review is the authoritative disposition — genuinely new actionable review feedback, comments, or failing required checks reopen work at the current head.`;
+  const retired =
+    reviewEntries.length === 0
+      ? "no review/comment feedback names the candidate"
+      : `no review/comment entry names the candidate and every recorded review entry is authoritatively superseded by its owner's own later review at that head, so the ${reviewEntries.length} recorded entr${reviewEntries.length === 1 ? "y" : "ies"} do not reopen it`;
+  return `Review-owned wait (#1871): the attempt published a candidate at head ${head}; the authoritative review decision is APPROVED with green CI, ${retired}. The row records the wait (reviewWaitHeadSha=${head}), so re-detected known evidence does not re-dispatch addressed feedback. Dispatch is intentionally not re-dispatching addressed feedback; a human re-review is the authoritative disposition — genuinely new actionable review feedback, comments at the candidate, or failing required checks reopen work at the current head.`;
 }
 
 /**
@@ -376,9 +467,11 @@ export function describeReviewWaitSuppression(
  *   with a check entry listed before the review still skips the fetch).
  *   #1871 refines the short-circuit ONLY when the caller supplies a
  *   `PostDispatchReopenContext`: a published candidate plus a positively
- *   proven APPROVED + green authoritative head with no feedback at that head
- *   retires the older review/comment entries into the review-owned wait
- *   instead of reopening (see `reviewWaitProofHolds`). Without a context the
+ *   proven APPROVED + green authoritative head retires older review/comment
+ *   entries into the review-owned wait ONLY when every entry is also
+ *   authoritatively consumed (its review superseded by its owner's own later
+ *   review at the candidate head) — head inequality alone is never consumption
+ *   proof (#1871 review); see `reviewWaitProofHolds`. Without a context the
  *   as-is actionability is unchanged.
  * - a check_run entry is actionable only when its recorded head is "unknown"
  *   (the check ran on a head we never recorded) or equals the PR's current
@@ -437,8 +530,10 @@ export async function hasActionablePostDispatchEvidence(
 
   // #1871: the review-owned wait. Older review/comment entries do not reopen a
   // settlement whose attempt published a candidate the forge positively accepts
-  // (APPROVED + green CI at the current head, no feedback at that head). Every
-  // other shape keeps the #1119 as-is actionability.
+  // (APPROVED + green CI at the current head) AND whose every recorded entry is
+  // authoritatively consumed (superseded by its owner's own later review at the
+  // candidate head — never head inequality alone). Every other shape keeps the
+  // #1119 as-is actionability.
   if (reviewWaitProofHolds(parsed, context)) return false;
   return true;
 }
