@@ -109,7 +109,7 @@ BEGIN
       AND "agentHandouts" = ARRAY['legacy-worker@2']::TEXT[]
       AND "handoutAcks" = ARRAY['legacy-worker@2']::TEXT[]
       AND array_length("handoutAckTimes", 1) = 1
-      AND "handoutReceipts" = ARRAY['hnd_deadbeefdeadbeef@legacy-worker@2']::TEXT[]
+      AND "handoutReceipts" = ARRAY['hnd_deadbeefdeadbeefdeadbeef@legacy-worker@2']::TEXT[]
       AND "dispatchedGeneration" = 2
       AND "dispatchedAt" IS NOT NULL
       AND "reviewWaitHeadSha" IS NULL
