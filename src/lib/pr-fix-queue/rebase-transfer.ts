@@ -74,7 +74,19 @@ import { rebaseExecutorAgentNames, rebaseExecutorClaimantExclusion, rebaseModelW
  *    state, recoverable through the standard #1569 operator paths with zero
  *    attempt burn) in the same pinned CAS write; a failed authoritative
  *    read declines the whole transfer to the ordinary safe hold.
- * 8. PHASES (#1676) — an accepted episode has two repair stages ahead of any
+ * 8. REVIEW-LANE REFUSALS (#1865) — a transfer-eligible refusal on an attempt
+ *    DISPATCHED as REVIEW_FEEDBACK (the fix-pr pre-flight refused the conflict
+ *    before pushing) does NOT decline to the ordinary blocked treatment: the
+ *    attempt provably made no progress, and a human hold would strand the row
+ *    the #1817 prerequisite flip exists to route. Behind the same fence (exact
+ *    live receipt, no concurrent writer, remote head verified unchanged) it
+ *    settles as a bounded no-progress settlement: one unit of the #1543
+ *    consecutive-stagnation budget, a park when the budget is exhausted, and a
+ *    fresh review attempt with room — arming the #1817 flip's guard so the next
+ *    CONFLICTING observation routes the conflict to the mechanical lane. Every
+ *    OTHER non-REBASE lane keeps the decline (a transferred fix attempt's
+ *    second semantic refusal settles ordinarily, #1675).
+ * 9. PHASES (#1676) — an accepted episode has two repair stages ahead of any
  *    human, and a deterministic refusal alone never skips the first:
  *      a. MODEL REPAIR — when the deployment declares a model-rebase worker
  *         (`DISPATCH_REBASE_MODEL_AGENTS`) AND the linked parent verifies
@@ -258,6 +270,12 @@ export type RebaseTransferResult =
   // mechanical receipt is settled, the bounded context is persisted, and the
   // row stays a fresh REBASE attempt only a model-authorized poll may take.
   | { action: "model_repair"; item: Record<string, unknown>; reason: string }
+  // #1865: a review-lane hand-out's structured refusal settled as a bounded
+  // no-progress attempt settlement — the consumed attempt paid one unit of the
+  // #1543 budget and the review work re-opened as a fresh attempt (the #1817
+  // flip's guard is armed). The caller reports the work as re-queued, not
+  // blocked.
+  | { action: "refusal_settled"; item: Record<string, unknown>; reason: string }
   | { action: "parked"; item: Record<string, unknown>; reason: string }
   // The report must NOT mutate the row (a concurrent writer owns it, or the
   // exact CAS lost a race) — a plain skip, not a settlement.
@@ -361,16 +379,30 @@ export async function transferRebaseEpisodeToFix(
     // Only a REBASE-dispatched attempt may transfer (#1327): the dispatched
     // lane is authoritative because the row's mutable `type` can be rewritten
     // by a re-observation mid-attempt.
-    if (normalizePrFixType(row.attemptType ?? row.type) !== "REBASE") {
+    // #1865: a REVIEW-lane hand-out's structured refusal is the one exception
+    // to the decline: the review attempt settled without progress (the
+    // pre-flight refused before pushing), and a human hold would strand the
+    // row the #1817 prerequisite flip exists to route. It settles as a bounded
+    // no-progress settlement below (after the receipt and head fences), armed
+    // by the same verification the transfer requires. Every OTHER non-REBASE
+    // lane keeps the decline: a transferred fix attempt's second semantic
+    // refusal settles ordinarily (#1675).
+    const dispatchedLane = normalizePrFixType(row.attemptType ?? row.type);
+    const reviewLaneRefusal = dispatchedLane === "REVIEW_FEEDBACK";
+    if (dispatchedLane !== "REBASE" && !reviewLaneRefusal) {
       return { action: "declined", reason: "the reported attempt was not dispatched as a REBASE attempt; ordinary blocked treatment applies" };
     }
     // Duplicate report / restart idempotence: the SAME episode already
     // transferred (this report or a twin settled earlier) never transfers
     // twice. The generation/status gate above already makes a stale replay
     // skip; this also catches a same-generation duplicate that raced past it.
+    // #1865: a review-lane refusal never consults the episode record — a stale
+    // episode marker from a superseded REBASE episode must not swallow the
+    // review attempt's refusal settlement (the generation gate owns the
+    // duplicate case for it).
     const baseline = row.attemptHeadSha ?? row.headSha ?? null;
     const episodeId = rebaseEpisodeIdentity(row.repo, row.pr, row.branch ?? null, baseline);
-    if (row.rebaseEpisodeTransferred === true && row.rebaseEpisodeId === episodeId) {
+    if (!reviewLaneRefusal && row.rebaseEpisodeTransferred === true && row.rebaseEpisodeId === episodeId) {
       return { action: "skipped", reason: `rebase transfer skipped: episode ${episodeId} is already transferred (duplicate report is inert)` };
     }
     // One-writer publication fence: another agent still holding a live
@@ -380,6 +412,10 @@ export async function transferRebaseEpisodeToFix(
     const receipts: string[] = Array.isArray(row.handoutReceipts) ? row.handoutReceipts : [];
     const handouts: string[] = Array.isArray(row.agentHandouts) ? row.agentHandouts : [];
     const acks: string[] = Array.isArray(row.handoutAcks) ? row.handoutAcks : [];
+    // #1865: the ack timestamps are pinned too — the settlement write clears
+    // them with the acks, so a concurrent ack landing in the read→write gap
+    // must miss the pin like every other hand-out-state change.
+    const ackTimes: string[] = Array.isArray(row.handoutAckTimes) ? row.handoutAckTimes : [];
     const owned = findHandoutReceipt(receipts, { agentName: agent, generation: input.generation, token });
     if (!owned) {
       return {
@@ -414,6 +450,132 @@ export async function transferRebaseEpisodeToFix(
       return {
         action: "declined",
         reason: `transfer refused: the PR remote head (${remote || "unknown"}) no longer matches the rebase attempt baseline (${expected || "unknown"}); a changed remote head must stop, never silently transfer`,
+      };
+    }
+    // #1865: the review-lane refusal settlement. The fence above IS the
+    // settlement authority: the row is QUEUED at the reported generation, the
+    // reporting agent holds the exact live hand-out receipt, no other writer is
+    // live at this generation, and the PR's remote head is verified unchanged
+    // against the attempt baseline — the refusal provably made no progress.
+    // The attempt consumes one unit of the #1543 consecutive-stagnation budget:
+    // an exhausted budget parks the row (bounded exhaustion, the same ladder
+    // every no-progress settlement uses), and a budget with room re-opens the
+    // review work as a fresh attempt with the review reason, feedback, lane and
+    // claimant untouched — so the #1817 prerequisite flip's guard arms on the
+    // next CONFLICTING observation instead of the row stranding on a human
+    // hold. The review lane's type/reason/feedback are NOT touched: the review
+    // work still stands; only the conflict waits for its prerequisite.
+    if (reviewLaneRefusal) {
+      const nextStagnation = (row.stagnationCount ?? 0) + 1;
+      const capped = nextStagnation >= maxPrFixStagnation();
+      const filesReported = input.refusal.conflictingFiles.length
+        ? input.refusal.conflictingFiles.join(", ")
+        : "none reported";
+      const historyNote = capped
+        ? `The review-lane attempt refused the merge conflict as non-mechanical and the consecutive-stagnation budget is exhausted at ${nextStagnation} (PR_FIX_MAX_STAGNATION=${maxPrFixStagnation()}), so the row parks instead of re-opening (#1865, #1543). Receipt settled: ${owned}. Conflicting files: ${filesReported}.`
+        : `The review-lane attempt refused the merge conflict as non-mechanical before pushing (the remote head is verified unchanged), so the attempt settles as a bounded no-progress settlement (#1543) at ${nextStagnation} and re-opens as a fresh review attempt: the #1817 prerequisite flip's guard is armed, and the next CONFLICTING observation routes the conflict to the mechanical REBASE lane while the review findings stay on the row (#1865). Receipt settled: ${owned}. Conflicting files: ${filesReported}.`;
+      // The CAS pins the FULL decision-input read set, like every other write
+      // in this module: a concurrent hand-out, ack, reclaim, requeue,
+      // re-observation, or settlement landing in the read→write gap no-ops the
+      // settlement and the loop re-decides from a fresh read.
+      const refusalCasWhere = {
+        id: row.id,
+        status: "QUEUED",
+        generation: input.generation,
+        dispatchedGeneration: input.generation,
+        attemptType: row.attemptType ?? null,
+        handoutReceipts: { equals: receipts },
+        agentHandouts: { equals: handouts },
+        handoutAcks: { equals: acks },
+        handoutAckTimes: { equals: ackTimes },
+        postDispatchEvidenceKeys: {
+          equals: Array.isArray(row.postDispatchEvidenceKeys) ? row.postDispatchEvidenceKeys : [],
+        },
+        headSha: row.headSha ?? null,
+        attemptHeadSha: row.attemptHeadSha ?? null,
+        branch: row.branch ?? null,
+        issue: row.issue ?? null,
+        author: row.author ?? null,
+        claimant: row.claimant ?? null,
+        claimantSource: row.claimantSource ?? null,
+        stagnationCount: row.stagnationCount ?? null,
+      };
+      const refusalData: Record<string, unknown> = capped
+        ? {
+            status: "PARKED",
+            // #1503: a bounded-exhaustion park never demotes the exclusive lane.
+            lane: preserveEscalationLane(row.lane),
+            outcome: "no_progress",
+            // #1543: record the exhausted count.
+            stagnationCount: nextStagnation,
+            decisionDetail: null,
+            // #1253: disposition audit stamp (review-lane refusal park).
+            disposedAt: new Date(),
+            disposedEvidence: null,
+            postDispatchEvidenceKeys: [],
+            agentHandouts: [],
+            externalWaitBy: null,
+            handoutAcks: [],
+            handoutAckTimes: [],
+            handoutReceipts: [],
+            attemptEvidenceWatermark: null,
+          }
+        : {
+            status: "QUEUED",
+            // #1503: the fresh review attempt keeps the exclusive lane.
+            lane: preserveEscalationLane(row.lane),
+            // The consumed attempt's generation, dispatch stamp, hand-out
+            // records and deferral baseline die with it (#1044, #1864, #495).
+            ...freshAttemptGeneration(),
+            fixAttempts: { increment: 1 },
+            // #1543: the refusal made no progress (the head is verified
+            // unchanged), so it consumes one unit of the budget.
+            stagnationCount: nextStagnation,
+            // The fresh attempt's baseline is the verified, unchanged remote
+            // head — the next settlement measures progress against it.
+            attemptHeadSha: remoteHead,
+            outcome: null,
+            decisionDetail: null,
+            staleDisposition: false,
+            disposedAt: null,
+            disposedEvidence: null,
+            postDispatchEvidenceKeys: [],
+            agentHandouts: [],
+            externalWaitBy: null,
+            handoutAcks: [],
+            handoutAckTimes: [],
+            handoutReceipts: [],
+          };
+      const { count } = await client.prFixQueueItem.updateMany({
+        where: refusalCasWhere,
+        data: refusalData,
+      });
+      if (count !== 1) {
+        // Lost the race; one more pass against a fresh read, then skip.
+        continue;
+      }
+      const settledRow = await client.prFixQueueItem.findUnique({ where: { id: row.id } });
+      await client.prFixHistory.create({
+        data: {
+          itemId: row.id,
+          action: "rebase_refusal",
+          status: refusalData.status as string,
+          lane: refusalData.lane as string,
+          outcome: capped ? "no_progress" : null,
+          note: historyNote,
+        },
+      });
+      if (capped) {
+        return {
+          action: "parked",
+          item: (settledRow ?? row) as Record<string, unknown>,
+          reason: `the review-lane conflict refusal settled against the stagnation budget (exhausted at ${nextStagnation}); the row parks instead of re-opening (#1865)`,
+        };
+      }
+      return {
+        action: "refusal_settled",
+        item: (settledRow ?? row) as Record<string, unknown>,
+        reason: `the review-lane conflict refusal settled as a bounded no-progress attempt (#1865): generation ${input.generation} consumed at stagnation ${nextStagnation}, the review work re-opens as a fresh attempt, and the #1817 prerequisite flip can route the conflict on the next CONFLICTING observation`,
       };
     }
     // #1676 phase routing. The persisted context, scoped to THIS episode, is the

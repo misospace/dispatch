@@ -17,11 +17,15 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 // every finding standing — the conservative shape.
 const githubPrsMocks = vi.hoisted(() => ({
   fetchPullRequestReviews: vi.fn(async (): Promise<any[] | null> => null),
+  // #1865: the review-lane refusal settlement verifies the PR's remote head
+  // before it consumes the attempt; the default answers the row's HEAD.
+  fetchPullRequestHeadSha: vi.fn(async (): Promise<string | null> => null),
 }));
 
 vi.mock("./github-prs", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./github-prs")>()),
   fetchPullRequestReviews: githubPrsMocks.fetchPullRequestReviews,
+  fetchPullRequestHeadSha: githubPrsMocks.fetchPullRequestHeadSha,
 }));
 
 import { enqueuePrFixItem, type PrFixQueueClient } from "./pr-fix-queue";
@@ -30,6 +34,8 @@ import { readMergeConflictFlag } from "./pr-fix-queue/handout";
 import { reviewFeedbackRebaseInstruction, rebaseWorkItem } from "./pr-fix-rebase";
 import { createFollowupPrTask } from "./agent-task";
 import { conditionEvidenceKey, computeEvidenceVersion, isActionableEvidenceVersion } from "./pr-fix-evidence";
+// #1865: the review-lane refusal settlement arms the #1817 flip's guard.
+import { NONMECHANICAL_CONFLICT_KIND, parseRebaseRefusal, transferRebaseEpisodeToFix } from "./pr-fix-queue/rebase-transfer";
 
 // ─── Fake client (extends the #1575 reopen-test fake) ────────────────────────
 
@@ -1101,5 +1107,108 @@ describe("prerequisite rebase routing for a conflicted review row (#1817)", () =
     expect(after.reason, "the review work's reason survives the repeat").toBe(first.reason);
     expect(after.feedback, "the conflict instruction wall is not appended on the repeat").toEqual(first.feedback);
     expect(after.conflictHeadSha, "the marker still tracks the conflict").toBe("c".repeat(40));
+  });
+});
+
+// ─── Review-lane conflict refusal arms the flip (#1865) ───────────────────────
+//
+// The #1817 flip needs PROOF the ordinary review attempt could not proceed:
+// the findings still stand AND the row already burned a settled attempt
+// without proven progress (#1543 stagnation). A review-fix attempt whose
+// pre-flight refuses the conflict as non-mechanical is exactly such a settled
+// no-progress attempt — and before #1865 its settlement declined to a human
+// BLOCKED hold without counting, so the flip's guard was never armed and the
+// conflicted review row stranded. The settlement now consumes one unit of the
+// budget; the next CONFLICTING observation arms the flip and routes the
+// conflict to the mechanical lane.
+
+describe("review-lane conflict refusal arms the #1817 flip (#1865)", () => {
+  const AGENT = "smurf";
+  const TOKEN = "hnd_1865cafe";
+  const REFUSAL = (() => {
+    const parsed = parseRebaseRefusal({
+      kind: NONMECHANICAL_CONFLICT_KIND,
+      conflictingFiles: ["src/lib/a.ts"],
+      explanation: "the hunks rewrite the same function",
+      baseRef: "main",
+      expectedRemoteHead: HEAD,
+    });
+    if (!parsed.ok) throw new Error("fixture refusal must parse");
+    return parsed.refusal;
+  })();
+
+  /** Seed the review row dispatched to AGENT at generation 1 with the live receipt. */
+  function seedDispatchedReviewRow(client: any, overrides: Record<string, unknown> = {}) {
+    return seedReviewRow(client, {
+      generation: 1,
+      dispatchedGeneration: 1,
+      dispatchedAt: new Date(Date.UTC(2026, 10, 8, 12, 30, 0)),
+      agentHandouts: [`${AGENT}@1`],
+      handoutAcks: [`${AGENT}@1`],
+      handoutAckTimes: [new Date(Date.UTC(2026, 10, 8, 12, 30, 5)).toISOString()],
+      handoutReceipts: [`${TOKEN}@${AGENT}@1`],
+      conflictState: "CONFLICTING",
+      conflictHeadSha: HEAD,
+      conflictFlaggedAt: new Date(Date.UTC(2026, 10, 8, 12, 0, 0)),
+      ...overrides,
+    });
+  }
+
+  beforeEach(() => {
+    githubPrsMocks.fetchPullRequestReviews.mockReset();
+    githubPrsMocks.fetchPullRequestHeadSha.mockReset();
+  });
+
+  it("the refusal settlement arms the guard: the next CONFLICTING observation routes the row onto the REBASE lane", async () => {
+    const client = makeClient();
+    seedDispatchedReviewRow(client);
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestHeadSha.mockResolvedValue(HEAD);
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    // The review-fix attempt's pre-flight refuses the conflict as non-mechanical.
+    const settled = await transferRebaseEpisodeToFix(client as any, {
+      itemId: "item-review",
+      generation: 1,
+      agentName: AGENT,
+      handoutToken: TOKEN,
+      refusal: REFUSAL,
+    });
+    expect(settled.action).toBe("refusal_settled");
+    expect(client.items[0].stagnationCount, "the refusal counts toward #1543 stagnation").toBe(1);
+    expect(client.items[0].status).toBe("QUEUED");
+    expect(client.items[0].dispatchedGeneration).toBeNull();
+
+    // The next sync sweep re-observes the conflict: the findings still stand
+    // and the row now carries a settled no-progress attempt, so the #1817
+    // prerequisite flip arms and routes the conflict to the mechanical lane —
+    // the review work's reason/feedback stay on the row and become eligible
+    // again once the conflict clears.
+    await enqueuePrFixItem(client, conflictEnqueueInput(HEAD) as any);
+
+    const after = client.items[0];
+    expect(after.type, "the flip routes the row onto the mechanical REBASE lane").toBe("REBASE");
+    expect(after.status).toBe("QUEUED");
+    expect(after.reason, "the review work's reason is preserved").toBe("Review feedback needs fixes");
+    expect(after.feedback, "the review feedback is preserved").toEqual(["rename the helper"]);
+    expect(after.conflictState).toBe("CONFLICTING");
+    expect(after.stagnationCount, "the flip is routing-only; the counters stay").toBe(1);
+    expect(after.generation, "no fresh attempt is minted").toBe(2);
+  });
+
+  it("without the settlement the same observation keeps the #1689 collapse: the guard stays unarmed", async () => {
+    const client = makeClient();
+    seedDispatchedReviewRow(client);
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    // No settlement ran: the row still holds zero settled no-progress attempts.
+    expect(client.items[0].stagnationCount).toBe(0);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput(HEAD) as any);
+
+    const after = client.items[0];
+    expect(after.type, "the collapse keeps the review lane while the guard is unarmed").toBe("REVIEW_FEEDBACK");
+    expect(after.conflictState).toBe("CONFLICTING");
   });
 });
