@@ -666,6 +666,10 @@ export async function handleDispatchFixCommand(input: DispatchFixCommandInput): 
       type: "REVIEW_FEEDBACK",
       reason: "PR review: CHANGES_REQUESTED (operator handoff via /dispatch-fix)",
       feedback: reviewBody,
+      // #1901: the review author is the publisher of the handed-off body;
+      // recorded provenance lets the recovery gates apply the #1833 rule to
+      // it instead of treating any machine surface in it as authority.
+      feedbackPublisher: review.user ?? null,
       evidenceKey,
       branch: prDetail.headRef,
       url: prDetail.htmlUrl,

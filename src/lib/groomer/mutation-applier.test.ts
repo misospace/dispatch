@@ -33,6 +33,7 @@ import {
   undoSnapshotAfterData,
   undoSnapshotCoalesces,
   undoSnapshotIsConsumable,
+  undoneApplicationSteps,
   type ApplicationRecord,
   type ApplicationStore,
   type ApplierGitHub,
@@ -665,6 +666,24 @@ function memoryStore(initial?: ApplicationRecord): ApplicationStore & {
       row.updatedAt = new Date();
       return true;
     },
+    claimUndo: async (key, seen) => {
+      const row = rows.get(key);
+      if (!row || row.attempts !== seen.attempts || row.status !== seen.status) return false;
+      row.attempts += 1;
+      row.status = "in_progress";
+      row.updatedAt = new Date();
+      return true;
+    },
+    releaseUndo: async (key, release, heldAttempts) => {
+      // Mirrors the Prisma store's fence: the release lands only while the
+      // key still carries the attempt version this undo's claim took.
+      const row = rows.get(key);
+      if (!row) return;
+      if (row.status !== "in_progress" || row.attempts !== heldAttempts) return;
+      row.status = release.status;
+      if (release.steps) row.steps = release.steps;
+      row.updatedAt = new Date();
+    },
     claimChild: async (input) => {
       const existing = children.get(input.childKey) ?? null;
       if (!existing) {
@@ -867,6 +886,46 @@ describe("applyGroomingMutations", () => {
     expect(again.calls).toEqual([]);
     expect(replay.steps.comment?.status).toBe("replayed");
     expect(replay.commentUrl).toBe("https://github.com/org/repo/issues/42#issuecomment-1");
+  });
+
+  it("re-applies an undone key instead of replaying it (#1738 review)", async () => {
+    // An operator undo reversed the mutation: the row no longer claims the
+    // label write landed, so a later same-key application writes the labels
+    // again instead of skipping them.
+    const store = memoryStore({
+      applicationKey: KEY,
+      groomingRunId: "run-0",
+      status: "undone",
+      steps: { labels: { status: "undone" } },
+      attempts: 2,
+    });
+    const { github, calls } = fakeGitHub();
+
+    const result = await applyGroomingMutations(applyInput(fullDiff()), github, store);
+
+    expect(calls).toContain("labels:status/backlog");
+    expect(result.outcome).toBe("applied");
+    expect(result.steps.labels?.status).toBe("applied");
+    expect(store.rows.get(KEY)).toMatchObject({ status: "applied" });
+  });
+
+  it("replays a key whose recorded label write is still landed", async () => {
+    // The contrast: nothing undid this key, so the replay path writes
+    // nothing at all.
+    const store = memoryStore({
+      applicationKey: KEY,
+      groomingRunId: "run-0",
+      status: "applied",
+      steps: { labels: { status: "applied" } },
+      attempts: 2,
+    });
+    const { github, calls } = fakeGitHub();
+
+    const result = await applyGroomingMutations(applyInput(fullDiff()), github, store);
+
+    expect(calls).toEqual([]);
+    expect(result.outcome).toBe("replayed");
+    expect(store.rows.get(KEY)).toMatchObject({ status: "applied" });
   });
 
   it("re-applies once under a fresh key when existing rows were recorded before the version bump (deploy decision)", async () => {
@@ -2000,6 +2059,32 @@ describe("makePrismaApplicationStore", () => {
     expect(await store.resume(KEY, seen)).toBe(false);
   });
 
+  it("fences the undo release to the attempt version the undo's claim took (#1738 review)", async () => {
+    const c = client();
+    const store = makePrismaApplicationStore(c);
+    await store.releaseUndo(KEY, { status: "applied" }, 3);
+    // The release is a CAS on the held attempt version: a successor that
+    // claimed the key in the meantime matches no row, so its state survives.
+    expect(c.groomingApplication.updateMany).toHaveBeenCalledWith({
+      where: { applicationKey: KEY, status: "in_progress", attempts: 3 },
+      data: { status: "applied" },
+    });
+    // Never the unconditional `update` that would overwrite a successor.
+    expect(c.groomingApplication.update).not.toHaveBeenCalled();
+  });
+
+  it("records the reversed steps when the undo releases the key as undone (#1738 review)", async () => {
+    const c = client();
+    const store = makePrismaApplicationStore(c);
+    await store.releaseUndo(KEY, { status: "undone", steps: { labels: { status: "undone" } } }, 3);
+    // The row must stop claiming the mutation is in effect: the status says so
+    // and the recorded label write is no longer landed.
+    expect(c.groomingApplication.updateMany).toHaveBeenCalledWith({
+      where: { applicationKey: KEY, status: "in_progress", attempts: 3 },
+      data: { status: "undone", steps: { labels: { status: "undone" } } },
+    });
+  });
+
   it("looks for a recorded hosted-groomer comment on this issue inside the window", async () => {
     const c = client();
     const since = new Date("2026-09-25T00:00:00Z");
@@ -2271,5 +2356,28 @@ describe("nextLandingStamp (#1770 review monotonic receipt stamps)", () => {
     expect(nextLandingStamp(100, 100)).toEqual(new Date(101));
     // Clock ran backwards behind the newest stamp: still strictly later.
     expect(nextLandingStamp(100, 150)).toEqual(new Date(151));
+  });
+});
+
+describe("undoneApplicationSteps (dispatch#1738 review)", () => {
+  it("marks a landed label write undone and keeps every other recorded step", () => {
+    const undone = undoneApplicationSteps({
+      labels: { status: "applied", detail: "3 labels" },
+      comment: { status: "applied" },
+    });
+    // The label write was reversed, so the row must not claim it landed: a
+    // later same-key application writes the labels again instead of replaying
+    // them.
+    expect(undone.labels).toEqual({ status: "undone", detail: "3 labels" });
+    // The undo reverses the labels only: the comment and the content
+    // enrichment stay landed, so they are never written twice.
+    expect(undone.comment).toEqual({ status: "applied" });
+  });
+
+  it("leaves a record without a landed label write unchanged", () => {
+    expect(undoneApplicationSteps({ comment: { status: "applied" } })).toEqual({ comment: { status: "applied" } });
+    // A label write that never landed has nothing to undo.
+    expect(undoneApplicationSteps({ labels: { status: "failed" } })).toEqual({ labels: { status: "failed" } });
+    expect(undoneApplicationSteps(null)).toEqual({});
   });
 });

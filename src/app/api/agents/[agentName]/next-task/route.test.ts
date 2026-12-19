@@ -36,6 +36,10 @@ const { mocks } = vi.hoisted(() => ({
     // #1638: the materialization gate proves the head repo against the base
     // repo; echo the requested repo so fixtures keep their behavior.
     fetchPullRequestHeadRepo: vi.fn(async (repo: string): Promise<string | null> => repo),
+    // #1901: the approved-advisory hand-out gate reads the PR head + reviews
+    // through github-prs directly (the queue lib, not the @/lib/github barrel).
+    gprsHeadSha: vi.fn().mockResolvedValue(null),
+    gprsReviews: vi.fn().mockResolvedValue(null),
     capacityHandoffFindMany: vi.fn().mockResolvedValue([]),
     capacityHandoffDeleteMany: vi.fn().mockResolvedValue({ count: 0 }),
     // #1327 review: when set, the REBASE admission transaction fails
@@ -172,6 +176,20 @@ vi.mock("@/lib/github", () => ({
   fetchPullRequestHeadSha: mocks.fetchPullRequestHeadSha,
   fetchPullRequestHeadRepo: mocks.fetchPullRequestHeadRepo,
 }));
+
+// #1901: the queue lib (approved-advisory gate, reclaim sweep) reads the PR
+// head/reviews/state through github-prs directly. Mirror the real module and
+// override only the two reads the hand-out gate makes — every other
+// github-prs consumer keeps the production behavior, and the null defaults
+// fail the gate open for suites that do not script them.
+vi.mock("@/lib/github-prs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/github-prs")>();
+  return {
+    ...actual,
+    fetchPullRequestHeadSha: mocks.gprsHeadSha,
+    fetchPullRequestReviews: mocks.gprsReviews,
+  };
+});
 
 vi.mock("@/lib/lease", () => ({
   findLeasedIssueIds: mocks.findLeasedIssueIds,
@@ -497,6 +515,7 @@ describe("GET /api/agents/[agentName]/next-task", () => {
 
     afterEach(() => {
       delete process.env.DISPATCH_REBASE_AGENTS;
+      delete process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS;
     });
 
     it("defers REBASE for an agent outside the configured local pool", async () => {
@@ -535,6 +554,42 @@ describe("GET /api/agents/[agentName]/next-task", () => {
       // the hand-out still runs inside the advisory-lock transaction.
       expect(mocks.prFixTxSurfaces).toContain("findMany");
       expect(mocks.prFixTxSurfaces).toContain("updateMany");
+    });
+
+    it("#1701: hands REBASE to a dual-role agent that is not in the executor pool", async () => {
+      // The dual-role companion is a lane-eligibility source of its own: a
+      // name declared there receives REBASE hand-outs without being listed
+      // in DISPATCH_REBASE_AGENTS — and without the dedicated-executor
+      // claimant exclusion (the ownership suites cover the claimant side).
+      process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS = "example-agent";
+      const row = rebaseRow();
+      rowMocks(row);
+
+      const body = await (await GET(request(capableExclusionUrl()), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })).json();
+      expect(body.type).toBe("followup-pr");
+      expect(body.prFixItem.fixType).toBe("REBASE");
+      expect(body.prFixItem.id).toBe(row.id);
+      // The hand-out still runs inside the serialized admission transaction.
+      expect(mocks.prFixTxSurfaces).toContain("updateMany");
+    });
+
+    it("#1701: an agent in neither pool still defers the REBASE candidate", async () => {
+      // Both pools declared, the polling agent in neither: fail-closed
+      // stays intact — the candidate defers for an eligible poll.
+      process.env.DISPATCH_REBASE_AGENTS = "local-coder";
+      process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS = "dual-coder";
+      const row = rebaseRow();
+      rowMocks(row);
+
+      const body = await (await GET(request(capableExclusionUrl()), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })).json();
+      expect(body.shouldRun).toBe(false);
+      expect(body.prFixItem).toBeUndefined();
+      expect(mocks.prFixUpdateMany).not.toHaveBeenCalled();
+      expect(row.agentHandouts).toEqual([]);
     });
 
     it("still dispatches ordinary fix work for an agent outside the pool", async () => {
@@ -4256,6 +4311,207 @@ describe("GET /api/agents/[agentName]/next-task — CI park deferral suppression
   });
 });
 
+// ─── #1901: approved-advisory first-hand-out hold ───────────────────────────
+//
+// Under DISPATCH_APPROVED_ADVISORY_MODE=hold, a REVIEW_FEEDBACK row whose
+// stored findings the machine surface proves advisory-only on a PR whose
+// current head carries an authoritative approval is not handed out — the row
+// stays QUEUED and the next poll re-decides. This covers a row admitted before
+// the mode flip on its FIRST hand-out, not only after a stale hand-out (the
+// recovery gate in the reclaim sweep). Every unproven arm fails open.
+
+describe("GET /api/agents/[agentName]/next-task — approved-advisory hand-out hold (#1901)", () => {
+  const ADV_HEAD = "76cb576500000000000000000000000000000000";
+  const ADV_OTHER_HEAD = "5d8ad35800000000000000000000000000000000";
+  const ADV_AI_INFO = '<!-- ai-pr-reviewer:{"review_result":"findings","open_findings":[{"severity":"info","message":"naming nit"}]} -->';
+  const ADV_AI_MAJOR = '<!-- ai-pr-reviewer:{"review_result":"findings","open_findings":[{"severity":"major","message":"real bug"}]} -->';
+  const url = "/api/agents/example-agent/next-task?lane=local";
+
+  beforeEach(() => {
+    delete process.env.DISPATCH_AUTH_MODE;
+    resetAuthCaches();
+    vi.clearAllMocks();
+    mocks.prFixFindMany.mockResolvedValue([]);
+    mocks.issueFindMany.mockResolvedValue([]);
+    mocks.findLeasedIssueIds.mockResolvedValue([]);
+    mocks.prFixUpdateMany.mockResolvedValue({ count: 1 });
+    mocks.prFixFindUnique.mockResolvedValue(null);
+    mocks.prFixFindUniqueByRepo.mockResolvedValue(null);
+    mocks.capacityHandoffFindMany.mockResolvedValue([]);
+    mocks.capacityHandoffDeleteMany.mockResolvedValue({ count: 0 });
+    // Fail-open defaults: an unbound head and no reviews never hold.
+    mocks.gprsHeadSha.mockResolvedValue(null);
+    mocks.gprsReviews.mockResolvedValue(null);
+    delete process.env.DISPATCH_APPROVED_ADVISORY_MODE;
+    // #1901: the recovery gate only trusts a machine surface from a
+    // configured reviewer publisher (#1833); these rows record that publisher.
+    process.env.PR_REVIEWER_IDENTITIES = "saffron[bot]";
+  });
+
+  afterEach(() => {
+    delete process.env.DISPATCH_APPROVED_ADVISORY_MODE;
+    delete process.env.PR_REVIEWER_IDENTITIES;
+  });
+
+  /** A QUEUED REVIEW_FEEDBACK row carrying machine-surfaced review findings. */
+  function advisoryRow(feedback: string[], overrides: Record<string, unknown> = {}): any {
+    return {
+      id: "prfix-901", repo: "org/repo", pr: 901, issue: null,
+      url: "https://github.com/org/repo/pull/901", lane: "NORMAL",
+      status: "QUEUED", reason: "PR review: findings carried without a blocking verdict",
+      feedback, evidenceKeys: [], author: "bot", generation: 1, agentHandouts: [],
+      type: "REVIEW_FEEDBACK",
+      // #1901: every body was published by the configured reviewer above.
+      feedbackPublishers: feedback.map(() => "saffron[bot]"),
+      ...overrides,
+    };
+  }
+
+  function advApproval(commitId: string | null = ADV_HEAD, actor = "saffron[bot]") {
+    return [{ id: 6421295035, user: actor, state: "APPROVED", submittedAt: "2026-12-19T03:33:03Z", commitId, body: null }];
+  }
+
+  it("defers the first hand-out of an approved advisory row under hold mode", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue(advApproval());
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO])]);
+    const response = await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.type).toBe("idle");
+    // The hold lands before any row write: no stamp, no claim, no watermark.
+    expect(mocks.prFixUpdateMany).not.toHaveBeenCalled();
+  });
+
+  it("emits the [next-task-pr-fix] diagnostic whose reason names the hold", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue(advApproval());
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO])]);
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    try {
+      await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) });
+      expect(info).toHaveBeenCalledWith(
+        "[next-task-pr-fix]",
+        expect.objectContaining({
+          repoFullName: "org/repo",
+          pullRequestNumber: 901,
+          generation: 1,
+          reason: "approved-advisory-hold",
+        }),
+      );
+    } finally {
+      info.mockRestore();
+    }
+  });
+
+  it("hands the same row out under the default work mode without any forge read", async () => {
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO])]);
+    const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
+    expect(body.type).toBe("followup-pr");
+    expect(body.prFixItem.id).toBe("prfix-901");
+    // The mode gate short-circuits before the forge reads.
+    expect(mocks.gprsHeadSha).not.toHaveBeenCalled();
+    expect(mocks.gprsReviews).not.toHaveBeenCalled();
+  });
+
+  it("hands the row out under hold mode when a LATER stored body carries a mandatory finding", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue(advApproval());
+    // The row accumulated an advisory payload AND a later major finding: the
+    // combined proof is mandatory, so the hand-out proceeds (#1901 review).
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO, ADV_AI_MAJOR])]);
+    const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
+    expect(body.type).toBe("followup-pr");
+    expect(body.prFixItem.id).toBe("prfix-901");
+  });
+
+  it("hands the row out under hold mode when no authoritative approval exists", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue([]);
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO])]);
+    const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
+    expect(body.type).toBe("followup-pr");
+  });
+
+  it("hands the row out under hold mode when the approval binds an older head", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue(advApproval(ADV_OTHER_HEAD));
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO])]);
+    const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
+    expect(body.type).toBe("followup-pr");
+  });
+
+  it("never gates non-REVIEW_FEEDBACK rows", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue(advApproval());
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO], { type: "CI_FAILURE" })]);
+    const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
+    expect(body.type).toBe("followup-pr");
+    // The type gate skips the forge reads entirely.
+    expect(mocks.gprsHeadSha).not.toHaveBeenCalled();
+    expect(mocks.gprsReviews).not.toHaveBeenCalled();
+  });
+
+  it("hands the row out under hold mode when no publisher provenance is recorded", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue(advApproval());
+    // A legacy row (or any row whose bodies carry no recorded publisher):
+    // the machine surface proves nothing, so the gate fails open (#1901).
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO], { feedbackPublishers: [] })]);
+    const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
+    expect(body.type).toBe("followup-pr");
+    expect(body.prFixItem.id).toBe("prfix-901");
+  });
+
+  it("hands the row out under hold mode when the machine surface was published by a foreign publisher", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue(advApproval());
+    // The look-alike attack (#1901 review): a body carrying an advisory
+    // machine surface that was NOT published by a configured reviewer is no
+    // suppression authority — the row dispatches exactly as before.
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO], { feedbackPublishers: ["someone-else"] })]);
+    const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
+    expect(body.type).toBe("followup-pr");
+    expect(body.prFixItem.id).toBe("prfix-901");
+  });
+
+  it("hands the row out under hold mode when ANY stored body carries a foreign publisher", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue(advApproval());
+    // Mixed provenance: one reviewer-published body and one foreign body —
+    // the set cannot be proven, so the hand-out proceeds (fail open).
+    mocks.prFixFindMany.mockResolvedValue([
+      advisoryRow([ADV_AI_INFO, ADV_AI_INFO], { feedbackPublishers: ["saffron[bot]", "someone-else"] }),
+    ]);
+    const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
+    expect(body.type).toBe("followup-pr");
+  });
+
+  it("hands the row out under hold mode without any forge read when the stored feedback carries no machine surface", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue(advApproval());
+    // Prose feedback carries no machine surface: the set is unprovable under
+    // ANY head binding, so the binding-agnostic floor skips both forge reads
+    // for a row that can never be held (#1901 review: per-poll cost).
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow(["This test could be named more clearly."])]);
+    const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
+    expect(body.type).toBe("followup-pr");
+    expect(body.prFixItem.id).toBe("prfix-901");
+    expect(mocks.gprsHeadSha).not.toHaveBeenCalled();
+    expect(mocks.gprsReviews).not.toHaveBeenCalled();
+  });
+});
+
 // ─── #1503: escalation-lane (frontier) exclusivity at hand-out ──────────────
 //
 // A row linked to a frontier-classified issue is escalation-authoritative no
@@ -4507,6 +4763,51 @@ describe("GET next-task PR-fix ownership evidence (#1569)", () => {
     return mocks.prFixUpdateMany.mock.calls.map(([args]: any) => args);
   }
 
+  it("#1701: hands out a row whose recorded claimant is a dual-role agent", async () => {
+    // A dual-role name keeps REBASE lane eligibility but is NOT a dedicated
+    // executor, so its recorded claimant on a non-REBASE row is ownable:
+    // the #1615 rebase-executor arm must not refuse it.
+    process.env.DISPATCH_REBASE_AGENTS = "courier-rebase";
+    process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS = "courier-dual";
+    try {
+      const row = ownershipRow(63, { claimant: "courier-dual", claimantSource: "agent-label" });
+      mocks.prFixFindMany.mockResolvedValue([row]);
+      scriptConfirmed(row);
+      const body = await (
+        await GET(request("/api/agents/example-agent/next-task?lane=local"), {
+          params: Promise.resolve({ agentName: "example-agent" }),
+        })
+      ).json();
+      expect(body.type).toBe("followup-pr");
+      expect(body.prFixItem.id).toBe(row.id);
+      expect(body.prFixItem.originalClaimant).toBe("courier-dual");
+    } finally {
+      delete process.env.DISPATCH_REBASE_AGENTS;
+      delete process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS;
+    }
+  });
+
+  it("#1701: still refuses an unmarked rebase-executor claimant on a non-REBASE row", async () => {
+    // The dual-role mark on ANOTHER name does not weaken the #1615 arm for
+    // the unmarked dedicated executor.
+    process.env.DISPATCH_REBASE_AGENTS = "courier-rebase";
+    process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS = "courier-dual";
+    try {
+      const row = ownershipRow(64, { claimant: "courier-rebase", claimantSource: "agent-label" });
+      mocks.prFixFindMany.mockResolvedValue([row]);
+      scriptConfirmed(row);
+      const body = await (
+        await GET(request("/api/agents/example-agent/next-task?lane=local"), {
+          params: Promise.resolve({ agentName: "example-agent" }),
+        })
+      ).json();
+      expect(body.type).toBe("idle");
+    } finally {
+      delete process.env.DISPATCH_REBASE_AGENTS;
+      delete process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS;
+    }
+  });
+
   it("ships the versioned ownership evidence block to a capability-granted poll", async () => {
     const row = ownershipRow(50, { claimant: "worker-7", claimantSource: "agent-label" });
     mocks.prFixFindMany.mockResolvedValue([row]);
@@ -4672,6 +4973,137 @@ describe("GET next-task PR-fix ownership evidence (#1569)", () => {
     expect(body.type).toBe("idle");
     // No hand-out append: the row never reaches a receiving consumer.
     expect(handoutWrites().filter((args) => Array.isArray(args.data?.agentHandouts?.push))).toHaveLength(0);
+  });
+
+  /**
+   * #1867: a post-stamp refusal must undo the dispatch stamp. These cases use a
+   * stateful fake row so the stamp, the evidence watermark, and the rollback
+   * are genuinely applied rather than only observed in the emitted `where`.
+   */
+  function stampedOwnershipRow(pr: number, overrides: Record<string, unknown> = {}) {
+    return {
+      ...ownershipRow(pr, { claimant: "worker-7", claimantSource: "agent-label" }),
+      dispatchedAt: null,
+      dispatchedGeneration: null,
+      postDispatchEvidenceKeys: [],
+      attemptEvidenceWatermark: null,
+      evidenceSequence: 5,
+      ...overrides,
+    };
+  }
+
+  function statefulQueueWrites(row: any) {
+    mocks.prFixUpdateMany.mockImplementation(async ({ where, data }: any) => {
+      if (!matchesLiveRow(row, where)) return { count: 0 };
+      applyUpdate(row, data);
+      return { count: 1 };
+    });
+  }
+
+  it("rolls back the dispatch stamp and evidence watermark when the confirmed-row ownership gate refuses (#1867)", async () => {
+    // The queue-read snapshot names a claimant so the cheap early arm passes;
+    // the confirmed live row does not, so the authoritative arm refuses AFTER
+    // `confirmPrFixHandOut` already flipped this generation's stamp and pinned
+    // its watermark (#1249). Leaving either in place would bound a payload no
+    // worker received and block the next real hand-out from re-stamping.
+    const row = stampedOwnershipRow(61);
+    mocks.prFixFindMany.mockResolvedValue([row]);
+    scriptConfirmed({ ...row, claimant: null, claimantSource: null });
+    statefulQueueWrites(row);
+
+    const body = await (
+      await GET(request("/api/agents/example-agent/next-task?lane=local"), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })
+    ).json();
+
+    expect(body.type).toBe("idle");
+    expect(handoutWrites().filter((args) => Array.isArray(args.data?.agentHandouts?.push))).toHaveLength(0);
+    // This generation is back to its undispatched state: stamp, timestamp,
+    // evidence-key pin, and watermark all cleared together.
+    expect(row.dispatchedGeneration).toBeNull();
+    expect(row.dispatchedAt).toBeNull();
+    expect(row.postDispatchEvidenceKeys).toEqual([]);
+    expect(row.attemptEvidenceWatermark).toBeNull();
+    // The clear is CAS-pinned to the facts this pass may undo, so it cannot
+    // roll back another reader's stamp or race evidence that landed with it.
+    const rollback = handoutWrites().find((args) => args.data?.dispatchedGeneration === null);
+    expect(rollback).toBeTruthy();
+    expect(rollback.where).toEqual({
+      id: row.id,
+      generation: 1,
+      status: "QUEUED",
+      dispatchedGeneration: 1,
+      agentHandouts: { isEmpty: true },
+      postDispatchEvidenceKeys: { equals: [] },
+    });
+    expect(rollback.data).toEqual({
+      dispatchedGeneration: null,
+      dispatchedAt: null,
+      postDispatchEvidenceKeys: [],
+      attemptEvidenceWatermark: null,
+    });
+  });
+
+  it("leaves a stamp belonging to another agent's live hand-out intact when the ownership gate refuses (#1867)", async () => {
+    // This generation was already dispatched by another agent, so this pass's
+    // stamp update no-ops (`newlyDispatched` false). The refusal must not undo
+    // an issuance that really happened.
+    const row = stampedOwnershipRow(62, {
+      dispatchedAt: new Date("2026-01-01T00:00:00Z"),
+      dispatchedGeneration: 1,
+      postDispatchEvidenceKeys: ["review:org/repo#62:r1@H1"],
+      attemptEvidenceWatermark: 4,
+      evidenceSequence: 9,
+      agentHandouts: ["other-agent@1"],
+    });
+    mocks.prFixFindMany.mockResolvedValue([row]);
+    scriptConfirmed({ ...row, claimant: null, claimantSource: null });
+    statefulQueueWrites(row);
+
+    const body = await (
+      await GET(request("/api/agents/example-agent/next-task?lane=local"), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })
+    ).json();
+
+    expect(body.type).toBe("idle");
+    expect(handoutWrites().filter((args) => args.data?.dispatchedGeneration === null)).toHaveLength(0);
+    expect(row.dispatchedGeneration).toBe(1);
+    expect(row.dispatchedAt).toEqual(new Date("2026-01-01T00:00:00Z"));
+    expect(row.postDispatchEvidenceKeys).toEqual(["review:org/repo#62:r1@H1"]);
+    expect(row.attemptEvidenceWatermark).toBe(4);
+  });
+
+  it("leaves no dispatch stamp or watermark when a client exclusion refuses the hand-out (#1867)", async () => {
+    // The live row moved to generation 2 after the queue read, and the client
+    // excluded generation 2. The stamp is generation-pinned, so the
+    // stale-generation stamp attempt misses and the exclusion refusal lands
+    // with this poll holding no stamp and no watermark at all.
+    const live = stampedOwnershipRow(63, { generation: 2 });
+    mocks.prFixFindMany.mockResolvedValue([{ ...live, generation: 1 }]);
+    scriptConfirmed(live);
+    statefulQueueWrites(live);
+
+    const params = new URLSearchParams({
+      lane: "local",
+      exclude_pr_fix_version: "1",
+      exclude_pr_fix: "org/repo#63@2",
+    });
+    const body = await (
+      await GET(request(`/api/agents/example-agent/next-task?${params}`), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })
+    ).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.prFixExclusions.skipped).toEqual([
+      { repoFullName: "org/repo", pullRequestNumber: 63, generation: 2, phase: "QUEUED", reason: "client-excluded" },
+    ]);
+    expect(handoutWrites().filter((args) => Array.isArray(args.data?.agentHandouts?.push))).toHaveLength(0);
+    expect(live.dispatchedGeneration).toBeNull();
+    expect(live.dispatchedAt).toBeNull();
+    expect(live.attemptEvidenceWatermark).toBeNull();
   });
 
   it("backfills the original claimant from the linked issue's agent label and hands out", async () => {

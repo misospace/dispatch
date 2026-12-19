@@ -8,13 +8,14 @@
  * (real-time GitHub event reception). Both paths converge on the same ingestion logic.
  */
 
-import { EnqueuePrFixInput, enqueuePrFixItem, freshAttemptGeneration, normalizeQueueRepo, recordPrFixEvidenceBaseline, PrFixQueueClient, classifyPrFixAttemptWriter, readReviewEvidenceRows, demoteEscalatedIssueForOpenPr, escalationDemotionAuditNote, type EscalationDemotionInput } from "@/lib/pr-fix-queue";
+import { EnqueuePrFixInput, enqueuePrFixItem, freshAttemptGeneration, normalizeQueueRepo, recordPrFixEvidenceBaseline, PrFixQueueClient, classifyPrFixAttemptWriter, readReviewEvidenceRows, demoteEscalatedIssueForOpenPr, escalationDemotionAuditNote, approvedAdvisoryMode, approvedAdvisoryProofFromBody, deriveAdvisoryApproval, decideApprovedAdvisoryHold, type EscalationDemotionInput } from "@/lib/pr-fix-queue";
 import { reconcileReviewEvidence, type ReviewEvidenceLiveReview } from "@/lib/pr-fix-queue/review-reconciliation";
 import { CONFLICTING_STATUSES, FAILURE_CONCLUSIONS } from "@/lib/linked-pr-health";
 import { rebaseWorkItem } from "@/lib/pr-fix-rebase";
 import { extractFailureMarker, extractFailureWorkflow, isScanFailure } from "@/lib/ci-failure-ingestion";
 import { getConfiguredLanes, getEscalationLane } from "@/lib/lane-config";
 import { PARKED_COMMENT_MARKER, DISPATCH_FIX_REPLY_MARKER } from "@/lib/pr-fix-surfacing";
+import { fetchPullRequestHeadSha, fetchPullRequestReviews } from "@/lib/github-prs";
 import {
   conditionEvidenceKey,
   computeEvidenceContentSignature,
@@ -27,6 +28,8 @@ import {
   classifyReviewerObservation,
   classifyReviewCheckFailure,
   reviewerIntakeVersionToken,
+  parseAiReviewerFindings,
+  isReviewerIdentity,
   type ReviewerObservation,
 } from "@/lib/reviewer-observation";
 import { parseFollowupIdentityScopes, type FollowupIdentityScope } from "@/lib/config-parsers";
@@ -276,46 +279,12 @@ export function classifyFeedback(content: string): FeedbackClassification {
 }
 
 // ─── Structured AI-reviewer findings ────────────────────────────────────────
-
-/** A single finding from the ai-pr-reviewer structured payload. */
-export interface AiReviewerFinding {
-  severity?: string;
-  category?: string;
-  file?: string | null;
-  line?: number | null;
-  message?: string;
-}
-
-/** The machine-readable verdict the ai-pr-reviewer embeds in a review body. */
-export interface AiReviewerPayload {
-  review_result?: string;
-  open_findings?: AiReviewerFinding[];
-}
-
-/**
- * The ai-pr-reviewer embeds a machine-readable verdict in the review body as an
- * HTML comment: `<!-- ai-pr-reviewer:{...json...} -->`. Parse it so the router
- * can act on the structured findings instead of keyword-classifying the review
- * prose — the reviewer writes long narrative markdown that matches none of the
- * classifyFeedback patterns and would always fall through to needs_human,
- * dead-ending every AI review at human escalation.
- *
- * The bare `<!-- ai-pr-reviewer -->` marker and the sibling `ai-pr-review-sha:` /
- * `ai-pr-review-fingerprint:` comments are ignored (only the `ai-pr-reviewer:`
- * JSON payload matches). Returns null when absent or unparseable.
- */
-export function parseAiReviewerFindings(body: string | undefined | null): AiReviewerPayload | null {
-  if (!body) return null;
-  // Capture up to the closing `-->`; JSON never contains it, so a non-greedy
-  // match yields the whole object even though it has nested braces.
-  const match = body.match(/<!--\s*ai-pr-reviewer:\s*([\s\S]*?)-->/);
-  if (!match) return null;
-  try {
-    return JSON.parse(match[1].trim()) as AiReviewerPayload;
-  } catch {
-    return null;
-  }
-}
+//
+// The payload parser and its types live in the shared machine-surface module
+// (#1901) so the approved-advisory gate and the hand-out reclaimer read the
+// same surface. Re-exported here so every existing importer keeps working.
+export { parseAiReviewerFindings } from "@/lib/reviewer-observation";
+export type { AiReviewerFinding, AiReviewerPayload } from "@/lib/reviewer-observation";
 
 // ─── Informational bot comments ─────────────────────────────────────────────
 
@@ -627,6 +596,57 @@ function reviewEventActionable(event: PrFollowupEvent): boolean {
   const observation = reviewObservation(event);
   if (observation.authority === "current") return observation.actionable;
   return isActionableEvidenceVersion("review", { state: event.state });
+}
+
+/**
+ * #1901: the approved-advisory hold decision for one event. It runs only
+ * under `hold` mode and only for review-surface events from a configured
+ * reviewer publisher whose own machine surface proves every outstanding item
+ * informational. The live head and review reads are paid only after that
+ * cheap synchronous pre-check passes, and they fail open: an unreadable head
+ * or forge, a head the PR has moved past, a standing change request, or an
+ * unproven item set never suppresses — the event dispatches exactly as before.
+ */
+async function approvedAdvisoryHoldDecision(event: PrFollowupEvent): Promise<boolean> {
+  if (approvedAdvisoryMode() !== "hold") return false;
+  if (event.eventType !== "review" && event.eventType !== "review_comment" && event.eventType !== "comment") {
+    return false;
+  }
+  // A CHANGES_REQUESTED review event is itself a standing change request,
+  // whatever the live read shows (a webhook may precede the reviews list).
+  if (event.eventType === "review" && (event.state ?? "").trim().toUpperCase() === "CHANGES_REQUESTED") return false;
+  // The machine surface is authority only from a configured reviewer
+  // publisher (#1833): a look-alike body from anyone else proves nothing.
+  if (!isReviewerIdentity(event.actorLogin)) return false;
+  const headSha = (event.headSha ?? "").trim();
+  if (!headSha) return false;
+  // The envelope must name the observed head: a stale envelope proves nothing
+  // about the current head's findings (#1901: suppression never crosses heads).
+  const proof = approvedAdvisoryProofFromBody(event.body, headSha);
+  if (!proof.proven || !proof.advisory) return false;
+  // The event's head is a suppression basis only while it is still the PR's
+  // live head (the hand-out/recovery gates bind to the live head): a late
+  // event on a head the PR moved past dispatches as before. Unreadable → open.
+  const liveHeadSha = await fetchPullRequestHeadSha(event.repoFullName, event.prNumber);
+  if (!liveHeadSha || liveHeadSha.trim().toLowerCase() !== headSha.toLowerCase()) return false;
+  const reviews = await fetchPullRequestReviews(event.repoFullName, event.prNumber);
+  const approval = deriveAdvisoryApproval(
+    reviews?.map((review) => ({
+      id: review.id == null ? "" : String(review.id),
+      actorLogin: review.user,
+      state: review.state,
+      commitId: review.commitId,
+      submittedAt: review.submittedAt,
+    })) ?? null,
+    headSha,
+  );
+  const decision = decideApprovedAdvisoryHold({ mode: "hold", approval, proof });
+  if (!decision.hold) return false;
+  console.warn(
+    `[pr-followup-ingestion] holding approved-advisory ${event.eventType} for ${event.repoFullName}#${event.prNumber}: ` +
+      "the current head carries an authoritative approval with no open actionable finding (#1901)",
+  );
+  return true;
 }
 
 /**
@@ -1002,6 +1022,25 @@ async function ingestEvent(client: PrFixQueueClient, event: PrFollowupEvent): Pr
   // gate in #1622/#1634).
   if (!isHeadRepoOfBaseRepo(event.headRepoFullName, event.repoFullName)) return null;
 
+  // #1901: under hold mode, a review-surface event whose only signal is an
+  // advisory finding on an approved current head is recorded as a
+  // non-dispatchable observation instead of enqueueing work. The record is
+  // best-effort through the existing ledger mechanism — an observation with no
+  // item to carry it records nothing — and either way it enqueues nothing.
+  if (await approvedAdvisoryHoldDecision(event)) {
+    const { evidenceKey, ...evidence } = evidenceFieldsFor(event);
+    await recordPrFixEvidenceBaseline(client, {
+      repo: event.repoFullName,
+      pr: event.prNumber,
+      evidenceKey,
+      ...evidence,
+      // The held disposition is the recorded stamp: durable audit, never
+      // dispatchable work.
+      evidenceActionable: false,
+    });
+    return null;
+  }
+
   // #1713: demote a design-classed issue to the default lane once its design
   // phase is settled (linked PR open + non-draft + published head). Runs
   // BEFORE the enqueue so this event's own item lands on the default lane and
@@ -1093,6 +1132,11 @@ async function ingestEvent(client: PrFixQueueClient, event: PrFollowupEvent): Pr
     type,
     reason,
     feedback,
+    // #1901: record WHO published the feedback body, so the recovery gates
+    // can tell a configured reviewer's machine surface (#1833 authority)
+    // from a look-alike posted by anyone else. Check-run and other
+    // publisher-less events carry no actor and stay unrecorded.
+    feedbackPublisher: event.actorLogin ?? null,
     evidenceKey,
     issue: event.linkedIssue,
     branch: event.branch,
@@ -1473,6 +1517,28 @@ export async function ingestMergeConflict(
 }
 
 /**
+ * #1866: whether a row is a DEFERRED PARK — the row a deferred settlement
+ * left behind when the mechanical rebase lane's one attempt for a DIRTY
+ * episode ended without a verified merge state (#1327). The park is
+ * fail-closed (`infra_failure`), so PR evidence never reopens it; the
+ * conflict-clearing sweep is its only automatic release (the prerequisite
+ * completed → the row returns to the review lane, or settles when no review
+ * work stands). This identity — not the row's conflict marker or mutable
+ * type — is the sweep's release trigger, so a park on a marker-less pure
+ * rebase row releases like any other. The deferred baseline is the marker:
+ * only a deferred settlement records one, and a deferral that observed no
+ * head records the "unknown" placeholder instead of NULL, so the marker
+ * survives an unobserved head (report-resolution.ts `UNOBSERVED_DEFERRED_HEAD`).
+ */
+function isDeferredPrFixPark(row: {
+  status?: string | null;
+  outcome?: string | null;
+  deferredHeadSha?: string | null;
+}): boolean {
+  return row.status === "PARKED" && row.outcome === "infra_failure" && row.deferredHeadSha != null;
+}
+
+/**
  * #1817 review: whether a row's dispatch records name a writer at its CURRENT
  * generation. A stale `dispatchedGeneration` (older than `generation`) died
  * with its generation — every fresh-attempt writer clears the hand-out records
@@ -1595,6 +1661,11 @@ function restoreReviewLaneWrite(
     staleDisposition: false,
     disposedAt: null,
     disposedEvidence: null,
+    // #1866: the restored row is QUEUED, so it carries no disposition — a
+    // released deferred park must not keep its fail-closed outcome on a
+    // dispatchable row.
+    outcome: null,
+    decisionDetail: null,
     attemptHeadSha: observedHeadSha ?? existing.headSha ?? null,
   };
 }
@@ -1723,8 +1794,21 @@ export async function clearResolvedConflictItems(
   const isReviewMarkerRow = existing.type === "REVIEW_FEEDBACK";
   const isPrerequisiteRebaseRow =
     existing.type === "REBASE" && existing.conflictState === "CONFLICTING";
-  if (isReviewMarkerRow || isPrerequisiteRebaseRow) {
+  // #1866 review: the deferred park's release keys on the park ITSELF, not on
+  // the row's marker or mutable type. The park fires on ANY REBASE-lane
+  // deferral (report-resolution keys it on `attemptType`), and a pure rebase
+  // row (the merge-conflict ingestion path never stamps the marker) or a row
+  // retyped mid-attempt carries no prerequisite marker — gating the release
+  // on the marker would strand exactly those parks behind an operator requeue.
+  // `isDeferredPrFixPark` is the park's identity (PARKED + infra_failure +
+  // recorded deferred head), so it is the release trigger too.
+  const deferredPark = isDeferredPrFixPark(existing);
+  if (isReviewMarkerRow || isPrerequisiteRebaseRow || deferredPark) {
     if (
+      // A deferred park is releasable WITHOUT a marker (the park's identity is
+      // the marker); every other row in this branch exists to clear one, and
+      // a row carrying no marker has nothing to clear.
+      !deferredPark &&
       existing.conflictState == null &&
       existing.conflictHeadSha == null &&
       existing.conflictFlaggedAt == null
@@ -1739,12 +1823,15 @@ export async function clearResolvedConflictItems(
         // the reviewer's own later review at the observed head superseded is
         // done, and restoring it would re-dispatch resolved work. An unreadable
         // forge (`liveReviews` absent) keeps every finding standing — the
-        // restore defers to the durable evidence, never clears on it. Only the
-        // prerequisite row (a REBASE row carrying a live CONFLICTING marker) is
-        // a restore candidate; the REVIEW_FEEDBACK marker row is not re-routed.
+        // restore defers to the durable evidence, never clears on it. The
+        // prerequisite row (a REBASE row carrying a live CONFLICTING marker)
+        // and any deferred park are restore candidates; a plain REVIEW_FEEDBACK
+        // marker row is not re-routed.
         //
-        // A held row (BLOCKED / PARKED / WAITING_EXTERNAL) is never re-routed:
-        // the marker clear leaves its status and type alone.
+        // A held row (BLOCKED / PARKED / WAITING_EXTERNAL) is never re-routed
+        // — the one exception is a deferred park, whose release IS the
+        // re-route (#1866) — a plain marker clear leaves its status and type
+        // alone.
         //
         // A FIXED row restores too: the rebase prerequisite COMPLETES the
         // rebase, and the row settles FIXED on that report — but the review
@@ -1758,17 +1845,30 @@ export async function clearResolvedConflictItems(
         // restores only when verified undispatched — any current dispatch
         // evidence defers, telemetry included (#1842) — see
         // `restoreWriterMayProceed`.
-        const ledger = isPrerequisiteRebaseRow ? await readReviewEvidenceRows(tx, existing.id) : [];
+        const ledger =
+          isPrerequisiteRebaseRow || deferredPark ? await readReviewEvidenceRows(tx, existing.id) : [];
         const reconciliation = reconcileReviewEvidence({
           headSha: opts.headSha ?? null,
           ledger,
           liveReviews: opts.liveReviews ?? null,
         });
         const reviewWorkStands = ledger.length > 0 && reconciliation.verdict !== "cleared";
+        // #1866: a DEFERRED PARK is the row a deferred settlement left behind
+        // when the mechanical rebase lane's one attempt for a DIRTY episode
+        // ended without a verified merge state (#1327). It is fail-closed, so
+        // PR evidence never reopens it — the conflict clearing IS the
+        // prerequisite's success, and this sweep is its only automatic
+        // release: the row returns to the review lane (or settles, when no
+        // review work stands) exactly like a QUEUED row does. The park's
+        // identity is hoisted above the branch, so the release reaches the
+        // parks whose row carries no conflict marker too.
         const restoreCandidate =
-          isPrerequisiteRebaseRow &&
-          (existing.status === "QUEUED" || existing.status === "FIXED") &&
-          reviewWorkStands;
+          reviewWorkStands &&
+          (deferredPark ||
+            (isPrerequisiteRebaseRow && (existing.status === "QUEUED" || existing.status === "FIXED")));
+        // A deferred park with NO standing review work settles here: the
+        // prerequisite completed, so the rebase episode is done.
+        const settleDeferredPark = deferredPark && !reviewWorkStands;
         // #1817 review: on a restore candidate the marker clear and the
         // restore are ONE decision — when the writer gate defers, BOTH defer.
         // The marker stays while the row waits for its attempt to settle (or
@@ -1785,7 +1885,7 @@ export async function clearResolvedConflictItems(
             // status moved off the one this observation saw) must miss the
             // pin: a restore never resurrects a settled attempt. The dispatch
             // pins fence an intervening hand-out/ack/transfer (#1817 review).
-            ...(restoreReviewLane ? { status: existing.status, ...restoreCasPins(existing) } : {}),
+            ...(restoreReviewLane || settleDeferredPark ? { status: existing.status, ...restoreCasPins(existing) } : {}),
             conflictState: existing.conflictState,
             conflictHeadSha: existing.conflictHeadSha,
             conflictFlaggedAt: existing.conflictFlaggedAt,
@@ -1795,6 +1895,20 @@ export async function clearResolvedConflictItems(
             conflictHeadSha: null,
             conflictFlaggedAt: null,
             ...(restoreReviewLane ? restoreReviewLaneWrite(existing, opts.headSha) : {}),
+            // #1866: the deferred park's prerequisite completed and no review
+            // work stands — the rebase episode is done. The disposition dies
+            // with the park (the same reset every FIXED settlement makes).
+            ...(settleDeferredPark
+              ? {
+                  status: "FIXED",
+                  attemptEvidenceWatermark: null,
+                  outcome: null,
+                  decisionDetail: null,
+                  disposedAt: null,
+                  disposedEvidence: null,
+                  staleDisposition: false,
+                }
+              : {}),
           },
         });
         // Stale observation: a newer conflict stamped the marker under us (or
@@ -1835,12 +1949,16 @@ export async function clearResolvedConflictItems(
           data: {
             itemId: existing.id,
             action: "mark",
-            status: restoreReviewLane ? "QUEUED" : existing.status,
+            status: restoreReviewLane ? "QUEUED" : settleDeferredPark ? "FIXED" : existing.status,
             note: restoreReviewLane
-              ? `PR is now ${opts.mergeable} — the review work is restored to the review lane after its rebase prerequisite cleared (#1817).`
-              : isPrerequisiteRebaseRow
-                ? `PR is now ${opts.mergeable} — the rebase prerequisite's conflict flag cleared; the row keeps its state (#1817).`
-                : `PR is now ${opts.mergeable} — review-feedback conflict flag cleared (#1689).`,
+              ? deferredPark
+                ? `PR is now ${opts.mergeable} — the deferred rebase attempt's prerequisite cleared; the review work is restored to the review lane (#1817, #1866).`
+                : `PR is now ${opts.mergeable} — the review work is restored to the review lane after its rebase prerequisite cleared (#1817).`
+              : settleDeferredPark
+                ? `PR is now ${opts.mergeable} — the deferred rebase attempt's prerequisite cleared and no review work stands; the rebase episode settles (#1866).`
+                : isPrerequisiteRebaseRow
+                  ? `PR is now ${opts.mergeable} — the rebase prerequisite's conflict flag cleared; the row keeps its state (#1817).`
+                  : `PR is now ${opts.mergeable} — review-feedback conflict flag cleared (#1689).`,
           },
         });
         return true;

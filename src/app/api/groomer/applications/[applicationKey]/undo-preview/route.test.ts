@@ -108,8 +108,16 @@ describe("GET /api/groomer/applications/[applicationKey]/undo-preview", () => {
   it("refuses an anonymous caller", async () => {
     const res = await GET(request({ includeAuth: false }), { params: params() });
 
-    expect(res.status).toBe(403);
-    expect((await res.json()).error).toBe(FORBIDDEN_MESSAGE);
+    expect(res.status).toBe(401);
+    expect((await res.json()).error).toBe("Unauthorized");
+    expect(mocks.findApplication).not.toHaveBeenCalled();
+  });
+
+  it("refuses an invalid credential", async () => {
+    const res = await GET(request({ token: "not-a-valid-token" }), { params: params() });
+
+    expect(res.status).toBe(401);
+    expect((await res.json()).error).toBe("Unauthorized");
     expect(mocks.findApplication).not.toHaveBeenCalled();
   });
 
@@ -158,6 +166,27 @@ describe("GET /api/groomer/applications/[applicationKey]/undo-preview", () => {
     expect(body.reason).toBe("not_undoable");
     expect(body.error).toBe("no landed mutation is recorded for this application key");
     expect(mocks.fetchLabels).not.toHaveBeenCalled();
+  });
+
+  it("returns 409 without a live read for a landed decomposition or closure", async () => {
+    mocks.findApplication.mockResolvedValue({
+      applicationKey: "key-1",
+      issueId: "issue-1",
+      repoFullName: "org/repo",
+      issueNumber: 42,
+      status: "applied",
+      steps: { children: { status: "applied", children: { created: [{ number: 7 }], reused: [] } } },
+      groomingRunId: "run-2",
+    });
+
+    const res = await GET(request(), { params: params() });
+
+    expect(res.status).toBe(409);
+    const body = await res.json();
+    expect(body.reason).toBe("unsupported_mutation_class");
+    expect(body.undoable).toBe(false);
+    expect(mocks.fetchLabels).not.toHaveBeenCalled();
+    expect(mocks.readIssue).not.toHaveBeenCalled();
   });
 
   it("returns 409 with the in-progress reason for a claimed application", async () => {

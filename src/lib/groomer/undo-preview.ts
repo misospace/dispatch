@@ -18,10 +18,12 @@
 import { AGENT_PREFIX } from "@/types";
 
 import { resolveLatestLandingRunId, undoSnapshotIsConsumable } from "./mutation-applier";
+import { stepsLandedStructuralWork } from "./structural-steps";
 
 export type UndoPreviewRefusalReason =
   | "unknown_application"
   | "not_undoable"
+  | "unsupported_mutation_class"
   | "in_progress"
   | "stale"
   | "already_undone"
@@ -50,6 +52,8 @@ export interface UndoPreviewApplication {
   issueNumber: number;
   /** The applier's claim state: `in_progress` while the key is still claimed. */
   status: string;
+  /** The applier's recorded step results, as stored on the row. */
+  steps?: unknown;
 }
 
 /** One landing receipt for an application key, newest `undoLandedAt` first. */
@@ -190,10 +194,11 @@ export interface UndoPreviewLocalState {
 /**
  * The half of the preview that needs no live read.
  *
- * An unknown key, a claimed application, a landing that never happened, an
- * observe-mode or failed application, and a missing, superseded or unsupported
- * pre-state are all decidable from the stored rows, so a caller can refuse a
- * hopeless preview without spending a GitHub read on it.
+ * An unknown key, a claimed application, a landed decomposition or closure, a
+ * landing that never happened, an observe-mode or failed application, and a
+ * missing, superseded or unsupported pre-state are all decidable from the
+ * stored rows, so a caller can refuse a hopeless preview without spending a
+ * GitHub read on it.
  */
 export function resolveUndoPreviewLocalState(input: {
   application: UndoPreviewApplication | null;
@@ -216,6 +221,18 @@ export function resolveUndoPreviewLocalState(input: {
       refusal: {
         reason: "in_progress",
         message: "this grooming application is still claimed and can still land",
+      },
+      consumable: [],
+    };
+  }
+
+  // Same gate, same wording as the undo service: a preview must never describe
+  // an undo of a landed decomposition or closure the service will refuse.
+  if (stepsLandedStructuralWork(application.steps)) {
+    return {
+      refusal: {
+        reason: "unsupported_mutation_class",
+        message: "This application landed decomposition or closure; its structural effects are not undoable",
       },
       consumable: [],
     };
@@ -289,10 +306,10 @@ export function resolveUndoPreviewLocalState(input: {
  * Plan the undo of one applied groomer mutation, or explain why it cannot be
  * planned.
  *
- * The refusal order is fixed: an unknown key, a claimed application, an
- * application that never landed, a landing that is not undoable, a missing or
- * superseded pre-state, an unreadable live state, a claimed issue, drift, and
- * finally an undo that is already in place.
+ * The refusal order is fixed: an unknown key, a claimed application, a landed
+ * decomposition or closure, an application that never landed, a landing that is
+ * not undoable, a missing or superseded pre-state, an unreadable live state, a
+ * claimed issue, drift, and finally an undo that is already in place.
  */
 export function planUndoPreview(input: {
   application: UndoPreviewApplication | null;

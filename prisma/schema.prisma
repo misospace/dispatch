@@ -263,6 +263,14 @@ model PrFixQueueItem {
   type                     PrFixType                @default(OTHER)
   reason                   String                   @db.Text
   feedback                 String[]                 @default([])
+  // #1901: publisher provenance for `feedback`, index-aligned — the login
+  // that published each body (the review/comment author at ingestion;
+  // empty = unrecorded: legacy rows, dispatch-generated instruction walls,
+  // operator enqueues with no forge publisher). The approved-advisory
+  // recovery gates treat a machine surface as suppression authority only
+  // from a configured reviewer publisher (#1833); unrecorded provenance
+  // proves nothing and fails open.
+  feedbackPublishers       String[]                 @default([])
   evidenceKeys             String[]                 @default([])
   status                   PrFixStatus              @default(QUEUED)
   // Structured outcome classification (#1218): why the item is in its current
@@ -285,6 +293,17 @@ model PrFixQueueItem {
   // captured when the attempt becomes dispatchable. The FIXED guard compares
   // the PR head against this baseline, not the mutable enqueue-time headSha.
   attemptHeadSha           String?
+  // Head observed at the LAST deferred settlement (#1866): the baseline the
+  // deferred settlement's no-progress budget measures movement against. The
+  // attempt baseline (`attemptHeadSha`) cannot serve there: the deferred
+  // attempt is the one that produced the head, so the comparison against it is
+  // permanently "advanced" and the budget never accumulates. This column
+  // moves with every deferral, so consecutive deferrals measure the head
+  // movement BETWEEN them. Null = no deferral observation on record; the
+  // deferred REBASE park records the "unknown" placeholder instead when no
+  // head was observable, so its conflict-clearing-sweep marker survives.
+  // Cleared by every fresh attempt (`freshAttemptGeneration`).
+  deferredHeadSha          String?
   // The PR-fix lane this attempt was handed out as (#1327): stamped with the
   // first hand-out of each generation. The row's `type` is mutable — every
   // re-enqueue overwrites it, mid-attempt included — so the terminal rebase
@@ -404,6 +423,17 @@ model PrFixQueueItem {
   // (#1253): set on every reactivation. Paces PARKED/no_progress reopen so
   // reconciliation cannot loop; budget and attempt caps still bound the cycle.
   recoveryAppliedAt        DateTime?
+  // Origin of the BLOCKED/human_decision hold (#1900): who created the hold.
+  // "human" = explicit human/operator decision (maintainer-tier mark, or a
+  // NEEDS_HUMAN-lane enqueue, the #1218 genuine-human-decision path);
+  // "machine" = a machine settlement through the report chain (worker-tier
+  // BLOCKED mark / `blocked` report). NULL = unrecorded (legacy row, or a
+  // non-BLOCKED row): recovery fails closed and row 16 holds it. Only a
+  // "machine" hold with no human-owned claimant and no live hand-out at the
+  // generation reactivates on fresh actionable change-request evidence (row
+  // 16a, charged + recovery-cooldown like row 8). Cleared wherever the
+  // hold's outcome/decisionDetail are cleared on departure.
+  blockedOrigin            String?
   // Fair-eligibility stamp for the bounded external-wait trigger
   // reconciliation pass (#1253): the last time the pass CONSIDERED this row
   // (reached it during a scan, whether or not it was evaluable). The scan
@@ -843,12 +873,18 @@ model AuditLog {
   createdAt    DateTime @default(now())
 
   @@index([repoFullName])
+  // Kept despite the #1857 composite below covering issueId via its
+  // leftmost prefix: this narrower index stays the cheaper choice for
+  // issueId FK checks and issue-scoped reads.
   @@index([issueId])
   @@index([createdAt])
   // #1363: the reconciler's per-pass annotation dedupe reads the latest
   // annotation per (actor, action, issue) on every examined candidate; this
   // keeps that lookup a single ordered seek as the log grows.
   @@index([actor, action, issueId, createdAt(sort: Desc)])
+  // #1857: the undo receipt lookup seeks an issue's rows for one action,
+  // newest first; this composite index keeps that read bounded as the log grows.
+  @@index([issueId, action, createdAt(sort: Desc)])
 }
 
 model IssueLane {
@@ -1321,8 +1357,11 @@ model IssueSyncRun {
   errorMessage String?
   notes        String?   @db.Text
   syncType     String    @default("scheduled") // "scheduled" | "manual" | "automation"
-  startedAt    DateTime  @default(now())
-  completedAt  DateTime?
+  // #1860: created as TIMESTAMPTZ(6) by the hand-written migration; the
+  // annotation records the live shape so the migrate-diff gate stays green
+  // without a lossy type conversion on a populated table.
+  startedAt    DateTime  @db.Timestamptz(6) @default(now())
+  completedAt  DateTime? @db.Timestamptz(6)
 
   @@index([startedAt])
   @@index([status])
@@ -1336,7 +1375,8 @@ model IssueSyncRun {
 model SyncLock {
   id         String   @id
   syncRunId  String?
-  acquiredAt DateTime @default(now())
+  // #1860: TIMESTAMPTZ(6) in the live schema; see IssueSyncRun.startedAt.
+  acquiredAt DateTime @db.Timestamptz(6) @default(now())
 
   @@map("sync_lock")
 }

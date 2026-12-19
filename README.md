@@ -457,6 +457,8 @@ Dispatch uses Prisma with PostgreSQL. Migrations are used for production; `db pu
 - First deploy against an empty database creates all tables automatically.
 - No manual `kubectl exec` or `db push` is required.
 - Set `SKIP_DB_MIGRATIONS=true` to skip migrations if needed.
+- Each migration runs in one transaction. A migration that takes a table lock (for example an ordinary `CREATE INDEX`) blocks writes to that table while it builds. Reads are not blocked.
+- The lock window depends on the deploy path. The Docker entrypoint migrates before the server starts, so no application traffic waits. The Helm chart migrates in a `pre-install`/`pre-upgrade` Job while old replicas still serve traffic, so on a Helm upgrade writes to a locked table pause while that migration builds. See [Migration lock windows during deploy](docs/operations.md#migration-lock-windows-during-deploy).
 
 ```bash
 # Production (automatic on startup):

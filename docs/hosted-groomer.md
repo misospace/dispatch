@@ -554,9 +554,9 @@ Authorization: Bearer <DISPATCH_AGENT_TOKEN>
 
 The path parameter is the `applicationKey` of the `GroomingApplication` row that the run recorded.
 
-Only a maintainer token can call the endpoint. A worker token and an anonymous caller both receive `403`.
+Only a maintainer credential can call the endpoint. A worker token receives `403`; an anonymous or invalid-credential caller receives `401`.
 
-The middleware answers `401` to an anonymous API request before the route runs when the instance runs with `DISPATCH_AUTH_MODE=basic`. That gate applies to every API route in the repository. The `oidc`, `disabled` and unset modes let the request reach the route, and the route answers `403`.
+The middleware answers `401` to an anonymous API request before the route runs when the instance runs with `DISPATCH_AUTH_MODE=basic`. That gate applies to every API route in the repository. The `oidc` and unset modes let the request reach the route, and the route answers `401` to an anonymous or invalid-credential caller and `403` to a worker-tier token. An auth-disabled instance (`DISPATCH_AUTH_MODE=disabled`) accepts every caller as a maintainer operator, so the route answers neither `401` nor `403` there.
 
 The response lists one dimension for each field that the mutation touched:
 
@@ -578,6 +578,7 @@ The endpoint refuses with a reason instead of a diff:
 
 - `unknown_application` — no application matches the key.
 - `not_undoable` — the run never landed the mutation, or no snapshot names a reversible field.
+- `unsupported_mutation_class` — the application landed child issues or closed the issue. The preview reads the application's own recorded steps, so it refuses before it reads GitHub, with the same reason the execution endpoint uses.
 - `in_progress` — the grooming application is still claimed, or the issue carries an `agent/*` claim. Both can still move the issue, so the endpoint refuses instead of reporting a diff. The claim check runs before the drift check, so a claim added after the landing is also refused as `in_progress`.
 - `stale` — the live state drifted from the recorded post-state. A live `agent/*` claim is never reported as drift; it is `in_progress`.
 - `already_undone` — the recorded pre-state is already in place.
@@ -587,6 +588,79 @@ The status is `404` for `unknown_application`, `409` for the other refusals, and
 
 This endpoint does not undo anything. It does not claim the application key, does not write an audit row and does not change the issue.
 
+## Undo execution (dispatch#1738)
+
+The execution endpoint applies the computed inverse of one landed grooming mutation. It writes one GitHub label call per label to remove or restore, the `Issue.currentLane` column, and the reason columns the recorded snapshots name.
+
+```http
+POST /api/groomer/applications/{applicationKey}/undo
+Authorization: Bearer <DISPATCH_AGENT_TOKEN>
+Content-Type: application/json
+
+{ "note": "<optional operator note>" }
+```
+
+Only a maintainer credential can call the endpoint: an OIDC session, basic auth, an auth-disabled instance, or the maintainer agent token. The dedicated groomer scheduler credential (`DISPATCH_GROOMER_TOKEN`) is deliberately not accepted here even though the groomer routes take it; a worker token receives `403` and an anonymous caller `401`.
+
+### What an undo reverses
+
+An undo reverses exactly the fields the landing recorded a pre-state for: the label set (`labels`), the lane (`Issue.currentLane`), and the three persisted reason columns (`needsInfoReason`, `blockedReason`, `notReadyReason`). Everything else a groom can write is not reversible through this endpoint:
+
+- **Decomposition and close are structural.** An application that landed child issues or closed the issue is refused `unsupported_mutation_class`: reversing its labels would drop the `umbrella` label or revert the done-status while the children or the closure stand. The refusal reads the application's own recorded steps, never the label diff. The preview endpoint applies the same rule to the same steps, so a preview never offers a diff for an undo this endpoint refuses.
+- **Comments, title and body writes have no recorded inverse.** They are not part of the undo snapshot contract, so an application that only wrote those records no undoable dimension and is refused `no_inverse`.
+- **Observe-mode and dry-run runs never land**, so there is nothing to undo.
+
+### Refusals
+
+The endpoint refuses before writing when the live state cannot safely receive the inverse:
+
+- `unknown_application` (404) — no application matches the key.
+- `issue_missing` (404) — the targeted issue row is gone.
+- `busy` (409) — another attempt holds the application key, or another issue mutation holds the issue's mutation guard.
+- `issue_claimed` (409) — the issue holds an active worker or groomer lease; a live holder may still write underneath the undo.
+- `no_inverse` (409) — no usable undo snapshot exists for the key.
+- `unsupported_mutation_class` (409) — the application landed decomposition or closure.
+- `drift` (409) — the live state no longer matches the recorded post-state. Execution re-verifies the live state under the issue's lock, so a drift the preview did not see still refuses here.
+- `labels_unavailable` (503) — the live labels could not be read.
+
+### Outcomes
+
+- `complete` — every dimension reversed; `200`.
+- `already_undone` — the recorded pre-state is already in place; `200`, with no duplicate GitHub writes and no duplicate audit receipt.
+- `partial` — some of the inverse landed before a write failed; `409` with the per-step results. GitHub and Postgres are not in one transaction, so a partial undo is reported, never claimed as complete, and no atomic rollback is attempted. A retry recomputes from the live state: it converges or drifts to a refusal, never compounds.
+- `failed` — nothing landed; `500`.
+
+### Concurrency and audit
+
+The undo runs under the issue's mutation guard, the same coordination every other writer of the issue takes, so it serializes against concurrent grooming, claims and status moves. It claims the application key for the duration of the write. Every settled undo writes an `AuditLog` row with action `groomer_undo`, naming the application key, the operator actor, and the outcome with per-step detail; that row is the durable receipt of the undo. A failed or partial attempt writes a row too, but only a settled outcome (`complete` or `already_undone`) counts as the receipt.
+
+## Undo from the operator UI (dispatch#1739)
+
+The `/groomer` page exposes the undo of a landed application from the run's detail view:
+
+1. Expand a run in **Recent Grooming Runs** (rows with an operator view expand; the row carries the chevron).
+2. In **Idempotent application**, click **Undo…**. The page calls the preview endpoint first; that call writes nothing.
+3. When the preview reports the application undoable, a confirmation panel lists the exact per-field inverse diff: for labels, the labels the undo removes and restores; for the lane and each reason column, the value the undo restores. Each field shows its state (`at-source`, `at-target`, or `drift`).
+4. **Confirm undo** calls the execution endpoint; **Cancel** closes the panel without any write.
+
+When the preview refuses, the panel shows the refusal message and reason — one of the preview's own documented reasons (`unknown_application`, `not_undoable`, `unsupported_mutation_class`, `in_progress`, `stale`, `already_undone`, `unavailable`) — and, when the server computed them, the dimension list the refusal carried, so a `stale` refusal shows which field drifted. A refusal never shows a confirmation diff. After execution, the result panel reports the outcome (`complete`, `already_undone`, `partial`, `failed`, or a refusal) with the per-step results, so a partial undo is visible as partial and never reads as complete.
+
+The control appears only when the run's application view carries an application key **and** the run itself landed a reversible mutation. It is hidden for: an observe-mode or dry-run run; any run whose apply outcome is not `applied`, `partial` or `noop` (`stale`, `unverifiable`, `failed`, `busy`, `replayed`, or no recorded outcome); any run whose recorded steps show a landed decomposition or closure (`view.application.structuralLanding`); and any run whose latest application row already carries the `undone` status (`view.application.applicationStatus`) — the status a settled undo leaves behind. The apply outcome records what the run's own attempt did, so it still reads `applied` after a later undo; the application's current status is the signal that nothing is left to reverse. The two non-reversible cases say so in the panel instead of showing a dead control. Those checks are a display gate over the same recorded steps the undo service reads; the preview endpoint still decides the final undoability (drift, claims, snapshot state, already-undone), and the control does not second-guess it. The control uses the operator's own session (`authedFetch`), so it works under OIDC, basic and auth-disabled modes; a worker-tier credential that can reach the API receives the documented `403`.
+
+The gate is evaluated from the list payload: `GET /api/groomer/runs` returns every scalar of the run row (including `appliedMutations`, the recorded steps behind `structuralLanding`) plus its latest application row with `createdAt` and `status`, and strips the raw JSON fields after folding them into the view. Narrowing that query with a top-level `select` would silently make `structuralLanding` always false and offer an undo of a landed close or decomposition; the server would still refuse it with `unsupported_mutation_class`, and a test in `src/lib/groomer/history.test.ts` holds the query shape in place.
+
+### What the mutation guard does not cover
+
+The undo serializes against the writers Dispatch coordinates — claims, leases, status moves and other groomer runs — through the issue's mutation guard. Writes that happen on the GitHub side are outside that guard: a person editing the labels directly on github.com, or any external tool, holds no guard row and cannot be serialized against. Execution narrows the window — it reads the live labels under the guard's lock, refuses on drift, revalidates every touched local column behind a row lock, and re-reads the labels after a failed write region to confirm what landed — but a GitHub-side write that lands between the final read and the undo's own write is still a race the guard cannot see. An undo is a best-effort inverse against a live issue, not a transaction across GitHub and Dispatch.
+
+### Re-grooming after an undo
+
+An undo does not rewrite the grooming freshness record; what happens next follows from the existing freshness and application contracts:
+
+- A **label** undo moves the issue's labels back to the pre-groom set, which no longer matches the `groomedIssueFingerprint` the groom recorded from its post-state. The next sync sees the difference and marks the result stale (`issue_changed`, see [Grooming Freshness](#grooming-freshness)). A stale issue skips the 24h cooldown and the blocked/not-ready parking, but is not re-groomed within 30 minutes of the last groom, so the next grooming pass re-evaluates the issue.
+- A **lane or reason** undo restores a local Dispatch column. The fingerprint covers title, body, state and labels, not these columns, so the recorded baseline stays as it was and the undo itself does not stale the result. The reverted state can still re-enter selection through the ordinary triggers (a restored empty lane is a classification gap, for example), and an operator can force a targeted re-groom of the issue at any time.
+- A re-groom never **replays** an undone application into the undone state. A settled undo sets the application row's status to `undone` and marks the reversed steps as no longer landed, so a later run that carries the same application key writes the mutation again instead of taking the replay path: if the same mutation lands again it lands as a fresh application. Sync never applies grooming mutations, so normal sync cannot reintroduce the undone state on its own.
+
 ## History and Audit
 
 Every hosted grooming run is recorded in a dedicated `GroomingRun` table. Operators can inspect recent runs at `/groomer` (also reachable via `/automation/groomer`, which redirects there), including dry-run plans, write-mode applied mutations, context warnings, the LLM output summary, labels before/after, lane before/after, and the failure stage when a run fails.
@@ -595,7 +669,7 @@ Each run's row also carries an operator view (#1067) that answers the debugging 
 
 - **Evidence and provenance** — the exact default-branch head SHA the run analyzed (or an explicit "unpinned" marker when none could be captured), the evidence digest and issue fingerprint the plan is bound to, counts of repository paths read at the pinned revision versus merely surfaced, and related GitHub issue/PR/commit refs. Each evidence source is also listed with its identity and attribution: repository sources show the path and whether it was read at the pinned SHA or merely surfaced, and related-work sources show their stable key, live state, URL, and whether they were read directly or via a (possibly lagging) search-index hit. Comment provenance distinguishes human (authoritative) from automation comments, which are visibly marked non-authoritative.
 - **Pipeline and freshness** — the run's status and stage (evidence collection, plan validation, precondition validation, mutation application are all distinguishable via the `stage` progression), plus the apply-time precondition result: each check (issue, comments, head) with pass/changed/unverifiable status and what changed, so a stale-aborted run shows exactly why it was refused.
-- **Idempotent application** — the `applicationKey` and `applyOutcome`, with a replay visibly marked and described as "nothing was written", distinct from a fresh application, along with how many applications were recorded for the key and the latest application timestamp (populated on both the list and detail views).
+- **Idempotent application** — the `applicationKey` and `applyOutcome`, with a replay visibly marked and described as "nothing was written", distinct from a fresh application, along with how many applications were recorded for the key, the latest application timestamp and that row's current status (`undone` once an undo has settled; populated on both the list and detail views). The detail view also carries the undo control for the landed mutation (see [Undo from the operator UI](#undo-from-the-operator-ui-dispatch1739)).
 - **High-impact decisions** — the close recommendation's reason, rationale and cited evidence refs; a ready promotion with its admission (implementation or escalation) and the evidence refs that authorized it; and a decomposition with its reason, cited evidence refs and links to the child issues created or reused. Each decision also carries the plan verdict's confidence (`high`/`medium`/`low`, or `unknown` when a legacy run's output predates the verdict contract), since the close, promotion and decomposition policies are confidence-gated.
 - **Inference usage** (#1790) — per-stage logical calls, transport attempts, reported token sums (with the count of calls that reported none, so missing usage never reads as zero), elapsed time, outcome counts and the schema-downgrade count, plus the run's effective stage bindings. Rows that predate the contract project `null` and stay readable.
 

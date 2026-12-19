@@ -979,16 +979,27 @@ describe("the leash: freshAttemptGeneration auto-clears every deferral column", 
     // mark bump spreads this patch in the SAME write, so a deferral can never
     // strand an item into a fresh attempt, and a crashed Courier cycle is
     // bounded by the stale-handout reclaim which bumps through this helper.
-    expect(freshAttemptGeneration()).toEqual({
-      generation: { increment: 1 },
-      attemptEvidenceWatermark: null,
+    //
+    // The FULL reset field set is pinned exactly by the #1249 helper test
+    // (`pr-fix-queue-evidence.test.ts`); this one pins the deferral columns
+    // it owns, so a newly added reset-on-bump column cannot silently widen
+    // this assertion's subject.
+    const reset = freshAttemptGeneration();
+    expect(reset.generation).toEqual({ increment: 1 });
+    expect({
+      ciParkState: reset.ciParkState,
+      ciParkHead: reset.ciParkHead,
+      ciParkKey: reset.ciParkKey,
+      ciParkFence: reset.ciParkFence,
+      ciParkAt: reset.ciParkAt,
+      // #1327: the DISPATCHED lane resets with the attempt too.
+      attemptType: reset.attemptType,
+    }).toEqual({
       ciParkState: null,
       ciParkHead: null,
       ciParkKey: null,
       ciParkFence: null,
       ciParkAt: null,
-      // #1327: the DISPATCHED lane resets with the attempt too — the merged
-      // helper clears every reset-on-bump column in one write.
       attemptType: null,
     });
   });

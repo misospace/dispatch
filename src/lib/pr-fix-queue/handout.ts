@@ -31,6 +31,9 @@ export function freshAttemptGeneration(): {
   ciParkFence: null;
   ciParkAt: null;
   attemptType: null;
+  dispatchedGeneration: null;
+  dispatchedAt: null;
+  deferredHeadSha: null;
 } {
   // A fresh attempt has no hand-out yet, so it has no evidence snapshot: the
   // watermark resets alongside the post-dispatch list and dies only with the
@@ -51,6 +54,19 @@ export function freshAttemptGeneration(): {
   // REBASE attempt (bypassing the gate and its serialization, a fan-out
   // door) or gating an ordinary fresh attempt behind the rebase lane. The
   // lane is stamped by the hand-out itself; a fresh attempt has none.
+  //
+  // #1864: the dispatch stamp belongs to the released hand-out, not to the row,
+  // so it dies with the receipts/handouts/acks it names. A fresh attempt that
+  // kept a current-generation stamp reads as "already handed out" to the
+  // next-task first-hand-out pin, enqueue's `dispatchedThisGeneration`, the
+  // #1817 restore gate and the reclaim sweep, which stranded a re-typed row
+  // (a completed rebase episode transferring back to its fix work) until an
+  // operator requeue.
+  //
+  // #1866: the deferred settlement's no-progress baseline dies with the
+  // attempt too — a fresh attempt measures its own progress against its own
+  // attempt baseline, and a deferred baseline inherited from a prior attempt
+  // would compare the new attempt against a head that predates it.
   return {
     generation: { increment: 1 },
     attemptEvidenceWatermark: null,
@@ -60,6 +76,9 @@ export function freshAttemptGeneration(): {
     ciParkFence: null,
     ciParkAt: null,
     attemptType: null,
+    dispatchedGeneration: null,
+    dispatchedAt: null,
+    deferredHeadSha: null,
   };
 }
 
@@ -176,6 +195,60 @@ export function agentAlreadyHanded(
 }
 
 /**
+ * The dispatch stamp of a hand-out (#1211): the FIRST hand-out of a generation
+ * records that generation in `dispatchedGeneration`/`dispatchedAt`, and that
+ * stamp is what every later reader treats as "this generation is out with a
+ * worker" — the first-hand-out pin below, the reclaim sweep, the #1817 restore
+ * writer gate, and the per-agent skip.
+ *
+ * The stamp is a compare-and-swap on the facts it may only set:
+ * - the row is still `QUEUED` at the stamped generation;
+ * - the generation is NOT already stamped (first hand-out only): a re-hand-out
+ *   of a still-QUEUED generation must not re-stamp it, and must not clear the
+ *   post-dispatch evidence list (#1249);
+ * - no active CI park deferral holds the row (#495). Prisma's `{ not: "active" }`
+ *   does not match NULL (SQL `<>` semantics), so the guard is composed
+ *   explicitly: never-recorded (null) and released rows pass.
+ *
+ * The stamp carries NO lane: the dispatched lane (`attemptType`) rides the
+ * hand-out append, so the stamp can never name a lane without an issued
+ * hand-out to back it.
+ *
+ * Returns whether the stamp was applied — `true` only for the first hand-out
+ * of that generation, which is what makes the caller stamp the evidence
+ * watermark (#1249).
+ */
+export async function stampPrFixDispatch(
+  client: PrFixQueueClient,
+  input: { id: string; generation: number; now?: Date },
+): Promise<boolean> {
+  const { count } = await client.prFixQueueItem.updateMany({
+    where: {
+      id: input.id,
+      generation: input.generation,
+      status: "QUEUED",
+      AND: [
+        {
+          OR: [
+            { dispatchedGeneration: null },
+            { dispatchedGeneration: { not: input.generation } },
+          ],
+        },
+        {
+          OR: [{ ciParkState: null }, { ciParkState: { not: "active" } }],
+        },
+      ],
+    },
+    data: {
+      dispatchedAt: input.now ?? new Date(),
+      dispatchedGeneration: input.generation,
+      postDispatchEvidenceKeys: [],
+    },
+  });
+  return count === 1;
+}
+
+/**
  * Release the reporting agent's hand-out records from a settled pr-fix item
  * (#1340). When a report settles the attempt (a `blocked` report that marks
  * the row BLOCKED or PARKED) or finds the row already settled, the attempt
@@ -207,6 +280,10 @@ export function agentAlreadyHanded(
  *
  * Best-effort throughout: the settlement (or the skip decision) is already
  * made, so a failure here only logs and never fails the report.
+ *
+ * Returns whether the agent's hand-out records actually retired (#1866): a
+ * replayed report, a token-less report, or a lost CAS retires nothing and
+ * says so, so a caller can tell a real release from a no-op.
  */
 export async function releaseAgentHandout(
   client: PrFixQueueClient,
@@ -214,17 +291,17 @@ export async function releaseAgentHandout(
   agentName: string | undefined,
   generation: number,
   handoutToken?: string | null,
-): Promise<void> {
+): Promise<boolean> {
   const agent = agentName?.trim();
-  if (!agent) return;
+  if (!agent) return false;
   const token = handoutToken?.trim();
   // Exact-issuance fence (#1256 rule): without the echoed token, nothing is
   // authorized — fail closed, on every path, settled row or not.
-  if (!token) return;
+  if (!token) return false;
   try {
     for (let pass = 0; pass < 2; pass++) {
       const fresh = await client.prFixQueueItem.findUnique({ where: { id: itemId } });
-      if (!fresh || fresh.generation !== generation) return;
+      if (!fresh || fresh.generation !== generation) return false;
       const receipts: string[] = Array.isArray(fresh.handoutReceipts) ? fresh.handoutReceipts : [];
       const handouts: string[] = Array.isArray(fresh.agentHandouts) ? fresh.agentHandouts : [];
       const acks: string[] = Array.isArray(fresh.handoutAcks) ? fresh.handoutAcks : [];
@@ -239,7 +316,7 @@ export async function releaseAgentHandout(
       // agent's live receipt at this generation. A mismatched, rotated, or
       // already released receipt authorizes nothing.
       const owned = findHandoutReceipt(receipts, { agentName: agent, generation, token });
-      if (!owned) return;
+      if (!owned) return false;
       const remainingReceipts = receipts.filter((entry) => entry !== owned);
       const remainingHandouts = handouts.filter((entry) => !isOwnToken(entry));
       const remainingAcks = acks.filter((entry) => !isOwnToken(entry));
@@ -251,7 +328,7 @@ export async function releaseAgentHandout(
         remainingHandouts.length === handouts.length &&
         remainingAcks.length === acks.length
       ) {
-        return;
+        return false;
       }
       const { count } = await client.prFixQueueItem.updateMany({
         where: {
@@ -275,12 +352,13 @@ export async function releaseAgentHandout(
             : {}),
         },
       });
-      if (count === 1) return;
+      if (count === 1) return true;
       // The pin lost a race; loop once more against a fresh read.
     }
   } catch (error) {
     console.error(`pr-fix-queue handout release failed for ${itemId}:`, error);
   }
+  return false;
 }
 
 /**
@@ -375,6 +453,10 @@ export function toAgentQueuePrFixItem(item: any) {
     outcome: item.outcome ?? null,
     reason: item.reason,
     feedback: item.feedback ?? [],
+    // #1901: publisher provenance for `feedback`, index-aligned (empty entry =
+    // unrecorded). Additive internal metadata for the hand-out gates — the
+    // worker task contract is unchanged; workers receive the feedback bodies.
+    feedbackPublishers: item.feedbackPublishers ?? [],
     evidenceKeys: item.evidenceKeys ?? [],
     headSha: item.headSha,
     // Immutable per-attempt baseline for the current generation (#1074);

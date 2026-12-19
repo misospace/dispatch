@@ -11,7 +11,7 @@ import {
 } from "@/lib/agent-task";
 import { isBacklogLane, prFixLaneForRequest } from "@/lib/lane-config";
 import { fetchAgentQueueData } from "@/lib/agent-queue-fetch";
-import { agentAlreadyHanded, agentHandoutToken, backfillPrFixClaimant, createLinkedPrFixItem, enforcePrFixHandoutLaneExclusivity, evaluatePrFixHandoutOwnership, handoutReceipt, hasInFlightRebaseHandout, isHeadRepoOfBaseRepo, isRebaseLaneAgent, isRebaseModelLaneAgent, linkedIssueEscalationClassified, linkedIssueEscalationClassifiedForModelPhase, linkedIssueEscalationClassifiedLocked, linkedIssueRowAbsent, newHandoutToken, normalizeQueueRepo, prFixOwnershipMode, readMergeConflictFlag, rebaseModelWorkerReachable, storedEscalatedParentClass, withHandoutLaneExclusivityFence, withRebaseLaneAdmission, type LinkedIssueEscalationClassification, type PrFixQueueClient } from "@/lib/pr-fix-queue";
+import { agentAlreadyHanded, agentHandoutToken, approvedAdvisoryMode, approvedAdvisoryRowHold, backfillPrFixClaimant, createLinkedPrFixItem, enforcePrFixHandoutLaneExclusivity, evaluatePrFixHandoutOwnership, handoutReceipt, hasInFlightRebaseHandout, isHeadRepoOfBaseRepo, isRebaseLaneAgent, isRebaseModelLaneAgent, linkedIssueEscalationClassified, linkedIssueEscalationClassifiedForModelPhase, linkedIssueEscalationClassifiedLocked, linkedIssueRowAbsent, newHandoutToken, normalizeQueueRepo, prFixOwnershipMode, readMergeConflictFlag, rebaseModelWorkerReachable, stampPrFixDispatch, storedEscalatedParentClass, withHandoutLaneExclusivityFence, withRebaseLaneAdmission, type LinkedIssueEscalationClassification, type PrFixQueueClient } from "@/lib/pr-fix-queue";
 import { prFixOwnershipEvidence } from "@/lib/pr-fix-ownership";
 import { fetchPullRequestLabels, fetchPullRequestHeadSha, fetchPullRequestHeadRepo } from "@/lib/github";
 import { NEEDS_HUMAN_LABEL } from "@/lib/pr-fix-surfacing";
@@ -47,6 +47,13 @@ type PrFixCandidate = {
   generation: number;
   reason: string;
   feedback: string[];
+  /**
+   * #1901: publisher provenance for `feedback`, index-aligned (empty entry =
+   * unrecorded = never suppression authority). The approved-advisory hold gate
+   * reads it so a look-alike machine surface from a non-reviewer publisher
+   * cannot weight the row (#1833).
+   */
+  feedbackPublishers?: (string | null)[];
   /** The queued item's PrFixType (e.g. REBASE, #1327); absent on legacy lines. */
   fixType?: PrFixType;
   /**
@@ -271,43 +278,8 @@ async function rebaseModelPhaseProbeIdentity(
     for (let attempt = 0; attempt < 2; attempt++) {
       const stampGeneration = nextGeneration;
       if (excluded(candidate.repo, candidate.pr, stampGeneration)) return null;
-       const stamp = await client.prFixQueueItem.updateMany({
-        where: {
-          id: candidate.id,
-          generation: stampGeneration,
-          status: "QUEUED",
-          AND: [
-            // First-hand-out pin: the OR clause matches rows not yet stamped
-            // at the stamped generation. Re-hand-outs of a still-QUEUED
-            // generation must not re-stamp or clear postDispatchEvidenceKeys.
-            {
-              OR: [
-                { dispatchedGeneration: null },
-                { dispatchedGeneration: { not: stampGeneration } },
-              ],
-            },
-            // #495: never stamp a hand-out on a row whose CI park deferral is
-            // still active. Prisma `{ not: "active" }` does NOT match NULL
-            // rows (SQL <> semantics), so the guard is composed explicitly:
-            // null (lifecycle never recorded) and released/settled rows pass.
-            {
-              OR: [{ ciParkState: null }, { ciParkState: { not: "active" } }],
-            },
-          ],
-        },
-        data: {
-          dispatchedAt: new Date(),
-          dispatchedGeneration: stampGeneration,
-          postDispatchEvidenceKeys: [],
-          // The lane is deliberately NOT stamped here: `attemptType` rides
-          // the hand-out append below (see `issueHandout`), so the stamp can
-          // never name a lane without an issued hand-out to back it — a
-          // failed append would otherwise leave a stale same-generation lane
-          // stamp that the next poll's gate trusts past the REBASE
-          // worker-pool and serialized-admission checks.
-        },
-      });
-      if (stamp.count === 1) newlyDispatchedGeneration = stampGeneration;
+       const stamped = await stampPrFixDispatch(client, { id: candidate.id, generation: stampGeneration });
+       if (stamped) newlyDispatchedGeneration = stampGeneration;
        const fresh = await client.prFixQueueItem.findUnique({
          where: { id: candidate.id },
          select: {
@@ -732,7 +704,7 @@ export async function GET(
       if (rebaseModelDeferredCount === 0) return null;
       const deferred = `${rebaseModelDeferredCount} model-required rebase candidate${rebaseModelDeferredCount === 1 ? "" : "s"} deferred: not authorized for model-assisted rebase on this poll (${REBASE_MODEL_EXECUTOR_CAPABILITY}:${REBASE_MODEL_EXECUTOR_CAPABILITY_VERSION} + DISPATCH_REBASE_MODEL_AGENTS, or the parent classification gates the model-capable path, #1674)`;
       if (modelPhaseStalledCount === 0) return deferred;
-      return `${deferred}; ${modelPhaseStalledCount} of them hold a model phase NO poll can be granted (the parent verifies frontier-classified or its linked Issue row is absent, or DISPATCH_REBASE_MODEL_AGENTS names no agent that is also in DISPATCH_REBASE_AGENTS): an OPERATOR hold, because the ordinary fix-pr fallback is reached only by a model-authorized refusal and never runs by itself here. Name a worker in both pools or take the decision with POST /api/pr-fix-queue/mark — Dispatch records no model failure and moves no ownership for it (#1676)`;
+      return `${deferred}; ${modelPhaseStalledCount} of them hold a model phase NO poll can be granted (the parent verifies frontier-classified or its linked Issue row is absent, or DISPATCH_REBASE_MODEL_AGENTS names no agent that is also in a REBASE lane-eligibility pool (DISPATCH_REBASE_AGENTS or DISPATCH_REBASE_DUAL_ROLE_AGENTS)): an OPERATOR hold, because the ordinary fix-pr fallback is reached only by a model-authorized refusal and never runs by itself here. Name a worker in both pools or take the decision with POST /api/pr-fix-queue/mark — Dispatch records no model failure and moves no ownership for it (#1676)`;
     };
 
     // The caller's lane decides whether it may consume PR-fix work at all
@@ -788,6 +760,36 @@ export async function GET(
             reason: "rebase-only-lane-mismatch",
           });
           return null;
+        }
+
+        // #1901: under hold mode, a REVIEW_FEEDBACK row whose stored findings
+        // the machine surface proves advisory-only on a PR whose current head
+        // carries an authoritative approval (no standing change request) is
+        // not handed out: the row stays QUEUED and the next poll re-decides —
+        // a head move, a withdrawn approval, or a standing change request
+        // releases it. This covers a row admitted before the mode flip (or
+        // before an approval existed) on its FIRST hand-out, not only after a
+        // stale hand-out; the stale-hand-out recovery gate holds the
+        // re-dispatch the same way. Every unproven arm fails open to the
+        // normal hand-out, and the gate runs before any row write.
+        if (approvedAdvisoryMode() === "hold" && candidate.fixType === "REVIEW_FEEDBACK") {
+          if (
+            await approvedAdvisoryRowHold({
+              repo: candidate.repo,
+              pr: candidate.pr,
+              feedback: candidate.feedback,
+              feedbackPublishers: candidate.feedbackPublishers,
+            })
+          ) {
+            console.info("[next-task-pr-fix]", {
+              repoFullName: candidate.repo,
+              pullRequestNumber: candidate.pr,
+              generation: candidate.generation,
+              phase: "QUEUED",
+              reason: "approved-advisory-hold",
+            });
+            return null;
+          }
         }
 
         // #1569: cheap early OWNERSHIP refusal from the queue-read snapshot,
@@ -903,7 +905,13 @@ export async function GET(
          const confirmed = await confirmPrFixHandOut(candidate, agentName, excluded, client);
          if (!confirmed) return null;
 
-         if (excluded(candidate.repo, candidate.pr, confirmed.generation)) return null;
+         if (excluded(candidate.repo, candidate.pr, confirmed.generation)) {
+           // #1867: confirmation already stamped this generation and pinned its
+           // evidence watermark, so this refusal undoes its own flip like the
+           // model-phase refusals below.
+           await clearRefusedDispatchStamp(client, candidate.id, confirmed.generation, confirmed.newlyDispatched);
+           return null;
+         }
          // #1569: the OWNERSHIP arm of the hand-out gate, decided against the
          // CONFIRMED live row (not the queue-read snapshot) inside the same
          // issuance boundary the fence/admission transaction provides — a
@@ -949,7 +957,13 @@ export async function GET(
             claimantSource: ownershipClaimantSource,
             fixType: confirmed.attemptType ?? dispatchedLane ?? null,
           });
-         if (liveOwnership.decision === "refuse") return null;
+         if (liveOwnership.decision === "refuse") {
+           // #1867: this arm runs AFTER the stamp, so it must keep the rule the
+           // early arm states above — a refusal leaves no dispatch stamp. The
+           // claimant backfill it performed may stay; the stamp may not.
+           await clearRefusedDispatchStamp(client, candidate.id, confirmed.generation, confirmed.newlyDispatched);
+           return null;
+         }
          // #1676 re-review (stale-candidate bypass): the model phase is
          // revalidated on the CONFIRMED row before this function's hand-out
          // write. A poll whose queue read predated the mechanical settlement
@@ -1289,8 +1303,9 @@ export async function GET(
           // #1327 review: the rebase worker pool is local-only by contract —
           // git is its tool surface and it must not consume paid cloud
           // capacity. Dispatch has no model/runner knowledge of agents, so
-          // the pool is operator-declared via `DISPATCH_REBASE_AGENTS`; an
-          // agent outside the pool defers the candidate (transient — the
+          // the pool is operator-declared via `DISPATCH_REBASE_AGENTS` plus
+          // the #1701 dual-role pool `DISPATCH_REBASE_DUAL_ROLE_AGENTS`; an
+          // agent outside both defers the candidate (transient — the
           // next eligible poll hands it out) instead of entering the lane
           // admission at all. The check is config-only and precedes the
           // advisory lock, so ineligible polls never contend on the lane
@@ -1298,7 +1313,7 @@ export async function GET(
           // QUEUED until the operator names workers — and a bare `*` value
           // is the explicit unrestricted opt-in.
           if (!isRebaseLaneAgent(agentName)) {
-            console.info(`[next-task-pr-fix] deferring REBASE ${candidate.repo}#${candidate.pr}: agent ${agentName} is not in the rebase worker pool (DISPATCH_REBASE_AGENTS, #1327)`);
+            console.info(`[next-task-pr-fix] deferring REBASE ${candidate.repo}#${candidate.pr}: agent ${agentName} is not in the rebase worker pool (DISPATCH_REBASE_AGENTS or the dual-role pool DISPATCH_REBASE_DUAL_ROLE_AGENTS, #1327/#1701)`);
             return null;
           }
           // #1674: a model-REQUIRED item (it carries a bounded
@@ -1496,7 +1511,7 @@ export async function GET(
     if (rebaseOnly) {
       if (!isRebaseLaneAgent(agentName)) {
         return respond(createIdleTask(
-          `Rebase-only intake refused: agent ${agentName} is not in the rebase worker pool (DISPATCH_REBASE_AGENTS)`,
+          `Rebase-only intake refused: agent ${agentName} is not in the rebase worker pool (DISPATCH_REBASE_AGENTS or DISPATCH_REBASE_DUAL_ROLE_AGENTS)`,
           { intake: intakeAck },
         ));
       }

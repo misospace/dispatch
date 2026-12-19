@@ -5,6 +5,7 @@ import { z } from "zod";
 import {
   claimIssue,
   claimWork,
+  CLAIM_WORK_STATUSES,
   unclaimIssue,
   getQueue,
   listIssues,
@@ -230,6 +231,7 @@ export async function claimWorkHandler(args: ExtraArgs): Promise<ToolResult> {
         status: (args.status as string) ?? "in-progress",
         force: args.force as boolean | undefined,
         refreshBeforeClaim: args.refreshBeforeClaim as boolean | undefined,
+        blockedReason: args.blockedReason as string | undefined,
       },
     ),
   );
@@ -499,9 +501,15 @@ export function createServer(): McpServerType {
         issueNumber: z.number().int().positive().describe("GitHub issue number"),
         agentName: z.string().optional().describe("Agent identifier claiming the work. Falls back to DISPATCH_AGENT_NAME env var if omitted. Required unless DISPATCH_AGENT_NAME is set."),
         status: z
+          .enum(CLAIM_WORK_STATUSES)
+          .optional()
+          .describe(
+            "Status to set after claiming (default: 'in-progress'). Accepted: backlog, ready, in-progress, in-review, blocked, done. Invalid values and 'blocked' without a blockedReason are rejected before the claim is sent.",
+          ),
+        blockedReason: z
           .string()
           .optional()
-          .describe("Status to set after claiming (default: 'in-progress')"),
+          .describe("Required when status is 'blocked'; explain the blocking condition. Rejected before the claim is sent if missing."),
         force: z
           .boolean()
           .optional()

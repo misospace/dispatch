@@ -149,6 +149,11 @@ migrations:
     readOnlyRootFilesystem: false
     capabilities:
       drop: ["ALL"]
+  # -- Image pull Secrets for the migrate Job, for private registries.
+  # Entries reference Secrets that already exist in the release namespace
+  # (the chart never creates them). Empty (default) omits the
+  # spec.template.spec.imagePullSecrets field from the Job entirely.
+  imagePullSecrets: []
   # -- Env for the migration Job (needs DATABASE_URL). Map form, same as
   # container env above.
   env: {}

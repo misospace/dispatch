@@ -172,7 +172,10 @@ export type ClaimantResolution =
  * fix connector can own; a refusal the operator can recover (a "missing"
  * state takes a stamp) is strictly better than a recorded poison claimant
  * no path can clear. The exclusion compares names case-insensitively (the
- * pool is parsed lowercase).
+ * pool is parsed lowercase). #1701: a dual-role pool member
+ * (`DISPATCH_REBASE_DUAL_ROLE_AGENTS`) is a fix-work owner — callers build
+ * the exclusion from `rebaseExecutorAgentNames`, which subtracts dual-role
+ * names, so they never reach this option as exclusions.
  */
 export interface ClaimantResolutionOptions {
   /** Identity names that must never resolve as the claimant. */
@@ -581,4 +584,22 @@ export function claimantIsHumanOwned(
   if (evidence.originalClaimant === null) return false;
   if (!UNAUTHENTICATED_CLAIMANT_SOURCES.has(evidence.provenance)) return false;
   return !workerAgents.has(evidence.originalClaimant.trim().toLowerCase());
+}
+
+/**
+ * The row 16a reopen predicate (#1900 review): the #1615 human-owned
+ * classification above fails open with an undeclared worker space to keep
+ * dispatch working for deployments without one, but automatically releasing
+ * a human hold is the opposite risk direction. With no space declared, a
+ * claimant established by an unauthenticated source (board label, PR author)
+ * cannot be proven a worker, so the hold stays held; authenticated
+ * provenance (lease, work-record, operator) is a worker by construction and
+ * keeps the reopen available.
+ */
+export function claimantMayBeHumanOwned(
+  evidence: PrFixOwnershipEvidence,
+  workerAgents: ReadonlySet<string>,
+): boolean {
+  if (workerAgents.size > 0) return claimantIsHumanOwned(evidence, workerAgents);
+  return evidence.originalClaimant !== null && UNAUTHENTICATED_CLAIMANT_SOURCES.has(evidence.provenance);
 }

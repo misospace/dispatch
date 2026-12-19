@@ -103,6 +103,10 @@ export class DispatchClientError extends Error {
 
 import { getDispatchUrl, getDispatchAgentToken, getDispatchAgentName } from "./dispatch-env";
 import { getClaimableLanes } from "./lane-config";
+import { STATUS_LABELS } from "@/types";
+
+// Bare status values claimWork forwards to /api/issues/status (#1875); the MCP claim_work status enum derives from this.
+export const CLAIM_WORK_STATUSES = STATUS_LABELS.map((label) => label.replace(/^status\//, ""));
 
 export function getDispatchConfig(): { baseUrl: string; token: string } {
   const baseUrl = getDispatchUrl();
@@ -126,7 +130,74 @@ export function getDispatchConfig(): { baseUrl: string; token: string } {
   };
 }
 
-async function mcFetch(path: string, options: RequestInit): Promise<Response> {
+const DEFAULT_MCP_FETCH_TIMEOUT_MS = 30_000;
+const MCP_FETCH_TIMEOUT_FLOOR_MS = 1_000;
+// AbortSignal.timeout accepts only integers in [0, 2^31 - 1]: fractional or
+// >= 2^32 values throw RangeError, and values >= 2^31 overflow the 32-bit
+// timer down to 1ms. Clamp the env value into that supported range.
+const MCP_FETCH_TIMEOUT_MAX_MS = 2_147_483_647;
+
+/** #1876: per-request bound on every Dispatch HTTP call, configurable via `DISPATCH_MCP_TIMEOUT_MS` (floored at 1s, capped at the AbortSignal.timeout maximum, normalized to an integer). */
+export function mcFetchTimeoutMs(): number {
+  const raw = Number(process.env.DISPATCH_MCP_TIMEOUT_MS);
+  if (!Number.isFinite(raw) || raw <= 0) return DEFAULT_MCP_FETCH_TIMEOUT_MS;
+  return Math.min(Math.max(Math.floor(raw), MCP_FETCH_TIMEOUT_FLOOR_MS), MCP_FETCH_TIMEOUT_MAX_MS);
+}
+
+/**
+ * #1876: read `name` off a thrown value without `instanceof Error` — abort
+ * failures arrive as `DOMException` (`TimeoutError`, `AbortError`), which does
+ * not subclass `Error` in every runtime (jsdom included).
+ */
+function thrownName(error: unknown): string {
+  const name = (error as { name?: unknown } | null | undefined)?.name;
+  return typeof name === "string" ? name : "";
+}
+
+interface McFetchBound {
+  timeoutMs: number;
+  timeoutSignal: AbortSignal;
+  signal: AbortSignal;
+}
+
+/**
+ * #1876: one bound per request, captured once so the same timeout and composed
+ * signal cover the fetch and the response-body read. A caller-supplied signal
+ * is composed, never replaced; `AbortSignal.any` propagates whichever abort
+ * happens first as the composed signal's reason.
+ */
+function createMcFetchBound(options: RequestInit): McFetchBound {
+  const timeoutMs = mcFetchTimeoutMs();
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signal = options.signal
+    ? AbortSignal.any([options.signal, timeoutSignal])
+    : timeoutSignal;
+  return { timeoutMs, timeoutSignal, signal };
+}
+
+/**
+ * #1876: normalize only when the bound won the race and the failure is that
+ * abort — the composed signal's first reason is the timeout's, and the thrown
+ * failure is that reason. A caller abort that fired first, or an unrelated
+ * failure that merely lands after the bound fired, propagates unchanged.
+ */
+function isBoundTimeoutFailure(error: unknown, bound: McFetchBound): boolean {
+  if (!bound.timeoutSignal.aborted) return false;
+  if (bound.signal.reason !== bound.timeoutSignal.reason) return false;
+  return error === bound.signal.reason || thrownName(error) === "TimeoutError";
+}
+
+function mcTimeoutError(path: string, bound: McFetchBound): DispatchClientError {
+  return new DispatchClientError(
+    `Dispatch request ${path} timed out after ${bound.timeoutMs}ms (DISPATCH_MCP_TIMEOUT_MS).`,
+  );
+}
+
+async function mcFetchWithBound(
+  path: string,
+  options: RequestInit,
+  bound: McFetchBound,
+): Promise<Response> {
   const { baseUrl, token } = getDispatchConfig();
   const url = `${baseUrl}${path}`;
 
@@ -140,17 +211,43 @@ async function mcFetch(path: string, options: RequestInit): Promise<Response> {
     headers.Authorization = `Bearer ${token}`;
   }
 
-  const response = await fetch(url, {
-    ...options,
-    headers,
-  });
-
-  return response;
+  // #1876: bound every request so a stalled Dispatch connection cannot hang the
+  // MCP server; composed with any caller-supplied signal.
+  try {
+    return await fetch(url, {
+      ...options,
+      headers,
+      signal: bound.signal,
+    });
+  } catch (error) {
+    if (isBoundTimeoutFailure(error, bound)) {
+      throw mcTimeoutError(path, bound);
+    }
+    throw error;
+  }
 }
 
-async function mcJson<T>(path: string, options: RequestInit): Promise<T> {
-  const response = await mcFetch(path, options);
-  const text = await response.text();
+export async function mcFetch(path: string, options: RequestInit): Promise<Response> {
+  return mcFetchWithBound(path, options, createMcFetchBound(options));
+}
+
+// Exported for the #1876 body-guard classification tests: the bound must stay
+// armed through body consumption under the same composed signal as the fetch.
+export async function mcJson<T>(path: string, options: RequestInit): Promise<T> {
+  const bound = createMcFetchBound(options);
+  const response = await mcFetchWithBound(path, options, bound);
+
+  // #1876: fetch resolves when headers arrive, so the shared bound classifies
+  // a body-read abort the same way it classifies a fetch abort.
+  let text: string;
+  try {
+    text = await response.text();
+  } catch (error) {
+    if (isBoundTimeoutFailure(error, bound)) {
+      throw mcTimeoutError(path, bound);
+    }
+    throw error;
+  }
 
   if (!response.ok) {
     let errorMessage: string;
@@ -404,7 +501,7 @@ export async function claimWork(
   repoFullName: string,
   issueNumber: number,
   agentName: string | undefined,
-  options?: { status?: string; force?: boolean; refreshBeforeClaim?: boolean },
+  options?: { status?: string; force?: boolean; refreshBeforeClaim?: boolean; blockedReason?: string },
 ): Promise<ClaimWorkResult> {
   const resolvedAgent = resolveAgentName(agentName);
   if (!resolvedAgent) {
@@ -413,6 +510,20 @@ export async function claimWork(
 
   const refreshEnabled = options?.refreshBeforeClaim ?? true;
   const status = options?.status ?? "in-progress";
+
+  // #1875: validate before any network call so a rejected status never leaves a live claim behind.
+  if (!CLAIM_WORK_STATUSES.includes(status)) {
+    throw new DispatchClientError(
+      `Invalid status '${status}'. Allowed: ${CLAIM_WORK_STATUSES.join(", ")}.`,
+      400,
+    );
+  }
+  if (status === "blocked" && !options?.blockedReason?.trim()) {
+    throw new DispatchClientError(
+      "status 'blocked' requires a non-empty blockedReason.",
+      400,
+    );
+  }
 
   let resolved: ResolveIssueResult;
   let refreshSucceeded = false;
@@ -434,7 +545,10 @@ export async function claimWork(
   try {
     resolved = await resolveIssue(repoFullName, issueNumber);
   } catch (error) {
-    if (!refreshEnabled || !(error instanceof DispatchClientError)) {
+    // #1876: a server-reported error (404 cache miss, transient 5xx) earns one
+    // refresh-and-retry; a timeout (statusCode null) or a non-client error
+    // propagates unchanged instead of tripling the wait on a stalled server.
+    if (!refreshEnabled || !(error instanceof DispatchClientError) || error.statusCode === null) {
       throw error;
     }
 
@@ -442,7 +556,12 @@ export async function claimWork(
       await refreshIssue(repoFullName, issueNumber);
       refreshSucceeded = true;
       resolved = await resolveIssue(repoFullName, issueNumber);
-    } catch {
+    } catch (error) {
+      // #1876: only a second genuine 404 earns the "not found after refresh"
+      // message; a timeout (statusCode null) or other error propagates.
+      if (!(error instanceof DispatchClientError) || error.statusCode !== 404) {
+        throw error;
+      }
       throw new DispatchClientError(
         `Issue #${issueNumber} not found in ${repoFullName} after refresh. The issue may not exist or the repo may not be tracked.`,
         404,
@@ -451,7 +570,29 @@ export async function claimWork(
   }
 
   await claimIssue(repoFullName, issueNumber, resolvedAgent, options?.force);
-  await setIssueStatus(repoFullName, issueNumber, status, resolvedAgent);
+
+  // #1875: a failed status update leaves the claim committed — report it
+  // explicitly instead of assuming nothing changed. Deliberately no
+  // compensating unclaim: the client cannot prove this call minted the claim
+  // (a stale cache or a same-agent renewal is indistinguishable), and the
+  // unclaim route fences on agent identity, not attempt token, so an unfenced
+  // release could strip a live worker's ownership.
+  let statusResult: SetStatusResult;
+  try {
+    statusResult = await setIssueStatus(
+      repoFullName,
+      issueNumber,
+      status,
+      resolvedAgent,
+      options?.blockedReason,
+    );
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new DispatchClientError(
+      `Claimed issue #${issueNumber} in ${repoFullName}, but setting status '${status}' failed: ${reason}. The claim was committed — the issue remains claimed by ${resolvedAgent}. Retry claim_work (an idempotent renewal) to apply the status, or unclaim_issue to release it.`,
+      error instanceof DispatchClientError ? error.statusCode : null,
+    );
+  }
 
   const taskContract = `[Task Contract] Work on issue #${issueNumber} in ${repoFullName}.
 
@@ -459,9 +600,9 @@ Issue: ${resolved.title}
 URL: ${resolved.url}
 Lane: ${resolved.lane || getClaimableLanes()[0]?.id || "local"}
 Status: ${status}
-Labels: ${resolved.labels.join(", ") || "none"}
+Labels: ${statusResult.labels.join(", ") || "none"}
 Agent: ${resolvedAgent}
-${refreshSucceeded ? "\nNote: Issue was refreshed from GitHub before claiming (was not in cache).\n" : ""}
+${refreshSucceeded ? "\nNote: Issue was refreshed from GitHub before claiming.\n" : ""}
 
 Scope of work:
 - Only work on this specific issue. Do not pick up other issues.
@@ -475,7 +616,8 @@ Scope of work:
     issueNumber: resolved.issueNumber,
     title: resolved.title,
     url: resolved.url,
-    labels: resolved.labels,
+    // #1875: post-transition labels from the status call, not the pre-claim snapshot.
+    labels: statusResult.labels,
     lane: resolved.lane,
     status,
     taskContract,

@@ -326,11 +326,15 @@ describe("fetchPullRequestPresence (#1784)", () => {
 
 describe("fetchPullRequestMergeState (#1784)", () => {
   it("maps mergeable_state and mergeable on a 2xx response", async () => {
-    fetchMock.mockResolvedValue(jsonResponse(200, { mergeable_state: "dirty", mergeable: false }));
+    fetchMock.mockResolvedValue(
+      jsonResponse(200, { mergeable_state: "dirty", mergeable: false, head: { sha: "abc1234" } }),
+    );
 
     await expect(fetchPullRequestMergeState("org/repo", 42)).resolves.toEqual({
       mergeableState: "dirty",
       mergeable: false,
+      // #1866: the same read carries the PR's live head.
+      headSha: "abc1234",
     });
   });
 
@@ -340,6 +344,7 @@ describe("fetchPullRequestMergeState (#1784)", () => {
     await expect(fetchPullRequestMergeState("org/repo", 42)).resolves.toEqual({
       mergeableState: null,
       mergeable: null,
+      headSha: null,
     });
   });
 
@@ -349,6 +354,7 @@ describe("fetchPullRequestMergeState (#1784)", () => {
     await expect(fetchPullRequestMergeState("org/repo", 42)).resolves.toEqual({
       mergeableState: null,
       mergeable: null,
+      headSha: null,
     });
   });
 });

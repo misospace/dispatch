@@ -126,8 +126,12 @@ export function sortReviewEvidenceIdentities(identities: readonly string[]): str
   return [...identities].sort((left, right) => (left === right ? 0 : left < right ? -1 : 1));
 }
 
-/** Whether `candidate` is strictly newer than `reference` (submittedAt, then id). */
-function isNewerReview(
+/**
+ * Whether `candidate` is strictly newer than `reference` (submittedAt, then id).
+ * Exported (#1901) so the approved-advisory approval derivation orders the
+ * latest-per-reviewer reviews by the same convention.
+ */
+export function isNewerReview(
   candidate: ReviewEvidenceLiveReview,
   reference: ReviewEvidenceLiveReview,
 ): boolean {

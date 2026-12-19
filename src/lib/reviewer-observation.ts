@@ -150,6 +150,8 @@ export interface ReviewerHandoffSummary {
   items: number;
   /** Honest total behind a possibly short list; null when the document predates counters. */
   itemsTotal: number | null;
+  /** Severity of every LISTED item (#1901); empty when the document lists none. */
+  itemSeverities: string[];
   /** Listed proven-unmet obligation rows. */
   obligations: number;
   obligationsTotal: number | null;
@@ -202,6 +204,7 @@ export function parseReviewerHandoff(payload: string):
   }
 
   let items = 0;
+  const itemSeverities: string[] = [];
   if (doc.items !== undefined) {
     if (!Array.isArray(doc.items) || doc.items.length > HANDOFF_MAX_ITEMS) return { ok: false, code: "items_shape" };
     for (const item of doc.items) {
@@ -221,6 +224,7 @@ export function parseReviewerHandoff(payload: string):
       ) {
         return { ok: false, code: "items_shape" };
       }
+      itemSeverities.push(entry.severity);
     }
     items = doc.items.length;
   }
@@ -284,6 +288,7 @@ export function parseReviewerHandoff(payload: string):
       required_checks: doc.required_checks,
       items,
       itemsTotal: typeof doc.items_total === "number" ? doc.items_total : null,
+      itemSeverities,
       obligations,
       obligationsTotal:
         typeof doc.unresolved_review_obligations_total === "number"
@@ -323,6 +328,48 @@ function parseLegacyReviewerTelemetry(body: string): LegacyTelemetry | null {
       reviewResult: typeof parsed.review_result === "string" ? parsed.review_result.trim().toLowerCase() : undefined,
       headSha: typeof parsed.head_sha === "string" ? parsed.head_sha.trim() : undefined,
     };
+  } catch {
+    return null;
+  }
+}
+
+// ─── Structured AI-reviewer findings ────────────────────────────────────────
+
+/** A single finding from the ai-pr-reviewer structured payload. */
+export interface AiReviewerFinding {
+  severity?: string;
+  category?: string;
+  file?: string | null;
+  line?: number | null;
+  message?: string;
+}
+
+/** The machine-readable verdict the ai-pr-reviewer embeds in a review body. */
+export interface AiReviewerPayload {
+  review_result?: string;
+  open_findings?: AiReviewerFinding[];
+}
+
+/**
+ * The ai-pr-reviewer embeds a machine-readable verdict in the review body as an
+ * HTML comment: `<!-- ai-pr-reviewer:{...json...} -->`. Parse it so the router
+ * can act on the structured findings instead of keyword-classifying the review
+ * prose — the reviewer writes long narrative markdown that matches none of the
+ * classifyFeedback patterns and would always fall through to needs_human,
+ * dead-ending every AI review at human escalation.
+ *
+ * The bare `<!-- ai-pr-reviewer -->` marker and the sibling `ai-pr-review-sha:` /
+ * `ai-pr-review-fingerprint:` comments are ignored (only the `ai-pr-reviewer:`
+ * JSON payload matches). Returns null when absent or unparseable.
+ */
+export function parseAiReviewerFindings(body: string | undefined | null): AiReviewerPayload | null {
+  if (!body) return null;
+  // Capture up to the closing `-->`; JSON never contains it, so a non-greedy
+  // match yields the whole object even though it has nested braces.
+  const match = body.match(/<!--\s*ai-pr-reviewer:\s*([\s\S]*?)-->/);
+  if (!match) return null;
+  try {
+    return JSON.parse(match[1].trim()) as AiReviewerPayload;
   } catch {
     return null;
   }

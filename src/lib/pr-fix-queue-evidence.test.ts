@@ -768,13 +768,23 @@ describe("legacy fallback and snapshot lifecycle (#1249)", () => {
     expect(settled(result).attemptEvidenceWatermark).toBeNull();
   });
 
-  it("freshAttemptGeneration resets the watermark everywhere a fresh attempt is minted", () => {
+  it("freshAttemptGeneration resets the whole per-attempt field set", () => {
     // #495: every generation bump also clears the CI park deferral columns —
     // the deferral's leash (no TTL, no env var; every fresh attempt is
     // dispatchable again and a crashed Courier cycle leaves no suppression).
     //
     // #1327 review: the DISPATCHED lane resets with the attempt too, so a
     // reopened row never masquerades as the previous attempt's lane.
+    //
+    // #1864: the exact-shape pin is the guard for the dispatch stamp too. A
+    // fresh attempt that kept `dispatchedGeneration == generation` reads as
+    // already handed out at its own generation, so a re-typed row (a completed
+    // rebase episode transferring back to its fix work) never re-dispatched.
+    //
+    // #1866: the deferred baseline resets with the attempt too — a fresh
+    // attempt measures its own progress against its own attempt baseline, and
+    // an inherited deferred baseline would compare the new attempt against a
+    // head that predates it.
     expect(freshAttemptGeneration()).toEqual({
       generation: { increment: 1 },
       attemptEvidenceWatermark: null,
@@ -784,6 +794,9 @@ describe("legacy fallback and snapshot lifecycle (#1249)", () => {
       ciParkFence: null,
       ciParkAt: null,
       attemptType: null,
+      dispatchedGeneration: null,
+      dispatchedAt: null,
+      deferredHeadSha: null,
     });
   });
 });

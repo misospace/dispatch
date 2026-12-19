@@ -352,6 +352,51 @@ describe("listGroomingRuns", () => {
     );
   });
 
+  it("keeps every run scalar in the list row the operator view is built from (#1739)", async () => {
+    mocks.findMany.mockResolvedValue([]);
+
+    await listGroomingRuns(mockPrisma, {});
+
+    const args = mocks.findMany.mock.calls[0]?.[0] as Record<string, unknown>;
+    // `include` without a top-level `select` returns every scalar plus the named
+    // relations. A `select` here would silently drop `appliedMutations`, which
+    // is what marks a landed decomposition or closure as not undoable, and the
+    // display gate would then offer an undo the server refuses.
+    expect(args.select).toBeUndefined();
+  });
+
+  it("projects undo state from the row the list query returns (#1739)", async () => {
+    mocks.findMany.mockResolvedValue([
+      {
+        id: "run-1",
+        repoFullName: "org/repo",
+        issueNumber: 42,
+        status: "completed",
+        stage: "applied",
+        dryRun: false,
+        mode: "auto",
+        applyOutcome: "applied",
+        applicationKey: "key-1",
+        appliedMutations: {
+          outcome: "applied",
+          steps: { labels: { status: "applied" }, close: { status: "applied" } },
+        },
+        _count: { applications: 1 },
+        applications: [{ createdAt: new Date("2026-10-11T00:00:00.000Z"), status: "undone" }],
+      },
+    ]);
+
+    const [row] = (await listGroomingRuns(mockPrisma, {})) as Array<{
+      view: { application: { structuralLanding: boolean; applicationStatus: string | null } };
+      appliedMutations?: unknown;
+    }>;
+
+    expect(row.view.application.structuralLanding).toBe(true);
+    expect(row.view.application.applicationStatus).toBe("undone");
+    // The raw application record stays off the list payload.
+    expect(row.appliedMutations).toBeUndefined();
+  });
+
   it("persists mode on the run record when provided (#1542)", async () => {
     const input = {
       issueId: "issue-42",
@@ -475,7 +520,8 @@ describe("listGroomingRuns", () => {
           issue: { select: { title: true, state: true } },
           agentRun: true,
           _count: { select: { applications: true } },
-          applications: { orderBy: { createdAt: "desc" }, take: 1, select: { createdAt: true } },
+          // `status` is what the undo display gate reads (#1739).
+          applications: { orderBy: { createdAt: "desc" }, take: 1, select: { createdAt: true, status: true } },
         },
       }),
     );
@@ -545,7 +591,7 @@ describe("listGroomingRuns", () => {
         issue: { select: { title: true, state: true } },
         agentRun: true,
         _count: { select: { applications: true } },
-        applications: { orderBy: { createdAt: "desc" }, take: 1, select: { createdAt: true } },
+        applications: { orderBy: { createdAt: "desc" }, take: 1, select: { createdAt: true, status: true } },
       },
     });
   });

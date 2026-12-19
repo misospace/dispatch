@@ -1,11 +1,70 @@
 import { surfacePrFixParked } from "../pr-fix-surfacing";
-import { fetchPullRequestState } from "../github-prs";
+import { fetchPullRequestHeadSha, fetchPullRequestReviews, fetchPullRequestState } from "../github-prs";
 import { type PrFixQueueClient } from "./client";
 import { maxPrFixReclaims, normalizeQueueRepo, nowIso, prFixAckLivenessMs, prFixHandoutTimeoutMs } from "./shared";
 import { type AckPrFixHandoutInput, type AckPrFixHandoutResult } from "./inputs";
 import { preserveEscalationLane } from "./escalation-lane";
 import { buildPrFixBlockedContext } from "./evidence";
 import { agentHandoutToken, freshAttemptGeneration, parseAgentHandoutToken } from "./handout";
+import { approvedAdvisoryMode, approvedAdvisoryProofFromPublishedBodies, decideApprovedAdvisoryHold, deriveAdvisoryApproval } from "./approved-advisory";
+
+/**
+ * #1901: the approved-advisory hold decision for one queue row against the
+ * live forge. Under `hold` mode a REVIEW_FEEDBACK row whose stored findings
+ * the machine surface proves advisory-only, on a PR whose current head
+ * carries an authoritative approval with no standing change request, is not
+ * handed out into a fresh attempt: the row stays QUEUED and the next contact
+ * re-decides — a head move or a withdrawn approval releases it. Every read
+ * fails open to a normal hand-out/reclaim: an unreadable head/reviews pair,
+ * an unprovable evidence shape (no machine surface in the stored feedback),
+ * or a mandatory finding proceeds exactly as before. A binding-agnostic floor
+ * runs before any forge read — a set unprovable under ANY head binding stays
+ * unprovable under the live head, so rows that can never be held pay nothing —
+ * and the bound stored-evidence proof runs before the reviews read, so the
+ * second forge call is paid only for a row the machine surface already proves
+ * advisory.
+ *
+ * #1901 review: the stored feedback carries publisher provenance
+ * (`feedbackPublishers`, index-aligned), and a machine surface is suppression
+ * authority only from a configured reviewer publisher (#1833). A look-alike
+ * payload posted by anyone else — or a legacy row with no recorded provenance
+ * — makes the evidence set unprovable, so the gate fails open and the row
+ * dispatches exactly as before.
+ */
+export async function approvedAdvisoryRowHold(item: {
+  repo: string;
+  pr: number;
+  feedback: string[] | null;
+  feedbackPublishers?: (string | null)[] | null;
+}): Promise<boolean> {
+  try {
+    // Binding-agnostic floor: a set unprovable under ANY head binding (no
+    // reviewer machine surface, no recorded publisher, unparseable surface)
+    // stays unprovable under the live head — skip the forge reads for rows
+    // that can never be held. Mandatory/advisory floors must proceed: head
+    // binding can skip a mandatory envelope, so only `!proven` short-circuits.
+    const floor = approvedAdvisoryProofFromPublishedBodies(item.feedback ?? [], item.feedbackPublishers ?? []);
+    if (!floor.proven) return false;
+    const headSha = await fetchPullRequestHeadSha(item.repo, item.pr);
+    if (!headSha) return false;
+    const proof = approvedAdvisoryProofFromPublishedBodies(item.feedback ?? [], item.feedbackPublishers ?? [], headSha);
+    if (!proof.proven || !proof.advisory) return false;
+    const reviews = await fetchPullRequestReviews(item.repo, item.pr);
+    const approval = deriveAdvisoryApproval(
+      reviews?.map((review) => ({
+        id: review.id == null ? "" : String(review.id),
+        actorLogin: review.user,
+        state: review.state,
+        commitId: review.commitId,
+        submittedAt: review.submittedAt,
+      })) ?? null,
+      headSha,
+    );
+    return decideApprovedAdvisoryHold({ mode: "hold", approval, proof }).hold;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Record a durable hand-out acknowledgement for the CURRENT generation
@@ -207,6 +266,15 @@ export interface ReclaimStalePrFixHandoutsReport {
   blocked: number;
   skipped: number;
   unknownState: number;
+  /**
+   * REVIEW_FEEDBACK rows whose stale hand-out was NOT reclaimed because the
+   * current head carries an authoritative approval and the stored findings
+   * are provably advisory-only (#1901, `DISPATCH_APPROVED_ADVISORY_MODE=hold`).
+   * The row stays QUEUED; the next sweep re-decides. Merged/closed rows are
+   * reaped to STALE before the gate is consulted, so a held row never counts
+   * here for a dead PR.
+   */
+  approvedAdvisoryHeld: number;
   errors: Array<{ itemId: string; error: string }>;
 }
 
@@ -293,6 +361,7 @@ export async function reclaimStalePrFixHandouts(
     blocked: 0,
     skipped: 0,
     unknownState: 0,
+    approvedAdvisoryHeld: 0,
     errors: [],
   };
 
@@ -459,6 +528,19 @@ export async function reclaimStalePrFixHandouts(
           if (count === 1) report.staled++;
           else report.skipped++;
           continue;
+        }
+
+        // #1901: under hold mode, an approved advisory row on an OPEN PR is
+        // not reclaimed into a fresh attempt — it stays QUEUED and the next
+        // sweep re-decides. The merged/closed probe above runs first, so a
+        // held row never strands a dead PR: merged/closed rows are reaped to
+        // STALE regardless of the gate. The gate fails open: an unreadable
+        // forge or an unprovable evidence shape reclaims exactly as before.
+        if (approvedAdvisoryMode() === "hold" && item.type === "REVIEW_FEEDBACK") {
+          if (await approvedAdvisoryRowHold(item)) {
+            report.approvedAdvisoryHeld++;
+            continue;
+          }
         }
 
         // PR is open. Past the reclaim cap, PARK the item (#1218): repeated

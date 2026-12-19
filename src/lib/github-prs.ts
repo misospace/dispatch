@@ -712,17 +712,28 @@ export async function fetchPullRequestListingEvidence(
 export async function fetchPullRequestMergeState(
   repoFullName: string,
   prNumber: number,
-): Promise<{ mergeableState: string | null; mergeable: boolean | null }> {
+): Promise<{ mergeableState: string | null; mergeable: boolean | null; headSha: string | null }> {
   const headers = await getHeadersAsync();
   try {
     const resp = await fetchWithRetry(`${GITHUB_API}/repos/${repoFullName}/pulls/${prNumber}`, { headers });
     if (resp.ok) {
-      const detail = (await resp.json()) as { mergeable_state?: string | null; mergeable?: boolean | null };
-      return { mergeableState: detail.mergeable_state ?? null, mergeable: detail.mergeable ?? null };
+      const detail = (await resp.json()) as {
+        mergeable_state?: string | null;
+        mergeable?: boolean | null;
+        head?: { sha?: string | null };
+      };
+      return {
+        mergeableState: detail.mergeable_state ?? null,
+        mergeable: detail.mergeable ?? null,
+        // #1866: the same read carries the PR's live head, so a deferred
+        // settlement can measure the head movement against its own baseline
+        // without a second forge round-trip.
+        headSha: detail.head?.sha ?? null,
+      };
     }
   } catch {
   }
-  return { mergeableState: null, mergeable: null };
+  return { mergeableState: null, mergeable: null, headSha: null };
 }
 
 /**

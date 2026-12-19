@@ -127,6 +127,8 @@ vi.mock("@/lib/pr-fix-queue", () => ({
     ciParkFence: null,
     ciParkAt: null,
     attemptType: null,
+    dispatchedGeneration: null,
+    dispatchedAt: null,
   }),
   findHandoutReceipt: () => null,
 }));

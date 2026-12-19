@@ -33,6 +33,16 @@ export interface EnqueuePrFixInput {
   type?: string | null;
   reason: string;
   feedback: string;
+  /**
+   * #1901: publisher provenance for `feedback` — the login that published the
+   * body (the review/comment author at ingestion). Recorded index-aligned with
+   * `feedback` so the recovery gates can tell a configured reviewer's machine
+   * surface (#1833 authority) from a look-alike posted by anyone else; absent
+   * or empty = unrecorded = never suppression authority. `parseEnqueuePrFixInput`
+   * does not accept it from a request body: an operator enqueue has no forge
+   * publisher to claim.
+   */
+  feedbackPublisher?: string | null;
   evidenceKey: string;
   issue?: number | null;
   branch?: string | null;
@@ -97,6 +107,13 @@ export interface CreateLinkedPrFixInput {
   lane: PrFixLane;
   reason: string;
   feedback: string[];
+  /**
+   * #1901: publisher provenance for `feedback`, index-aligned (empty entry =
+   * unrecorded = never suppression authority). Materialized rows carry
+   * dispatch-generated feedback with no forge publisher, so callers normally
+   * omit it; the recorded value must never exceed `feedback.length`.
+   */
+  feedbackPublishers?: (string | null)[];
   /**
    * Queue type for the materialized row (#1327). Absent/null writes the
    * ordinary fix lane (OTHER); "REBASE" routes a conflicted PR into the

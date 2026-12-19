@@ -67,7 +67,7 @@ import {
   NONMECHANICAL_CONFLICT_KIND,
 } from "./pr-fix-queue/rebase-transfer";
 import { resolvePrFixFromAgentReport } from "./pr-fix-queue/report-resolution";
-import { rebaseModelWorkerPoolDeclared } from "./pr-fix-queue/lane-admission";
+import { rebaseModelWorkerPoolDeclared, rebaseModelWorkerReachable } from "./pr-fix-queue/lane-admission";
 import { evaluatePrFixHandoutOwnership } from "./pr-fix-queue/handout-ownership";
 import { maxPrFixStagnation } from "./pr-fix-queue/external-wait";
 import { type PrFixQueueClient } from "./pr-fix-queue/client";
@@ -674,6 +674,60 @@ describe("rebaseModelWorkerPoolDeclared (#1676)", () => {
   });
 });
 
+// ─── 9b. rebaseModelWorkerReachable unit cases ────────────────────────────────
+
+describe("rebaseModelWorkerReachable (#1676)", () => {
+  beforeEach(() => {
+    // Deterministic baseline: a named model pool, a named mechanical pool that
+    // shares no name, and no dual-role pool. Each test opts into the shape.
+    vi.stubEnv("DISPATCH_REBASE_MODEL_AGENTS", "courier-model");
+    vi.stubEnv("DISPATCH_REBASE_AGENTS", "local-coder");
+    vi.stubEnv("DISPATCH_REBASE_DUAL_ROLE_AGENTS", "");
+  });
+
+  it("an empty or unset model pool names no worker: not reachable", () => {
+    vi.stubEnv("DISPATCH_REBASE_MODEL_AGENTS", "");
+    expect(rebaseModelWorkerReachable()).toBe(false);
+    vi.stubEnv("DISPATCH_REBASE_MODEL_AGENTS", "   ");
+    expect(rebaseModelWorkerReachable()).toBe(false);
+    vi.stubEnv("DISPATCH_REBASE_MODEL_AGENTS", undefined);
+    expect(rebaseModelWorkerReachable()).toBe(false);
+  });
+
+  it("a bare * model pool is the unrestricted opt-in: reachable", () => {
+    vi.stubEnv("DISPATCH_REBASE_MODEL_AGENTS", "*");
+    expect(rebaseModelWorkerReachable()).toBe(true);
+  });
+
+  it("a bare * mechanical pool makes any named model worker reachable", () => {
+    vi.stubEnv("DISPATCH_REBASE_AGENTS", "*");
+    expect(rebaseModelWorkerReachable()).toBe(true);
+  });
+
+  it("a model worker named in the mechanical pool is reachable", () => {
+    vi.stubEnv("DISPATCH_REBASE_AGENTS", "local-coder, Courier-Model");
+    expect(rebaseModelWorkerReachable()).toBe(true);
+  });
+
+  it("#1701: a model worker reachable ONLY through the dual-role pool is reachable", () => {
+    // The branch the settlement router and the hand-out path must agree on: a
+    // dual-role name is a mechanical-eligibility source even though it is not
+    // in DISPATCH_REBASE_AGENTS, so the model phase is not an operator hold.
+    // The pools also match case-insensitively across the two names.
+    vi.stubEnv("DISPATCH_REBASE_AGENTS", "local-coder");
+    vi.stubEnv("DISPATCH_REBASE_DUAL_ROLE_AGENTS", "DUAL-Coder");
+    vi.stubEnv("DISPATCH_REBASE_MODEL_AGENTS", "dual-coder");
+    expect(rebaseModelWorkerReachable()).toBe(true);
+  });
+
+  it("a model worker in neither mechanical pool is an operator hold: not reachable", () => {
+    vi.stubEnv("DISPATCH_REBASE_AGENTS", "local-coder");
+    vi.stubEnv("DISPATCH_REBASE_DUAL_ROLE_AGENTS", "dual-coder");
+    vi.stubEnv("DISPATCH_REBASE_MODEL_AGENTS", "courier-model");
+    expect(rebaseModelWorkerReachable()).toBe(false);
+  });
+});
+
 // ─── 10. Through resolvePrFixFromAgentReport ─────────────────────────────────
 
 describe("resolvePrFixFromAgentReport: model_repair settles the report as requeued (#1676)", () => {
@@ -750,6 +804,12 @@ describe("model_repair clears the stale transferred flag and re-anchors headSha 
     expect(row.status).toBe("QUEUED");
     expect(row.generation).toBe(GENERATION + 1);
     expect(row.semanticConflict).toEqual(EXPECTED_CONTEXT);
+    // #1864: the fresh REBASE attempt starts undispatched. The consumed
+    // mechanical hand-out's stamp must not survive into it, or the model
+    // worker's poll would read the row as already handed out at its own
+    // generation and the model phase would never run.
+    expect(row.dispatchedGeneration).toBeNull();
+    expect(row.dispatchedAt).toBeNull();
   });
 
   it("A2: the MODEL worker's refusal of the same episode transfers (the flag clear unblocks the fallback)", async () => {

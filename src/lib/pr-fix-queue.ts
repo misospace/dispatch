@@ -2,9 +2,9 @@
 // Public surface is identical to the pre-split single-file module.
 
 export type { PrFixQueueClient } from "./pr-fix-queue/client";
-export { MAX_EVIDENCE_LENGTH, nonEmpty, resolvePrFixOutcome, normalizeQueueRepo, prFixHandedOutAtCurrentGeneration, DEFAULT_PR_FIX_HANDOUT_TIMEOUT_MS, DEFAULT_PR_FIX_MAX_RECLAIMS, prFixHandoutTimeoutMs, maxPrFixReclaims, DEFAULT_PR_FIX_ACK_LIVENESS_MS, prFixAckLivenessMs } from "./pr-fix-queue/shared";
+export { MAX_EVIDENCE_LENGTH, nonEmpty, resolvePrFixOutcome, normalizeQueueRepo, prFixHandedOutAtCurrentGeneration, DEFAULT_PR_FIX_HANDOUT_TIMEOUT_MS, DEFAULT_PR_FIX_MAX_RECLAIMS, prFixHandoutTimeoutMs, maxPrFixReclaims, DEFAULT_PR_FIX_ACK_LIVENESS_MS, prFixAckLivenessMs, normalizeFeedbackPublishers, appendFeedbackWithPublisher } from "./pr-fix-queue/shared";
 export { isHeadRepoOfBaseRepo } from "./pr-fix-queue/head-repo";
-export { REBASE_LANE_ADVISORY_LOCK_KEY, parseRebaseAgentPool, isRebaseLaneAgent, parseRebaseModelAgentPool, isRebaseModelLaneAgent, rebaseModelWorkerPoolDeclared, rebaseModelWorkerReachable, rebaseExecutorAgentNames, rebaseExecutorClaimantExclusion, withRebaseLaneAdmission, withHandoutLaneExclusivityFence } from "./pr-fix-queue/lane-admission";
+export { REBASE_LANE_ADVISORY_LOCK_KEY, parseRebaseAgentPool, isRebaseLaneAgent, parseRebaseDualRoleAgentPool, parseRebaseModelAgentPool, isRebaseModelLaneAgent, rebaseModelWorkerPoolDeclared, rebaseModelWorkerReachable, rebaseExecutorAgentNames, rebaseExecutorClaimantExclusion, withRebaseLaneAdmission, withHandoutLaneExclusivityFence } from "./pr-fix-queue/lane-admission";
 export { prFixOwnershipMode, prFixWorkerAgentIdentitySet, evaluatePrFixHandoutOwnership, backfillPrFixClaimant, setPrFixClaimant, clearPrFixClaimant, transferPrFixClaimant } from "./pr-fix-queue/handout-ownership";
 export { invalidateStaleAgentLabelClaimants } from "./pr-fix-queue/claimant-invalidation";
 export type { PrFixOwnershipMode, PrFixOwnershipRow, PrFixOwnershipRefusal } from "./pr-fix-queue/handout-ownership";
@@ -14,11 +14,27 @@ export { getExplicitEscalationLane, linkedIssueEscalationClassified, linkedIssue
 export type { LinkedIssueEscalationClassification } from "./pr-fix-queue/escalation-lane";
 export { demoteEscalatedIssueForOpenPr, escalationDemotionAuditNote } from "./pr-fix-queue/escalation-demotion";
 export type { EscalationDemotionInput, EscalationDemotionResult } from "./pr-fix-queue/escalation-demotion";
-export { buildPrFixBlockedContext, readReviewEvidenceRows, holdsActionableReviewEvidence } from "./pr-fix-queue/evidence";
+export { buildPrFixBlockedContext, readReviewEvidenceRows } from "./pr-fix-queue/evidence";
 export type { EvidenceObservation } from "./pr-fix-queue/evidence";
 export { maxPrFixStagnation, attemptHeadAdvanced, externalWaitCooldownMs, reconcileExternalWaitTriggers } from "./pr-fix-queue/external-wait";
-export { ackPrFixHandout, reclaimStalePrFixHandouts } from "./pr-fix-queue/claim-handout";
+export { ackPrFixHandout, reclaimStalePrFixHandouts, approvedAdvisoryRowHold } from "./pr-fix-queue/claim-handout";
 export type { ReclaimStalePrFixHandoutsOptions, ReclaimStalePrFixHandoutsReport } from "./pr-fix-queue/claim-handout";
+export {
+  approvedAdvisoryMode,
+  deriveAdvisoryApproval,
+  handoffAdvisoryProof,
+  aiFindingsAdvisoryProof,
+  approvedAdvisoryProofFromBodies,
+  approvedAdvisoryProofFromPublishedBodies,
+  approvedAdvisoryProofFromBody,
+  decideApprovedAdvisoryHold,
+} from "./pr-fix-queue/approved-advisory";
+export type {
+  ApprovedAdvisoryMode,
+  ApprovedAdvisoryDecision,
+  AdvisoryApprovalFacts,
+  AdvisoryEvidenceProof,
+} from "./pr-fix-queue/approved-advisory";
 export { classifyPrFixAttemptWriter, prFixSettlementGraceMs, SETTLEMENT_GRACE_FORGE_CALLS } from "./pr-fix-queue/attempt-writer";
 export type { PrFixAttemptWriterEvidence, PrFixAttemptWriterState } from "./pr-fix-queue/attempt-writer";
 export { enqueuePrFixItem, recordPrFixEvidenceBaseline, createLinkedPrFixItem } from "./pr-fix-queue/enqueue";
@@ -27,7 +43,7 @@ export { markPrFixItem } from "./pr-fix-queue/settlement";
 export type { MarkPrFixResult } from "./pr-fix-queue/settlement";
 export { reconcileStalePrFixItems, reconcileForkPrFixItems, isPrFixRepoArchived, reconcileArchivedRepoPrFixItems, reconcileDeletedPrFixItems, probePrFixPrPresence, createPrFixPrPresenceProbe } from "./pr-fix-queue/reconcile";
 export type { PrFixPrPresence, PrFixListingLookup } from "./pr-fix-queue/reconcile";
-export { freshAttemptGeneration, agentHandoutToken, parseAgentHandoutToken, newHandoutToken, handoutReceipt, parseHandoutReceipt, findHandoutReceipt, agentAlreadyHanded, releaseAgentHandout, toAgentQueuePrFixItem, readMergeConflictFlag } from "./pr-fix-queue/handout";
+export { freshAttemptGeneration, agentHandoutToken, parseAgentHandoutToken, newHandoutToken, handoutReceipt, parseHandoutReceipt, findHandoutReceipt, agentAlreadyHanded, releaseAgentHandout, stampPrFixDispatch, toAgentQueuePrFixItem, readMergeConflictFlag } from "./pr-fix-queue/handout";
 export { requeuePrFixItem, prFixHandoutSnapshotToken, PrFixRequeueConfirmationRequiredError } from "./pr-fix-queue/requeue";
 export { resolvePrFixFromAgentReport } from "./pr-fix-queue/report-resolution";
 export type { AgentReportOutcome, PrFixReportAttempt, ResolvePrFixFromAgentReportInput, ResolvePrFixFromAgentReportResult } from "./pr-fix-queue/report-resolution";
