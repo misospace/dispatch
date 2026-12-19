@@ -132,11 +132,28 @@ const MCP_FETCH_TIMEOUT_FLOOR_MS = 1_000;
 // timer down to 1ms. Clamp the env value into that supported range.
 const MCP_FETCH_TIMEOUT_MAX_MS = 2_147_483_647;
 
-/** #1876: per-request bound on every Dispatch HTTP call, configurable via `DISPATCH_MCP_TIMEOUT_MS` (floored at 1s, capped at the AbortSignal.timeout maximum, normalized to an integer). */
-export function mcFetchTimeoutMs(): number {
-  const raw = Number(process.env.DISPATCH_MCP_TIMEOUT_MS);
+function normalizeMcTimeoutMs(raw: number): number {
   if (!Number.isFinite(raw) || raw <= 0) return DEFAULT_MCP_FETCH_TIMEOUT_MS;
   return Math.min(Math.max(Math.floor(raw), MCP_FETCH_TIMEOUT_FLOOR_MS), MCP_FETCH_TIMEOUT_MAX_MS);
+}
+
+/** #1876: per-request bound on every Dispatch HTTP call, configurable via `DISPATCH_MCP_TIMEOUT_MS` (floored at 1s, capped at the AbortSignal.timeout maximum, normalized to an integer). */
+export function mcFetchTimeoutMs(): number {
+  return normalizeMcTimeoutMs(Number(process.env.DISPATCH_MCP_TIMEOUT_MS));
+}
+
+/**
+ * #1903: #1876's global bound is all-or-nothing, so a long-running endpoint
+ * (e.g. `POST /api/groomer/run`) could only escape the 30s default by raising
+ * the bound for every call. A call may carry its own `timeoutMs`, which can
+ * only extend (never shrink) the global bound — an invalid or shorter
+ * override is ignored, so ordinary calls keep exactly the #1876 behavior.
+ */
+export interface McRequestOptions extends RequestInit {
+  /** Long-running per-call bound in ms; extends the global bound, never shrinks it. */
+  timeoutMs?: number;
+  /** Env var naming the override, for the timeout error message. */
+  timeoutEnv?: string;
 }
 
 /**
@@ -151,8 +168,21 @@ function thrownName(error: unknown): string {
 
 interface McFetchBound {
   timeoutMs: number;
+  envName: string;
   timeoutSignal: AbortSignal;
   signal: AbortSignal;
+}
+
+function resolveMcFetchTimeout(options: McRequestOptions): { timeoutMs: number; envName: string } {
+  const globalMs = mcFetchTimeoutMs();
+  const raw = options.timeoutMs;
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    const overrideMs = normalizeMcTimeoutMs(raw);
+    if (overrideMs > globalMs) {
+      return { timeoutMs: overrideMs, envName: options.timeoutEnv || "per-call timeout override" };
+    }
+  }
+  return { timeoutMs: globalMs, envName: "DISPATCH_MCP_TIMEOUT_MS" };
 }
 
 /**
@@ -161,13 +191,13 @@ interface McFetchBound {
  * is composed, never replaced; `AbortSignal.any` propagates whichever abort
  * happens first as the composed signal's reason.
  */
-function createMcFetchBound(options: RequestInit): McFetchBound {
-  const timeoutMs = mcFetchTimeoutMs();
+function createMcFetchBound(options: McRequestOptions): McFetchBound {
+  const { timeoutMs, envName } = resolveMcFetchTimeout(options);
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const signal = options.signal
     ? AbortSignal.any([options.signal, timeoutSignal])
     : timeoutSignal;
-  return { timeoutMs, timeoutSignal, signal };
+  return { timeoutMs, envName, timeoutSignal, signal };
 }
 
 /**
@@ -184,13 +214,13 @@ function isBoundTimeoutFailure(error: unknown, bound: McFetchBound): boolean {
 
 function mcTimeoutError(path: string, bound: McFetchBound): DispatchClientError {
   return new DispatchClientError(
-    `Dispatch request ${path} timed out after ${bound.timeoutMs}ms (DISPATCH_MCP_TIMEOUT_MS).`,
+    `Dispatch request ${path} timed out after ${bound.timeoutMs}ms (${bound.envName}).`,
   );
 }
 
 async function mcFetchWithBound(
   path: string,
-  options: RequestInit,
+  options: McRequestOptions,
   bound: McFetchBound,
 ): Promise<Response> {
   const { baseUrl, token } = getDispatchConfig();
@@ -222,13 +252,13 @@ async function mcFetchWithBound(
   }
 }
 
-export async function mcFetch(path: string, options: RequestInit): Promise<Response> {
+export async function mcFetch(path: string, options: McRequestOptions): Promise<Response> {
   return mcFetchWithBound(path, options, createMcFetchBound(options));
 }
 
 // Exported for the #1876 body-guard classification tests: the bound must stay
 // armed through body consumption under the same composed signal as the fetch.
-export async function mcJson<T>(path: string, options: RequestInit): Promise<T> {
+export async function mcJson<T>(path: string, options: McRequestOptions): Promise<T> {
   const bound = createMcFetchBound(options);
   const response = await mcFetchWithBound(path, options, bound);
 
@@ -450,6 +480,19 @@ export async function requeuePrFix(input: {
   });
 }
 
+// #1903: the hosted groomer runs synchronously server-side with a budget that
+// scales to DISPATCH_GROOMER_TIMEOUT_MS (300s ceiling), so the client bound for
+// this one endpoint defaults above the 30s global and stays independently
+// tunable without re-loosening every other call.
+const DEFAULT_MCP_GROOMER_RUN_TIMEOUT_MS = 330_000;
+const MCP_GROOMER_RUN_TIMEOUT_ENV = "DISPATCH_MCP_GROOMER_TIMEOUT_MS";
+
+/** #1903: endpoint-local bound for `POST /api/groomer/run`, overridable via `DISPATCH_MCP_GROOMER_TIMEOUT_MS`. */
+export function mcGroomerRunTimeoutMs(): number {
+  const raw = Number(process.env[MCP_GROOMER_RUN_TIMEOUT_ENV]);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_MCP_GROOMER_RUN_TIMEOUT_MS;
+}
+
 export async function runGroomer(target?: {
   repoFullName?: string;
   issueNumber?: number;
@@ -457,6 +500,8 @@ export async function runGroomer(target?: {
   return mcJson<unknown>("/api/groomer/run", {
     method: "POST",
     body: JSON.stringify(target ?? {}),
+    timeoutMs: mcGroomerRunTimeoutMs(),
+    timeoutEnv: MCP_GROOMER_RUN_TIMEOUT_ENV,
   });
 }
 

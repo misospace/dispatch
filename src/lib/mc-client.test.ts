@@ -1335,3 +1335,94 @@ describe("queue, issues, pr-fix, groomer clients", () => {
     });
   });
 });
+
+describe("per-call timeout override (#1903)", () => {
+  beforeEach(async () => {
+    clearEnv();
+    setEnv();
+    vi.resetModules();
+    await import("./mc-client");
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    delete process.env.DISPATCH_MCP_TIMEOUT_MS;
+    delete process.env.DISPATCH_MCP_GROOMER_TIMEOUT_MS;
+  });
+
+  const nativeAbortTimeout = AbortSignal.timeout.bind(AbortSignal);
+
+  function spyTimeoutDelays(): number[] {
+    const delays: number[] = [];
+    vi.spyOn(AbortSignal, "timeout").mockImplementation((ms: number) => {
+      delays.push(ms);
+      return nativeAbortTimeout(ms);
+    });
+    return delays;
+  }
+
+  it("mcGroomerRunTimeoutMs defaults to the groomer budget and honors its env override", async () => {
+    const { mcGroomerRunTimeoutMs } = await import("./mc-client");
+    expect(mcGroomerRunTimeoutMs()).toBe(330_000);
+    process.env.DISPATCH_MCP_GROOMER_TIMEOUT_MS = "120000";
+    expect(mcGroomerRunTimeoutMs()).toBe(120_000);
+    process.env.DISPATCH_MCP_GROOMER_TIMEOUT_MS = "0";
+    expect(mcGroomerRunTimeoutMs()).toBe(330_000);
+    process.env.DISPATCH_MCP_GROOMER_TIMEOUT_MS = "not-a-number";
+    expect(mcGroomerRunTimeoutMs()).toBe(330_000);
+  });
+
+  it("run_groomer runs under the longer endpoint bound, not the 30s global", async () => {
+    const { runGroomer } = await import("./mc-client");
+    const delays = spyTimeoutDelays();
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse({}));
+
+    await runGroomer();
+
+    expect(delays).toEqual([330_000]);
+  });
+
+  it("the groomer override does not apply to ordinary calls", async () => {
+    const { listIssues, syncRepo } = await import("./mc-client");
+    const delays = spyTimeoutDelays();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResponse([]));
+
+    await listIssues();
+    await syncRepo("org/repo");
+
+    expect(delays).toEqual([30_000, 30_000]);
+  });
+
+  it("the override only extends the global bound and never shrinks it", async () => {
+    const { runGroomer, mcFetch } = await import("./mc-client");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResponse({}));
+
+    process.env.DISPATCH_MCP_TIMEOUT_MS = "400000";
+    let delays = spyTimeoutDelays();
+    await runGroomer();
+    expect(delays).toEqual([400_000]);
+
+    // A shorter endpoint bound than the global changes nothing.
+    process.env.DISPATCH_MCP_TIMEOUT_MS = "45000";
+    process.env.DISPATCH_MCP_GROOMER_TIMEOUT_MS = "5000";
+    delays = spyTimeoutDelays();
+    await mcFetch("/api/issues", {
+      method: "GET",
+      timeoutMs: 5_000,
+      timeoutEnv: "DISPATCH_MCP_GROOMER_TIMEOUT_MS",
+    });
+    expect(delays).toEqual([45_000]);
+  });
+
+  it("times the groomer call out at its own bound and names its env var", async () => {
+    const { runGroomer } = await import("./mc-client");
+    process.env.DISPATCH_MCP_TIMEOUT_MS = "10"; // global floors to 1000ms
+    process.env.DISPATCH_MCP_GROOMER_TIMEOUT_MS = "1500"; // extends past the global
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(stalledFetch());
+
+    await expect(runGroomer()).rejects.toThrow(
+      /timed out after 1500ms.*DISPATCH_MCP_GROOMER_TIMEOUT_MS/,
+    );
+  });
+});
