@@ -533,6 +533,20 @@ export async function resolvePrFixFromAgentReport(
           attemptGeneration: attempt.generation,
         };
       }
+      if (transfer.action === "refusal_settled") {
+        return {
+          matched: true,
+          // #1865: not "blocked" — the review-lane refusal settled as a bounded
+          // no-progress attempt and the review work re-opened as a fresh
+          // attempt, so the report re-queued the work rather than holding it
+          // for a human. The #1817 prerequisite flip routes the conflict on the
+          // next CONFLICTING observation.
+          action: "requeued",
+          itemId: existing.id ?? null,
+          reason: transfer.reason,
+          attemptGeneration: attempt.generation,
+        };
+      }
       // transfer.action === "declined": fail closed to the ordinary blocked
       // treatment below — the pre-#1675 safe hold with a clear explanation.
       // The decline reason rides on the settlement note so the audit trail
