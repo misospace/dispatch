@@ -321,7 +321,10 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // row stays trusted ONLY while the settlement-recorded review-owned
         // wait (`reviewWaitHeadSha`, written when the wait proof positively
         // holds) names the observed head — and a reopened row re-earns the
-        // wait on fresh proof.
+        // wait on fresh proof. The wait retires REVIEW evidence only: check
+        // and other non-review evidence keeps the pre-#1871 #940 scope (the
+        // row's last observed head equals the observed head), never suppressed
+        // by a wait, so CI recovery stays independent of reviewer approval.
         //
         // #1249: when the enqueue carries durable evidence fields, KNOWN means
         // the ledger holds this identity at an UNCHANGED version — not mere
@@ -371,7 +374,17 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           snapshot.reviewWaitHeadSha.length > 0 &&
           observedHead !== null &&
           snapshot.reviewWaitHeadSha === observedHead;
-        const trustedReviewWaitTombstone = headMovedPastBaseline && waitRecordedAtObservedHead;
+        // #1871 review: the wait retires REVIEW evidence only, and the #940
+        // net keeps its pre-#1871 scope for everything else. Check and other
+        // non-review evidence reopens a FIXED row only when the row's last
+        // observed head equals the observed head, and a recorded wait never
+        // suppresses that recovery — CI and non-review recovery stay
+        // independent of reviewer approval instead of every FIXED item being
+        // coupled to it.
+        const isReviewEvidence =
+          evidenceKind === "review" || evidenceKind === "review_comment" || evidenceKind === "comment";
+        const rowHeadUnchanged =
+          !!snapshot.headSha && observedHead !== null && snapshot.headSha === observedHead;
         // #1303: the #940 net reopens on re-observed ACTIONABLE evidence only.
         // A non-actionable version of a known identity (`evidenceActionable
         // === false`, e.g. a re-read review in an APPROVED/DISMISSED/COMMENTED
@@ -379,12 +392,12 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // `isKnownEvidence` branch (control 4) — the tombstone stays closed.
         const reopenFixStale =
           snapshot.status === "FIXED" &&
-          !!attemptBaseline &&
           observedHead !== null &&
           identityKnown &&
           !isConditionKind &&
           !isNonActionableVersion &&
-          !trustedReviewWaitTombstone;
+          !(isReviewEvidence && waitRecordedAtObservedHead) &&
+          (isReviewEvidence ? rowHeadUnchanged || headMovedPastBaseline : rowHeadUnchanged);
 
         // #1575: a REBASE conflict episode is closed by the conflict CLEARING
         // (`clearResolvedConflictItems`), not by an attempt settling. A re-read
@@ -1184,12 +1197,18 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // #1817: the audit trail must say WHY the row left the review lane.
         historyData.note = `CONFLICTING observation routed the row onto the mechanical REBASE lane (#1817): the row's review evidence is verifiably cleared (${decided.reviewReconciliation?.reason ?? "no standing findings"}).`;
       } else if (decided.reopenFixStale) {
-        // #1871: the note names which arm reopened — the no-progress baseline
-        // (nothing was published) or the untrusted tombstone (the head moved,
-        // but no review-owned wait is recorded at the observed head).
-        historyData.note = attemptHeadAdvanced(input.headSha, snapshot.attemptHeadSha ?? snapshot.headSha)
+        // #1871: the note names which arm reopened — the untrusted tombstone
+        // (review evidence on a head that moved past the attempt baseline with
+        // no review-owned wait recorded at the observed head) or the
+        // no-progress tombstone (the row's own head never moved).
+        const reviewArmMoved =
+          (input.evidenceKind === "review" ||
+            input.evidenceKind === "review_comment" ||
+            input.evidenceKind === "comment") &&
+          attemptHeadAdvanced(input.headSha, snapshot.attemptHeadSha ?? snapshot.headSha);
+        historyData.note = reviewArmMoved
           ? `Reopened: no review-owned wait recorded at the observed head; re-detected evidence on an untrusted tombstone — head movement alone never retires known evidence (#940, #1871).`
-          : `Reopened: PR head unchanged since the attempt baseline (${snapshot.attemptHeadSha ?? snapshot.headSha}); re-detected evidence on a no-progress tombstone (#940, #1871).`;
+          : `Reopened: PR head unchanged on the row (${snapshot.headSha ?? "unknown"}); re-detected evidence on a no-progress tombstone (#940, #1871).`;
       } else if (decided.statusNote && decided.recoveryNote) {
         // #1253: a cap-flipped reactivation carries BOTH notes — the
         // recovery rationale and the cap park — composed deterministically

@@ -1314,6 +1314,45 @@ describe("enqueuePrFixItem evidence dedupe", () => {
     expect(reopened.status).toBe("FIXED");
     expect(reopened.headSha).toBe("newsha");
   });
+
+  it("does NOT reopen a FIXED item on re-detected check evidence when the head moved and no wait is recorded (non-review #940 scope unchanged)", async () => {
+    // The pre-#1871 scope: the #940 net reopens on re-detected KNOWN evidence
+    // only at an unchanged row head. A check observation at a newer head is the
+    // settlement-side check gate's job (recorded head vs current head), not the
+    // enqueue net's — #1871 keeps that independent of reviewer approval.
+    const client = makeClient();
+    const input = {
+      repo: "o/r", pr: 5, lane: "NORMAL", type: "CHECK_FAILURE",
+      reason: "CI failure", feedback: "lint failed",
+      evidenceKey: "check_run:o/r#5:7", headSha: "aaaa1111",
+    };
+    await enqueuePrFixItem(client, input);
+    await markPrFixItem(client, { repo: "o/r", pr: 5, status: "FIXED", note: "pushed fix" });
+
+    const again = await enqueuePrFixItem(client, { ...input, headSha: "bbbb2222" });
+
+    expect(again.status).toBe("FIXED");
+  });
+
+  it("a recorded review-owned wait never suppresses non-review recovery: check evidence at an unchanged row head reopens", async () => {
+    // The wait retires REVIEW evidence only. Coupling check recovery to a
+    // recorded wait would make every FIXED item's CI recovery depend on
+    // reviewer approval (#1871 review).
+    const client = makeClient();
+    const input = {
+      repo: "o/r", pr: 6, lane: "NORMAL", type: "CHECK_FAILURE",
+      reason: "CI failure", feedback: "lint failed",
+      evidenceKey: "check_run:o/r#6:8", headSha: "aaaa1111",
+    };
+    await enqueuePrFixItem(client, input);
+    await enqueuePrFixItem(client, { ...input, headSha: "bbbb2222" });
+    await markPrFixItem(client, { repo: "o/r", pr: 6, status: "FIXED", note: "pushed fix" });
+    client.items[0].reviewWaitHeadSha = "bbbb2222";
+
+    const reopened = await enqueuePrFixItem(client, { ...input, headSha: "bbbb2222" });
+
+    expect(reopened.status).toBe("QUEUED");
+  });
 });
 
 describe("buildPrFixBlockedContext", () => {
