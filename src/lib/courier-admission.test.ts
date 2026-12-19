@@ -100,6 +100,21 @@ describe("getCourierAdmissionConfig", () => {
     process.env.DISPATCH_COURIER_ADMISSION_TIMEOUT_MS = "5000";
     expect(courierAdmissionTimeoutMs()).toBe(5_000);
   });
+
+  it("normalizes fractional and oversized values into the supported integer range", () => {
+    // #1902: AbortSignal.timeout rejects a fractional delay with a RangeError.
+    process.env.DISPATCH_COURIER_ADMISSION_TIMEOUT_MS = "1000.5";
+    expect(courierAdmissionTimeoutMs()).toBe(1_000);
+    expect(() => AbortSignal.timeout(courierAdmissionTimeoutMs())).not.toThrow();
+    process.env.DISPATCH_COURIER_ADMISSION_TIMEOUT_MS = "45000.75";
+    expect(courierAdmissionTimeoutMs()).toBe(45_000);
+    // >= 2^31 overflows the 32-bit timer down to 1ms; >= 2^32 throws RangeError.
+    process.env.DISPATCH_COURIER_ADMISSION_TIMEOUT_MS = "2147483648";
+    expect(courierAdmissionTimeoutMs()).toBe(2_147_483_647);
+    process.env.DISPATCH_COURIER_ADMISSION_TIMEOUT_MS = "4294967296";
+    expect(courierAdmissionTimeoutMs()).toBe(2_147_483_647);
+    expect(() => AbortSignal.timeout(courierAdmissionTimeoutMs())).not.toThrow();
+  });
 });
 
 describe("buildAdmissionPayload", () => {
