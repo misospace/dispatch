@@ -11,7 +11,7 @@ import {
 } from "@/lib/agent-task";
 import { isBacklogLane, prFixLaneForRequest } from "@/lib/lane-config";
 import { fetchAgentQueueData } from "@/lib/agent-queue-fetch";
-import { agentAlreadyHanded, agentHandoutToken, backfillPrFixClaimant, createLinkedPrFixItem, enforcePrFixHandoutLaneExclusivity, evaluatePrFixHandoutOwnership, handoutReceipt, hasInFlightRebaseHandout, isHeadRepoOfBaseRepo, isRebaseLaneAgent, isRebaseModelLaneAgent, linkedIssueEscalationClassified, linkedIssueEscalationClassifiedForModelPhase, linkedIssueEscalationClassifiedLocked, linkedIssueRowAbsent, newHandoutToken, normalizeQueueRepo, prFixOwnershipMode, readMergeConflictFlag, rebaseModelWorkerReachable, stampPrFixDispatch, storedEscalatedParentClass, withHandoutLaneExclusivityFence, withRebaseLaneAdmission, type LinkedIssueEscalationClassification, type PrFixQueueClient } from "@/lib/pr-fix-queue";
+import { agentAlreadyHanded, agentHandoutToken, approvedAdvisoryMode, approvedAdvisoryRowHold, backfillPrFixClaimant, createLinkedPrFixItem, enforcePrFixHandoutLaneExclusivity, evaluatePrFixHandoutOwnership, handoutReceipt, hasInFlightRebaseHandout, isHeadRepoOfBaseRepo, isRebaseLaneAgent, isRebaseModelLaneAgent, linkedIssueEscalationClassified, linkedIssueEscalationClassifiedForModelPhase, linkedIssueEscalationClassifiedLocked, linkedIssueRowAbsent, newHandoutToken, normalizeQueueRepo, prFixOwnershipMode, readMergeConflictFlag, rebaseModelWorkerReachable, stampPrFixDispatch, storedEscalatedParentClass, withHandoutLaneExclusivityFence, withRebaseLaneAdmission, type LinkedIssueEscalationClassification, type PrFixQueueClient } from "@/lib/pr-fix-queue";
 import { prFixOwnershipEvidence } from "@/lib/pr-fix-ownership";
 import { fetchPullRequestLabels, fetchPullRequestHeadSha, fetchPullRequestHeadRepo } from "@/lib/github";
 import { NEEDS_HUMAN_LABEL } from "@/lib/pr-fix-surfacing";
@@ -47,6 +47,13 @@ type PrFixCandidate = {
   generation: number;
   reason: string;
   feedback: string[];
+  /**
+   * #1901: publisher provenance for `feedback`, index-aligned (empty entry =
+   * unrecorded = never suppression authority). The approved-advisory hold gate
+   * reads it so a look-alike machine surface from a non-reviewer publisher
+   * cannot weight the row (#1833).
+   */
+  feedbackPublishers?: (string | null)[];
   /** The queued item's PrFixType (e.g. REBASE, #1327); absent on legacy lines. */
   fixType?: PrFixType;
   /**
@@ -753,6 +760,36 @@ export async function GET(
             reason: "rebase-only-lane-mismatch",
           });
           return null;
+        }
+
+        // #1901: under hold mode, a REVIEW_FEEDBACK row whose stored findings
+        // the machine surface proves advisory-only on a PR whose current head
+        // carries an authoritative approval (no standing change request) is
+        // not handed out: the row stays QUEUED and the next poll re-decides —
+        // a head move, a withdrawn approval, or a standing change request
+        // releases it. This covers a row admitted before the mode flip (or
+        // before an approval existed) on its FIRST hand-out, not only after a
+        // stale hand-out; the stale-hand-out recovery gate holds the
+        // re-dispatch the same way. Every unproven arm fails open to the
+        // normal hand-out, and the gate runs before any row write.
+        if (approvedAdvisoryMode() === "hold" && candidate.fixType === "REVIEW_FEEDBACK") {
+          if (
+            await approvedAdvisoryRowHold({
+              repo: candidate.repo,
+              pr: candidate.pr,
+              feedback: candidate.feedback,
+              feedbackPublishers: candidate.feedbackPublishers,
+            })
+          ) {
+            console.info("[next-task-pr-fix]", {
+              repoFullName: candidate.repo,
+              pullRequestNumber: candidate.pr,
+              generation: candidate.generation,
+              phase: "QUEUED",
+              reason: "approved-advisory-hold",
+            });
+            return null;
+          }
         }
 
         // #1569: cheap early OWNERSHIP refusal from the queue-read snapshot,

@@ -10,7 +10,7 @@ import {
 import { REBASE_MODEL_EXECUTOR_CAPABILITY } from "../rebase-intake";
 import { resolveIngestionClaimant } from "../pr-fix-ownership";
 import { type PrFixQueueClient } from "./client";
-import { uniqueAppend } from "./shared";
+import { appendFeedbackWithPublisher, normalizeFeedbackPublishers } from "./shared";
 import { linkedIssueEscalationClassified, linkedIssueEscalationClassifiedForModelPhase, preserveEscalationLane, releaseLaneFromParentClass, storedEscalatedParentClass, type LinkedIssueEscalationClassification } from "./escalation-lane";
 import { maxPrFixStagnation } from "./external-wait";
 import { findHandoutReceipt, freshAttemptGeneration } from "./handout";
@@ -654,9 +654,20 @@ export async function transferRebaseEpisodeToFix(
     // contradictory mechanical-only and repair instructions. Other retained
     // feedback (ordinary observations, e.g. review evidence) is kept.
     const retainedFeedback: string[] = Array.isArray(row.feedback) ? [...row.feedback] : [];
-    let feedback: string[] = retainedFeedback.filter((line) => !isMechanicalRebaseInstruction(line));
+    // #1901: the publisher-provenance pair is filtered with the SAME predicate
+    // so the arrays stay index-aligned. The instruction wall is
+    // dispatch-generated text with no forge publisher, so its provenance
+    // entries are empty — the transferred row never carries machine authority.
+    const retainedPublishers = normalizeFeedbackPublishers(row.feedbackPublishers, retainedFeedback.length);
+    const retainedPair = retainedFeedback
+      .map((line, index) => ({ line, publisher: retainedPublishers[index] ?? "" }))
+      .filter((entry) => !isMechanicalRebaseInstruction(entry.line));
+    let feedback: string[] = retainedPair.map((entry) => entry.line);
+    let feedbackPublishers: string[] = retainedPair.map((entry) => entry.publisher);
     for (const line of feedbackLines) {
-      feedback = uniqueAppend(feedback, line, 12);
+      const appended = appendFeedbackWithPublisher(feedback, feedbackPublishers, line, "", 12);
+      feedback = appended.feedback;
+      feedbackPublishers = appended.feedbackPublishers;
     }
     const transferData: Record<string, unknown> = {
       status: "QUEUED",
@@ -680,6 +691,10 @@ export async function transferRebaseEpisodeToFix(
       ),
       reason: "Ordinary fix attempt for a non-mechanical conflict reported by the mechanical rebase lane (#1675)",
       feedback,
+      // #1901: the publisher-provenance pair for the feedback above — retained
+      // review bodies keep their recorded publisher, the instruction wall's
+      // entries are empty (dispatch-generated, never machine authority).
+      feedbackPublishers,
       // freshAttemptGeneration() is the shared fresh-attempt field set
       // (generation bump + snapshot/lane/park resets), so the fresh attempt's
       // identity semantics cannot drift from the other fresh-attempt writers.
@@ -750,7 +765,7 @@ export async function transferRebaseEpisodeToFix(
 /**
  * The instruction wall appended to the transferred attempt's feedback: the fix
  * worker receives the mechanical-failure context (#1540) and the bounded
- * refusal evidence. Bounded like every other feedback entry (uniqueAppend
+ * refusal evidence. Bounded like every other feedback entry (the pair append
  * caps the list; each line is bounded here).
  */
 function buildTransferFeedback(refusal: RebaseRefusalContext, episodeId: string, modelPhasePending: boolean): string[] {

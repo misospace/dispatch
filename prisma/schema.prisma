@@ -263,6 +263,14 @@ model PrFixQueueItem {
   type                     PrFixType                @default(OTHER)
   reason                   String                   @db.Text
   feedback                 String[]                 @default([])
+  // #1901: publisher provenance for `feedback`, index-aligned — the login
+  // that published each body (the review/comment author at ingestion;
+  // empty = unrecorded: legacy rows, dispatch-generated instruction walls,
+  // operator enqueues with no forge publisher). The approved-advisory
+  // recovery gates treat a machine surface as suppression authority only
+  // from a configured reviewer publisher (#1833); unrecorded provenance
+  // proves nothing and fails open.
+  feedbackPublishers       String[]                 @default([])
   evidenceKeys             String[]                 @default([])
   status                   PrFixStatus              @default(QUEUED)
   // Structured outcome classification (#1218): why the item is in its current

@@ -595,6 +595,73 @@ that stamp died with its generation. A `QUEUED`-to-`QUEUED` mark is not a
 release: `markPrFixItem` keeps the generation, the acknowledgement and the
 dispatch stamp as they are.
 
+### Approved-advisory suppression under a current-head approval (#1901)
+
+`DISPATCH_APPROVED_ADVISORY_MODE` lets an operator stop advisory-only reviewer
+findings on an approved head from becoming dispatchable fix work. The queue
+admitted findings by counting items and obligations and never read the verdict,
+so a human approval and an approve-with-findings review both left `QUEUED` rows
+on heads the reviewers had approved — burning coder generations while the
+reviewers said the work was done.
+
+- **Modes.** `work` (default, and every unrecognized value) preserves current
+  admission. `hold` activates the suppression below. The mode is global; there
+  is no per-agent split.
+- **Approval fact.** An authoritative approval exists when a user's latest
+  affirmative review (the `APPROVED`/`CHANGES_REQUESTED` convention of #1817)
+  is `APPROVED` **bound to the exact current head** (`commit_id` match; a null
+  or older-head binding proves nothing). A push to a new head therefore
+  invalidates the suppression. A user's latest affirmative review being
+  `CHANGES_REQUESTED` is a standing change request and blocks suppression —
+  approval never crosses reviewers.
+- **Advisory proof.** Suppression requires positive machine evidence that every
+  outstanding item is informational: a handoff envelope bound to the observed
+  head whose listed items are all `info`/`minor` severity, with zero unmet
+  review obligations, zero unresolved required checks or requirement ids, and
+  no truncation hiding an unlisted severity; or `ai-pr-reviewer:` payloads on
+  the inline surface whose every listed finding carries an informational
+  severity. A `request_changes` verdict vetoes. Legacy telemetry, prose, a
+  malformed or stale envelope, and an unweighted finding prove nothing. A row's
+  feedback accumulates one body per observation, so EVERY stored body
+  contributes: the set is advisory only when every machine surface in it proves
+  advisory-only — one advisory envelope does not mask a later mandatory or
+  unweighted finding.
+- **Publisher authority.** A machine surface is suppression authority only
+  from a configured reviewer identity (`PR_REVIEWER_IDENTITIES`, #1833): any
+  reader of a repository can post a look-alike envelope or payload, so the
+  marker alone never decides. Ingestion records the publishing login
+  index-aligned with the row's stored `feedback` (`feedbackPublishers`); both
+  recovery gates trust a stored body's machine surface only when its recorded
+  publisher is a configured reviewer at decision time. Rows without recorded
+  provenance — legacy rows, dispatch-generated instruction walls, operator
+  enqueues with no forge publisher — prove nothing and never hold.
+- **Admission gate.** Under `hold`, a review/review_comment/comment event from
+  a configured reviewer publisher whose only signal meets the proof above is
+  recorded through the existing record-only ledger mechanism
+  (`evidenceActionable: false`) instead of enqueuing — the held disposition is
+  durable audit, and no queue row is created for it. The live-review read is
+  paid only after the cheap synchronous proof passes, and only under `hold`.
+- **Recovery gate.** Neither hand-out surface dispatches a `REVIEW_FEEDBACK`
+  row whose stored feedback proves advisory-only under an approval of the PR's
+  current head: the row stays `QUEUED` at its generation and the next contact
+  re-decides — a head move, a withdrawn approval, or a standing change request
+  releases it. The next-task hand-out defers the FIRST hand-out of such a row
+  (logged as `approved-advisory-hold`), so a row admitted before the mode flip
+  — or before an approval existed — is covered on its initial dispatch, not
+  only after a stale hand-out. The stale hand-out reclaimer defers the
+  re-dispatch the same way (counted as `approvedAdvisoryHeld` in the sweep
+  report). Both consult the gate AFTER their merged/closed probe, so a merged
+  or closed PR is reaped to `STALE` regardless of the hold — a held row never
+  strands a dead PR. Both also verify the publisher authority above before
+  trusting any stored machine surface. Non-`REVIEW_FEEDBACK` rows are never
+  gated.
+- **Fail open everywhere.** An unreadable forge, an unbound head, a mandatory
+  severity, an unmet obligation or required check, a newer-head finding, an
+  unproven evidence shape, an unrecorded or foreign publisher provenance, and
+  the default/unknown mode all dispatch exactly as before #1901. A standing
+  `CHANGES_REQUESTED` review event is never held, whatever other reviewers
+  approved.
+
 ### Audit trail
 
 Every transition appends an immutable `PrFixHistory` row. **Proposed** fields
