@@ -113,7 +113,7 @@ export const KanbanBoard = forwardRef<KanbanBoardRef, KanbanBoardProps>(function
   }, [notification]);
 
   const doRefresh = useCallback(async () => {
-    // Only the newest refresh may commit state; superseded responses are discarded (#1905).
+    // Newest-request-wins is deliberate (#1905): a late-settling older response may be fresher, but committing it could revert the board.
     const seq = ++refreshSeqRef.current;
     setRefreshing(true);
     try {
