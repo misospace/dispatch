@@ -1334,6 +1334,46 @@ describe("queue, issues, pr-fix, groomer clients", () => {
       body: JSON.stringify({ repoFullName: "org/repo", issueNumber: 43 }),
     });
   });
+
+  it("requeuePrFix forwards the writer-death confirmation snapshot", async () => {
+    const { requeuePrFix } = await import("./mc-client");
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(jsonResponse({ item: { id: "x" } }));
+    await requeuePrFix({
+      repo: "org/repo",
+      pr: 7,
+      confirmWriterDead: true,
+      snapshotToken: "fingerprint-1",
+    });
+    const body = JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string);
+    expect(body.confirmWriterDead).toBe(true);
+    expect(body.snapshotToken).toBe("fingerprint-1");
+  });
+
+  it("requeuePrFix omits the snapshot when the caller sends none", async () => {
+    const { requeuePrFix } = await import("./mc-client");
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(jsonResponse({ item: { id: "x" } }));
+    await requeuePrFix({ repo: "org/repo", pr: 7, confirmWriterDead: true });
+    const body = JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string);
+    expect(body.snapshotToken).toBeUndefined();
+  });
+
+  it("requeuePrFix surfaces the refusal snapshot fingerprint on the error", async () => {
+    const { requeuePrFix, DispatchClientError } = await import("./mc-client");
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: "Cannot requeue: generation 4 was handed out",
+          confirmSnapshot: "fingerprint-1",
+        }),
+        { status: 400, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    const error = await requeuePrFix({ repo: "org/repo", pr: 7, confirmWriterDead: true }).catch(
+      (err: unknown) => err,
+    );
+    expect(error).toBeInstanceOf(DispatchClientError);
+    expect((error as InstanceType<typeof DispatchClientError>).confirmSnapshot).toBe("fingerprint-1");
+  });
 });
 
 describe("per-call timeout override (#1903)", () => {

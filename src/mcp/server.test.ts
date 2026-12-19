@@ -8,6 +8,7 @@ import {
   listPrFixesHandler,
   markPrFixHandler,
   ackPrFixHandler,
+  requeuePrFixHandler,
   runGroomerHandler,
   setIssueStatusHandler,
   claimWorkHandler,
@@ -1115,5 +1116,31 @@ describe("queue / pr-fix / groomer handlers", () => {
     const result = await runGroomerHandler(makeArgs({}));
     expect(result.isError).toBeUndefined();
     expect(JSON.parse(result.content[0].text as string).candidateNumber).toBe(12);
+  });
+
+  it("requeuePrFixHandler forwards the writer-death confirmation snapshot", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(jsonResponse({ item: { id: "x" } }));
+    const result = await requeuePrFixHandler(
+      makeArgs({ repo: "org/repo", pr: 7, confirmWriterDead: true, snapshotToken: "fingerprint-1" }),
+    );
+    expect(result.isError).toBeUndefined();
+    const body = JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string);
+    expect(body.confirmWriterDead).toBe(true);
+    expect(body.snapshotToken).toBe("fingerprint-1");
+  });
+
+  it("requeuePrFixHandler surfaces the refusal snapshot fingerprint", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: "Cannot requeue: generation 4 was handed out",
+          confirmSnapshot: "fingerprint-1",
+        }),
+        { status: 400, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    const result = await requeuePrFixHandler(makeArgs({ repo: "org/repo", pr: 7 }));
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("confirmSnapshot: fingerprint-1");
   });
 });

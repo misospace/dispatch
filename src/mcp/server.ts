@@ -49,11 +49,16 @@ async function wrapToolCall(fn: () => Promise<unknown>): Promise<ToolResult> {
     };
   } catch (error) {
     if (error instanceof DispatchClientError) {
+      const lines = [`Error: ${error.message}`];
+      // #1840: a writer-death refusal carries the snapshot fingerprint the confirmed retry must echo.
+      if (error.confirmSnapshot) {
+        lines.push(`confirmSnapshot: ${error.confirmSnapshot}`);
+      }
       return {
         content: [
           {
             type: "text" as const,
-            text: `Error: ${error.message}`,
+            text: lines.join("\n"),
           },
         ],
         isError: true,
@@ -190,6 +195,7 @@ export async function requeuePrFixHandler(args: ExtraArgs): Promise<ToolResult> 
       isPrMergedOrClosed: args.isPrMergedOrClosed === true,
       note: typeof args.note === "string" ? args.note : null,
       confirmWriterDead: args.confirmWriterDead === true,
+      snapshotToken: typeof args.snapshotToken === "string" ? args.snapshotToken : undefined,
     }),
   );
 }
@@ -419,7 +425,7 @@ export function createServer(): McpServerType {
     "requeue_pr_fix",
     {
       description:
-        "Return a BLOCKED pr-fix item to QUEUED with its attempt counter reset, so the loop works it again. Refuses if the upstream PR is already merged or closed. A QUEUED row whose current generation was handed out releases only with confirmWriterDead: true (#1840). Writes an audit row.",
+        "Return a BLOCKED pr-fix item to QUEUED with its attempt counter reset, so the loop works it again. Refuses if the upstream PR is already merged or closed. A QUEUED row whose current generation was handed out releases only with confirmWriterDead: true (#1840). That refusal names the holders and returns a confirmSnapshot fingerprint. Send that fingerprint back as snapshotToken to release only the hand-out state the refusal named. Writes an audit row.",
       inputSchema: {
         repo: z.string().describe("GitHub repo full name (e.g. 'org/repo')"),
         pr: z.number().int().positive().describe("Pull request number"),
@@ -431,6 +437,10 @@ export function createServer(): McpServerType {
           .boolean()
           .optional()
           .describe("Required true to release a QUEUED row whose current generation was handed out: confirms that the hand-out's writer is gone (#1840)"),
+        snapshotToken: z
+          .string()
+          .optional()
+          .describe("The confirmSnapshot fingerprint from the writer-death refusal. Send it with confirmWriterDead: true to release only the hand-out state that refusal named (#1840)"),
       },
     },
     requeuePrFixHandler,
