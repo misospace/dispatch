@@ -4343,10 +4343,14 @@ describe("GET /api/agents/[agentName]/next-task — approved-advisory hand-out h
     mocks.gprsHeadSha.mockResolvedValue(null);
     mocks.gprsReviews.mockResolvedValue(null);
     delete process.env.DISPATCH_APPROVED_ADVISORY_MODE;
+    // #1901: the recovery gate only trusts a machine surface from a
+    // configured reviewer publisher (#1833); these rows record that publisher.
+    process.env.PR_REVIEWER_IDENTITIES = "saffron[bot]";
   });
 
   afterEach(() => {
     delete process.env.DISPATCH_APPROVED_ADVISORY_MODE;
+    delete process.env.PR_REVIEWER_IDENTITIES;
   });
 
   /** A QUEUED REVIEW_FEEDBACK row carrying machine-surfaced review findings. */
@@ -4357,6 +4361,8 @@ describe("GET /api/agents/[agentName]/next-task — approved-advisory hand-out h
       status: "QUEUED", reason: "PR review: findings carried without a blocking verdict",
       feedback, evidenceKeys: [], author: "bot", generation: 1, agentHandouts: [],
       type: "REVIEW_FEEDBACK",
+      // #1901: every body was published by the configured reviewer above.
+      feedbackPublishers: feedback.map(() => "saffron[bot]"),
       ...overrides,
     };
   }
@@ -4450,6 +4456,44 @@ describe("GET /api/agents/[agentName]/next-task — approved-advisory hand-out h
     // The type gate skips the forge reads entirely.
     expect(mocks.gprsHeadSha).not.toHaveBeenCalled();
     expect(mocks.gprsReviews).not.toHaveBeenCalled();
+  });
+
+  it("hands the row out under hold mode when no publisher provenance is recorded", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue(advApproval());
+    // A legacy row (or any row whose bodies carry no recorded publisher):
+    // the machine surface proves nothing, so the gate fails open (#1901).
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO], { feedbackPublishers: [] })]);
+    const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
+    expect(body.type).toBe("followup-pr");
+    expect(body.prFixItem.id).toBe("prfix-901");
+  });
+
+  it("hands the row out under hold mode when the machine surface was published by a foreign publisher", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue(advApproval());
+    // The look-alike attack (#1901 review): a body carrying an advisory
+    // machine surface that was NOT published by a configured reviewer is no
+    // suppression authority — the row dispatches exactly as before.
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO], { feedbackPublishers: ["someone-else"] })]);
+    const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
+    expect(body.type).toBe("followup-pr");
+    expect(body.prFixItem.id).toBe("prfix-901");
+  });
+
+  it("hands the row out under hold mode when ANY stored body carries a foreign publisher", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue(advApproval());
+    // Mixed provenance: one reviewer-published body and one foreign body —
+    // the set cannot be proven, so the hand-out proceeds (fail open).
+    mocks.prFixFindMany.mockResolvedValue([
+      advisoryRow([ADV_AI_INFO, ADV_AI_INFO], { feedbackPublishers: ["saffron[bot]", "someone-else"] }),
+    ]);
+    const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
+    expect(body.type).toBe("followup-pr");
   });
 });
 

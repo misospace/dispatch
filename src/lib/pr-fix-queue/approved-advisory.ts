@@ -19,6 +19,7 @@
  */
 
 import {
+  isReviewerIdentity,
   parseAiReviewerFindings,
   parseReviewerHandoff,
   parseReviewerHandoffBlock,
@@ -150,16 +151,43 @@ export function aiFindingsAdvisoryProof(payload: AiReviewerPayload | null | unde
 }
 
 /**
- * The proof one or more body texts carry. EVERY body contributes: a
- * REVIEW_FEEDBACK row accumulates one body per observation, so the set is
- * advisory only when every machine surface in it proves advisory-only. A
- * valid handoff envelope bound to `boundHeadSha` contributes its proof and
- * the scan continues — a later body can still carry a mandatory or unweighted
- * finding; an envelope naming another head is not about the observed head and
- * decides nothing; an intended-but-refused envelope (malformed fence or
- * rejected document) proves nothing; with no envelope, every `ai-pr-reviewer:`
- * payload must prove advisory. A non-empty body with no machine surface at all
- * proves nothing — its findings cannot be weighted — so the set is unproven.
+ * The machine-surface outcome of one body against the bound head. A body with
+ * no machine surface at all is unweighted content — its findings cannot be
+ * weighted — so the set fails open to dispatch; an envelope naming another head
+ * is not about the observed head and decides nothing (skip).
+ */
+type BodySurfaceOutcome =
+  | { kind: "contribute"; proof: AdvisoryEvidenceProof }
+  | { kind: "skip" }
+  | { kind: "unproven" };
+
+function bodyMachineSurfaceProof(body: string, bound: string): BodySurfaceOutcome {
+  const block = parseReviewerHandoffBlock(body);
+  if (block.status === "ok") {
+    const parsed = parseReviewerHandoff(block.payload);
+    if (!parsed.ok) return { kind: "unproven" };
+    if (bound && parsed.doc.head_sha.trim().toLowerCase() !== bound) return { kind: "skip" };
+    return { kind: "contribute", proof: handoffAdvisoryProof(parsed.doc) };
+  }
+  if (block.status === "malformed_fence") return { kind: "unproven" };
+  const payload = parseAiReviewerFindings(body);
+  if (payload) return { kind: "contribute", proof: aiFindingsAdvisoryProof(payload) };
+  return { kind: "unproven" };
+}
+
+/**
+ * The proof one or more body texts carry, with the caller's publisher check
+ * already applied (the admission gate verifies `isReviewerIdentity` before it
+ * calls). EVERY body contributes: a REVIEW_FEEDBACK row accumulates one body
+ * per observation, so the set is advisory only when every machine surface in it
+ * proves advisory-only. A valid handoff envelope bound to `boundHeadSha`
+ * contributes its proof and the scan continues — a later body can still carry a
+ * mandatory or unweighted finding; an envelope naming another head is not about
+ * the observed head and decides nothing; an intended-but-refused envelope
+ * (malformed fence or rejected document) proves nothing; with no envelope,
+ * every `ai-pr-reviewer:` payload must prove advisory. A non-empty body with no
+ * machine surface at all proves nothing — its findings cannot be weighted — so
+ * the set is unproven.
  */
 export function approvedAdvisoryProofFromBodies(
   bodies: readonly (string | null | undefined)[],
@@ -169,27 +197,41 @@ export function approvedAdvisoryProofFromBodies(
   let sawMachineProof = false;
   for (const body of bodies) {
     if (!body || !body.trim()) continue;
-    const block = parseReviewerHandoffBlock(body);
-    if (block.status === "ok") {
-      const parsed = parseReviewerHandoff(block.payload);
-      if (!parsed.ok) return UNPROVEN;
-      if (bound && parsed.doc.head_sha.trim().toLowerCase() !== bound) continue;
-      const proof = handoffAdvisoryProof(parsed.doc);
-      if (!proof.advisory) return proof;
-      sawMachineProof = true;
-      continue;
-    }
-    if (block.status === "malformed_fence") return UNPROVEN;
-    const payload = parseAiReviewerFindings(body);
-    if (payload) {
-      const proof = aiFindingsAdvisoryProof(payload);
-      if (!proof.advisory) return proof;
-      sawMachineProof = true;
-      continue;
-    }
-    // Content with no machine surface: its findings are unweighted, so the
-    // whole set cannot be proven advisory (fail open to dispatch).
-    return UNPROVEN;
+    const outcome = bodyMachineSurfaceProof(body, bound);
+    if (outcome.kind === "unproven") return UNPROVEN;
+    if (outcome.kind === "skip") continue;
+    if (!outcome.proof.advisory) return outcome.proof;
+    sawMachineProof = true;
+  }
+  return sawMachineProof ? { proven: true, advisory: true } : UNPROVEN;
+}
+
+/**
+ * The recovery-surface proof (#1901): the same fold, but EVERY body must also
+ * carry a recorded publisher that is a configured reviewer identity. The stored
+ * feedback of a row accumulates bodies from any observation source, and a
+ * machine surface is suppression authority only from a configured reviewer
+ * publisher (#1833) — a look-alike payload posted by anyone else must never
+ * weight the set. An unrecorded or foreign publisher (including a legacy row's
+ * missing provenance) makes the set unprovable, so the gate fails open to
+ * dispatch exactly as before.
+ */
+export function approvedAdvisoryProofFromPublishedBodies(
+  bodies: readonly (string | null | undefined)[],
+  publishers: readonly (string | null | undefined)[],
+  boundHeadSha?: string | null,
+): AdvisoryEvidenceProof {
+  const bound = (boundHeadSha ?? "").trim().toLowerCase();
+  let sawMachineProof = false;
+  for (let index = 0; index < bodies.length; index++) {
+    const body = bodies[index];
+    if (!body || !body.trim()) continue;
+    if (!isReviewerIdentity(publishers[index])) return UNPROVEN;
+    const outcome = bodyMachineSurfaceProof(body, bound);
+    if (outcome.kind === "unproven") return UNPROVEN;
+    if (outcome.kind === "skip") continue;
+    if (!outcome.proof.advisory) return outcome.proof;
+    sawMachineProof = true;
   }
   return sawMachineProof ? { proven: true, advisory: true } : UNPROVEN;
 }

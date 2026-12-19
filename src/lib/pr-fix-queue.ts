@@ -2,7 +2,7 @@
 // Public surface is identical to the pre-split single-file module.
 
 export type { PrFixQueueClient } from "./pr-fix-queue/client";
-export { MAX_EVIDENCE_LENGTH, nonEmpty, resolvePrFixOutcome, normalizeQueueRepo, DEFAULT_PR_FIX_HANDOUT_TIMEOUT_MS, DEFAULT_PR_FIX_MAX_RECLAIMS, prFixHandoutTimeoutMs, maxPrFixReclaims, DEFAULT_PR_FIX_ACK_LIVENESS_MS, prFixAckLivenessMs } from "./pr-fix-queue/shared";
+export { MAX_EVIDENCE_LENGTH, nonEmpty, resolvePrFixOutcome, normalizeQueueRepo, DEFAULT_PR_FIX_HANDOUT_TIMEOUT_MS, DEFAULT_PR_FIX_MAX_RECLAIMS, prFixHandoutTimeoutMs, maxPrFixReclaims, DEFAULT_PR_FIX_ACK_LIVENESS_MS, prFixAckLivenessMs, normalizeFeedbackPublishers, appendFeedbackWithPublisher } from "./pr-fix-queue/shared";
 export { isHeadRepoOfBaseRepo } from "./pr-fix-queue/head-repo";
 export { REBASE_LANE_ADVISORY_LOCK_KEY, parseRebaseAgentPool, isRebaseLaneAgent, parseRebaseDualRoleAgentPool, parseRebaseModelAgentPool, isRebaseModelLaneAgent, rebaseModelWorkerPoolDeclared, rebaseModelWorkerReachable, rebaseExecutorAgentNames, rebaseExecutorClaimantExclusion, withRebaseLaneAdmission, withHandoutLaneExclusivityFence } from "./pr-fix-queue/lane-admission";
 export { prFixOwnershipMode, prFixWorkerAgentIdentitySet, evaluatePrFixHandoutOwnership, backfillPrFixClaimant, setPrFixClaimant, clearPrFixClaimant, transferPrFixClaimant } from "./pr-fix-queue/handout-ownership";
@@ -25,6 +25,7 @@ export {
   handoffAdvisoryProof,
   aiFindingsAdvisoryProof,
   approvedAdvisoryProofFromBodies,
+  approvedAdvisoryProofFromPublishedBodies,
   approvedAdvisoryProofFromBody,
   decideApprovedAdvisoryHold,
 } from "./pr-fix-queue/approved-advisory";

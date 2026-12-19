@@ -1127,6 +1127,11 @@ async function ingestEvent(client: PrFixQueueClient, event: PrFollowupEvent): Pr
     type,
     reason,
     feedback,
+    // #1901: record WHO published the feedback body, so the recovery gates
+    // can tell a configured reviewer's machine surface (#1833 authority)
+    // from a look-alike posted by anyone else. Check-run and other
+    // publisher-less events carry no actor and stay unrecorded.
+    feedbackPublisher: event.actorLogin ?? null,
     evidenceKey,
     issue: event.linkedIssue,
     branch: event.branch,

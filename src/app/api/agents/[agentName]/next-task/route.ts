@@ -47,6 +47,13 @@ type PrFixCandidate = {
   generation: number;
   reason: string;
   feedback: string[];
+  /**
+   * #1901: publisher provenance for `feedback`, index-aligned (empty entry =
+   * unrecorded = never suppression authority). The approved-advisory hold gate
+   * reads it so a look-alike machine surface from a non-reviewer publisher
+   * cannot weight the row (#1833).
+   */
+  feedbackPublishers?: (string | null)[];
   /** The queued item's PrFixType (e.g. REBASE, #1327); absent on legacy lines. */
   fixType?: PrFixType;
   /**
@@ -766,7 +773,14 @@ export async function GET(
         // re-dispatch the same way. Every unproven arm fails open to the
         // normal hand-out, and the gate runs before any row write.
         if (approvedAdvisoryMode() === "hold" && candidate.fixType === "REVIEW_FEEDBACK") {
-          if (await approvedAdvisoryRowHold({ repo: candidate.repo, pr: candidate.pr, feedback: candidate.feedback })) {
+          if (
+            await approvedAdvisoryRowHold({
+              repo: candidate.repo,
+              pr: candidate.pr,
+              feedback: candidate.feedback,
+              feedbackPublishers: candidate.feedbackPublishers,
+            })
+          ) {
             console.info("[next-task-pr-fix]", {
               repoFullName: candidate.repo,
               pullRequestNumber: candidate.pr,

@@ -1,9 +1,10 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   aiFindingsAdvisoryProof,
   approvedAdvisoryMode,
   approvedAdvisoryProofFromBody,
   approvedAdvisoryProofFromBodies,
+  approvedAdvisoryProofFromPublishedBodies,
   decideApprovedAdvisoryHold,
   deriveAdvisoryApproval,
   handoffAdvisoryProof,
@@ -292,6 +293,106 @@ describe("approvedAdvisoryProofFromBody / FromBodies", () => {
     // still proves the set advisory.
     expect(
       approvedAdvisoryProofFromBodies([handoffBody(baseDoc), handoffBody({ ...baseDoc, head_sha: OTHER_HEAD })], HEAD),
+    ).toEqual({ proven: true, advisory: true });
+  });
+});
+
+describe("approvedAdvisoryProofFromPublishedBodies (#1901 recovery gate)", () => {
+  const REVIEWER = "saffron[bot]";
+  let savedIdentities: string | undefined;
+
+  beforeEach(() => {
+    savedIdentities = process.env.PR_REVIEWER_IDENTITIES;
+    process.env.PR_REVIEWER_IDENTITIES = REVIEWER;
+  });
+  afterEach(() => {
+    if (savedIdentities === undefined) delete process.env.PR_REVIEWER_IDENTITIES;
+    else process.env.PR_REVIEWER_IDENTITIES = savedIdentities;
+  });
+
+  const handoffBody = (doc: Record<string, unknown>) =>
+    `<!-- ai-pr-reviewer-handoff:v1 -->\n\`\`\`json\n${JSON.stringify(doc)}\n\`\`\``;
+
+  const baseDoc = {
+    schema: "review-handoff/v1",
+    review_id: "abc123",
+    head_sha: HEAD,
+    verdict: "approve",
+    review_result: "findings",
+    required_checks: "complete",
+    items: [{ id: null, severity: "info", message: "naming nit" }],
+    items_total: 1,
+    items_truncated: false,
+    unresolved_review_obligations: [],
+    unresolved_review_obligations_total: 0,
+    unresolved_review_obligations_truncated: false,
+  };
+
+  it("proves advisory when every body is published by a configured reviewer", () => {
+    const aiInfo = '<!-- ai-pr-reviewer:{"open_findings":[{"severity":"info"}]} -->';
+    expect(
+      approvedAdvisoryProofFromPublishedBodies([handoffBody(baseDoc), aiInfo], [REVIEWER, REVIEWER], HEAD),
+    ).toEqual({ proven: true, advisory: true });
+  });
+
+  it("fails open when any body was published by a foreign publisher", () => {
+    const aiInfo = '<!-- ai-pr-reviewer:{"open_findings":[{"severity":"info"}]} -->';
+    // The look-alike attack (#1901 review): an advisory machine surface that
+    // anyone else posted is no suppression authority — the set is unprovable
+    // and the row dispatches exactly as before.
+    expect(
+      approvedAdvisoryProofFromPublishedBodies([handoffBody(baseDoc), aiInfo], [REVIEWER, "someone-else"], HEAD),
+    ).toEqual({ proven: false, advisory: false });
+    expect(approvedAdvisoryProofFromPublishedBodies([aiInfo], ["someone-else"], HEAD)).toEqual({
+      proven: false,
+      advisory: false,
+    });
+    // Publisher matching is case-insensitive, like the identity config.
+    expect(
+      approvedAdvisoryProofFromPublishedBodies([aiInfo], [REVIEWER.toUpperCase()], HEAD),
+    ).toEqual({ proven: true, advisory: true });
+  });
+
+  it("fails open when the publisher provenance is unrecorded (legacy row)", () => {
+    const aiInfo = '<!-- ai-pr-reviewer:{"open_findings":[{"severity":"info"}]} -->';
+    expect(approvedAdvisoryProofFromPublishedBodies([aiInfo], [], HEAD)).toEqual({ proven: false, advisory: false });
+    expect(approvedAdvisoryProofFromPublishedBodies([aiInfo], [""], HEAD)).toEqual({ proven: false, advisory: false });
+    expect(approvedAdvisoryProofFromPublishedBodies([aiInfo], [null], HEAD)).toEqual({ proven: false, advisory: false });
+  });
+
+  it("never holds while no reviewer identity is configured", () => {
+    delete process.env.PR_REVIEWER_IDENTITIES;
+    const aiInfo = '<!-- ai-pr-reviewer:{"open_findings":[{"severity":"info"}]} -->';
+    // Without a configured publisher, no stored body can be authoritative —
+    // the same fail-open shape as the admission gate (#1833).
+    expect(approvedAdvisoryProofFromPublishedBodies([aiInfo], [REVIEWER], HEAD)).toEqual({
+      proven: false,
+      advisory: false,
+    });
+  });
+
+  it("applies the per-body machine-surface rules to trusted bodies only", () => {
+    const aiMajor = '<!-- ai-pr-reviewer:{"open_findings":[{"severity":"major"}]} -->';
+    // A trusted mandatory body still vetoes.
+    expect(
+      approvedAdvisoryProofFromPublishedBodies([handoffBody(baseDoc), aiMajor], [REVIEWER, REVIEWER], HEAD),
+    ).toEqual({ proven: true, advisory: false });
+    // A trusted prose body carries unweighted findings: unproven.
+    expect(
+      approvedAdvisoryProofFromPublishedBodies([handoffBody(baseDoc), "unweighted prose"], [REVIEWER, REVIEWER], HEAD),
+    ).toEqual({ proven: false, advisory: false });
+    // Empty bodies contribute nothing regardless of publisher.
+    expect(
+      approvedAdvisoryProofFromPublishedBodies([null, "", handoffBody(baseDoc)], ["", "", REVIEWER], HEAD),
+    ).toEqual({ proven: true, advisory: true });
+    // An envelope bound to another head decides nothing (skip), provenance
+    // still required for the bodies that do contribute.
+    expect(
+      approvedAdvisoryProofFromPublishedBodies(
+        [handoffBody({ ...baseDoc, head_sha: OTHER_HEAD }), handoffBody(baseDoc)],
+        [REVIEWER, REVIEWER],
+        HEAD,
+      ),
     ).toEqual({ proven: true, advisory: true });
   });
 });

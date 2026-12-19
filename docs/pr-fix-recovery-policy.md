@@ -626,6 +626,15 @@ reviewers said the work was done.
   contributes: the set is advisory only when every machine surface in it proves
   advisory-only — one advisory envelope does not mask a later mandatory or
   unweighted finding.
+- **Publisher authority.** A machine surface is suppression authority only
+  from a configured reviewer identity (`PR_REVIEWER_IDENTITIES`, #1833): any
+  reader of a repository can post a look-alike envelope or payload, so the
+  marker alone never decides. Ingestion records the publishing login
+  index-aligned with the row's stored `feedback` (`feedbackPublishers`); both
+  recovery gates trust a stored body's machine surface only when its recorded
+  publisher is a configured reviewer at decision time. Rows without recorded
+  provenance — legacy rows, dispatch-generated instruction walls, operator
+  enqueues with no forge publisher — prove nothing and never hold.
 - **Admission gate.** Under `hold`, a review/review_comment/comment event from
   a configured reviewer publisher whose only signal meets the proof above is
   recorded through the existing record-only ledger mechanism
@@ -643,12 +652,15 @@ reviewers said the work was done.
   re-dispatch the same way (counted as `approvedAdvisoryHeld` in the sweep
   report). Both consult the gate AFTER their merged/closed probe, so a merged
   or closed PR is reaped to `STALE` regardless of the hold — a held row never
-  strands a dead PR. Non-`REVIEW_FEEDBACK` rows are never gated.
+  strands a dead PR. Both also verify the publisher authority above before
+  trusting any stored machine surface. Non-`REVIEW_FEEDBACK` rows are never
+  gated.
 - **Fail open everywhere.** An unreadable forge, an unbound head, a mandatory
   severity, an unmet obligation or required check, a newer-head finding, an
-  unproven evidence shape, and the default/unknown mode all dispatch exactly
-  as before #1901. A standing `CHANGES_REQUESTED` review event is never held,
-  whatever other reviewers approved.
+  unproven evidence shape, an unrecorded or foreign publisher provenance, and
+  the default/unknown mode all dispatch exactly as before #1901. A standing
+  `CHANGES_REQUESTED` review event is never held, whatever other reviewers
+  approved.
 
 ### Audit trail
 

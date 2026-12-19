@@ -6,7 +6,7 @@ import { type AckPrFixHandoutInput, type AckPrFixHandoutResult } from "./inputs"
 import { preserveEscalationLane } from "./escalation-lane";
 import { buildPrFixBlockedContext } from "./evidence";
 import { agentHandoutToken, freshAttemptGeneration, parseAgentHandoutToken } from "./handout";
-import { approvedAdvisoryMode, approvedAdvisoryProofFromBodies, decideApprovedAdvisoryHold, deriveAdvisoryApproval } from "./approved-advisory";
+import { approvedAdvisoryMode, approvedAdvisoryProofFromPublishedBodies, decideApprovedAdvisoryHold, deriveAdvisoryApproval } from "./approved-advisory";
 
 /**
  * #1901: the approved-advisory hold decision for one queue row against the
@@ -20,16 +20,24 @@ import { approvedAdvisoryMode, approvedAdvisoryProofFromBodies, decideApprovedAd
  * or a mandatory finding proceeds exactly as before. The cheap stored-evidence
  * proof runs before the reviews read, so the second forge call is paid only
  * for a row the machine surface already proves advisory.
+ *
+ * #1901 review: the stored feedback carries publisher provenance
+ * (`feedbackPublishers`, index-aligned), and a machine surface is suppression
+ * authority only from a configured reviewer publisher (#1833). A look-alike
+ * payload posted by anyone else — or a legacy row with no recorded provenance
+ * — makes the evidence set unprovable, so the gate fails open and the row
+ * dispatches exactly as before.
  */
 export async function approvedAdvisoryRowHold(item: {
   repo: string;
   pr: number;
   feedback: string[] | null;
+  feedbackPublishers?: (string | null)[] | null;
 }): Promise<boolean> {
   try {
     const headSha = await fetchPullRequestHeadSha(item.repo, item.pr);
     if (!headSha) return false;
-    const proof = approvedAdvisoryProofFromBodies(item.feedback ?? [], headSha);
+    const proof = approvedAdvisoryProofFromPublishedBodies(item.feedback ?? [], item.feedbackPublishers ?? [], headSha);
     if (!proof.proven || !proof.advisory) return false;
     const reviews = await fetchPullRequestReviews(item.repo, item.pr);
     const approval = deriveAdvisoryApproval(

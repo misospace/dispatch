@@ -461,6 +461,106 @@ describe("PR review-fix queue", () => {
     expect(client.history).toHaveLength(3);
   });
 
+  it("records publisher provenance index-aligned with feedback (#1901)", async () => {
+    await enqueuePrFixItem(client, {
+      repo: "org/repo",
+      pr: 11,
+      lane: "NORMAL",
+      reason: "review requested",
+      feedback: "reviewer body",
+      evidenceKey: "review:1",
+      feedbackPublisher: "saffron[bot]",
+    });
+    expect(client.items[0].feedback).toEqual(["reviewer body"]);
+    expect(client.items[0].feedbackPublishers).toEqual(["saffron[bot]"]);
+
+    // A second observation from a different publisher appends to the pair.
+    const updated = await enqueuePrFixItem(client, {
+      repo: "org/repo",
+      pr: 11,
+      lane: "NORMAL",
+      reason: "comment",
+      feedback: "later body",
+      evidenceKey: "comment:2",
+      feedbackPublisher: "someone-else",
+    });
+    expect(updated.feedback).toEqual(["reviewer body", "later body"]);
+    expect(updated.feedbackPublishers).toEqual(["saffron[bot]", "someone-else"]);
+
+    // A deduped body is not re-published: the pair is untouched.
+    const again = await enqueuePrFixItem(client, {
+      repo: "org/repo",
+      pr: 11,
+      lane: "NORMAL",
+      reason: "comment",
+      feedback: "later body",
+      evidenceKey: "comment:3",
+      feedbackPublisher: "third-party",
+    });
+    expect(again.feedback).toEqual(["reviewer body", "later body"]);
+    expect(again.feedbackPublishers).toEqual(["saffron[bot]", "someone-else"]);
+
+    // An enqueue with no recorded publisher (operator API, dispatch paths)
+    // appends an empty provenance entry — never machine authority.
+    const unrecorded = await enqueuePrFixItem(client, {
+      repo: "org/repo",
+      pr: 11,
+      lane: "NORMAL",
+      reason: "comment",
+      feedback: "operator note",
+      evidenceKey: "comment:4",
+    });
+    expect(unrecorded.feedback).toEqual(["reviewer body", "later body", "operator note"]);
+    expect(unrecorded.feedbackPublishers).toEqual(["saffron[bot]", "someone-else", ""]);
+  });
+
+  it("caps the feedback pair together, keeping index alignment (#1901)", async () => {
+    for (let i = 0; i < 14; i++) {
+      await enqueuePrFixItem(client, {
+        repo: "org/repo",
+        pr: 12,
+        lane: "NORMAL",
+        reason: "r",
+        feedback: `body-${i}`,
+        evidenceKey: `k${i}`,
+        feedbackPublisher: `pub-${i}`,
+      });
+    }
+    const row = client.items[0];
+    expect(row.feedback).toHaveLength(12);
+    expect(row.feedbackPublishers).toHaveLength(12);
+    // The oldest pair entries were evicted together: every remaining body
+    // still faces its own publisher.
+    expect(row.feedback.every((body: string, index: number) => row.feedbackPublishers[index] === `pub-${body.slice("body-".length)}`)).toBe(true);
+  });
+
+  it("normalizes materialized publisher provenance to the feedback length", async () => {
+    const first = await createLinkedPrFixItem(client, {
+      repo: "org/repo",
+      pr: 13,
+      issue: 13,
+      lane: "NORMAL",
+      reason: "linked PR follow-up",
+      feedback: ["body one", "body two"],
+      feedbackPublishers: ["saffron[bot]", "extra", "also-extra"],
+      evidenceKey: "linked:13",
+    });
+    expect(first.item.feedback).toEqual(["body one", "body two"]);
+    // The extra provenance entries are truncated to the feedback's length.
+    expect(first.item.feedbackPublishers).toEqual(["saffron[bot]", "extra"]);
+
+    const second = await createLinkedPrFixItem(client, {
+      repo: "org/repo",
+      pr: 14,
+      issue: 14,
+      lane: "NORMAL",
+      reason: "linked PR follow-up",
+      feedback: ["body one", "body two", "body three"],
+      evidenceKey: "linked:14",
+    });
+    expect(second.item.feedbackPublishers).toEqual(["", "", ""]);
+  });
+
   it("orders queued items before issue work by queuedAt, repo, then PR", async () => {
     await enqueuePrFixItem(client, { repo: "z/repo", pr: 2, lane: "NORMAL", reason: "r", feedback: "f", evidenceKey: "z" });
     await enqueuePrFixItem(client, { repo: "a/repo", pr: 1, lane: "NORMAL", reason: "r", feedback: "f", evidenceKey: "a" });
@@ -4617,10 +4717,15 @@ describe("approved-advisory reclaim hold (#1901)", () => {
     githubPrsMocks.fetchPullRequestReviews.mockReset();
     githubPrsMocks.fetchPullRequestReviews.mockResolvedValue(null);
     delete process.env.DISPATCH_APPROVED_ADVISORY_MODE;
+    // #1901: the recovery gate only trusts a machine surface from a
+    // configured reviewer publisher (#1833); the seeded rows record that
+    // publisher on every body.
+    process.env.PR_REVIEWER_IDENTITIES = "saffron[bot]";
   });
 
   afterEach(() => {
     delete process.env.DISPATCH_APPROVED_ADVISORY_MODE;
+    delete process.env.PR_REVIEWER_IDENTITIES;
   });
 
   async function seedStaleReviewRow(pr: number, feedback: string[]) {
@@ -4632,6 +4737,8 @@ describe("approved-advisory reclaim hold (#1901)", () => {
     });
     const row = client.items.find((i) => i.pr === pr)!;
     row.feedback = feedback;
+    // #1901: every seeded body was published by the configured reviewer.
+    row.feedbackPublishers = feedback.map(() => "saffron[bot]");
     row.dispatchedGeneration = row.generation;
     row.dispatchedAt = ADV_DISPATCHED_AT;
     row.agentHandouts = [`courier@${row.generation}`];
@@ -4806,6 +4913,37 @@ describe("approved-advisory reclaim hold (#1901)", () => {
     expect(report.approvedAdvisoryHeld).toBe(0);
     expect(githubPrsMocks.fetchPullRequestReviews).not.toHaveBeenCalled();
     expect(client.items[0].status).toBe("STALE");
+  });
+
+  it("reclaims a row whose machine surface carries no recorded publisher provenance", async () => {
+    holdMode();
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue(advApprovalLive());
+    await seedStaleReviewRow(312, [ADV_AI_INFO]);
+    // A legacy row (or any row whose bodies predate the provenance column):
+    // the machine surface proves nothing, so the sweep fails open (#1901).
+    client.items[0].feedbackPublishers = [];
+    const report = await reclaimStalePrFixHandouts(client, {
+      now: STALE_NOW_R,
+      isPrMergedOrClosed: async () => false,
+    });
+    expect(report.reclaimed).toBe(1);
+    expect(report.approvedAdvisoryHeld).toBe(0);
+  });
+
+  it("reclaims a row whose machine surface was published by a foreign publisher", async () => {
+    holdMode();
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue(advApprovalLive());
+    await seedStaleReviewRow(313, [ADV_AI_INFO]);
+    // The look-alike attack (#1901 review): an advisory machine surface that
+    // was not published by a configured reviewer is no suppression authority
+    // — the row reclaims exactly as before.
+    client.items[0].feedbackPublishers = ["someone-else"];
+    const report = await reclaimStalePrFixHandouts(client, {
+      now: STALE_NOW_R,
+      isPrMergedOrClosed: async () => false,
+    });
+    expect(report.reclaimed).toBe(1);
+    expect(report.approvedAdvisoryHeld).toBe(0);
   });
 });
 
