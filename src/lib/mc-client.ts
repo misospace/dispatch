@@ -243,9 +243,11 @@ async function mcFetchWithBound(
 
   // #1876: bound every request so a stalled Dispatch connection cannot hang the
   // MCP server; composed with any caller-supplied signal.
+  // #1903 review: timeoutMs/timeoutEnv are client-only; never leak them into the fetch init.
+  const { timeoutMs, timeoutEnv, ...fetchInit } = options;
   try {
     return await fetch(url, {
-      ...options,
+      ...fetchInit,
       headers,
       signal: bound.signal,
     });

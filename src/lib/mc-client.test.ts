@@ -1432,6 +1432,17 @@ describe("per-call timeout override (#1903)", () => {
     expect(delays).toEqual([390_000]);
   });
 
+  it("client-only timeout keys never reach the fetch init", async () => {
+    const { runGroomer } = await import("./mc-client");
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse({}));
+
+    await runGroomer();
+
+    const init = fetchSpy.mock.calls[0]?.[1] as Record<string, unknown>;
+    expect(init).not.toHaveProperty("timeoutMs");
+    expect(init).not.toHaveProperty("timeoutEnv");
+  });
+
   it("the groomer override does not apply to ordinary calls", async () => {
     const { listIssues, syncRepo } = await import("./mc-client");
     const delays = spyTimeoutDelays();
