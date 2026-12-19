@@ -1,11 +1,49 @@
 import { surfacePrFixParked } from "../pr-fix-surfacing";
-import { fetchPullRequestState } from "../github-prs";
+import { fetchPullRequestHeadSha, fetchPullRequestReviews, fetchPullRequestState } from "../github-prs";
 import { type PrFixQueueClient } from "./client";
 import { maxPrFixReclaims, normalizeQueueRepo, nowIso, prFixAckLivenessMs, prFixHandoutTimeoutMs } from "./shared";
 import { type AckPrFixHandoutInput, type AckPrFixHandoutResult } from "./inputs";
 import { preserveEscalationLane } from "./escalation-lane";
 import { buildPrFixBlockedContext } from "./evidence";
 import { agentHandoutToken, freshAttemptGeneration, parseAgentHandoutToken } from "./handout";
+import { approvedAdvisoryMode, approvedAdvisoryProofFromBodies, decideApprovedAdvisoryHold, deriveAdvisoryApproval } from "./approved-advisory";
+
+/**
+ * #1901: the recovery-side approved-advisory gate for one stale-hand-out
+ * candidate. Under `hold` mode a REVIEW_FEEDBACK row whose stored findings
+ * the machine surface proves advisory-only, on a PR whose current head
+ * carries an authoritative approval with no standing change request, is not
+ * reclaimed into a fresh attempt: the row stays QUEUED and the next sweep
+ * re-decides — a head move or a withdrawn approval releases it. Every read
+ * fails open to a normal reclaim: an unreadable head/reviews pair, an
+ * unprovable evidence shape (no machine surface in the stored feedback), or
+ * a mandatory finding reclaims exactly as before.
+ */
+async function approvedAdvisoryRowHold(item: {
+  repo: string;
+  pr: number;
+  feedback: string[] | null;
+}): Promise<boolean> {
+  try {
+    const headSha = await fetchPullRequestHeadSha(item.repo, item.pr);
+    if (!headSha) return false;
+    const reviews = await fetchPullRequestReviews(item.repo, item.pr);
+    const approval = deriveAdvisoryApproval(
+      reviews?.map((review) => ({
+        id: review.id == null ? "" : String(review.id),
+        actorLogin: review.user,
+        state: review.state,
+        commitId: review.commitId,
+        submittedAt: review.submittedAt,
+      })) ?? null,
+      headSha,
+    );
+    const proof = approvedAdvisoryProofFromBodies(item.feedback ?? [], headSha);
+    return decideApprovedAdvisoryHold({ mode: "hold", approval, proof }).hold;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Record a durable hand-out acknowledgement for the CURRENT generation
@@ -207,6 +245,13 @@ export interface ReclaimStalePrFixHandoutsReport {
   blocked: number;
   skipped: number;
   unknownState: number;
+  /**
+   * REVIEW_FEEDBACK rows whose stale hand-out was NOT reclaimed because the
+   * current head carries an authoritative approval and the stored findings
+   * are provably advisory-only (#1901, `DISPATCH_APPROVED_ADVISORY_MODE=hold`).
+   * The row stays QUEUED; the next sweep re-decides.
+   */
+  approvedAdvisoryHeld: number;
   errors: Array<{ itemId: string; error: string }>;
 }
 
@@ -293,6 +338,7 @@ export async function reclaimStalePrFixHandouts(
     blocked: 0,
     skipped: 0,
     unknownState: 0,
+    approvedAdvisoryHeld: 0,
     errors: [],
   };
 
@@ -335,6 +381,17 @@ export async function reclaimStalePrFixHandouts(
         ) {
           report.skipped++;
           continue;
+        }
+
+        // #1901: under hold mode, an approved advisory row is not reclaimed
+        // into a fresh attempt — it stays QUEUED and the next sweep
+        // re-decides. The gate fails open: an unreadable forge or an
+        // unprovable evidence shape reclaims exactly as before.
+        if (approvedAdvisoryMode() === "hold" && item.type === "REVIEW_FEEDBACK") {
+          if (await approvedAdvisoryRowHold(item)) {
+            report.approvedAdvisoryHeld++;
+            continue;
+          }
         }
 
         // An acknowledged hand-out is no longer authoritative FOREVER (#1419):

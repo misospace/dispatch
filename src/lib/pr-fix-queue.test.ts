@@ -21,6 +21,7 @@ const { surfacingMocks, githubPrsMocks } = vi.hoisted(() => ({
     fetchPullRequestMergeState: vi.fn(async (_repo: string, _pr: number): Promise<{ mergeableState: string | null; mergeable: boolean | null }> => ({ mergeableState: null, mergeable: null })),
     fetchPullRequestHeadSha: vi.fn(async (_repo: string, _pr: number): Promise<string | null> => null),
     fetchPullRequestState: vi.fn(async (_repo: string, _pr: number): Promise<{ state: string | null; mergedAt: string | null }> => ({ state: null, mergedAt: null })),
+    fetchPullRequestReviews: vi.fn(async (_repo: string, _pr: number): Promise<any[] | null> => null),
   },
 }));
 
@@ -36,6 +37,7 @@ vi.mock("./github-prs", () => ({
   fetchPullRequestMergeState: githubPrsMocks.fetchPullRequestMergeState,
   fetchPullRequestHeadSha: githubPrsMocks.fetchPullRequestHeadSha,
   fetchPullRequestState: githubPrsMocks.fetchPullRequestState,
+  fetchPullRequestReviews: githubPrsMocks.fetchPullRequestReviews,
 }));
 
 // Interpret the Prisma atomic operations the queue uses: `{ increment: n }`
@@ -4581,6 +4583,213 @@ describe("reclaim stale hand-outs (#1211)", () => {
       if (prevReclaims === undefined) delete process.env.PR_FIX_MAX_RECLAIMS;
       else process.env.PR_FIX_MAX_RECLAIMS = prevReclaims;
     }
+  });
+});
+
+// ─── Approved-advisory reclaim hold (#1901) ─────────────────────────────────
+//
+// Under DISPATCH_APPROVED_ADVISORY_MODE=hold the stale hand-out reclaimer
+// does not re-dispatch a REVIEW_FEEDBACK row whose stored findings the
+// machine surface proves advisory-only on a PR whose current head carries an
+// authoritative approval with no standing change request. Every unproven arm
+// fails open to the normal reclaim.
+
+describe("approved-advisory reclaim hold (#1901)", () => {
+  let client: ReturnType<typeof makeClient>;
+
+  const ADV_HEAD_R = "76cb576500000000000000000000000000000000";
+  const ADV_OTHER_HEAD_R = "5d8ad35800000000000000000000000000000000";
+  const STALE_NOW_R = new Date("2026-01-01T01:00:00Z");
+  const ADV_DISPATCHED_AT = new Date("2026-01-01T00:00:00Z");
+
+  beforeEach(() => {
+    client = makeClient();
+    surfacingMocks.surfacePrFixBlocked.mockReset();
+    surfacingMocks.surfacePrFixBlocked.mockResolvedValue({ labelApplied: true, commentPosted: true, errors: [] });
+    surfacingMocks.surfacePrFixParked.mockReset();
+    surfacingMocks.surfacePrFixParked.mockResolvedValue({ commentPosted: true, commentUpdated: false, skippedTerminal: false, errors: [] });
+    surfacingMocks.surfacePrFixUnblocked.mockReset();
+    surfacingMocks.surfacePrFixUnblocked.mockResolvedValue({ labelRemoved: true, commentUpdated: true, errors: [] });
+    githubPrsMocks.fetchPullRequestState.mockReset();
+    githubPrsMocks.fetchPullRequestState.mockResolvedValue({ state: null, mergedAt: null });
+    githubPrsMocks.fetchPullRequestHeadSha.mockReset();
+    githubPrsMocks.fetchPullRequestHeadSha.mockResolvedValue(ADV_HEAD_R);
+    githubPrsMocks.fetchPullRequestReviews.mockReset();
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue(null);
+    delete process.env.DISPATCH_APPROVED_ADVISORY_MODE;
+  });
+
+  afterEach(() => {
+    delete process.env.DISPATCH_APPROVED_ADVISORY_MODE;
+  });
+
+  async function seedStaleReviewRow(pr: number, feedback: string[]) {
+    await enqueuePrFixItem(client, {
+      repo: "org/repo", pr, lane: "NORMAL", type: "REVIEW_FEEDBACK",
+      reason: "PR review: findings carried without a blocking verdict",
+      feedback: feedback[0],
+      evidenceKey: `k${pr}`, headSha: ADV_HEAD_R,
+    });
+    const row = client.items.find((i) => i.pr === pr)!;
+    row.feedback = feedback;
+    row.dispatchedGeneration = row.generation;
+    row.dispatchedAt = ADV_DISPATCHED_AT;
+    row.agentHandouts = [`courier@${row.generation}`];
+    row.handoutAcks = [];
+    row.handoutReclaims = 0;
+    return row;
+  }
+
+  const ADV_AI_INFO =
+    '<!-- ai-pr-reviewer:{"review_result":"findings","open_findings":[{"severity":"info","message":"naming nit"}]} -->';
+  const ADV_AI_MAJOR =
+    '<!-- ai-pr-reviewer:{"review_result":"findings","open_findings":[{"severity":"major","message":"real bug"}]} -->';
+
+  function advApprovalLive(commitId: string | null = ADV_HEAD_R, actor = "saffron[bot]") {
+    return [{ id: 6421295035, user: actor, state: "APPROVED", submittedAt: "2026-12-19T03:33:03Z", commitId, body: null }];
+  }
+
+  function holdMode() {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+  }
+
+  it("defers the stale hand-out of an approved advisory row under hold mode", async () => {
+    holdMode();
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue(advApprovalLive());
+    const row = await seedStaleReviewRow(301, [ADV_AI_INFO]);
+    const report = await reclaimStalePrFixHandouts(client, {
+      now: STALE_NOW_R,
+      isPrMergedOrClosed: async () => false,
+    });
+    expect(report.examined).toBe(1);
+    expect(report.reclaimed).toBe(0);
+    expect(report.approvedAdvisoryHeld).toBe(1);
+    expect(report.errors).toEqual([]);
+    // The row is untouched: same generation, same stale stamp, still QUEUED.
+    expect(client.items[0].generation).toBe(1);
+    expect(client.items[0].status).toBe("QUEUED");
+    expect(client.items[0].dispatchedGeneration).toBe(1);
+    expect(client.items[0].dispatchedAt).toEqual(ADV_DISPATCHED_AT);
+    expect(row.handoutReclaims).toBe(0);
+  });
+
+  it("reclaims the same row under the default work mode", async () => {
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue(advApprovalLive());
+    await seedStaleReviewRow(302, [ADV_AI_INFO]);
+    const report = await reclaimStalePrFixHandouts(client, {
+      now: STALE_NOW_R,
+      isPrMergedOrClosed: async () => false,
+    });
+    expect(report.reclaimed).toBe(1);
+    expect(report.approvedAdvisoryHeld).toBe(0);
+    expect(client.items[0].generation).toBe(2);
+  });
+
+  it("reclaims under an unrecognized mode value (the documented default runs)", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "suppres";
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue(advApprovalLive());
+    await seedStaleReviewRow(303, [ADV_AI_INFO]);
+    const report = await reclaimStalePrFixHandouts(client, {
+      now: STALE_NOW_R,
+      isPrMergedOrClosed: async () => false,
+    });
+    expect(report.reclaimed).toBe(1);
+    expect(report.approvedAdvisoryHeld).toBe(0);
+  });
+
+  it("reclaims a row whose stored findings include a mandatory severity", async () => {
+    holdMode();
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue(advApprovalLive());
+    await seedStaleReviewRow(304, [ADV_AI_INFO, ADV_AI_MAJOR]);
+    const report = await reclaimStalePrFixHandouts(client, {
+      now: STALE_NOW_R,
+      isPrMergedOrClosed: async () => false,
+    });
+    expect(report.reclaimed).toBe(1);
+    expect(report.approvedAdvisoryHeld).toBe(0);
+  });
+
+  it("reclaims when no authoritative approval exists or the forge is unreadable", async () => {
+    holdMode();
+    // No approval on the PR at all.
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([]);
+    await seedStaleReviewRow(305, [ADV_AI_INFO]);
+    expect(
+      (await reclaimStalePrFixHandouts(client, { now: STALE_NOW_R, isPrMergedOrClosed: async () => false })).reclaimed,
+    ).toBe(1);
+
+    // Unreadable forge: fail open to the normal reclaim.
+    client = makeClient();
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue(null);
+    await seedStaleReviewRow(306, [ADV_AI_INFO]);
+    expect(
+      (await reclaimStalePrFixHandouts(client, { now: STALE_NOW_R, isPrMergedOrClosed: async () => false })).reclaimed,
+    ).toBe(1);
+  });
+
+  it("reclaims when a standing changes request survives another reviewer's approval", async () => {
+    holdMode();
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([
+      ...advApprovalLive(),
+      { id: 6421295036, user: "joryirving", state: "CHANGES_REQUESTED", submittedAt: "2026-12-19T04:00:00Z", commitId: ADV_HEAD_R, body: null },
+    ]);
+    await seedStaleReviewRow(307, [ADV_AI_INFO]);
+    const report = await reclaimStalePrFixHandouts(client, {
+      now: STALE_NOW_R,
+      isPrMergedOrClosed: async () => false,
+    });
+    expect(report.reclaimed).toBe(1);
+    expect(report.approvedAdvisoryHeld).toBe(0);
+  });
+
+  it("reclaims rows whose evidence carries no machine surface or binds to another head", async () => {
+    holdMode();
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue(advApprovalLive());
+    // Unweighted prose: no machine proof of advisory-only.
+    await seedStaleReviewRow(308, ["This test could be named more clearly."]);
+    expect(
+      (await reclaimStalePrFixHandouts(client, { now: STALE_NOW_R, isPrMergedOrClosed: async () => false })).reclaimed,
+    ).toBe(1);
+
+    // A handoff envelope naming another head proves nothing about this head.
+    client = makeClient();
+    const staleEnvelope = `<!-- ai-pr-reviewer-handoff:v1 -->\n\`\`\`json\n${JSON.stringify({
+      schema: "review-handoff/v1",
+      review_id: "stale-1",
+      head_sha: ADV_OTHER_HEAD_R,
+      verdict: "approve",
+      review_result: "findings",
+      required_checks: "complete",
+      items: [{ id: null, severity: "info", message: "naming nit" }],
+      items_total: 1,
+      items_truncated: false,
+    })}\n\`\`\``;
+    await seedStaleReviewRow(309, [staleEnvelope]);
+    expect(
+      (await reclaimStalePrFixHandouts(client, { now: STALE_NOW_R, isPrMergedOrClosed: async () => false })).reclaimed,
+    ).toBe(1);
+  });
+
+  it("never gates non-REVIEW_FEEDBACK rows", async () => {
+    holdMode();
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue(advApprovalLive());
+    await enqueuePrFixItem(client, {
+      repo: "org/repo", pr: 310, lane: "NORMAL", type: "CI_FAILURE",
+      reason: "failing_checks", feedback: "ci failed", evidenceKey: "k310", headSha: ADV_HEAD_R,
+    });
+    const row = client.items[0];
+    row.dispatchedGeneration = row.generation;
+    row.dispatchedAt = ADV_DISPATCHED_AT;
+    row.agentHandouts = [`courier@${row.generation}`];
+    row.handoutAcks = [];
+    const report = await reclaimStalePrFixHandouts(client, {
+      now: STALE_NOW_R,
+      isPrMergedOrClosed: async () => false,
+    });
+    expect(report.reclaimed).toBe(1);
+    expect(report.approvedAdvisoryHeld).toBe(0);
+    // The type gate skips the forge reads entirely.
+    expect(githubPrsMocks.fetchPullRequestReviews).not.toHaveBeenCalled();
   });
 });
 

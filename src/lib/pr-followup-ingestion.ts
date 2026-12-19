@@ -8,13 +8,14 @@
  * (real-time GitHub event reception). Both paths converge on the same ingestion logic.
  */
 
-import { EnqueuePrFixInput, enqueuePrFixItem, freshAttemptGeneration, normalizeQueueRepo, recordPrFixEvidenceBaseline, PrFixQueueClient, classifyPrFixAttemptWriter, readReviewEvidenceRows, demoteEscalatedIssueForOpenPr, escalationDemotionAuditNote, type EscalationDemotionInput } from "@/lib/pr-fix-queue";
+import { EnqueuePrFixInput, enqueuePrFixItem, freshAttemptGeneration, normalizeQueueRepo, recordPrFixEvidenceBaseline, PrFixQueueClient, classifyPrFixAttemptWriter, readReviewEvidenceRows, demoteEscalatedIssueForOpenPr, escalationDemotionAuditNote, approvedAdvisoryMode, approvedAdvisoryProofFromBody, deriveAdvisoryApproval, decideApprovedAdvisoryHold, type EscalationDemotionInput } from "@/lib/pr-fix-queue";
 import { reconcileReviewEvidence, type ReviewEvidenceLiveReview } from "@/lib/pr-fix-queue/review-reconciliation";
 import { CONFLICTING_STATUSES, FAILURE_CONCLUSIONS } from "@/lib/linked-pr-health";
 import { rebaseWorkItem } from "@/lib/pr-fix-rebase";
 import { extractFailureMarker, extractFailureWorkflow, isScanFailure } from "@/lib/ci-failure-ingestion";
 import { getConfiguredLanes, getEscalationLane } from "@/lib/lane-config";
 import { PARKED_COMMENT_MARKER, DISPATCH_FIX_REPLY_MARKER } from "@/lib/pr-fix-surfacing";
+import { fetchPullRequestReviews } from "@/lib/github-prs";
 import {
   conditionEvidenceKey,
   computeEvidenceContentSignature,
@@ -27,6 +28,8 @@ import {
   classifyReviewerObservation,
   classifyReviewCheckFailure,
   reviewerIntakeVersionToken,
+  parseAiReviewerFindings,
+  isReviewerIdentity,
   type ReviewerObservation,
 } from "@/lib/reviewer-observation";
 import { parseFollowupIdentityScopes, type FollowupIdentityScope } from "@/lib/config-parsers";
@@ -276,46 +279,12 @@ export function classifyFeedback(content: string): FeedbackClassification {
 }
 
 // ─── Structured AI-reviewer findings ────────────────────────────────────────
-
-/** A single finding from the ai-pr-reviewer structured payload. */
-export interface AiReviewerFinding {
-  severity?: string;
-  category?: string;
-  file?: string | null;
-  line?: number | null;
-  message?: string;
-}
-
-/** The machine-readable verdict the ai-pr-reviewer embeds in a review body. */
-export interface AiReviewerPayload {
-  review_result?: string;
-  open_findings?: AiReviewerFinding[];
-}
-
-/**
- * The ai-pr-reviewer embeds a machine-readable verdict in the review body as an
- * HTML comment: `<!-- ai-pr-reviewer:{...json...} -->`. Parse it so the router
- * can act on the structured findings instead of keyword-classifying the review
- * prose — the reviewer writes long narrative markdown that matches none of the
- * classifyFeedback patterns and would always fall through to needs_human,
- * dead-ending every AI review at human escalation.
- *
- * The bare `<!-- ai-pr-reviewer -->` marker and the sibling `ai-pr-review-sha:` /
- * `ai-pr-review-fingerprint:` comments are ignored (only the `ai-pr-reviewer:`
- * JSON payload matches). Returns null when absent or unparseable.
- */
-export function parseAiReviewerFindings(body: string | undefined | null): AiReviewerPayload | null {
-  if (!body) return null;
-  // Capture up to the closing `-->`; JSON never contains it, so a non-greedy
-  // match yields the whole object even though it has nested braces.
-  const match = body.match(/<!--\s*ai-pr-reviewer:\s*([\s\S]*?)-->/);
-  if (!match) return null;
-  try {
-    return JSON.parse(match[1].trim()) as AiReviewerPayload;
-  } catch {
-    return null;
-  }
-}
+//
+// The payload parser and its types live in the shared machine-surface module
+// (#1901) so the approved-advisory gate and the hand-out reclaimer read the
+// same surface. Re-exported here so every existing importer keeps working.
+export { parseAiReviewerFindings } from "@/lib/reviewer-observation";
+export type { AiReviewerFinding, AiReviewerPayload } from "@/lib/reviewer-observation";
 
 // ─── Informational bot comments ─────────────────────────────────────────────
 
@@ -627,6 +596,52 @@ function reviewEventActionable(event: PrFollowupEvent): boolean {
   const observation = reviewObservation(event);
   if (observation.authority === "current") return observation.actionable;
   return isActionableEvidenceVersion("review", { state: event.state });
+}
+
+/**
+ * #1901: the approved-advisory hold decision for one event. It runs only
+ * under `hold` mode and only for review-surface events from a configured
+ * reviewer publisher whose own machine surface proves every outstanding item
+ * informational. The live-review read is paid only after that cheap
+ * synchronous pre-check passes, and it fails open: an unreadable forge, an
+ * unbound head, a standing change request, or an unproven item set never
+ * suppresses — the event dispatches exactly as before.
+ */
+async function approvedAdvisoryHoldDecision(event: PrFollowupEvent): Promise<boolean> {
+  if (approvedAdvisoryMode() !== "hold") return false;
+  if (event.eventType !== "review" && event.eventType !== "review_comment" && event.eventType !== "comment") {
+    return false;
+  }
+  // A CHANGES_REQUESTED review event is itself a standing change request,
+  // whatever the live read shows (a webhook may precede the reviews list).
+  if (event.eventType === "review" && (event.state ?? "").trim().toUpperCase() === "CHANGES_REQUESTED") return false;
+  // The machine surface is authority only from a configured reviewer
+  // publisher (#1833): a look-alike body from anyone else proves nothing.
+  if (!isReviewerIdentity(event.actorLogin)) return false;
+  const headSha = (event.headSha ?? "").trim();
+  if (!headSha) return false;
+  // The envelope must name the observed head: a stale envelope proves nothing
+  // about the current head's findings (#1901: suppression never crosses heads).
+  const proof = approvedAdvisoryProofFromBody(event.body, headSha);
+  if (!proof.proven || !proof.advisory) return false;
+  const reviews = await fetchPullRequestReviews(event.repoFullName, event.prNumber);
+  const approval = deriveAdvisoryApproval(
+    reviews?.map((review) => ({
+      id: review.id == null ? "" : String(review.id),
+      actorLogin: review.user,
+      state: review.state,
+      commitId: review.commitId,
+      submittedAt: review.submittedAt,
+    })) ?? null,
+    headSha,
+  );
+  const decision = decideApprovedAdvisoryHold({ mode: "hold", approval, proof });
+  if (!decision.hold) return false;
+  console.warn(
+    `[pr-followup-ingestion] holding approved-advisory ${event.eventType} for ${event.repoFullName}#${event.prNumber}: ` +
+      "the current head carries an authoritative approval with no open actionable finding (#1901)",
+  );
+  return true;
 }
 
 /**
@@ -1001,6 +1016,25 @@ async function ingestEvent(client: PrFixQueueClient, event: PrFollowupEvent): Pr
   // or cannot be verified at all (fail-closed, mirroring the /dispatch-fix
   // gate in #1622/#1634).
   if (!isHeadRepoOfBaseRepo(event.headRepoFullName, event.repoFullName)) return null;
+
+  // #1901: under hold mode, a review-surface event whose only signal is an
+  // advisory finding on an approved current head is recorded as a
+  // non-dispatchable observation instead of enqueueing work. The record is
+  // best-effort through the existing ledger mechanism — an observation with no
+  // item to carry it records nothing — and either way it enqueues nothing.
+  if (await approvedAdvisoryHoldDecision(event)) {
+    const { evidenceKey, ...evidence } = evidenceFieldsFor(event);
+    await recordPrFixEvidenceBaseline(client, {
+      repo: event.repoFullName,
+      pr: event.prNumber,
+      evidenceKey,
+      ...evidence,
+      // The held disposition is the recorded stamp: durable audit, never
+      // dispatchable work.
+      evidenceActionable: false,
+    });
+    return null;
+  }
 
   // #1713: demote a design-classed issue to the default lane once its design
   // phase is settled (linked PR open + non-draft + published head). Runs

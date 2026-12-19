@@ -127,6 +127,27 @@ describe("parseReviewerHandoff", () => {
     if (parsed.ok) {
       expect(parsed.doc.items).toBe(0);
       expect(parsed.doc.itemsTotal).toBe(0);
+      expect(parsed.doc.itemSeverities).toEqual([]);
+    }
+  });
+
+  it("collects the severity of every listed item (#1901)", () => {
+    const parsed = parseReviewerHandoff(
+      JSON.stringify(
+        handoffDoc({
+          items: [
+            { id: null, severity: "info", message: "naming nit" },
+            { id: null, severity: "minor", message: "style nit" },
+          ],
+          items_total: 2,
+          items_truncated: false,
+        }),
+      ),
+    );
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.doc.items).toBe(2);
+      expect(parsed.doc.itemSeverities).toEqual(["info", "minor"]);
     }
   });
 
