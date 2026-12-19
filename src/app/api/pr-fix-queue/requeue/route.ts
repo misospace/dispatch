@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { requeuePrFixItem, parseRequeuePrFixInput, isPrFixRepoArchived } from "@/lib/pr-fix-queue";
+import { requeuePrFixItem, parseRequeuePrFixInput, isPrFixRepoArchived, PrFixRequeueConfirmationRequiredError } from "@/lib/pr-fix-queue";
 import { authorizeRequest, authErrorResponse } from "@/lib/auth";
 import { enforceRateLimit } from "@/lib/rate-limit";
 
@@ -34,6 +34,11 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ item });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Failed to requeue pr-fix item";
+    // The confirmation refusal's snapshot fingerprint rides as a structured
+    // field, so the queue page echoes an exact snapshot instead of parsing prose.
+    if (err instanceof PrFixRequeueConfirmationRequiredError && err.snapshotToken !== "") {
+      return NextResponse.json({ error: message, confirmSnapshot: err.snapshotToken }, { status: 400 });
+    }
     return NextResponse.json({ error: message }, { status: 400 });
   }
 }

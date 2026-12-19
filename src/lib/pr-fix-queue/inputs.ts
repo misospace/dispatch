@@ -220,6 +220,13 @@ export interface RequeuePrFixInput {
    * current generation was handed out; ignored for every other status.
    */
   confirmWriterDead?: boolean;
+  /**
+   * The opaque hand-out snapshot fingerprint (`prFixHandoutSnapshotToken`) the
+   * confirmation refusal named; with `confirmWriterDead` it must match the
+   * row's CURRENT hand-out state or the release refuses and re-issues a fresh
+   * fingerprint. Optional — absent keeps the explicit API/MCP operator path.
+   */
+  snapshotToken?: string;
 }
 
 export function parseEnqueuePrFixInput(body: unknown): EnqueuePrFixInput | { error: string } {
@@ -389,5 +396,9 @@ export function parseRequeuePrFixInput(body: unknown): RequeuePrFixInput | { err
     note: typeof input.note === "string" ? input.note : null,
     isPrMergedOrClosed: input.isPrMergedOrClosed === true,
     confirmWriterDead: input.confirmWriterDead === true,
+    snapshotToken:
+      typeof input.snapshotToken === "string" && input.snapshotToken.trim() !== ""
+        ? input.snapshotToken.trim()
+        : undefined,
   };
 }

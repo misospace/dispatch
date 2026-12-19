@@ -617,6 +617,18 @@ observed generation, the dispatch stamp, AND the exact `handoutReceipts`,
 rotated onto the same generation after the operator's read fails the pin and
 the release no-ops: the call can only clear the hand-out it confirmed.
 
+The queue page's confirm-then-retry flow binds the confirmation to the exact
+hand-out state it named: the refusal carries an opaque SHA-256 fingerprint of
+the generation, the dispatch stamp and the hand-out/receipt/ack arrays (a
+digest only — raw receipt tokens are never exposed), the page echoes it back
+as `snapshotToken` on the confirmed retry, and a mismatch refuses the release
+and re-issues a fresh fingerprint, so a prompt that outlived a receipt rotation
+can never release the new holder. The MCP `requeue_pr_fix` tool carries the
+same field: the refusal surfaces the fingerprint to the caller, and the caller
+sends it back as `snapshotToken` with `confirmWriterDead: true`. An explicit
+API or MCP confirmation that sends no snapshot remains available; there the
+confirmation is the operator's own deliberate act, unmediated by a prompt.
+
 The advisory floor holds even with confirmation:
 
 - a `live` attempt is refused — a run row without a finish stamp is an
