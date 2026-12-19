@@ -4,7 +4,7 @@
 export type { PrFixQueueClient } from "./pr-fix-queue/client";
 export { MAX_EVIDENCE_LENGTH, nonEmpty, resolvePrFixOutcome, normalizeQueueRepo, DEFAULT_PR_FIX_HANDOUT_TIMEOUT_MS, DEFAULT_PR_FIX_MAX_RECLAIMS, prFixHandoutTimeoutMs, maxPrFixReclaims, DEFAULT_PR_FIX_ACK_LIVENESS_MS, prFixAckLivenessMs } from "./pr-fix-queue/shared";
 export { isHeadRepoOfBaseRepo } from "./pr-fix-queue/head-repo";
-export { REBASE_LANE_ADVISORY_LOCK_KEY, parseRebaseAgentPool, isRebaseLaneAgent, parseRebaseModelAgentPool, isRebaseModelLaneAgent, rebaseModelWorkerPoolDeclared, rebaseModelWorkerReachable, rebaseExecutorAgentNames, rebaseExecutorClaimantExclusion, withRebaseLaneAdmission, withHandoutLaneExclusivityFence } from "./pr-fix-queue/lane-admission";
+export { REBASE_LANE_ADVISORY_LOCK_KEY, parseRebaseAgentPool, isRebaseLaneAgent, parseRebaseDualRoleAgentPool, parseRebaseModelAgentPool, isRebaseModelLaneAgent, rebaseModelWorkerPoolDeclared, rebaseModelWorkerReachable, rebaseExecutorAgentNames, rebaseExecutorClaimantExclusion, withRebaseLaneAdmission, withHandoutLaneExclusivityFence } from "./pr-fix-queue/lane-admission";
 export { prFixOwnershipMode, prFixWorkerAgentIdentitySet, evaluatePrFixHandoutOwnership, backfillPrFixClaimant, setPrFixClaimant, clearPrFixClaimant, transferPrFixClaimant } from "./pr-fix-queue/handout-ownership";
 export { invalidateStaleAgentLabelClaimants } from "./pr-fix-queue/claimant-invalidation";
 export type { PrFixOwnershipMode, PrFixOwnershipRow, PrFixOwnershipRefusal } from "./pr-fix-queue/handout-ownership";
@@ -14,7 +14,7 @@ export { getExplicitEscalationLane, linkedIssueEscalationClassified, linkedIssue
 export type { LinkedIssueEscalationClassification } from "./pr-fix-queue/escalation-lane";
 export { demoteEscalatedIssueForOpenPr, escalationDemotionAuditNote } from "./pr-fix-queue/escalation-demotion";
 export type { EscalationDemotionInput, EscalationDemotionResult } from "./pr-fix-queue/escalation-demotion";
-export { buildPrFixBlockedContext, readReviewEvidenceRows, holdsActionableReviewEvidence } from "./pr-fix-queue/evidence";
+export { buildPrFixBlockedContext, readReviewEvidenceRows } from "./pr-fix-queue/evidence";
 export type { EvidenceObservation } from "./pr-fix-queue/evidence";
 export { maxPrFixStagnation, attemptHeadAdvanced, externalWaitCooldownMs, reconcileExternalWaitTriggers } from "./pr-fix-queue/external-wait";
 export { ackPrFixHandout, reclaimStalePrFixHandouts } from "./pr-fix-queue/claim-handout";

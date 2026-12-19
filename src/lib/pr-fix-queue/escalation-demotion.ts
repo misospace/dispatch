@@ -445,6 +445,14 @@ export async function demoteEscalatedIssueForOpenPr(
       decisions.push({ row, claimantPatch, noteTail });
     }
 
+    // Audit sentence parts invariant across every row this demotion touches:
+    // built once here, shared by the transfer audits and the observed-row audit
+    // below.
+    const settled =
+      `#1713 demotion: ${repo}#${input.prNumber} design settled on an open, non-draft, published PR.`;
+    const issueTail =
+      `Linked issue #${input.linkedIssue} re-classified ${escalationLane.id} -> ${defaultLaneId}.`;
+
     for (const { row, claimantPatch, noteTail } of decisions) {
       // Row transfer, pinned so a live attempt or a concurrent claimant/lane/
       // generation change on THIS row misses and aborts the WHOLE demotion. Status
@@ -478,10 +486,6 @@ export async function demoteEscalatedIssueForOpenPr(
       // #1713 review (round 6 + sibling review): EVERY transferred escalation row —
       // observed or sibling — audits ITSELF with the queue-item audit trail in this
       // same transaction. Append-only, so no CAS pin is needed on the history write.
-      const settled =
-        `#1713 demotion: ${repo}#${input.prNumber} design settled on an open, non-draft, published PR.`;
-      const issueTail =
-        `Linked issue #${input.linkedIssue} re-classified ${escalationLane.id} -> ${defaultLaneId}.`;
       await tx.prFixHistory.create({
         data: {
           itemId: row.id,
@@ -522,10 +526,6 @@ export async function demoteEscalatedIssueForOpenPr(
     // PR's event owes THIS audit trail; a NORMAL sibling is already on the default
     // lane and a REBASE/NEEDS_HUMAN sibling keeps its lane by design.
     if (observed && !affected.has(observed.id)) {
-      const settled =
-        `#1713 demotion: ${repo}#${input.prNumber} design settled on an open, non-draft, published PR.`;
-      const issueTail =
-        `Linked issue #${input.linkedIssue} re-classified ${escalationLane.id} -> ${defaultLaneId}.`;
       const note =
         observed.type === "REBASE"
           ? `${settled} ${issueTail} This REBASE row deliberately keeps its lane (mechanical ` +

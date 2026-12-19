@@ -201,9 +201,11 @@ section puts the authorized model attempt in front of that ordinary attempt.
    `PrFixQueueItem.semanticConflict` column. That stored context is what marks
    the row model-required, so the three authorization gates above defer it for
    every other poll, and an authorized poll receives the model wall plus this
-   context. The named model worker must ALSO be in `DISPATCH_REBASE_AGENTS`:
-   the mechanical pool gates every REBASE hand-out, and the model pool only
-   widens what an eligible hand-out may do.
+    context. The named model worker must ALSO be lane-eligible in a mechanical
+    pool (`DISPATCH_REBASE_AGENTS`, or marked dual-role in
+    `DISPATCH_REBASE_DUAL_ROLE_AGENTS` per #1701): the mechanical gate decides
+    every REBASE hand-out, and the model pool only widens what an eligible
+    hand-out may do.
    **This phase is entered once per episode.** The stored context is the
    episode's whole model budget, because it is also the only thing that grants
    the model wall: a fresh, marker-free REBASE offer is mechanical-only even to a
@@ -286,9 +288,10 @@ needs-human and requeue paths already handle).
 
 A model-required row can also reach a state where NO poll can be granted its
 model phase: the linked parent later verifies `ESCALATED`, the linked Issue row
-is gone, or `DISPATCH_REBASE_MODEL_AGENTS` names no agent that
-`DISPATCH_REBASE_AGENTS` also admits (the mechanical pool gates every REBASE
-hand-out, so a model worker outside it can never be dispatched). That is not the
+is gone, or `DISPATCH_REBASE_MODEL_AGENTS` names no agent that a mechanical
+pool also admits — `DISPATCH_REBASE_AGENTS`, or a dual-role mark in
+`DISPATCH_REBASE_DUAL_ROLE_AGENTS` (#1701). The mechanical gate decides every
+REBASE hand-out, so a model worker outside it can never be dispatched. That is not the
 ordinary fallback arriving, and it is not a model failure — the ordinary
 fallback is reached only by a model-authorized refusal, and here nothing will
 ever report. Dispatch therefore leaves the row exactly as it is (no hand-out, no
@@ -358,19 +361,25 @@ The scope does not depend on the request's lane. A rebase item is mechanical wor
 
 When no eligible item exists, the response is an idle task with the reason `No rebase work available (rebase-only intake)`. When the lane holds an eligible item that this poll did not hand out, the reason names the count: `No rebase work available (rebase-only intake; 1 rebase candidate deferred)`. A deferred candidate is not "no work".
 
-A rebase-only poll from an agent outside the rebase worker pool returns an idle task with the reason `Rebase-only intake refused: agent <name> is not in the rebase worker pool (DISPATCH_REBASE_AGENTS)`.
+A rebase-only poll from an agent outside the rebase worker pool returns an idle task with the reason `Rebase-only intake refused: agent <name> is not in the rebase worker pool (DISPATCH_REBASE_AGENTS or DISPATCH_REBASE_DUAL_ROLE_AGENTS)`.
 
 ## The three REBASE hand-out preconditions
 
 A REBASE hand-out is the issuance of one queue item to one agent. It needs all three of these:
 
-1. The agent name is in the rebase worker pool. The pool is the operator-declared list in `DISPATCH_REBASE_AGENTS`.
+1. The agent name is in the rebase worker pool (`DISPATCH_REBASE_AGENTS`), or marked dual-role in `DISPATCH_REBASE_DUAL_ROLE_AGENTS` (#1701 — the dual-role pool is a lane-eligibility source of its own).
 2. The polling client declared `rebase-executor:1` in that same request.
 3. The serialized concurrency-1 admission succeeds. The lane holds one live hand-out at a time.
 
 The capability gate defers the candidate. The item stays QUEUED for a capable poll. The gate never hands the work out and never touches ordinary fix work. An ordinary poll that deferred a rebase candidate names the count and the missing declaration in its idle reason, so an operator sees that the rebase lane stopped dispatching.
 
-The rebase worker pool is fail-closed. An unset or empty `DISPATCH_REBASE_AGENTS` value admits nobody, so no agent is eligible for a REBASE hand-out and the lane stops dispatching. A bare `*` value is the explicit unrestricted opt-in.
+The rebase worker pool is fail-closed. An unset or empty `DISPATCH_REBASE_AGENTS` value admits nobody from that pool, and with no dual-role names declared either, no agent is eligible for a REBASE hand-out and the lane stops dispatching. A bare `*` value in either pool is the explicit unrestricted opt-in.
+
+## Dual-role rebase workers (#1701)
+
+`DISPATCH_REBASE_AGENTS` once carried two meanings at once: a listed name was lane-eligible for REBASE hand-outs, and the same name marked a dedicated rebase executor that claimant resolution and the hand-out gate keep off non-REBASE items (#1615 Part B). An ordinary owning-lane connector that also rebases could not be named without its own repair work becoming un-routable.
+
+`DISPATCH_REBASE_DUAL_ROLE_AGENTS` separates the two meanings per name. A dual-role name is granted REBASE lane eligibility WITHOUT the dedicated-executor claimant exclusion: it may receive REBASE hand-outs (the pool is a lane-eligibility source of its own — the name need not be in `DISPATCH_REBASE_AGENTS`), claimant resolution never filters it, and the hand-out gate's `rebase-executor-claimant` arm never refuses its recorded claimant on a non-REBASE PR-fix row (the `human-owned` arm is unaffected: a label-sourced claimant outside `DISPATCH_PR_FIX_AGENTS` is still refused, dual-role or not). The `rebase-executor:1` capability declaration and the serialized concurrency-1 admission still apply unchanged. See [docs/pr-fix-ownership-contract.md](./pr-fix-ownership-contract.md) for the claimant-side contract.
 
 ## Mixed versions
 

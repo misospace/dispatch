@@ -172,7 +172,10 @@ export type ClaimantResolution =
  * fix connector can own; a refusal the operator can recover (a "missing"
  * state takes a stamp) is strictly better than a recorded poison claimant
  * no path can clear. The exclusion compares names case-insensitively (the
- * pool is parsed lowercase).
+ * pool is parsed lowercase). #1701: a dual-role pool member
+ * (`DISPATCH_REBASE_DUAL_ROLE_AGENTS`) is a fix-work owner — callers build
+ * the exclusion from `rebaseExecutorAgentNames`, which subtracts dual-role
+ * names, so they never reach this option as exclusions.
  */
 export interface ClaimantResolutionOptions {
   /** Identity names that must never resolve as the claimant. */

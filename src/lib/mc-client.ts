@@ -98,6 +98,10 @@ export class DispatchClientError extends Error {
 
 import { getDispatchUrl, getDispatchAgentToken, getDispatchAgentName } from "./dispatch-env";
 import { getClaimableLanes } from "./lane-config";
+import { STATUS_LABELS } from "@/types";
+
+// Bare status values claimWork forwards to /api/issues/status (#1875); the MCP claim_work status enum derives from this.
+export const CLAIM_WORK_STATUSES = STATUS_LABELS.map((label) => label.replace(/^status\//, ""));
 
 export function getDispatchConfig(): { baseUrl: string; token: string } {
   const baseUrl = getDispatchUrl();
@@ -437,7 +441,7 @@ export async function claimWork(
   repoFullName: string,
   issueNumber: number,
   agentName: string | undefined,
-  options?: { status?: string; force?: boolean; refreshBeforeClaim?: boolean },
+  options?: { status?: string; force?: boolean; refreshBeforeClaim?: boolean; blockedReason?: string },
 ): Promise<ClaimWorkResult> {
   const resolvedAgent = resolveAgentName(agentName);
   if (!resolvedAgent) {
@@ -446,6 +450,20 @@ export async function claimWork(
 
   const refreshEnabled = options?.refreshBeforeClaim ?? true;
   const status = options?.status ?? "in-progress";
+
+  // #1875: validate before any network call so a rejected status never leaves a live claim behind.
+  if (!CLAIM_WORK_STATUSES.includes(status)) {
+    throw new DispatchClientError(
+      `Invalid status '${status}'. Allowed: ${CLAIM_WORK_STATUSES.join(", ")}.`,
+      400,
+    );
+  }
+  if (status === "blocked" && !options?.blockedReason?.trim()) {
+    throw new DispatchClientError(
+      "status 'blocked' requires a non-empty blockedReason.",
+      400,
+    );
+  }
 
   let resolved: ResolveIssueResult;
   let refreshSucceeded = false;
@@ -491,7 +509,29 @@ export async function claimWork(
   }
 
   await claimIssue(repoFullName, issueNumber, resolvedAgent, options?.force);
-  await setIssueStatus(repoFullName, issueNumber, status, resolvedAgent);
+
+  // #1875: a failed status update leaves the claim committed — report it
+  // explicitly instead of assuming nothing changed. Deliberately no
+  // compensating unclaim: the client cannot prove this call minted the claim
+  // (a stale cache or a same-agent renewal is indistinguishable), and the
+  // unclaim route fences on agent identity, not attempt token, so an unfenced
+  // release could strip a live worker's ownership.
+  let statusResult: SetStatusResult;
+  try {
+    statusResult = await setIssueStatus(
+      repoFullName,
+      issueNumber,
+      status,
+      resolvedAgent,
+      options?.blockedReason,
+    );
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new DispatchClientError(
+      `Claimed issue #${issueNumber} in ${repoFullName}, but setting status '${status}' failed: ${reason}. The claim was committed — the issue remains claimed by ${resolvedAgent}. Retry claim_work (an idempotent renewal) to apply the status, or unclaim_issue to release it.`,
+      error instanceof DispatchClientError ? error.statusCode : null,
+    );
+  }
 
   const taskContract = `[Task Contract] Work on issue #${issueNumber} in ${repoFullName}.
 
@@ -499,7 +539,7 @@ Issue: ${resolved.title}
 URL: ${resolved.url}
 Lane: ${resolved.lane || getClaimableLanes()[0]?.id || "local"}
 Status: ${status}
-Labels: ${resolved.labels.join(", ") || "none"}
+Labels: ${statusResult.labels.join(", ") || "none"}
 Agent: ${resolvedAgent}
 ${refreshSucceeded ? "\nNote: Issue was refreshed from GitHub before claiming (was not in cache).\n" : ""}
 
@@ -515,7 +555,8 @@ Scope of work:
     issueNumber: resolved.issueNumber,
     title: resolved.title,
     url: resolved.url,
-    labels: resolved.labels,
+    // #1875: post-transition labels from the status call, not the pre-claim snapshot.
+    labels: statusResult.labels,
     lane: resolved.lane,
     status,
     taskContract,
