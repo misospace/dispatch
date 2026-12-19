@@ -373,7 +373,7 @@ cooldown is named.
 | 14 | `WAITING_EXTERNAL` | cooldown elapsed, no trigger | `QUEUED` recheck; clear `retryAt` | +1 | — | `PR_FIX_EXTERNAL_WAIT_COOLDOWN_MS` | Current `reactivateDueExternalWaits` (`src/lib/pr-fix-queue/external-wait.ts:52`); **uncharged**. |
 | 15 | `WAITING_EXTERNAL` | duplicate mark / late mark | no-op | — | — | — | Idempotent; cannot change generation (`src/lib/pr-fix-queue/report-resolution.ts:233`). |
 | 16 | `BLOCKED`/`human_decision`, operator-recorded or unrecorded origin | any automatic evidence | stays `BLOCKED`; recorded; stale flag | — | — | — | Human hold; operator requeue/maintainer only. #1900 scopes this row to genuine human holds — see row 16a for the machine-origin carve-out. |
-| 16a | `BLOCKED`/`human_decision`, **machine origin** (`blockedOrigin: "machine"` — the report chain settled a no-change run's `blocked` report), no human-owned claimant, no live hand-out at the generation | fresh actionable **change-request** evidence (reviewer feedback kinds: `review`/`review_comment`/`comment`), cooldown elapsed | `QUEUED` fresh attempt; clear `retryAt`/stale flag | +1 | +1 | cap → `PARKED` + stale flag (row 9) | #1900: the hold recorded no human decision, so fresh change-request evidence is new work. Charged and cooldown-paced exactly like row 8; requires durable ledger provenance (control 8). Every gate fails closed to row 16: unrecorded origin, `blockedOrigin: "human"`, a human-owned claimant (#1615), a live hand-out at the generation, or evidence that is not reviewer change-request feedback (a fresh check run, merge state/conflict, or unknown kind only sets the stale-disposition flag). |
+| 16a | `BLOCKED`/`human_decision`, **machine origin** (`blockedOrigin: "machine"` — the report chain settled a no-change run's `blocked` report without a decision question), no human-owned claimant, no live hand-out at the generation | fresh actionable **change-request** evidence (reviewer feedback kinds: `review`/`review_comment`/`comment`), cooldown elapsed | `QUEUED` fresh attempt; clear `retryAt`/stale flag | +1 | +1 | cap → `PARKED` + stale flag (row 9) | #1900: the hold recorded no human decision, so fresh change-request evidence is new work. Charged and cooldown-paced exactly like row 8; requires durable ledger provenance (control 8). Every gate fails closed to row 16: unrecorded origin, `blockedOrigin: "human"`, a human-owned claimant (#1615), a live hand-out at the generation, or evidence that is not reviewer change-request feedback (a fresh check run, merge state/conflict, or unknown kind only sets the stale-disposition flag). |
 | 17 | **P** any active | maintainer hold set | stays; hold recorded | — | — | — | Explicit hold; evidence cannot override. |
 | 18 | any active | PR merged/closed/archived | `STALE` | — | — | — | Terminal (`src/lib/pr-fix-queue/reconcile.ts:16`, `src/lib/pr-fix-queue/reconcile.ts:97`). |
 | 19 | `STALE`/`IGNORED` | evidence | stays | — | — | — | Maintainer mark to `QUEUED` only (`requeue` rejects `STALE`, `src/lib/pr-fix-queue/requeue.ts:38`). |
@@ -423,26 +423,30 @@ site, so recovery can tell the two apart:
 
 | Origin | Written by | Recovery |
 |--------|-----------|----------|
-| `"human"` | A maintainer-tier `BLOCKED` mark (explicit operator decision), or a `NEEDS_HUMAN`-lane enqueue (the #1218 genuine-human-decision path) | Row 16 hold: fresh evidence surfaces as a stale disposition, never a reopen. |
-| `"machine"` | The report chain: a worker-tier `blocked` report / `BLOCKED` mark with `blockReason: human_decision` (including the #1340 `PARKED`→`BLOCKED` escalation) | Row 16a: reactivates on fresh actionable change-request evidence after the recovery cooldown, charged like row 8 — but only with no human-owned claimant and no live hand-out at the generation. |
+| `"human"` | A maintainer-tier `BLOCKED` mark (explicit operator decision), a `NEEDS_HUMAN`-lane enqueue (the #1218 genuine-human-decision path), or any settlement carrying a decision **question** (`decision.question`) — a human was asked to choose, whatever credential sent it | Row 16 hold: fresh evidence surfaces as a stale disposition, never a reopen. |
+| `"machine"` | The report chain: a worker-tier `blocked` report / `BLOCKED` mark with `blockReason: human_decision` **and no decision question** (including the #1340 `PARKED`→`BLOCKED` escalation) — the no-change give-up whose `decisionDetail` is only the #1340 synthesized context | Row 16a: reactivates on fresh actionable change-request evidence after the recovery cooldown, charged like row 8 — but only with no human-owned claimant and no live hand-out at the generation. |
 | `NULL` (unrecorded) | Legacy rows predating the column; non-`BLOCKED` rows | Fails closed to the row 16 hold. |
 
 The row 16a trigger is narrow on purpose. "Change-request evidence" means the
 reviewer feedback kinds the evidence ledger records — `review`
 (`CHANGES_REQUESTED`), `review_comment`, and `comment`. A fresh `check_run`,
 `merge_state`, or `merge_conflict` observation (or one of unknown kind) never
-reopens the hold; it only sets the stale-disposition flag. The origin also
-comes only from the actor's credential tier: a worker-tier `BLOCKED` mark is
-`"machine"` even when it carries an operator-style `human_decision` payload,
-so the reopen path exists only for holds no maintainer-tier credential
-recorded.
+reopens the hold; it only sets the stale-disposition flag. The origin asks two
+questions, not one: did a maintainer-tier credential record the hold, and did
+the settlement pose a decision question? A worker-tier `BLOCKED` mark or
+`blocked` report that carries a real question is `"human"` — retracting a
+needs-human surface a human was asked about is not evidence-driven
+reactivation — while the same credential settling without a question stays
+`"machine"`. A payload with only `options`/`evidence`, or an empty object, is
+not a question and does not upgrade the settlement.
 
 The origin is cleared wherever the hold's `outcome`/`decisionDetail` are
-cleared on departure (a recovery reactivation, an operator requeue or
-release, a terminal settlement, a `BLOCKED`→`PARKED` de-escalation), so it
-always describes the CURRENT hold. The reopen path adds no scheduler,
-queue, or service: it reuses the existing ingestion, ledger, and recovery
-facilities, and it does not depend on any forge-specific CLI — the
+cleared on departure (a recovery reactivation, a cap park, an operator requeue
+or release, a terminal settlement, a `BLOCKED`→`PARKED` de-escalation), so it
+always describes the CURRENT hold — and a row that is not `BLOCKED` carries
+neither the origin nor a stale decision question. The reopen path adds no
+scheduler, queue, or service: it reuses the existing ingestion, ledger, and
+recovery facilities, and it does not depend on any forge-specific CLI — the
 configured forge capability remains the only read/write path.
 
 ### Event-driven
@@ -871,9 +875,10 @@ These are the invariants implementation tests must pin:
     generation, the observation is a durable ledger transition (control 8),
     and the recovery cooldown has elapsed. Each failure fails closed to the
     row 16 hold: a duplicate/replayed review, an unrecorded (legacy) origin,
-    a recorded operator decision, a human-owned claimant, a live writer at
-    the generation, or an observation inside the cooldown. A reopen consumes
-    an attempt and is bounded by the stagnation cap exactly like row 8.
+    a recorded operator decision or a hold that posed a decision question to
+    a human, a human-owned claimant, a live writer at the generation, or an
+    observation inside the cooldown. A reopen consumes an attempt and is
+    bounded by the stagnation cap exactly like row 8.
 
 ## Worked examples
 

@@ -37,10 +37,10 @@
  *   a stale disposition, never a reopen.
  * - row 16a — BLOCKED/human_decision with a MACHINE origin (#1900): a hold
  *   the report chain settled mechanically (`blockedOrigin: "machine"` — no
- *   recorded human/operator decision, no human-owned claimant, no live
- *   hand-out at the generation) reactivates on fresh actionable
- *   change-request evidence (`review`/`review_comment`/`comment` kind —
- *   reviewer feedback, not a check run or merge condition) after the
+ *   recorded human/operator decision and no decision question posed, no
+ *   human-owned claimant, no live hand-out at the generation) reactivates on
+ *   fresh actionable change-request evidence (`review`/`review_comment`/`comment`
+ *   kind — reviewer feedback, not a check run or merge condition) after the
  *   recovery cooldown — charged, one fresh generation, like row 8. Every
  *   gate fails closed to the row 16 hold: unrecorded origin, a human-owned
  *   claimant, a live writer, or non-change-request evidence (fresh CI or
@@ -54,7 +54,8 @@
  *   bumps a generation.
  * - control 13 — no amount of automatic evidence overrides a human hold.
  *   #1900 scopes this to genuine human holds: an explicit operator
- *   decision, a human-owned claimant, or an unrecorded (legacy) origin. A
+ *   decision or a decision question put to a human, a human-owned
+ *   claimant, or an unrecorded (legacy) origin. A
  *   machine-origin hold with no human owner and no live writer reopens on
  *   fresh change-request evidence (row 16a) — that is new work being
  *   admitted, never an override of a recorded human decision.

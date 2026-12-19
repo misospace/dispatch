@@ -903,9 +903,12 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
             : {}),
           // #1900: a decision that moves the row OFF a BLOCKED hold (a
           // recovery reactivation, a cap park, a re-classification) sheds
-          // the hold's origin record with its outcome/decisionDetail; a
-          // hold that stands keeps its recorded origin.
-          ...(snapshot.status === "BLOCKED" && resolvedStatus !== "BLOCKED" ? { blockedOrigin: null } : {}),
+          // the hold's origin record along with its human-decision payload —
+          // a PARKED cap-out must not keep advertising a question nobody is
+          // waiting on; a hold that stands keeps both.
+          ...(snapshot.status === "BLOCKED" && resolvedStatus !== "BLOCKED"
+            ? { blockedOrigin: null, decisionDetail: null }
+            : {}),
           // #1249: the ledger row itself is upserted AFTER the (pinned) item
           // write succeeds, with `assignedEvidenceSequence`; the item only
           // carries the atomic counter bump here.

@@ -1,5 +1,5 @@
 import { Prisma } from "@prisma/client";
-import { normalizePrFixStatus, PrFixStatus } from "@/types";
+import { normalizePrFixStatus, PrFixStatus, type PrFixDecisionContext } from "@/types";
 import { surfacePrFixBlocked, surfacePrFixParked } from "../pr-fix-surfacing";
 import { parseExternalWaitInput } from "../pr-fix-external-wait";
 import { type PrFixQueueClient } from "./client";
@@ -27,6 +27,15 @@ import { freshAttemptGeneration, parseAgentHandoutToken } from "./handout";
 export type MarkPrFixResult =
   | { mutated: true; item: any }
   | { mutated: false; reason: "generation-mismatch" | "not-found" | "not-handed" };
+
+/**
+ * Only a question is a request for a human decision (#1900): a payload with
+ * just options/evidence, or an empty object, carries no ask and never
+ * upgrades a machine no-change settlement into a human hold.
+ */
+function hasDecisionQuestion(decision: PrFixDecisionContext | null | undefined): boolean {
+  return typeof decision?.question === "string" && decision.question.trim().length > 0;
+}
 
 export async function markPrFixItem(
   client: PrFixQueueClient,
@@ -431,11 +440,14 @@ export async function markPrFixItem(
   if (nextStatus === "BLOCKED") {
     data.lane = "NEEDS_HUMAN";
     data.outcome = "human_decision";
-    // #1900: record the hold's origin — a maintainer-tier mark is an
-    // explicit operator decision; every other caller (the report chain's
-    // `blocked` settlement, a worker-tier mark) is a machine settlement
-    // the recovery path may reopen on fresh change-request evidence.
-    data.blockedOrigin = input.actorTier === "maintainer" ? "human" : "machine";
+    // #1900: record the hold's origin. Two writers are human: a
+    // maintainer-tier mark (an explicit operator decision) and any
+    // settlement posing a decision question — that payload is where a human
+    // is asked to choose, whatever credential sent it. A `BLOCKED` with no
+    // question (a bare give-up carrying only the #1340 synthesized context)
+    // is the machine settlement row 16a may reopen.
+    data.blockedOrigin =
+      input.actorTier === "maintainer" || hasDecisionQuestion(input.decision) ? "human" : "machine";
     // #1340: a BLOCKED mark without a structured decision still records a
     // decision context — the needs-human surface and the operator need a
     // question and evidence to act on, so synthesize them from the mark's

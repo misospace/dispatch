@@ -751,12 +751,43 @@ describe("machine no-change BLOCKED hold reactivation (row 16a, #1900)", () => {
       stagnationCount: 4,
       disposedAt: new Date(Date.now() - 7 * HOUR),
     });
+    expect(client.items[0].decisionDetail).not.toBeNull(); // the hold's synthesized context
     const row = await enqueuePrFixItem(client, freshEnqueue("review:acme/widgets#7:r2", "aaa1"));
     expect(row.status).toBe("PARKED");
     expect(row.outcome).toBe("no_progress");
     expect(row.generation).toBe(1); // a cap park mints no fresh attempt
     expect(row.staleDisposition).toBe(true);
-    expect(row.blockedOrigin).toBeNull(); // the shed hold takes its origin
+    expect(row.blockedOrigin).toBeNull(); // the shed hold takes its origin…
+    expect(row.decisionDetail).toBeNull(); // …and its decision question with it
+  });
+
+  it("holds a settlement that posed a decision question to a human (#1900 review)", async () => {
+    // A worker-tier `blocked` report carrying an explicit question is a
+    // request for a human decision, not a no-change give-up: row 16 keeps
+    // it, because reopening would retract the needs-human surface nobody
+    // has answered.
+    await seedItem(client);
+    await markPrFixItem(client, {
+      repo: "acme/widgets",
+      pr: 7,
+      status: "BLOCKED",
+      note: "reviewers disagree on the migration order",
+      outcome: "human_decision",
+      decision: {
+        question: "Backfill before the deploy, or after?",
+        options: ["before", "after"],
+        evidence: "two conflicting review threads",
+      },
+    });
+    expect(client.items[0].blockedOrigin).toBe("human");
+    client.items[0].disposedAt = new Date(Date.now() - 7 * HOUR);
+
+    const row = await enqueuePrFixItem(client, freshEnqueue("review:acme/widgets#7:r2", "aaa1"));
+    expect(row.status).toBe("BLOCKED");
+    expect(row.generation).toBe(1);
+    expect(row.fixAttempts).toBe(1);
+    expect(row.staleDisposition).toBe(true);
+    expect(row.recoveryAppliedAt).toBeNull();
   });
 
   it("re-observing the same evidence after a reactivation is inert (restart-safe, no double charge)", async () => {
@@ -797,6 +828,32 @@ describe("blockedOrigin recording (#1900)", () => {
       status: "BLOCKED",
       note: "worker hit a wall",
       outcome: "human_decision",
+    });
+    expect(client.items[0].blockedOrigin).toBe("machine");
+  });
+
+  it("a worker-tier mark carrying a decision question records the human origin", async () => {
+    await seedItem(client);
+    await markPrFixItem(client, {
+      repo: "acme/widgets",
+      pr: 7,
+      status: "BLOCKED",
+      note: "worker escalated a scope call",
+      outcome: "human_decision",
+      decision: { question: "Ship behind the flag or gate the endpoint?", options: ["flag", "gate"] },
+    });
+    expect(client.items[0].blockedOrigin).toBe("human");
+  });
+
+  it("a decision payload without a question does not upgrade a machine settlement", async () => {
+    await seedItem(client);
+    await markPrFixItem(client, {
+      repo: "acme/widgets",
+      pr: 7,
+      status: "BLOCKED",
+      note: "worker hit a wall",
+      outcome: "human_decision",
+      decision: { evidence: "the failing job log", question: "   " },
     });
     expect(client.items[0].blockedOrigin).toBe("machine");
   });
