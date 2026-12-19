@@ -276,8 +276,23 @@ describe("approvedAdvisoryProofFromBody / FromBodies", () => {
     expect(approvedAdvisoryProofFromBodies([aiInfo, "unweighted prose"])).toEqual({ proven: false, advisory: false });
     expect(approvedAdvisoryProofFromBodies(["path/a.ts:1 — prose", aiInfo])).toEqual({ proven: false, advisory: false });
     expect(approvedAdvisoryProofFromBodies([])).toEqual({ proven: false, advisory: false });
-    // The first valid envelope decides over later payloads.
-    expect(approvedAdvisoryProofFromBodies([handoffBody(baseDoc), aiMajor])).toEqual({ proven: true, advisory: true });
+    // EVERY body contributes (#1901 review): a handoff envelope does not end
+    // the scan — the row's feedback array accumulates one body per observation,
+    // so a later mandatory payload or unweighted prose still blocks hold.
+    expect(approvedAdvisoryProofFromBodies([handoffBody(baseDoc), aiMajor])).toEqual({ proven: true, advisory: false });
+    expect(approvedAdvisoryProofFromBodies([handoffBody(baseDoc), "unweighted prose"])).toEqual({ proven: false, advisory: false });
+    // Two envelopes: advisory only when every bound envelope proves advisory.
+    expect(
+      approvedAdvisoryProofFromBodies([
+        handoffBody(baseDoc),
+        handoffBody({ ...baseDoc, review_id: "def456", items: [{ id: null, severity: "blocker", message: "real bug" }], items_total: 1 }),
+      ]),
+    ).toEqual({ proven: true, advisory: false });
+    // An envelope bound to another head decides nothing: the bound envelope
+    // still proves the set advisory.
+    expect(
+      approvedAdvisoryProofFromBodies([handoffBody(baseDoc), handoffBody({ ...baseDoc, head_sha: OTHER_HEAD })], HEAD),
+    ).toEqual({ proven: true, advisory: true });
   });
 });
 

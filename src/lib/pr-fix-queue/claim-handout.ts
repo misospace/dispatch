@@ -9,17 +9,19 @@ import { agentHandoutToken, freshAttemptGeneration, parseAgentHandoutToken } fro
 import { approvedAdvisoryMode, approvedAdvisoryProofFromBodies, decideApprovedAdvisoryHold, deriveAdvisoryApproval } from "./approved-advisory";
 
 /**
- * #1901: the recovery-side approved-advisory gate for one stale-hand-out
- * candidate. Under `hold` mode a REVIEW_FEEDBACK row whose stored findings
+ * #1901: the approved-advisory hold decision for one queue row against the
+ * live forge. Under `hold` mode a REVIEW_FEEDBACK row whose stored findings
  * the machine surface proves advisory-only, on a PR whose current head
  * carries an authoritative approval with no standing change request, is not
- * reclaimed into a fresh attempt: the row stays QUEUED and the next sweep
+ * handed out into a fresh attempt: the row stays QUEUED and the next contact
  * re-decides — a head move or a withdrawn approval releases it. Every read
- * fails open to a normal reclaim: an unreadable head/reviews pair, an
- * unprovable evidence shape (no machine surface in the stored feedback), or
- * a mandatory finding reclaims exactly as before.
+ * fails open to a normal hand-out/reclaim: an unreadable head/reviews pair,
+ * an unprovable evidence shape (no machine surface in the stored feedback),
+ * or a mandatory finding proceeds exactly as before. The cheap stored-evidence
+ * proof runs before the reviews read, so the second forge call is paid only
+ * for a row the machine surface already proves advisory.
  */
-async function approvedAdvisoryRowHold(item: {
+export async function approvedAdvisoryRowHold(item: {
   repo: string;
   pr: number;
   feedback: string[] | null;
@@ -27,6 +29,8 @@ async function approvedAdvisoryRowHold(item: {
   try {
     const headSha = await fetchPullRequestHeadSha(item.repo, item.pr);
     if (!headSha) return false;
+    const proof = approvedAdvisoryProofFromBodies(item.feedback ?? [], headSha);
+    if (!proof.proven || !proof.advisory) return false;
     const reviews = await fetchPullRequestReviews(item.repo, item.pr);
     const approval = deriveAdvisoryApproval(
       reviews?.map((review) => ({
@@ -38,7 +42,6 @@ async function approvedAdvisoryRowHold(item: {
       })) ?? null,
       headSha,
     );
-    const proof = approvedAdvisoryProofFromBodies(item.feedback ?? [], headSha);
     return decideApprovedAdvisoryHold({ mode: "hold", approval, proof }).hold;
   } catch {
     return false;
@@ -249,7 +252,9 @@ export interface ReclaimStalePrFixHandoutsReport {
    * REVIEW_FEEDBACK rows whose stale hand-out was NOT reclaimed because the
    * current head carries an authoritative approval and the stored findings
    * are provably advisory-only (#1901, `DISPATCH_APPROVED_ADVISORY_MODE=hold`).
-   * The row stays QUEUED; the next sweep re-decides.
+   * The row stays QUEUED; the next sweep re-decides. Merged/closed rows are
+   * reaped to STALE before the gate is consulted, so a held row never counts
+   * here for a dead PR.
    */
   approvedAdvisoryHeld: number;
   errors: Array<{ itemId: string; error: string }>;
@@ -383,17 +388,6 @@ export async function reclaimStalePrFixHandouts(
           continue;
         }
 
-        // #1901: under hold mode, an approved advisory row is not reclaimed
-        // into a fresh attempt — it stays QUEUED and the next sweep
-        // re-decides. The gate fails open: an unreadable forge or an
-        // unprovable evidence shape reclaims exactly as before.
-        if (approvedAdvisoryMode() === "hold" && item.type === "REVIEW_FEEDBACK") {
-          if (await approvedAdvisoryRowHold(item)) {
-            report.approvedAdvisoryHeld++;
-            continue;
-          }
-        }
-
         // An acknowledged hand-out is no longer authoritative FOREVER (#1419):
         // the durable ack is separated from enduring liveness. A generation
         // acked by agent(s) is reclaimable only when EVERY acking agent is
@@ -516,6 +510,19 @@ export async function reclaimStalePrFixHandouts(
           if (count === 1) report.staled++;
           else report.skipped++;
           continue;
+        }
+
+        // #1901: under hold mode, an approved advisory row on an OPEN PR is
+        // not reclaimed into a fresh attempt — it stays QUEUED and the next
+        // sweep re-decides. The merged/closed probe above runs first, so a
+        // held row never strands a dead PR: merged/closed rows are reaped to
+        // STALE regardless of the gate. The gate fails open: an unreadable
+        // forge or an unprovable evidence shape reclaims exactly as before.
+        if (approvedAdvisoryMode() === "hold" && item.type === "REVIEW_FEEDBACK") {
+          if (await approvedAdvisoryRowHold(item)) {
+            report.approvedAdvisoryHeld++;
+            continue;
+          }
         }
 
         // PR is open. Past the reclaim cap, PARK the item (#1218): repeated

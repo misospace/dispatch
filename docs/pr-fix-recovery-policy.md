@@ -621,20 +621,29 @@ reviewers said the work was done.
   no truncation hiding an unlisted severity; or `ai-pr-reviewer:` payloads on
   the inline surface whose every listed finding carries an informational
   severity. A `request_changes` verdict vetoes. Legacy telemetry, prose, a
-  malformed or stale envelope, and an unweighted finding prove nothing.
+  malformed or stale envelope, and an unweighted finding prove nothing. A row's
+  feedback accumulates one body per observation, so EVERY stored body
+  contributes: the set is advisory only when every machine surface in it proves
+  advisory-only — one advisory envelope does not mask a later mandatory or
+  unweighted finding.
 - **Admission gate.** Under `hold`, a review/review_comment/comment event from
   a configured reviewer publisher whose only signal meets the proof above is
   recorded through the existing record-only ledger mechanism
   (`evidenceActionable: false`) instead of enqueuing — the held disposition is
   durable audit, and no queue row is created for it. The live-review read is
   paid only after the cheap synchronous proof passes, and only under `hold`.
-- **Recovery gate.** The stale hand-out reclaimer does not re-dispatch a
-  `REVIEW_FEEDBACK` row whose stored feedback proves advisory-only under an
-  approval of the PR's current head: the row stays `QUEUED` at its generation
-  (counted as `approvedAdvisoryHeld` in the sweep report) and the next sweep
+- **Recovery gate.** Neither hand-out surface dispatches a `REVIEW_FEEDBACK`
+  row whose stored feedback proves advisory-only under an approval of the PR's
+  current head: the row stays `QUEUED` at its generation and the next contact
   re-decides — a head move, a withdrawn approval, or a standing change request
-  releases it. Rows admitted before the mode flip are covered by this gate;
-  non-`REVIEW_FEEDBACK` rows are never gated.
+  releases it. The next-task hand-out defers the FIRST hand-out of such a row
+  (logged as `approved-advisory-hold`), so a row admitted before the mode flip
+  — or before an approval existed — is covered on its initial dispatch, not
+  only after a stale hand-out. The stale hand-out reclaimer defers the
+  re-dispatch the same way (counted as `approvedAdvisoryHeld` in the sweep
+  report). Both consult the gate AFTER their merged/closed probe, so a merged
+  or closed PR is reaped to `STALE` regardless of the hold — a held row never
+  strands a dead PR. Non-`REVIEW_FEEDBACK` rows are never gated.
 - **Fail open everywhere.** An unreadable forge, an unbound head, a mandatory
   severity, an unmet obligation or required check, a newer-head finding, an
   unproven evidence shape, and the default/unknown mode all dispatch exactly

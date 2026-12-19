@@ -4791,6 +4791,22 @@ describe("approved-advisory reclaim hold (#1901)", () => {
     // The type gate skips the forge reads entirely.
     expect(githubPrsMocks.fetchPullRequestReviews).not.toHaveBeenCalled();
   });
+
+  it("reaps a held advisory row to STALE when the PR is merged or closed", async () => {
+    holdMode();
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue(advApprovalLive());
+    await seedStaleReviewRow(311, [ADV_AI_INFO]);
+    const report = await reclaimStalePrFixHandouts(client, {
+      now: STALE_NOW_R,
+      isPrMergedOrClosed: async () => true,
+    });
+    // The merged/closed probe runs BEFORE the advisory gate: a held row never
+    // strands a dead PR, and the gate's forge reads are not paid for it.
+    expect(report.staled).toBe(1);
+    expect(report.approvedAdvisoryHeld).toBe(0);
+    expect(githubPrsMocks.fetchPullRequestReviews).not.toHaveBeenCalled();
+    expect(client.items[0].status).toBe("STALE");
+  });
 });
 
 // Issue #1218: genuine human decisions (BLOCKED + NEEDS_HUMAN) are separated

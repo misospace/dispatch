@@ -17,7 +17,7 @@ export type { EscalationDemotionInput, EscalationDemotionResult } from "./pr-fix
 export { buildPrFixBlockedContext, readReviewEvidenceRows } from "./pr-fix-queue/evidence";
 export type { EvidenceObservation } from "./pr-fix-queue/evidence";
 export { maxPrFixStagnation, attemptHeadAdvanced, externalWaitCooldownMs, reconcileExternalWaitTriggers } from "./pr-fix-queue/external-wait";
-export { ackPrFixHandout, reclaimStalePrFixHandouts } from "./pr-fix-queue/claim-handout";
+export { ackPrFixHandout, reclaimStalePrFixHandouts, approvedAdvisoryRowHold } from "./pr-fix-queue/claim-handout";
 export type { ReclaimStalePrFixHandoutsOptions, ReclaimStalePrFixHandoutsReport } from "./pr-fix-queue/claim-handout";
 export {
   approvedAdvisoryMode,

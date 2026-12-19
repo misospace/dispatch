@@ -11,9 +11,10 @@
  *
  * The gate rides the existing observation and recovery surfaces: admission
  * (PR follow-up ingestion) consults it before enqueueing review-surface work,
- * and the stale hand-out reclaimer consults it before re-dispatching a
- * REVIEW_FEEDBACK row. Both fail open: an unreadable forge, an unbound head,
- * or an evidence shape that cannot PROVE every outstanding item is
+ * and both hand-out surfaces consult it before dispatching a REVIEW_FEEDBACK
+ * row — the next-task hand-out (first hand-out) and the stale hand-out
+ * reclaimer (re-dispatch). Both fail open: an unreadable forge, an unbound
+ * head, or an evidence shape that cannot PROVE every outstanding item is
  * informational never suppresses — it dispatches exactly as before.
  */
 
@@ -149,21 +150,23 @@ export function aiFindingsAdvisoryProof(payload: AiReviewerPayload | null | unde
 }
 
 /**
- * The proof one or more body texts carry. The first valid handoff envelope
- * bound to `boundHeadSha` decides; an envelope naming another head is not
- * about the observed head and decides nothing; an intended-but-refused
- * envelope (malformed fence or rejected document) proves nothing; with no
- * envelope, every `ai-pr-reviewer:` payload must prove advisory. A non-empty
- * body with no machine surface at all proves nothing — its findings cannot be
- * weighted — so the set is unproven.
+ * The proof one or more body texts carry. EVERY body contributes: a
+ * REVIEW_FEEDBACK row accumulates one body per observation, so the set is
+ * advisory only when every machine surface in it proves advisory-only. A
+ * valid handoff envelope bound to `boundHeadSha` contributes its proof and
+ * the scan continues — a later body can still carry a mandatory or unweighted
+ * finding; an envelope naming another head is not about the observed head and
+ * decides nothing; an intended-but-refused envelope (malformed fence or
+ * rejected document) proves nothing; with no envelope, every `ai-pr-reviewer:`
+ * payload must prove advisory. A non-empty body with no machine surface at all
+ * proves nothing — its findings cannot be weighted — so the set is unproven.
  */
 export function approvedAdvisoryProofFromBodies(
   bodies: readonly (string | null | undefined)[],
   boundHeadSha?: string | null,
 ): AdvisoryEvidenceProof {
   const bound = (boundHeadSha ?? "").trim().toLowerCase();
-  let sawAiPayload = false;
-  let combined: AdvisoryEvidenceProof | null = null;
+  let sawMachineProof = false;
   for (const body of bodies) {
     if (!body || !body.trim()) continue;
     const block = parseReviewerHandoffBlock(body);
@@ -171,23 +174,24 @@ export function approvedAdvisoryProofFromBodies(
       const parsed = parseReviewerHandoff(block.payload);
       if (!parsed.ok) return UNPROVEN;
       if (bound && parsed.doc.head_sha.trim().toLowerCase() !== bound) continue;
-      return handoffAdvisoryProof(parsed.doc);
+      const proof = handoffAdvisoryProof(parsed.doc);
+      if (!proof.advisory) return proof;
+      sawMachineProof = true;
+      continue;
     }
     if (block.status === "malformed_fence") return UNPROVEN;
     const payload = parseAiReviewerFindings(body);
     if (payload) {
-      sawAiPayload = true;
       const proof = aiFindingsAdvisoryProof(payload);
-      if (!proof.proven) return UNPROVEN;
-      if (!proof.advisory) return { proven: true, advisory: false };
-      combined = proof;
+      if (!proof.advisory) return proof;
+      sawMachineProof = true;
       continue;
     }
     // Content with no machine surface: its findings are unweighted, so the
     // whole set cannot be proven advisory (fail open to dispatch).
     return UNPROVEN;
   }
-  return sawAiPayload && combined ? combined : UNPROVEN;
+  return sawMachineProof ? { proven: true, advisory: true } : UNPROVEN;
 }
 
 /** The proof one event body carries (a single-text convenience). */

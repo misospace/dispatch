@@ -36,6 +36,10 @@ const { mocks } = vi.hoisted(() => ({
     // #1638: the materialization gate proves the head repo against the base
     // repo; echo the requested repo so fixtures keep their behavior.
     fetchPullRequestHeadRepo: vi.fn(async (repo: string): Promise<string | null> => repo),
+    // #1901: the approved-advisory hand-out gate reads the PR head + reviews
+    // through github-prs directly (the queue lib, not the @/lib/github barrel).
+    gprsHeadSha: vi.fn().mockResolvedValue(null),
+    gprsReviews: vi.fn().mockResolvedValue(null),
     capacityHandoffFindMany: vi.fn().mockResolvedValue([]),
     capacityHandoffDeleteMany: vi.fn().mockResolvedValue({ count: 0 }),
     // #1327 review: when set, the REBASE admission transaction fails
@@ -172,6 +176,20 @@ vi.mock("@/lib/github", () => ({
   fetchPullRequestHeadSha: mocks.fetchPullRequestHeadSha,
   fetchPullRequestHeadRepo: mocks.fetchPullRequestHeadRepo,
 }));
+
+// #1901: the queue lib (approved-advisory gate, reclaim sweep) reads the PR
+// head/reviews/state through github-prs directly. Mirror the real module and
+// override only the two reads the hand-out gate makes — every other
+// github-prs consumer keeps the production behavior, and the null defaults
+// fail the gate open for suites that do not script them.
+vi.mock("@/lib/github-prs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/github-prs")>();
+  return {
+    ...actual,
+    fetchPullRequestHeadSha: mocks.gprsHeadSha,
+    fetchPullRequestReviews: mocks.gprsReviews,
+  };
+});
 
 vi.mock("@/lib/lease", () => ({
   findLeasedIssueIds: mocks.findLeasedIssueIds,
@@ -4290,6 +4308,148 @@ describe("GET /api/agents/[agentName]/next-task — CI park deferral suppression
     expect(body.type).toBe("idle");
     expect(row.agentHandouts).toEqual([]);
     expect(row.dispatchedGeneration ?? null).toBeNull();
+  });
+});
+
+// ─── #1901: approved-advisory first-hand-out hold ───────────────────────────
+//
+// Under DISPATCH_APPROVED_ADVISORY_MODE=hold, a REVIEW_FEEDBACK row whose
+// stored findings the machine surface proves advisory-only on a PR whose
+// current head carries an authoritative approval is not handed out — the row
+// stays QUEUED and the next poll re-decides. This covers a row admitted before
+// the mode flip on its FIRST hand-out, not only after a stale hand-out (the
+// recovery gate in the reclaim sweep). Every unproven arm fails open.
+
+describe("GET /api/agents/[agentName]/next-task — approved-advisory hand-out hold (#1901)", () => {
+  const ADV_HEAD = "76cb576500000000000000000000000000000000";
+  const ADV_OTHER_HEAD = "5d8ad35800000000000000000000000000000000";
+  const ADV_AI_INFO = '<!-- ai-pr-reviewer:{"review_result":"findings","open_findings":[{"severity":"info","message":"naming nit"}]} -->';
+  const ADV_AI_MAJOR = '<!-- ai-pr-reviewer:{"review_result":"findings","open_findings":[{"severity":"major","message":"real bug"}]} -->';
+  const url = "/api/agents/example-agent/next-task?lane=local";
+
+  beforeEach(() => {
+    delete process.env.DISPATCH_AUTH_MODE;
+    resetAuthCaches();
+    vi.clearAllMocks();
+    mocks.prFixFindMany.mockResolvedValue([]);
+    mocks.issueFindMany.mockResolvedValue([]);
+    mocks.findLeasedIssueIds.mockResolvedValue([]);
+    mocks.prFixUpdateMany.mockResolvedValue({ count: 1 });
+    mocks.prFixFindUnique.mockResolvedValue(null);
+    mocks.prFixFindUniqueByRepo.mockResolvedValue(null);
+    mocks.capacityHandoffFindMany.mockResolvedValue([]);
+    mocks.capacityHandoffDeleteMany.mockResolvedValue({ count: 0 });
+    // Fail-open defaults: an unbound head and no reviews never hold.
+    mocks.gprsHeadSha.mockResolvedValue(null);
+    mocks.gprsReviews.mockResolvedValue(null);
+    delete process.env.DISPATCH_APPROVED_ADVISORY_MODE;
+  });
+
+  afterEach(() => {
+    delete process.env.DISPATCH_APPROVED_ADVISORY_MODE;
+  });
+
+  /** A QUEUED REVIEW_FEEDBACK row carrying machine-surfaced review findings. */
+  function advisoryRow(feedback: string[], overrides: Record<string, unknown> = {}): any {
+    return {
+      id: "prfix-901", repo: "org/repo", pr: 901, issue: null,
+      url: "https://github.com/org/repo/pull/901", lane: "NORMAL",
+      status: "QUEUED", reason: "PR review: findings carried without a blocking verdict",
+      feedback, evidenceKeys: [], author: "bot", generation: 1, agentHandouts: [],
+      type: "REVIEW_FEEDBACK",
+      ...overrides,
+    };
+  }
+
+  function advApproval(commitId: string | null = ADV_HEAD, actor = "saffron[bot]") {
+    return [{ id: 6421295035, user: actor, state: "APPROVED", submittedAt: "2026-12-19T03:33:03Z", commitId, body: null }];
+  }
+
+  it("defers the first hand-out of an approved advisory row under hold mode", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue(advApproval());
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO])]);
+    const response = await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.type).toBe("idle");
+    // The hold lands before any row write: no stamp, no claim, no watermark.
+    expect(mocks.prFixUpdateMany).not.toHaveBeenCalled();
+  });
+
+  it("emits the [next-task-pr-fix] diagnostic whose reason names the hold", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue(advApproval());
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO])]);
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    try {
+      await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) });
+      expect(info).toHaveBeenCalledWith(
+        "[next-task-pr-fix]",
+        expect.objectContaining({
+          repoFullName: "org/repo",
+          pullRequestNumber: 901,
+          generation: 1,
+          reason: "approved-advisory-hold",
+        }),
+      );
+    } finally {
+      info.mockRestore();
+    }
+  });
+
+  it("hands the same row out under the default work mode without any forge read", async () => {
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO])]);
+    const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
+    expect(body.type).toBe("followup-pr");
+    expect(body.prFixItem.id).toBe("prfix-901");
+    // The mode gate short-circuits before the forge reads.
+    expect(mocks.gprsHeadSha).not.toHaveBeenCalled();
+    expect(mocks.gprsReviews).not.toHaveBeenCalled();
+  });
+
+  it("hands the row out under hold mode when a LATER stored body carries a mandatory finding", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue(advApproval());
+    // The row accumulated an advisory payload AND a later major finding: the
+    // combined proof is mandatory, so the hand-out proceeds (#1901 review).
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO, ADV_AI_MAJOR])]);
+    const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
+    expect(body.type).toBe("followup-pr");
+    expect(body.prFixItem.id).toBe("prfix-901");
+  });
+
+  it("hands the row out under hold mode when no authoritative approval exists", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue([]);
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO])]);
+    const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
+    expect(body.type).toBe("followup-pr");
+  });
+
+  it("hands the row out under hold mode when the approval binds an older head", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue(advApproval(ADV_OTHER_HEAD));
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO])]);
+    const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
+    expect(body.type).toBe("followup-pr");
+  });
+
+  it("never gates non-REVIEW_FEEDBACK rows", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue(advApproval());
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO], { type: "CI_FAILURE" })]);
+    const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
+    expect(body.type).toBe("followup-pr");
+    // The type gate skips the forge reads entirely.
+    expect(mocks.gprsHeadSha).not.toHaveBeenCalled();
+    expect(mocks.gprsReviews).not.toHaveBeenCalled();
   });
 });
 
