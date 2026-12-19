@@ -431,6 +431,11 @@ export async function markPrFixItem(
   if (nextStatus === "BLOCKED") {
     data.lane = "NEEDS_HUMAN";
     data.outcome = "human_decision";
+    // #1900: record the hold's origin — a maintainer-tier mark is an
+    // explicit operator decision; every other caller (the report chain's
+    // `blocked` settlement, a worker-tier mark) is a machine settlement
+    // the recovery path may reopen on fresh change-request evidence.
+    data.blockedOrigin = input.actorTier === "maintainer" ? "human" : "machine";
     // #1340: a BLOCKED mark without a structured decision still records a
     // decision context — the needs-human surface and the operator need a
     // question and evidence to act on, so synthesize them from the mark's
@@ -456,6 +461,9 @@ export async function markPrFixItem(
     data.lane = preserveEscalationLane(existing.lane);
     data.outcome = resolvePrFixOutcome("PARKED", input.outcome);
     data.decisionDetail = null;
+    // #1900: a BLOCKED→PARKED de-escalation releases the hold; its origin
+    // record dies with it (a QUEUED→PARKED park carries no hold to shed).
+    data.blockedOrigin = null;
     // #1253: disposition audit stamp (operational park).
     data.disposedAt = new Date();
     data.disposedEvidence = null;
@@ -486,6 +494,8 @@ export async function markPrFixItem(
     data.disposedAt = null;
     data.disposedEvidence = null;
     data.recoveryAppliedAt = null;
+    // #1900: the hold's origin record dies with the hold.
+    data.blockedOrigin = null;
     // Marking a non-QUEUED item back to QUEUED creates a fresh dispatchable
     // attempt (same semantics as requeuePrFixItem) — bump the generation
     // alongside the status flip so the work identity changes (#1044).
@@ -522,6 +532,7 @@ export async function markPrFixItem(
     data.disposedAt = null;
     data.disposedEvidence = null;
     data.recoveryAppliedAt = null;
+    data.blockedOrigin = null; // #1900
   } else {
     // FIXED (and any other status): a settled item carries no BLOCKED/PARKED
     // classification, and the #1253 recovery bookkeeping of any prior hold
@@ -533,6 +544,7 @@ export async function markPrFixItem(
     data.disposedAt = null;
     data.disposedEvidence = null;
     data.recoveryAppliedAt = null;
+    data.blockedOrigin = null; // #1900
   }
 
   // #1249: every disposition that ENDS the attempt retires its evidence

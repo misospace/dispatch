@@ -5,7 +5,8 @@ import { isPrFixEvidenceKind, type PrFixEvidenceKind } from "../pr-fix-evidence"
 import { fetchPullRequestReviews } from "../github-prs";
 import { parseStoredExternalWait } from "../pr-fix-external-wait";
 import { evaluateRecovery, recoveryCooldownMs, type RecoveryDecision } from "../pr-fix-recovery";
-import { ingestionClaimantPatch, resolveIngestionClaimant } from "../pr-fix-ownership";
+import { ingestionClaimantPatch, resolveIngestionClaimant, claimantIsHumanOwned, prFixOwnershipEvidence } from "../pr-fix-ownership";
+import { prFixWorkerAgentIdentitySet } from "./handout-ownership";
 import { type PrFixQueueClient } from "./client";
 import { appendFeedbackWithPublisher, maxPrFixReclaims, normalizeFeedbackPublishers, normalizeQueueRepo, uniqueAppend } from "./shared";
 import { rebaseExecutorClaimantExclusion } from "./lane-admission";
@@ -14,7 +15,7 @@ import { type CreateLinkedPrFixInput, type EnqueuePrFixInput } from "./inputs";
 import { linkedIssueEscalationClassified, linkedIssueEscalationClassifiedLocked, type LinkedIssueEscalationClassification } from "./escalation-lane";
 import { appendPostDispatchEvidenceEntry, buildPrFixBlockedContext, carriesLedgerFields, encodePostDispatchEvidenceKey, readEvidenceLedgerView, readReviewEvidenceRows, recordEvidenceTransition, type EvidenceLedgerView, type EvidenceObservation } from "./evidence";
 import { attemptHeadAdvanced, maxPrFixStagnation } from "./external-wait";
-import { freshAttemptGeneration } from "./handout";
+import { freshAttemptGeneration, parseAgentHandoutToken } from "./handout";
 import { reconcileReviewEvidence, type ReviewEvidenceLiveReview, type ReviewEvidenceReconciliation } from "./review-reconciliation";
 
 /**
@@ -543,6 +544,21 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
               now,
               disposedAt: snapshot.disposedAt ?? null,
               recoveryAppliedAt: snapshot.recoveryAppliedAt ?? null,
+              // #1900: the three gates that decide whether a BLOCKED hold
+              // is a machine-made hold fresh change-request evidence may
+              // reopen (row 16a) or a human hold row 16 protects: the
+              // hold's recorded origin, the #1615 human-owned claimant
+              // classification, and a live hand-out at the row's current
+              // generation (a writer may still hold the attempt).
+              blockedOrigin: snapshot.blockedOrigin ?? null,
+              humanOwned: claimantIsHumanOwned(
+                prFixOwnershipEvidence(snapshot),
+                prFixWorkerAgentIdentitySet(),
+              ),
+              activeHandout: (snapshot.agentHandouts ?? []).some((entry: unknown) => {
+                const parsed = parseAgentHandoutToken(entry);
+                return parsed !== null && parsed.generation === snapshot.generation;
+              }),
               maxStagnation: maxPrFixStagnation(),
               maxReclaims: maxPrFixReclaims(),
               cooldownMs: recoveryCooldownMs(),
@@ -869,8 +885,20 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           // item's recovery-cooldown anchor forward. Audit-only: never a
           // freshness predicate (#1249).
           ...((resolvedStatus === "PARKED" || resolvedStatus === "BLOCKED") && snapshot.status !== resolvedStatus
-            ? { disposedAt: now, disposedEvidence: input.evidenceKey || null }
+            ? {
+                disposedAt: now,
+                disposedEvidence: input.evidenceKey || null,
+                // #1900: an enqueue-side BLOCKED lands from the NEEDS_HUMAN
+                // lane — the #1218 genuine-human-decision path — so its
+                // origin record is "human" and row 16 holds it.
+                ...(resolvedStatus === "BLOCKED" ? { blockedOrigin: "human" } : {}),
+              }
             : {}),
+          // #1900: a decision that moves the row OFF a BLOCKED hold (a
+          // recovery reactivation, a cap park, a re-classification) sheds
+          // the hold's origin record with its outcome/decisionDetail; a
+          // hold that stands keeps its recorded origin.
+          ...(snapshot.status === "BLOCKED" && resolvedStatus !== "BLOCKED" ? { blockedOrigin: null } : {}),
           // #1249: the ledger row itself is upserted AFTER the (pinned) item
           // write succeeds, with `assignedEvidenceSequence`; the item only
           // carries the atomic counter bump here.
@@ -1215,9 +1243,14 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // A brand-new item is a fresh attempt: capture the head the sync
         // observed now as its immutable per-attempt baseline (#1074).
         attemptHeadSha: input.headSha ?? null,
-        // A brand-new NEEDS_HUMAN enqueue is a genuine human decision (#1218).
+        // A brand-new NEEDS_HUMAN enqueue is a genuine human decision (#1218);
+        // #1900 records that origin so recovery row 16 holds it.
         ...(nextStatus === "BLOCKED"
-          ? { outcome: "human_decision", ...(input.decision ? { decisionDetail: input.decision } : {}) }
+          ? {
+              outcome: "human_decision",
+              blockedOrigin: "human",
+              ...(input.decision ? { decisionDetail: input.decision } : {}),
+            }
           : {}),
         // #1569: a brand-new row records its ORIGINAL CLAIMANT (or its
         // failure state "missing"/"ambiguous") at creation. A FAILED fact read

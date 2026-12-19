@@ -35,6 +35,14 @@
  *   feedback is new work, not a dependency resolution.
  * - row 16 — BLOCKED/human_decision: holds; fresh evidence is surfaced as
  *   a stale disposition, never a reopen.
+ * - row 16a — BLOCKED/human_decision with a MACHINE origin (#1900): a hold
+ *   the report chain settled mechanically (`blockedOrigin: "machine"` — no
+ *   recorded human/operator decision, no human-owned claimant, no live
+ *   hand-out at the generation) reactivates on fresh actionable
+ *   change-request evidence after the recovery cooldown — charged, one
+ *   fresh generation, like row 8. Every gate fails closed to the row 16
+ *   hold: unrecorded origin, a human-owned claimant, or a live writer all
+ *   keep the hold.
  * - row 19 — STALE/IGNORED: terminal; hold, never flag, operator-only.
  *
  * Negative controls honored (design doc):
@@ -42,6 +50,11 @@
  *   bounded by the cap); a cap-exhausted park never reopens and never
  *   bumps a generation.
  * - control 13 — no amount of automatic evidence overrides a human hold.
+ *   #1900 scopes this to genuine human holds: an explicit operator
+ *   decision, a human-owned claimant, or an unrecorded (legacy) origin. A
+ *   machine-origin hold with no human owner and no live writer reopens on
+ *   fresh change-request evidence (row 16a) — that is new work being
+ *   admitted, never an override of a recorded human decision.
  * - duplicate / non-actionable evidence (`freshEvidence = false`) holds
  *   everywhere and never flags: replays are inert (controls 1/2/8).
  * - legacy/unparseable external waits hold without flagging (fail-closed
@@ -161,6 +174,26 @@ export interface RecoveryEvaluationInput {
   disposedAt?: Date | string | null;
   /** Cooldown timestamp of the LAST reactivation, when one happened. */
   recoveryAppliedAt?: Date | string | null;
+  /**
+   * Origin of a BLOCKED/human_decision hold (#1900): "machine" when the
+   * report chain settled the hold mechanically, "human" when an explicit
+   * human/operator decision recorded it, null/undefined when unrecorded
+   * (legacy rows, non-BLOCKED rows). Only "machine" is reactivatable by
+   * fresh evidence (row 16a); every other value fails closed to the
+   * row 16 hold.
+   */
+  blockedOrigin?: string | null;
+  /**
+   * The row's claimant classifies HUMAN-OWNED (#1615): a human hold the
+   * evidence must never override, machine origin or not (#1900).
+   */
+  humanOwned?: boolean;
+  /**
+   * A live hand-out record names the row's current generation (#1900): a
+   * writer may still hold the attempt, so a reactivation must not swap the
+   * work under it.
+   */
+  activeHandout?: boolean;
   maxStagnation: number;
   maxReclaims: number;
   cooldownMs: number;
@@ -238,6 +271,32 @@ function decideRecovery(input: RecoveryEvaluationInput): RecoveryDecision {
   // surfaced, via the stale-disposition flag.
   if (status === "BLOCKED") {
     if (!freshEvidence) return HOLD("duplicate evidence on a BLOCKED (human-decision) hold is inert (#1253, row 16)");
+    // Row 16a (#1900): a MACHINE-made hold — the report chain settled it
+    // with no recorded human/operator decision, no human-owned claimant,
+    // and no live hand-out at the generation — records no human decision
+    // the evidence must respect, so a fresh actionable change-request
+    // evidence is new work. It reactivates exactly like a budget-available
+    // PARKED (row 8): charged, cooldown-paced, one fresh generation.
+    // Every gate fails closed to the row 16 hold: an unrecorded or human
+    // origin, a human-owned claimant, or a live writer all keep the hold.
+    if (input.blockedOrigin === "machine" && !input.humanOwned && !input.activeHandout) {
+      // Cooldown anchor: the same latest-hold-timestamp rule as row 8 — a
+      // re-park's fresh `disposedAt` re-arms the cooldown even when a
+      // previous cycle's `recoveryAppliedAt` survives it.
+      const anchors = [ms(input.recoveryAppliedAt), ms(input.disposedAt)].filter(
+        (t): t is number => t !== null,
+      );
+      const anchor = anchors.length > 0 ? Math.max(...anchors) : 0;
+      if (input.now.getTime() - anchor < input.cooldownMs) {
+        return HOLD(
+          "Fresh actionable evidence arrived while BLOCKED (machine no-change hold) but the recovery cooldown has not elapsed; surfaced as a stale disposition, not reopened yet (#1900).",
+          true,
+        );
+      }
+      return REACTIVATE(
+        "Reactivated on fresh actionable change-request evidence after the recovery cooldown; the BLOCKED hold recorded no human decision (#1900).",
+      );
+    }
     return HOLD(
       "Fresh actionable evidence arrived while BLOCKED (human hold); surfaced as a stale disposition, not reopened (#1253).",
       true,

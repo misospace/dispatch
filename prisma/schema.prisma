@@ -423,6 +423,17 @@ model PrFixQueueItem {
   // (#1253): set on every reactivation. Paces PARKED/no_progress reopen so
   // reconciliation cannot loop; budget and attempt caps still bound the cycle.
   recoveryAppliedAt        DateTime?
+  // Origin of the BLOCKED/human_decision hold (#1900): who created the hold.
+  // "human" = explicit human/operator decision (maintainer-tier mark, or a
+  // NEEDS_HUMAN-lane enqueue, the #1218 genuine-human-decision path);
+  // "machine" = a machine settlement through the report chain (worker-tier
+  // BLOCKED mark / `blocked` report). NULL = unrecorded (legacy row, or a
+  // non-BLOCKED row): recovery fails closed and row 16 holds it. Only a
+  // "machine" hold with no human-owned claimant and no live hand-out at the
+  // generation reactivates on fresh actionable change-request evidence (row
+  // 16a, charged + recovery-cooldown like row 8). Cleared wherever the
+  // hold's outcome/decisionDetail are cleared on departure.
+  blockedOrigin            String?
   // Fair-eligibility stamp for the bounded external-wait trigger
   // reconciliation pass (#1253): the last time the pass CONSIDERED this row
   // (reached it during a scan, whether or not it was evaluable). The scan

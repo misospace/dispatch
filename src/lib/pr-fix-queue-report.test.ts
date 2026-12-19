@@ -288,6 +288,10 @@ describe("resolvePrFixFromAgentReport", () => {
           lane: "NEEDS_HUMAN",
           outcome: "human_decision",
           decisionDetail: decision,
+          // #1900: the report chain settles the hold mechanically — the
+          // origin record lets recovery row 16a reopen it on fresh
+          // change-request evidence.
+          blockedOrigin: "machine",
         }),
       }),
     );
