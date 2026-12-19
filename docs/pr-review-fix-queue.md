@@ -330,7 +330,10 @@ evidence as work; the #1866 incident had the same shape here.
   (`freshAttemptGeneration`) and terminal dispositions (STALE/IGNORED), so a
   reopened row re-earns it on fresh proof. The enqueue #940 net reads it — for
   review evidence it is the only thing that makes a moved-head tombstone
-  trusted; non-review evidence never consults it.
+  trusted; non-review evidence never consults it. The record is not
+  settlement-only: the enqueue net also RE-DERIVES it when the approval followed
+  the report (the bullet below), so a wait the settlement could not yet certify
+  is not lost.
 - **New work still reopens.** Genuine new actionable review feedback, comments
   at the current head, or failing required checks reopen work on the current
   head. The proof never fires when an entry names the current head or an
@@ -344,15 +347,52 @@ evidence as work; the #1866 incident had the same shape here.
   fresh changes-requested is not. Evidence that lands while the settlement is
   in flight re-decides the proof on the fresh row: the gap reopen wins and the
   held wait never absorbs it.
-- **Remaining path: approval arrives AFTER the settlement.** The wait proof is
-  evaluated at settlement time. If the authoritative approval lands only after
-  the attempt settled `FIXED` (no record), the next re-observation of the known
-  evidence reopens the row through the preserved #940 recovery — one bounded
-  hand-out, not the incident's repeated churn. Whether Courier should report
-  "implementation complete, awaiting reviewer" instead of a no-change
-  NeedsHuman in that shape is a cross-repo contract question (#1871): the
-  Dispatch-side wait cannot certify a proof the forge did not yet hold at
-  settlement.
+- **The enqueue #940 net RE-DERIVES the wait when the approval followed the
+  report.** The settlement-side proof can record the wait only when the
+  authoritative approval ALREADY stands at settle time, but the ordinary
+  ordering is the reverse: the worker pushes the candidate, reports, the attempt
+  settles `FIXED` with no record, and the reviewer's approval lands after the
+  push. Without a later path, every sweep would re-dispatch the addressed
+  feedback through the #940 net — each reopen bumping the generation and
+  charging the stagnation budget until the row parks, the #1866 failure class.
+  So when a re-detected REPLAY of known review evidence (the stored version is
+  unchanged) would reopen a `FIXED` row through the #940 net with no wait
+  recorded at the observed head, the enqueue reads the authoritative state
+  OUTSIDE the transaction (the same bounded, fail-closed read) and re-evaluates
+  the acceptance proof (`reviewWaitRederivationHead` in
+  `src/lib/pr-fix-queue/evidence.ts`): the authoritative head IS the observed
+  head; an approval stands as the effective disposition at it (the same
+  per-reviewer `approvalAtHead` derivation); CI is proven green; no recorded
+  ACTIONABLE review-feedback ledger row and no post-dispatch entry names the
+  observed head or an unrecorded head; and every recorded post-dispatch review
+  entry is authoritatively consumed. When the proof holds, the row RE-EARNS the
+  wait on the same generation-pinned guarded write and stays `FIXED` — no
+  hand-out, no stagnation charge — and the history note carries the
+  deterministic reason. The re-derivation deliberately does NOT require the
+  settlement proof's candidate publication: trust comes from the forge's
+  acceptance at the observed head, never from which attempt published, so a row
+  that settled already-addressed earns the same wait when its head is approved,
+  and any head move past the record invalidates it on the next observation.
+  Non-actionable ledger rows are excluded from the naming fact by design: the
+  approval itself is one (a record-only observation naming the candidate), and
+  it is the acceptance the wait stands on, not feedback against it. A NEW
+  version of any identity is new evidence and reopens as before; every unproven
+  fact — an unreadable state, a head mismatch, a current changes-request, a
+  not-green CI, recorded feedback at the candidate — keeps the #940 reopen
+  exactly as before.
+- **Remaining path: no approval while the row churns.** The re-derivation
+  re-earns the wait only while the row is `FIXED` and the forge accepts the
+  observed head. When the approval never lands — or lands only after the
+  consecutive-stagnation budget is exhausted — the preserved #940 recovery
+  reopens the row on EVERY sweep: each reopen dispatches a hand-out and charges
+  the budget until the row parks at `PR_FIX_MAX_STAGNATION` (default 5). The
+  consequence is repeated hand-outs plus a park notice, not a single bounded
+  one — the untrusted-tombstone recovery working as designed (a `FIXED` claim
+  without authoritative acceptance stays recoverable), with the park notice as
+  the operator surface. Whether Courier should report "implementation complete,
+  awaiting reviewer" instead of a no-change NeedsHuman in that shape is a
+  cross-repo contract question (#1871): the Dispatch-side wait cannot certify a
+  proof the forge did not yet hold.
 
 ## Endpoints
 

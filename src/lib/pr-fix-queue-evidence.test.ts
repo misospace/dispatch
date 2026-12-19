@@ -1530,4 +1530,120 @@ describe("addressed review feedback and the review-owned wait (#1871)", () => {
     expect(result.status).toBe("QUEUED");
     expect(result.generation).toBe(2);
   });
+
+  // ─── The review-wait RE-DERIVATION at the #940 net (#1871) ───────────────
+  // The settlement can record the wait only when the authoritative approval
+  // ALREADY stands at settle time. The ordinary ordering is the reverse: the
+  // worker pushes the candidate, reports, the attempt settles FIXED with no
+  // record, and the reviewer's approval follows the push. Without a re-
+  // derivation every later sweep would re-dispatch the addressed feedback
+  // through the #940 net — charging stagnation until the budget parks it, the
+  // #1866 failure class. The re-derivation re-evaluates the acceptance proof at
+  // re-observation time and re-earns the wait on the same guarded write when
+  // the forge now positively accepts the candidate; every unproven fact keeps
+  // the #940 reopen exactly as before.
+  it("approval arriving AFTER the settlement: the next re-observation re-derives the wait instead of re-dispatching addressed feedback (#1871)", async () => {
+    const client = makeFake();
+    await enqueuePrFixItem(client, baseInput); // r1 @ aaa1, attemptHeadSha aaa1
+    dispatchStamp(client, 1);
+    // The worker publishes the candidate: sync re-observes the SAME review at
+    // the new head (known, sticky — no post-dispatch entry).
+    await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+    expect(client.items[0].headSha).toBe("bbb2");
+    headShaMock.current = "bbb2";
+    // The settle runs BEFORE the reviewer's approval lands: the authoritative
+    // read shows no approval yet, so NO wait is recorded — the ordinary
+    // ordering the settlement-side proof cannot certify.
+    reviewWaitStateMock.current = null;
+    const fixed = settled(
+      await markPrFixItem(client, { repo: "acme/widgets", pr: 7, status: "FIXED", expectedGeneration: 1 } as any),
+    );
+    expect(fixed.status).toBe("FIXED");
+    expect(fixed.reviewWaitHeadSha).toBeNull();
+
+    // The reviewer's approval now lands at the candidate head (green CI).
+    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: true, checkStatus: "green" };
+
+    // The next sync re-detection of the SAME known review at the candidate
+    // head: instead of re-dispatching, the #940 net RE-DERIVES the wait — the
+    // row stays FIXED, the generation and attempt count do not move, and the
+    // wait is recorded at the observed head.
+    const rederived = await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+    expect(rederived.status).toBe("FIXED");
+    expect(rederived.generation).toBe(1);
+    expect(rederived.fixAttempts).toBe(1);
+    expect(rederived.reviewWaitHeadSha).toBe("bbb2");
+    expect(client.history.at(-1).note ?? "").toContain("Re-derived review-owned wait");
+
+    // The recorded wait now names the observed head: further re-detections are
+    // trusted tombstones — still FIXED, no stagnation, no hand-out.
+    for (let i = 0; i < 3; i++) {
+      const again = await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+      expect(again.status).toBe("FIXED");
+      expect(again.generation).toBe(1);
+      expect(again.stagnationCount ?? 0).toBe(0);
+    }
+    expect(client.history.some((h: any) => (h.note ?? "").includes("Reopened"))).toBe(false);
+  });
+
+  it("the re-derivation fails closed when the approval is at a DIFFERENT head: the #940 reopen stands (#1871)", async () => {
+    const client = makeFake();
+    await enqueuePrFixItem(client, baseInput); // r1 @ aaa1
+    dispatchStamp(client, 1);
+    await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+    headShaMock.current = "bbb2";
+    reviewWaitStateMock.current = null;
+    const fixed = settled(
+      await markPrFixItem(client, { repo: "acme/widgets", pr: 7, status: "FIXED", expectedGeneration: 1 } as any),
+    );
+    expect(fixed.reviewWaitHeadSha).toBeNull();
+    // The approval stands at a DIFFERENT head than the observed one: the proof
+    // cannot certify the observed head, so the tombstone is untrusted.
+    reviewWaitStateMock.current = { headSha: "ccc9", approvalAtHead: true, checkStatus: "green" };
+    const reopened = await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+    expect(reopened.status).toBe("QUEUED");
+    expect(reopened.generation).toBe(2);
+    expect(reopened.reviewWaitHeadSha ?? null).toBeNull();
+  });
+
+  it("the re-derivation fails closed when CI is not proven green at the candidate: the #940 reopen stands (#1871)", async () => {
+    const client = makeFake();
+    await enqueuePrFixItem(client, baseInput); // r1 @ aaa1
+    dispatchStamp(client, 1);
+    await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+    headShaMock.current = "bbb2";
+    reviewWaitStateMock.current = null;
+    const fixed = settled(
+      await markPrFixItem(client, { repo: "acme/widgets", pr: 7, status: "FIXED", expectedGeneration: 1 } as any),
+    );
+    expect(fixed.reviewWaitHeadSha).toBeNull();
+    // An approval at the candidate but a NOT-green CI: failing required checks
+    // are new work the review-owned wait never suppresses.
+    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: true, checkStatus: "failing" };
+    const reopened = await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+    expect(reopened.status).toBe("QUEUED");
+    expect(reopened.generation).toBe(2);
+  });
+
+  it("the re-derivation retires REPLAYS only: a NEW version of the known evidence reopens even under an approval (#1871)", async () => {
+    const client = makeFake();
+    await enqueuePrFixItem(client, baseInput); // r1 @ aaa1
+    dispatchStamp(client, 1);
+    await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+    headShaMock.current = "bbb2";
+    reviewWaitStateMock.current = null;
+    const fixed = settled(
+      await markPrFixItem(client, { repo: "acme/widgets", pr: 7, status: "FIXED", expectedGeneration: 1 } as any),
+    );
+    expect(fixed.reviewWaitHeadSha).toBeNull();
+    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: true, checkStatus: "green" };
+    // A NEW version of the same identity is new evidence, not a replay: the
+    // re-derivation does not retire it, and the #940 net reopens.
+    const reopened = await enqueuePrFixItem(
+      client,
+      { ...baseInput, ...reviewEvidence("r1", { evidenceVersion: "state=changes_requested|commit=bbb2" }), headSha: "bbb2" },
+    );
+    expect(reopened.status).toBe("QUEUED");
+    expect(reopened.generation).toBe(2);
+  });
 });
