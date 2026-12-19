@@ -495,17 +495,23 @@ export async function requeuePrFix(input: {
   });
 }
 
-// #1903: the hosted groomer runs synchronously server-side with a budget that
-// scales to DISPATCH_GROOMER_TIMEOUT_MS (300s ceiling), so the client bound for
-// this one endpoint defaults above the 30s global and stays independently
-// tunable without re-loosening every other call.
-const DEFAULT_MCP_GROOMER_RUN_TIMEOUT_MS = 330_000;
+// #1903: the hosted groomer runs synchronously server-side, and its stages are
+// sequential with per-stage budgets: exploration (default 150s wall clock), the
+// plan request (config.timeoutMs, default 100s), and one repair turn (capped at
+// the same budget) — ~350s summed in the default configuration, plus evidence
+// fetch and apply overhead. The default here covers that sum so the client
+// cannot time out while the run still lands server-side. An operator who raises
+// DISPATCH_GROOMER_TIMEOUT_MS (or the exploration window) must raise this bound
+// to match; it stays independently tunable without re-loosening every other call.
+const DEFAULT_MCP_GROOMER_RUN_TIMEOUT_MS = 390_000;
 const MCP_GROOMER_RUN_TIMEOUT_ENV = "DISPATCH_MCP_GROOMER_TIMEOUT_MS";
 
-/** #1903: endpoint-local bound for `POST /api/groomer/run`, overridable via `DISPATCH_MCP_GROOMER_TIMEOUT_MS`. */
+/** #1903: effective endpoint-local bound for `POST /api/groomer/run`, overridable via `DISPATCH_MCP_GROOMER_TIMEOUT_MS` (floored at 1s, capped at the AbortSignal.timeout maximum, normalized to an integer). */
 export function mcGroomerRunTimeoutMs(): number {
   const raw = Number(process.env[MCP_GROOMER_RUN_TIMEOUT_ENV]);
-  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_MCP_GROOMER_RUN_TIMEOUT_MS;
+  return Number.isFinite(raw) && raw > 0
+    ? normalizeMcTimeoutMs(raw)
+    : DEFAULT_MCP_GROOMER_RUN_TIMEOUT_MS;
 }
 
 export async function runGroomer(target?: {
