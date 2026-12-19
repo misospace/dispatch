@@ -373,7 +373,7 @@ cooldown is named.
 | 14 | `WAITING_EXTERNAL` | cooldown elapsed, no trigger | `QUEUED` recheck; clear `retryAt` | +1 | — | `PR_FIX_EXTERNAL_WAIT_COOLDOWN_MS` | Current `reactivateDueExternalWaits` (`src/lib/pr-fix-queue/external-wait.ts:52`); **uncharged**. |
 | 15 | `WAITING_EXTERNAL` | duplicate mark / late mark | no-op | — | — | — | Idempotent; cannot change generation (`src/lib/pr-fix-queue/report-resolution.ts:233`). |
 | 16 | `BLOCKED`/`human_decision`, operator-recorded or unrecorded origin | any automatic evidence | stays `BLOCKED`; recorded; stale flag | — | — | — | Human hold; operator requeue/maintainer only. #1900 scopes this row to genuine human holds — see row 16a for the machine-origin carve-out. |
-| 16a | `BLOCKED`/`human_decision`, **machine origin** (`blockedOrigin: "machine"` — the report chain settled a no-change run's `blocked` report without a decision question), no human-owned claimant, no live hand-out at the generation | fresh actionable **change-request** evidence (reviewer feedback kinds: `review`/`review_comment`/`comment`), cooldown elapsed | `QUEUED` fresh attempt; clear `retryAt`/stale flag | +1 | +1 | cap → `PARKED` + stale flag (row 9) | #1900: the hold recorded no human decision, so fresh change-request evidence is new work. Charged and cooldown-paced exactly like row 8; requires durable ledger provenance (control 8). Every gate fails closed to row 16: unrecorded origin, `blockedOrigin: "human"`, a human-owned claimant (#1615), a live hand-out at the generation, or evidence that is not reviewer change-request feedback (a fresh check run, merge state/conflict, or unknown kind only sets the stale-disposition flag). |
+| 16a | `BLOCKED`/`human_decision`, **machine origin** (`blockedOrigin: "machine"` — the report chain settled a no-change run's `blocked` report without a decision question), no human-owned claimant, no live hand-out at the generation | fresh actionable **change-request** evidence (reviewer feedback kinds: `review`/`review_comment`/`comment`), cooldown elapsed | `QUEUED` fresh attempt; clear `retryAt`/stale flag | +1 | +1 | cap → `PARKED` + stale flag (row 9) | #1900: the hold recorded no human decision, so fresh change-request evidence is new work. Charged and cooldown-paced exactly like row 8; requires durable ledger provenance (control 8). Every gate fails closed to row 16: unrecorded origin, `blockedOrigin: "human"`, a human-owned claimant (#1615; with no declared worker identity space an unauthenticated-source claimant cannot be proven a worker and also holds — the reopen fails closed where #1615 dispatch fails open), a live hand-out at the generation, or evidence that is not reviewer change-request feedback (a fresh check run, merge state/conflict, or unknown kind only sets the stale-disposition flag). |
 | 17 | **P** any active | maintainer hold set | stays; hold recorded | — | — | — | Explicit hold; evidence cannot override. |
 | 18 | any active | PR merged/closed/archived | `STALE` | — | — | — | Terminal (`src/lib/pr-fix-queue/reconcile.ts:16`, `src/lib/pr-fix-queue/reconcile.ts:97`). |
 | 19 | `STALE`/`IGNORED` | evidence | stays | — | — | — | Maintainer mark to `QUEUED` only (`requeue` rejects `STALE`, `src/lib/pr-fix-queue/requeue.ts:38`). |
@@ -836,7 +836,8 @@ These are the invariants implementation tests must pin:
     decision (`blockedOrigin: "human"`), an unrecorded (legacy) origin, a
     human-owned claimant (#1615), or a live hand-out at the generation. A
     machine-origin hold with none of those reopens per row 16a — new-work
-    admission, never an override.
+    admission, never an override. An unauthenticated-source claimant with
+    no declared worker identity space counts here too (control 20).
 14. **Unknown evidence** — unparseable input neither absorbs nor loops; it
     defers and audits.
 15. **Reconcile vs requeue** — the generation-pinned reap does not clobber a
@@ -871,7 +872,10 @@ These are the invariants implementation tests must pin:
 20. **Machine no-change hold gates (#1900)** — a `BLOCKED`/`human_decision`
     row reopens on fresh actionable change-request evidence (row 16a) only
     when EVERY gate holds: `blockedOrigin: "machine"`, the claimant is not
-    human-owned (#1615), no hand-out record names the row's current
+    human-owned and not unprovable (#1615: with a declared worker space, a
+    name outside it is human-owned; with none declared, an
+    unauthenticated-source claimant keeps the hold while authenticated
+    provenance reopens), no hand-out record names the row's current
     generation, the observation is a durable ledger transition (control 8),
     and the recovery cooldown has elapsed. Each failure fails closed to the
     row 16 hold: a duplicate/replayed review, an unrecorded (legacy) origin,

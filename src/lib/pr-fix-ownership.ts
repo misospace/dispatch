@@ -585,3 +585,21 @@ export function claimantIsHumanOwned(
   if (!UNAUTHENTICATED_CLAIMANT_SOURCES.has(evidence.provenance)) return false;
   return !workerAgents.has(evidence.originalClaimant.trim().toLowerCase());
 }
+
+/**
+ * The row 16a reopen predicate (#1900 review): the #1615 human-owned
+ * classification above fails open with an undeclared worker space to keep
+ * dispatch working for deployments without one, but automatically releasing
+ * a human hold is the opposite risk direction. With no space declared, a
+ * claimant established by an unauthenticated source (board label, PR author)
+ * cannot be proven a worker, so the hold stays held; authenticated
+ * provenance (lease, work-record, operator) is a worker by construction and
+ * keeps the reopen available.
+ */
+export function claimantMayBeHumanOwned(
+  evidence: PrFixOwnershipEvidence,
+  workerAgents: ReadonlySet<string>,
+): boolean {
+  if (workerAgents.size > 0) return claimantIsHumanOwned(evidence, workerAgents);
+  return evidence.originalClaimant !== null && UNAUTHENTICATED_CLAIMANT_SOURCES.has(evidence.provenance);
+}

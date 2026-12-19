@@ -5,7 +5,7 @@ import { isPrFixEvidenceKind, type PrFixEvidenceKind } from "../pr-fix-evidence"
 import { fetchPullRequestReviews } from "../github-prs";
 import { parseStoredExternalWait } from "../pr-fix-external-wait";
 import { evaluateRecovery, recoveryCooldownMs, type RecoveryDecision } from "../pr-fix-recovery";
-import { ingestionClaimantPatch, resolveIngestionClaimant, claimantIsHumanOwned, prFixOwnershipEvidence } from "../pr-fix-ownership";
+import { ingestionClaimantPatch, resolveIngestionClaimant, claimantMayBeHumanOwned, prFixOwnershipEvidence } from "../pr-fix-ownership";
 import { prFixWorkerAgentIdentitySet } from "./handout-ownership";
 import { type PrFixQueueClient } from "./client";
 import { appendFeedbackWithPublisher, maxPrFixReclaims, normalizeFeedbackPublishers, normalizeQueueRepo, uniqueAppend } from "./shared";
@@ -555,10 +555,12 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
               // is a machine-made hold fresh change-request evidence may
               // reopen (row 16a) or a human hold row 16 protects: the
               // hold's recorded origin, the #1615 human-owned claimant
-              // classification, and a live hand-out at the row's current
-              // generation (a writer may still hold the attempt).
+              // classification (an unprovable claimant keeps the hold —
+              // the reopen fails closed where #1615 dispatch fails open),
+              // and a live hand-out at the row's current generation (a
+              // writer may still hold the attempt).
               blockedOrigin: snapshot.blockedOrigin ?? null,
-              humanOwned: claimantIsHumanOwned(
+              humanOwned: claimantMayBeHumanOwned(
                 prFixOwnershipEvidence(snapshot),
                 prFixWorkerAgentIdentitySet(),
               ),

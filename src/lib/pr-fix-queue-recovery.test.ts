@@ -695,6 +695,37 @@ describe("machine no-change BLOCKED hold reactivation (row 16a, #1900)", () => {
     expect(row.staleDisposition).toBe(true);
   });
 
+  it("holds an unprovable claimant when no worker identity space is declared (#1900 review)", async () => {
+    // #1615 classification fails open with an undeclared space; the reopen
+    // gate fails closed: a label-sourced claimant is not proven a worker,
+    // so the hold stands where #1615 dispatch would proceed.
+    delete process.env.DISPATCH_PR_FIX_AGENTS;
+    await seedMachineBlocked({
+      claimant: "alice",
+      claimantSource: "owner-label",
+      disposedAt: new Date(Date.now() - 7 * HOUR),
+    });
+    const row = await enqueuePrFixItem(client, freshEnqueue("review:acme/widgets#7:r2"));
+    expect(row.status).toBe("BLOCKED");
+    expect(row.generation).toBe(1);
+    expect(row.staleDisposition).toBe(true);
+  });
+
+  it("reactivates with an undeclared space when the claimant is lease-authenticated (#1900 review)", async () => {
+    // The report chain's own worker claimant is authenticated provenance —
+    // a worker by construction — so the feature keeps working with no
+    // DISPATCH_PR_FIX_AGENTS declared.
+    delete process.env.DISPATCH_PR_FIX_AGENTS;
+    await seedMachineBlocked({
+      claimant: "codex-worker",
+      claimantSource: "lease",
+      disposedAt: new Date(Date.now() - 7 * HOUR),
+    });
+    const row = await enqueuePrFixItem(client, freshEnqueue("review:acme/widgets#7:r2", "aaa1"));
+    expect(row.status).toBe("QUEUED");
+    expect(row.generation).toBe(2);
+  });
+
   it("holds a machine hold with a live hand-out at the generation", async () => {
     await seedMachineBlocked({
       agentHandouts: ["worker-1@1"],
