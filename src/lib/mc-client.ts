@@ -502,9 +502,15 @@ export async function requeuePrFix(input: {
 // plan request (config.timeoutMs, default 100s), and one repair turn (capped at
 // the same budget) — ~350s summed in the default configuration, plus evidence
 // fetch and apply overhead. The default here covers that sum so the client
-// cannot time out while the run still lands server-side. An operator who raises
-// DISPATCH_GROOMER_TIMEOUT_MS (or the exploration window) must raise this bound
-// to match; it stays independently tunable without re-loosening every other call.
+// cannot time out while the run still lands server-side.
+//
+// Tuning rule: raise this bound to at least the exploration budget
+// (DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS, else the DISPATCH_GROOMER_CONTEXT_MODE
+// preset or window-derived value, 300s max) plus twice the groomer LLM cap
+// (DISPATCH_GROOMER_TIMEOUT_MS, else its context-scaled default, 300s max).
+// So DISPATCH_GROOMER_CONTEXT_MODE=large, a declared model window, or a raised
+// DISPATCH_GROOMER_TIMEOUT_MS all require raising this bound to match. It stays
+// independently tunable without re-loosening every other call.
 const DEFAULT_MCP_GROOMER_RUN_TIMEOUT_MS = 390_000;
 const MCP_GROOMER_RUN_TIMEOUT_ENV = "DISPATCH_MCP_GROOMER_TIMEOUT_MS";
 
