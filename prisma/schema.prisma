@@ -263,6 +263,14 @@ model PrFixQueueItem {
   type                     PrFixType                @default(OTHER)
   reason                   String                   @db.Text
   feedback                 String[]                 @default([])
+  // #1901: publisher provenance for `feedback`, index-aligned — the login
+  // that published each body (the review/comment author at ingestion;
+  // empty = unrecorded: legacy rows, dispatch-generated instruction walls,
+  // operator enqueues with no forge publisher). The approved-advisory
+  // recovery gates treat a machine surface as suppression authority only
+  // from a configured reviewer publisher (#1833); unrecorded provenance
+  // proves nothing and fails open.
+  feedbackPublishers       String[]                 @default([])
   evidenceKeys             String[]                 @default([])
   status                   PrFixStatus              @default(QUEUED)
   // Structured outcome classification (#1218): why the item is in its current
@@ -415,6 +423,17 @@ model PrFixQueueItem {
   // (#1253): set on every reactivation. Paces PARKED/no_progress reopen so
   // reconciliation cannot loop; budget and attempt caps still bound the cycle.
   recoveryAppliedAt        DateTime?
+  // Origin of the BLOCKED/human_decision hold (#1900): who created the hold.
+  // "human" = explicit human/operator decision (maintainer-tier mark, or a
+  // NEEDS_HUMAN-lane enqueue, the #1218 genuine-human-decision path);
+  // "machine" = a machine settlement through the report chain (worker-tier
+  // BLOCKED mark / `blocked` report). NULL = unrecorded (legacy row, or a
+  // non-BLOCKED row): recovery fails closed and row 16 holds it. Only a
+  // "machine" hold with no human-owned claimant and no live hand-out at the
+  // generation reactivates on fresh actionable change-request evidence (row
+  // 16a, charged + recovery-cooldown like row 8). Cleared wherever the
+  // hold's outcome/decisionDetail are cleared on departure.
+  blockedOrigin            String?
   // Fair-eligibility stamp for the bounded external-wait trigger
   // reconciliation pass (#1253): the last time the pass CONSIDERED this row
   // (reached it during a scan, whether or not it was evaluable). The scan

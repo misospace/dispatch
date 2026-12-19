@@ -109,6 +109,94 @@ describe("evaluateRecovery — BLOCKED (row 16, control 13)", () => {
   });
 });
 
+describe("evaluateRecovery — BLOCKED machine no-change hold (row 16a, #1900)", () => {
+  // base() anchors disposedAt 2 days back: the 6h cooldown has elapsed.
+  const machine = {
+    status: "BLOCKED",
+    outcome: "human_decision",
+    blockedOrigin: "machine",
+    changeRequestEvidence: true,
+  } as const;
+
+  it("reactivates charged on fresh change-request evidence after the cooldown", () => {
+    const decision = evaluateRecovery(base(machine));
+    expect(decision).toMatchObject({
+      action: "reactivate",
+      charged: true,
+      setStaleDisposition: false,
+      clearRetryAt: true,
+      clearOutcome: true,
+    });
+    expect(decision.reason).toContain("#1900");
+  });
+
+  it("holds and flags while the recovery cooldown is still running", () => {
+    const decision = evaluateRecovery(
+      base({ ...machine, disposedAt: new Date(NOW.getTime() - HOUR) }),
+    );
+    expect(decision).toMatchObject({ action: "hold", charged: false, setStaleDisposition: true });
+    expect(decision.reason).toContain("cooldown has not elapsed");
+  });
+
+  it("anchors on the LATEST stamp: a later disposition re-arms the cooldown even though recoveryAppliedAt survives (S1)", () => {
+    const decision = evaluateRecovery(
+      base({
+        ...machine,
+        disposedAt: new Date(NOW.getTime() - 1000),
+        recoveryAppliedAt: new Date(NOW.getTime() - 7 * 24 * HOUR),
+      }),
+    );
+    expect(decision).toMatchObject({ action: "hold", setStaleDisposition: true });
+  });
+
+  it("holds without flagging on duplicate evidence, regardless of the cooldown", () => {
+    const decision = evaluateRecovery(base({ ...machine, freshEvidence: false }));
+    expect(decision).toMatchObject({ action: "hold", charged: false, setStaleDisposition: false });
+  });
+
+  it("holds and flags fresh evidence that is not reviewer change-request feedback (kind gate)", () => {
+    // A fresh CI failure or merge condition is not a change request: the
+    // hold stays, the evidence is only surfaced (docs row 16a).
+    for (const changeRequestEvidence of [false, undefined]) {
+      const decision = evaluateRecovery(base({ ...machine, changeRequestEvidence }));
+      expect(decision).toMatchObject({ action: "hold", charged: false, setStaleDisposition: true });
+      expect(decision.reason).toContain("not reviewer change-request feedback");
+    }
+  });
+
+  it("fails closed to the row 16 hold on a recorded operator decision (control 13)", () => {
+    const decision = evaluateRecovery(base({ ...machine, blockedOrigin: "human" }));
+    expect(decision).toMatchObject({ action: "hold", setStaleDisposition: true });
+    expect(decision.reason).toContain("human hold");
+  });
+
+  it("fails closed to the row 16 hold on an unrecorded (legacy) origin", () => {
+    const decision = evaluateRecovery(base({ status: "BLOCKED", outcome: "human_decision" }));
+    expect(decision).toMatchObject({ action: "hold", setStaleDisposition: true });
+  });
+
+  it("fails closed to the row 16 hold on an unrecognized origin value", () => {
+    const decision = evaluateRecovery(base({ ...machine, blockedOrigin: "robot" }));
+    expect(decision).toMatchObject({ action: "hold", setStaleDisposition: true });
+  });
+
+  it("holds on a human-owned claimant even with a machine origin (control 13, #1615)", () => {
+    const decision = evaluateRecovery(base({ ...machine, humanOwned: true }));
+    expect(decision).toMatchObject({ action: "hold", setStaleDisposition: true });
+  });
+
+  it("holds while a live hand-out names the generation, even with a machine origin", () => {
+    const decision = evaluateRecovery(base({ ...machine, activeHandout: true }));
+    expect(decision).toMatchObject({ action: "hold", setStaleDisposition: true });
+  });
+
+  it("downgrades a would-be reactivation to an unflagged hold without durable-ledger provenance (N3, control 8)", () => {
+    const decision = evaluateRecovery(base({ ...machine, ledgerProvenance: false }));
+    expect(decision).toMatchObject({ action: "hold", charged: false, setStaleDisposition: false });
+    expect(decision.reason).toContain("ledger provenance");
+  });
+});
+
 describe("evaluateRecovery — PARKED fail-closed (rows 10/11)", () => {
   it("holds and flags on fresh evidence for infra_failure and security_failure", () => {
     for (const outcome of ["infra_failure", "security_failure"]) {

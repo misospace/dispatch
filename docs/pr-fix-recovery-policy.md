@@ -2,13 +2,16 @@
 
 > **Issue:** [misospace/dispatch#1244](https://github.com/misospace/dispatch/issues/1244)
 >
-> **Status: partially implemented (#1253).** The recovery transition table
+> **Status: partially implemented (#1253, #1900).** The recovery transition table
 > (rows 8-16 semantics: the recovery cooldown, stale-disposition flag,
 > disposition audit stamps, and evidence-driven reactivation of
 > budget-available PARKED and structured WAITING_EXTERNAL items) is
 > implemented in `src/lib/pr-fix-recovery.ts` (`evaluateRecovery`) and wired
 > into the enqueue path and `reconcileExternalWaitTriggers` as of #1253.
-> The rest of this document remains the specification.
+> Row 16a (#1900) — evidence-driven reactivation of a MACHINE-origin
+> `BLOCKED`/`human_decision` hold — is implemented as of #1900; the hold's
+> origin is recorded in `PrFixQueueItem.blockedOrigin`. The rest of this
+> document remains the specification.
 
 **Reading this document.** Every claim is marked:
 
@@ -248,7 +251,8 @@ by fresh evidence depends on **hold class** and **remaining budget**, not on
 | `PARKED` | `security_failure` | operational (fail-closed) | **No**; operator only |
 | `WAITING_EXTERNAL` | `external_wait` (structured) | operational | **Yes** (cooldown today; trigger / fresh feedback **Proposed**, rows 12–13) |
 | `WAITING_EXTERNAL` | `external_wait` (no dependency) | operational (fail-closed) | **No**; downgraded, see [contract](#waiting_external-contract) |
-| `BLOCKED` | `human_decision` | human | **No**; operator/maintainer only |
+| `BLOCKED` | `human_decision`, operator-recorded or unrecorded origin | human | **No**; operator/maintainer only |
+| `BLOCKED` | `human_decision`, machine origin (#1900: no human-owned claimant, no live hand-out) | operational | **Yes**, after cooldown, bounded (row 16a) |
 | any | maintainer hold (**Proposed**) | human | **No** |
 | `STALE` | — | terminal | **No**; maintainer mark to `QUEUED` |
 | `IGNORED` | — | terminal | **No**; maintainer mark to `QUEUED` |
@@ -368,7 +372,8 @@ cooldown is named.
 | 13 | **P** `WAITING_EXTERNAL` | fresh actionable feedback | `QUEUED` fresh attempt; dependency re-checked on run; clear `retryAt` | +1 | +1 | cap | New work independent of the dependency. |
 | 14 | `WAITING_EXTERNAL` | cooldown elapsed, no trigger | `QUEUED` recheck; clear `retryAt` | +1 | — | `PR_FIX_EXTERNAL_WAIT_COOLDOWN_MS` | Current `reactivateDueExternalWaits` (`src/lib/pr-fix-queue/external-wait.ts:52`); **uncharged**. |
 | 15 | `WAITING_EXTERNAL` | duplicate mark / late mark | no-op | — | — | — | Idempotent; cannot change generation (`src/lib/pr-fix-queue/report-resolution.ts:233`). |
-| 16 | `BLOCKED`/`human_decision` | any automatic evidence | stays `BLOCKED`; recorded; stale flag | — | — | — | Human hold; operator requeue/maintainer only. |
+| 16 | `BLOCKED`/`human_decision`, operator-recorded or unrecorded origin | any automatic evidence | stays `BLOCKED`; recorded; stale flag | — | — | — | Human hold; operator requeue/maintainer only. #1900 scopes this row to genuine human holds — see row 16a for the machine-origin carve-out. |
+| 16a | `BLOCKED`/`human_decision`, **machine origin** (`blockedOrigin: "machine"` — the report chain settled a no-change run's `blocked` report without a decision question), no human-owned claimant, no live hand-out at the generation | fresh actionable **change-request** evidence (reviewer feedback kinds: `review`/`review_comment`/`comment`), cooldown elapsed | `QUEUED` fresh attempt; clear `retryAt`/stale flag | +1 | +1 | cap → `PARKED` + stale flag (row 9) | #1900: the hold recorded no human decision, so fresh change-request evidence is new work. Charged and cooldown-paced exactly like row 8; requires durable ledger provenance (control 8). Every gate fails closed to row 16: unrecorded origin, `blockedOrigin: "human"`, a human-owned claimant (#1615; with no declared worker identity space an unauthenticated-source claimant cannot be proven a worker and also holds — the reopen fails closed where #1615 dispatch fails open), a live hand-out at the generation, or evidence that is not reviewer change-request feedback (a fresh check run, merge state/conflict, or unknown kind only sets the stale-disposition flag). |
 | 17 | **P** any active | maintainer hold set | stays; hold recorded | — | — | — | Explicit hold; evidence cannot override. |
 | 18 | any active | PR merged/closed/archived | `STALE` | — | — | — | Terminal (`src/lib/pr-fix-queue/reconcile.ts:16`, `src/lib/pr-fix-queue/reconcile.ts:97`). |
 | 19 | `STALE`/`IGNORED` | evidence | stays | — | — | — | Maintainer mark to `QUEUED` only (`requeue` rejects `STALE`, `src/lib/pr-fix-queue/requeue.ts:38`). |
@@ -403,6 +408,46 @@ apply to it. Precedence is explicit:
    control 18 pins both directions.
 
 ## Recovery policy
+
+### Hold origin record (#1900)
+
+A no-change run arrives as a `blocked` report and settles its item
+`BLOCKED`/`human_decision` mechanically — no human records a decision, and
+nothing is human-owned. Row 16 used to protect every such hold as if a
+human owned it, so a reviewer's later fresh `CHANGES_REQUESTED` only ever
+gained the stale-disposition flag and the work stayed stranded until an
+authorized manual recovery.
+
+`PrFixQueueItem.blockedOrigin` records the hold's origin at every write
+site, so recovery can tell the two apart:
+
+| Origin | Written by | Recovery |
+|--------|-----------|----------|
+| `"human"` | A maintainer-tier `BLOCKED` mark (explicit operator decision), a `NEEDS_HUMAN`-lane enqueue (the #1218 genuine-human-decision path), or any settlement carrying a decision **question** (`decision.question`) — a human was asked to choose, whatever credential sent it | Row 16 hold: fresh evidence surfaces as a stale disposition, never a reopen. |
+| `"machine"` | The report chain: a worker-tier `blocked` report / `BLOCKED` mark with `blockReason: human_decision` **and no decision question** (including the #1340 `PARKED`→`BLOCKED` escalation) — the no-change give-up whose `decisionDetail` is only the #1340 synthesized context | Row 16a: reactivates on fresh actionable change-request evidence after the recovery cooldown, charged like row 8 — but only with no human-owned claimant and no live hand-out at the generation. |
+| `NULL` (unrecorded) | Legacy rows predating the column; non-`BLOCKED` rows | Fails closed to the row 16 hold. |
+
+The row 16a trigger is narrow on purpose. "Change-request evidence" means the
+reviewer feedback kinds the evidence ledger records — `review`
+(`CHANGES_REQUESTED`), `review_comment`, and `comment`. A fresh `check_run`,
+`merge_state`, or `merge_conflict` observation (or one of unknown kind) never
+reopens the hold; it only sets the stale-disposition flag. The origin asks two
+questions, not one: did a maintainer-tier credential record the hold, and did
+the settlement pose a decision question? A worker-tier `BLOCKED` mark or
+`blocked` report that carries a real question is `"human"` — retracting a
+needs-human surface a human was asked about is not evidence-driven
+reactivation — while the same credential settling without a question stays
+`"machine"`. A payload with only `options`/`evidence`, or an empty object, is
+not a question and does not upgrade the settlement.
+
+The origin is cleared wherever the hold's `outcome`/`decisionDetail` are
+cleared on departure (a recovery reactivation, a cap park, an operator requeue
+or release, a terminal settlement, a `BLOCKED`→`PARKED` de-escalation), so it
+always describes the CURRENT hold — and a row that is not `BLOCKED` carries
+neither the origin nor a stale decision question. The reopen path adds no
+scheduler, queue, or service: it reuses the existing ingestion, ledger, and
+recovery facilities, and it does not depend on any forge-specific CLI — the
+configured forge capability remains the only read/write path.
 
 ### Event-driven
 
@@ -595,6 +640,73 @@ that stamp died with its generation. A `QUEUED`-to-`QUEUED` mark is not a
 release: `markPrFixItem` keeps the generation, the acknowledgement and the
 dispatch stamp as they are.
 
+### Approved-advisory suppression under a current-head approval (#1901)
+
+`DISPATCH_APPROVED_ADVISORY_MODE` lets an operator stop advisory-only reviewer
+findings on an approved head from becoming dispatchable fix work. The queue
+admitted findings by counting items and obligations and never read the verdict,
+so a human approval and an approve-with-findings review both left `QUEUED` rows
+on heads the reviewers had approved — burning coder generations while the
+reviewers said the work was done.
+
+- **Modes.** `work` (default, and every unrecognized value) preserves current
+  admission. `hold` activates the suppression below. The mode is global; there
+  is no per-agent split.
+- **Approval fact.** An authoritative approval exists when a user's latest
+  affirmative review (the `APPROVED`/`CHANGES_REQUESTED` convention of #1817)
+  is `APPROVED` **bound to the exact current head** (`commit_id` match; a null
+  or older-head binding proves nothing). A push to a new head therefore
+  invalidates the suppression. A user's latest affirmative review being
+  `CHANGES_REQUESTED` is a standing change request and blocks suppression —
+  approval never crosses reviewers.
+- **Advisory proof.** Suppression requires positive machine evidence that every
+  outstanding item is informational: a handoff envelope bound to the observed
+  head whose listed items are all `info`/`minor` severity, with zero unmet
+  review obligations, zero unresolved required checks or requirement ids, and
+  no truncation hiding an unlisted severity; or `ai-pr-reviewer:` payloads on
+  the inline surface whose every listed finding carries an informational
+  severity. A `request_changes` verdict vetoes. Legacy telemetry, prose, a
+  malformed or stale envelope, and an unweighted finding prove nothing. A row's
+  feedback accumulates one body per observation, so EVERY stored body
+  contributes: the set is advisory only when every machine surface in it proves
+  advisory-only — one advisory envelope does not mask a later mandatory or
+  unweighted finding.
+- **Publisher authority.** A machine surface is suppression authority only
+  from a configured reviewer identity (`PR_REVIEWER_IDENTITIES`, #1833): any
+  reader of a repository can post a look-alike envelope or payload, so the
+  marker alone never decides. Ingestion records the publishing login
+  index-aligned with the row's stored `feedback` (`feedbackPublishers`); both
+  recovery gates trust a stored body's machine surface only when its recorded
+  publisher is a configured reviewer at decision time. Rows without recorded
+  provenance — legacy rows, dispatch-generated instruction walls, operator
+  enqueues with no forge publisher — prove nothing and never hold.
+- **Admission gate.** Under `hold`, a review/review_comment/comment event from
+  a configured reviewer publisher whose only signal meets the proof above is
+  recorded through the existing record-only ledger mechanism
+  (`evidenceActionable: false`) instead of enqueuing — the held disposition is
+  durable audit, and no queue row is created for it. The live-review read is
+  paid only after the cheap synchronous proof passes, and only under `hold`.
+- **Recovery gate.** Neither hand-out surface dispatches a `REVIEW_FEEDBACK`
+  row whose stored feedback proves advisory-only under an approval of the PR's
+  current head: the row stays `QUEUED` at its generation and the next contact
+  re-decides — a head move, a withdrawn approval, or a standing change request
+  releases it. The next-task hand-out defers the FIRST hand-out of such a row
+  (logged as `approved-advisory-hold`), so a row admitted before the mode flip
+  — or before an approval existed — is covered on its initial dispatch, not
+  only after a stale hand-out. The stale hand-out reclaimer defers the
+  re-dispatch the same way (counted as `approvedAdvisoryHeld` in the sweep
+  report). Both consult the gate AFTER their merged/closed probe, so a merged
+  or closed PR is reaped to `STALE` regardless of the hold — a held row never
+  strands a dead PR. Both also verify the publisher authority above before
+  trusting any stored machine surface. Non-`REVIEW_FEEDBACK` rows are never
+  gated.
+- **Fail open everywhere.** An unreadable forge, an unbound head, a mandatory
+  severity, an unmet obligation or required check, a newer-head finding, an
+  unproven evidence shape, an unrecorded or foreign publisher provenance, and
+  the default/unknown mode all dispatch exactly as before #1901. A standing
+  `CHANGES_REQUESTED` review event is never held, whatever other reviewers
+  approved.
+
 ### Audit trail
 
 Every transition appends an immutable `PrFixHistory` row. **Proposed** fields
@@ -718,8 +830,14 @@ These are the invariants implementation tests must pin:
 11. **Reclaim vs ack race** — an ack landing in the read→write gap no-ops the
     reclaim; a healthy owner's lease is never cleared.
 12. **Merged/closed/archived PR** → `STALE`; evidence never reactivates.
-13. **Human hold / maintainer hold** — no amount of automatic evidence overrides
-    `BLOCKED` or a hold; only an operator release does.
+13. **Human hold / maintainer hold** — no amount of automatic evidence
+    overrides a genuine human hold; only an operator release does. #1900
+    scopes this control to genuine human holds: an operator-recorded
+    decision (`blockedOrigin: "human"`), an unrecorded (legacy) origin, a
+    human-owned claimant (#1615), or a live hand-out at the generation. A
+    machine-origin hold with none of those reopens per row 16a — new-work
+    admission, never an override. An unauthenticated-source claimant with
+    no declared worker identity space counts here too (control 20).
 14. **Unknown evidence** — unparseable input neither absorbs nor loops; it
     defers and audits.
 15. **Reconcile vs requeue** — the generation-pinned reap does not clobber a
@@ -751,6 +869,20 @@ These are the invariants implementation tests must pin:
     clean→dirty transition, or the same `dirty` observed at a new head, is a
     ledger transition and may reopen (subject to persistence, cooldown, and
     budget).
+20. **Machine no-change hold gates (#1900)** — a `BLOCKED`/`human_decision`
+    row reopens on fresh actionable change-request evidence (row 16a) only
+    when EVERY gate holds: `blockedOrigin: "machine"`, the claimant is not
+    human-owned and not unprovable (#1615: with a declared worker space, a
+    name outside it is human-owned; with none declared, an
+    unauthenticated-source claimant keeps the hold while authenticated
+    provenance reopens), no hand-out record names the row's current
+    generation, the observation is a durable ledger transition (control 8),
+    and the recovery cooldown has elapsed. Each failure fails closed to the
+    row 16 hold: a duplicate/replayed review, an unrecorded (legacy) origin,
+    a recorded operator decision or a hold that posed a decision question to
+    a human, a human-owned claimant, a live writer at the generation, or an
+    observation inside the cooldown. A reopen consumes an attempt and is
+    bounded by the stagnation cap exactly like row 8.
 
 ## Worked examples
 
@@ -816,7 +948,11 @@ comments again. **Current and design:** the item stays `BLOCKED`; the evidence
 is recorded and flagged as a stale disposition for operator visibility. Only
 `POST /api/pr-fix-queue/requeue` (or a maintainer mark to `QUEUED`) releases it.
 New evidence must never silently override a maintainer hold, authorization
-boundary, dependency block, or unresolved scope decision.
+boundary, dependency block, or unresolved scope decision. The #1900 carve-out
+(row 16a) does not apply here: an explicit human hold records
+`blockedOrigin: "human"`, and so does every unrecorded (legacy) origin — both
+fail closed to this example. Only a machine-origin hold with no human-owned
+claimant and no live hand-out reopens (row 16a).
 
 ### 6. Feedback arrives after merge/close
 

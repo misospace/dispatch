@@ -276,7 +276,13 @@ export const VALID_PR_FIX_STATUSES: PrFixStatus[] = ["QUEUED", "FIXED", "BLOCKED
 // `BLOCKED` is reserved for a genuine human decision (`human_decision`); every
 // bounded retry/no-progress exhaustion and every infrastructure/auth/security
 // failure is `PARKED` instead. Keeping these separate stops operational failure
-// from masquerading as a design decision in the queue.
+// from masquerading as a design decision in the queue. #1900: the report chain
+// can still create a BLOCKED hold mechanically (a no-change run's `blocked`
+// report); `PrFixQueueItem.blockedOrigin` records whether the hold is an
+// explicit human/operator decision ("human") or a machine settlement
+// ("machine"), and only the machine origin — with no human-owned claimant and
+// no live hand-out — is reactivatable by fresh actionable change-request
+// evidence (recovery row 16a). Unrecorded origin fails closed to the hold.
 export type PrFixOutcome =
   | "human_decision"
   | "no_progress"

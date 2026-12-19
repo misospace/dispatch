@@ -44,6 +44,31 @@ vi.mock("./pr-fix-queue", async (importOriginal) => {
   };
 });
 
+// ─── Live-review surface for the approved-advisory gate (#1901) ─────────────
+//
+// The hold-mode gate consults the PR's live reviews once per advisory-shaped
+// event. The mock defaults to null (forge unreadable → the gate fails open),
+// so every pre-existing test in this file keeps its exact behavior; the #1901
+// block below programs the approval facts it needs.
+//
+// #1901 review: the gate also reads the PR's LIVE head and holds only while
+// the event's head is still it (a late event on a head the PR moved past
+// dispatches as before). The head mock defaults to the fixture head ADV_HEAD;
+// tests that move the head program the release.
+const advisoryReviewMocks = vi.hoisted(() => ({
+  fetchPullRequestReviews: vi.fn(async (_repo: string, _pr: number): Promise<any[] | null> => null),
+  fetchPullRequestHeadSha: vi.fn(async (_repo: string, _pr: number): Promise<string | null> => "76cb576500000000000000000000000000000000"),
+}));
+
+vi.mock("./github-prs", async (importOriginal) => {
+  const original = await importOriginal<typeof import("./github-prs")>();
+  return {
+    ...original,
+    fetchPullRequestReviews: advisoryReviewMocks.fetchPullRequestReviews,
+    fetchPullRequestHeadSha: advisoryReviewMocks.fetchPullRequestHeadSha,
+  };
+});
+
 
 // ─── Mock client ────────────────────────────────────────────────────────────
 
@@ -4443,5 +4468,428 @@ describe("reviewer-observation intake (#1833)", () => {
     });
     expect(key).not.toBeNull();
     expect(evidenceEnqueueInputs[0].evidenceVersion).not.toContain("|rj=");
+  });
+});
+
+// ─── Approved-advisory hold mode (#1901) ────────────────────────────────────
+//
+// Under DISPATCH_APPROVED_ADVISORY_MODE=hold, a review-surface event whose
+// only signal is informational findings on an authoritative approval of the
+// exact current head is recorded as a non-dispatchable observation instead of
+// enqueueing work. Every unproven arm fails open to the pre-#1901 behavior:
+// the default mode, an unrecognized value, an unreadable forge, a standing
+// change request, a mandatory severity, an unmet obligation or required
+// check, a stale envelope, and an unweighted prose finding all dispatch
+// exactly as before.
+
+const ADV_HEAD = "76cb576500000000000000000000000000000000";
+const ADV_OTHER_HEAD = "5d8ad35800000000000000000000000000000000";
+const ADV_REVIEWER = "saffron[bot]";
+const ADV_HUMAN = "joryirving";
+
+function advHandoffBlock(doc: Record<string, unknown>): string {
+  return `<!-- ai-pr-reviewer-handoff:v1 -->\n\`\`\`json\n${JSON.stringify(doc)}\n\`\`\``;
+}
+
+/** The #2029 approve-with-findings shape: verdict approve, one info item, zero obligations. */
+function advHandoffDoc(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    schema: "review-handoff/v1",
+    review_id: "6421295035",
+    head_sha: ADV_HEAD,
+    verdict: "approve",
+    review_result: "findings",
+    required_checks: "complete",
+    items: [{ id: null, severity: "info", message: "naming nit in the fixture" }],
+    items_total: 1,
+    items_truncated: false,
+    unresolved_requirement_ids: [],
+    unresolved_requirement_ids_total: 0,
+    unresolved_required_checks: [],
+    unresolved_required_checks_total: 0,
+    unresolved_review_obligations: [],
+    unresolved_review_obligations_total: 0,
+    ...overrides,
+  };
+}
+
+function advApprovedReviewBody(docOverrides: Record<string, unknown> = {}): string {
+  return `Automated review of the current head.\n\n${advHandoffBlock(advHandoffDoc(docOverrides))}`;
+}
+
+function advLiveReview(overrides: { actor?: string; state?: string; commitId?: string | null; id?: number } = {}) {
+  return {
+    id: overrides.id ?? 6421295035,
+    user: overrides.actor ?? ADV_REVIEWER,
+    state: overrides.state ?? "APPROVED",
+    submittedAt: "2026-12-19T03:33:03Z",
+    commitId: overrides.commitId === undefined ? ADV_HEAD : overrides.commitId,
+    body: null,
+  };
+}
+
+/** The #2029 replay event: an APPROVED review carrying one advisory item. */
+const ADV_APPROVED_REVIEW = {
+  repoFullName: "org/repo",
+  headRepoFullName: "org/repo",
+  prNumber: 77,
+  branch: "fix/test",
+  url: "https://github.com/org/repo/pull/77",
+  title: "Fix test",
+  author: "itsmiso-ai",
+  reviewBody: advApprovedReviewBody(),
+  reviewId: "6421295035",
+  reviewState: "APPROVED",
+  actorLogin: ADV_REVIEWER,
+  commitId: ADV_HEAD,
+  submittedAt: "2026-12-19T03:33:03Z",
+  headSha: ADV_HEAD,
+  source: "sync",
+} as const;
+
+describe("approved-advisory hold mode (#1901)", () => {
+  const ENV_KEYS = [
+    "PR_FOLLOWUP_BOT_IDENTITIES",
+    "PR_REVIEWER_IDENTITIES",
+    "DISPATCH_APPROVED_ADVISORY_MODE",
+  ] as const;
+  const savedEnv: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    for (const key of ENV_KEYS) savedEnv[key] = process.env[key];
+    process.env.PR_FOLLOWUP_BOT_IDENTITIES = "itsmiso-ai";
+    process.env.PR_REVIEWER_IDENTITIES = ADV_REVIEWER;
+    evidenceEnqueueInputs.length = 0;
+    advisoryReviewMocks.fetchPullRequestReviews.mockReset();
+    advisoryReviewMocks.fetchPullRequestReviews.mockResolvedValue(null);
+    advisoryReviewMocks.fetchPullRequestHeadSha.mockReset();
+    advisoryReviewMocks.fetchPullRequestHeadSha.mockResolvedValue(ADV_HEAD);
+  });
+
+  afterEach(() => {
+    for (const key of ENV_KEYS) {
+      const value = savedEnv[key];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  function setHoldMode() {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+  }
+
+  it("holds the #2029 approve-with-findings review under hold mode instead of queueing it", async () => {
+    setHoldMode();
+    advisoryReviewMocks.fetchPullRequestReviews.mockResolvedValue([advLiveReview()]);
+    const client = makeLedgerClient();
+    const key = await ingestReviewEvent(client as any, ADV_APPROVED_REVIEW);
+    expect(key).toBeNull();
+    expect(client.items).toHaveLength(0);
+    expect(evidenceEnqueueInputs).toHaveLength(0);
+    expect(advisoryReviewMocks.fetchPullRequestHeadSha).toHaveBeenCalledTimes(1);
+    expect(advisoryReviewMocks.fetchPullRequestReviews).toHaveBeenCalledTimes(1);
+  });
+
+  it("still enqueues the same review under the default work mode", async () => {
+    const client = makeLedgerClient();
+    const key = await ingestReviewEvent(client as any, ADV_APPROVED_REVIEW);
+    expect(key).not.toBeNull();
+    expect(client.items).toHaveLength(1);
+    expect(client.items[0].status).toBe("QUEUED");
+    expect(client.items[0].type).toBe("REVIEW_FEEDBACK");
+    expect(client.items[0].reason).toBe("PR review: findings carried without a blocking verdict");
+    // The work-mode gate never consults the live reviews.
+    expect(advisoryReviewMocks.fetchPullRequestReviews).not.toHaveBeenCalled();
+  });
+
+  it("keeps the default work behavior for an unrecognized mode value", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "suppres";
+    advisoryReviewMocks.fetchPullRequestReviews.mockResolvedValue([advLiveReview()]);
+    const client = makeLedgerClient();
+    const key = await ingestReviewEvent(client as any, ADV_APPROVED_REVIEW);
+    expect(key).not.toBeNull();
+    expect(client.items).toHaveLength(1);
+  });
+
+  it("records the held disposition on an existing item under hold mode", async () => {
+    setHoldMode();
+    advisoryReviewMocks.fetchPullRequestReviews.mockResolvedValue([advLiveReview()]);
+    const client = makeLedgerClient();
+    await client.prFixQueueItem.create({
+      data: { repo: "org/repo", pr: 77, type: "REVIEW_FEEDBACK", reason: "prior row", lane: "NORMAL" },
+    });
+    const key = await ingestReviewEvent(client as any, ADV_APPROVED_REVIEW);
+    expect(key).toBeNull();
+    expect(evidenceEnqueueInputs).toHaveLength(0);
+    expect(client.ledger).toHaveLength(1);
+    expect(client.ledger[0].actionable).toBe(false);
+    expect(client.ledger[0].kind).toBe("review");
+  });
+
+  it("holds the #1992 replay: an Info inline finding under a human approval of the head", async () => {
+    setHoldMode();
+    // The approval is a human review, not the finding's own publisher.
+    advisoryReviewMocks.fetchPullRequestReviews.mockResolvedValue([
+      advLiveReview({ actor: ADV_HUMAN, id: 6394192735 }),
+    ]);
+    const client = makeLedgerClient();
+    const key = await ingestReviewCommentEvent(client as any, {
+      repoFullName: "org/repo",
+      headRepoFullName: "org/repo",
+      prNumber: 78,
+      branch: "fix/test",
+      url: "https://github.com/org/repo/pull/78",
+      title: "Fix test",
+      author: "itsmiso-ai",
+      commentBody:
+        'Info (tests): naming nit.\n<!-- ai-pr-reviewer:{"review_result":"findings","open_findings":[{"severity":"info","message":"naming nit"}]} -->',
+      commentId: "rc-726",
+      path: "tests/executor-admission-policy.test.ts",
+      line: 726,
+      actorLogin: ADV_REVIEWER,
+      commitId: ADV_HEAD,
+      headSha: ADV_HEAD,
+      threadResolved: false,
+      source: "sync",
+    });
+    expect(key).toBeNull();
+    expect(client.items).toHaveLength(0);
+    expect(evidenceEnqueueInputs).toHaveLength(0);
+  });
+
+  it("still enqueues the same inline finding under work mode", async () => {
+    advisoryReviewMocks.fetchPullRequestReviews.mockResolvedValue([
+      advLiveReview({ actor: ADV_HUMAN, id: 6394192735 }),
+    ]);
+    const client = makeLedgerClient();
+    const key = await ingestReviewCommentEvent(client as any, {
+      repoFullName: "org/repo",
+      headRepoFullName: "org/repo",
+      prNumber: 78,
+      branch: "fix/test",
+      url: "https://github.com/org/repo/pull/78",
+      title: "Fix test",
+      author: "itsmiso-ai",
+      commentBody:
+        'Info (tests): naming nit.\n<!-- ai-pr-reviewer:{"review_result":"findings","open_findings":[{"severity":"info","message":"naming nit"}]} -->',
+      commentId: "rc-726",
+      path: "tests/executor-admission-policy.test.ts",
+      line: 726,
+      actorLogin: ADV_REVIEWER,
+      commitId: ADV_HEAD,
+      headSha: ADV_HEAD,
+      threadResolved: false,
+      source: "sync",
+    });
+    expect(key).not.toBeNull();
+    expect(client.items).toHaveLength(1);
+    expect(client.items[0].reason).toBe("Review comment on tests/executor-admission-policy.test.ts:726");
+  });
+
+  it("never holds a CHANGES_REQUESTED review, whatever other reviewers approved", async () => {
+    setHoldMode();
+    advisoryReviewMocks.fetchPullRequestReviews.mockResolvedValue([
+      advLiveReview({ actor: ADV_HUMAN, id: 1, state: "APPROVED" }),
+      advLiveReview({ actor: ADV_REVIEWER, id: 2, state: "CHANGES_REQUESTED", commitId: ADV_HEAD }),
+    ]);
+    const client = makeLedgerClient();
+    const key = await ingestReviewEvent(client as any, {
+      ...ADV_APPROVED_REVIEW,
+      reviewId: "6421295036",
+      reviewState: "CHANGES_REQUESTED",
+      reviewBody: advApprovedReviewBody({ verdict: "request_changes" }),
+    });
+    expect(key).not.toBeNull();
+    expect(client.items).toHaveLength(1);
+  });
+
+  it("never holds a major or blocker item under an approval", async () => {
+    setHoldMode();
+    advisoryReviewMocks.fetchPullRequestReviews.mockResolvedValue([advLiveReview()]);
+    for (const severity of ["major", "blocker"]) {
+      const client = makeLedgerClient();
+      const key = await ingestReviewEvent(client as any, {
+        ...ADV_APPROVED_REVIEW,
+        reviewId: `sev-${severity}`,
+        reviewBody: advApprovedReviewBody({
+          items: [{ id: null, severity, message: "real bug" }],
+          items_total: 1,
+        }),
+      });
+      expect(key, severity).not.toBeNull();
+      expect(client.items).toHaveLength(1);
+    }
+  });
+
+  it("never holds unmet obligations or unresolved required checks under an approval", async () => {
+    setHoldMode();
+    advisoryReviewMocks.fetchPullRequestReviews.mockResolvedValue([advLiveReview()]);
+    const withObligation = makeLedgerClient();
+    expect(
+      await ingestReviewEvent(withObligation as any, {
+        ...ADV_APPROVED_REVIEW,
+        reviewId: "obl-1",
+        reviewBody: advApprovedReviewBody({
+          unresolved_review_obligations: [
+            { id: "ob1", source: "must_check", status: "unmet", cause: "tool-capability", text: "verify the migration" },
+          ],
+          unresolved_review_obligations_total: 1,
+        }),
+      }),
+    ).not.toBeNull();
+    const withChecks = makeLedgerClient();
+    expect(
+      await ingestReviewEvent(withChecks as any, {
+        ...ADV_APPROVED_REVIEW,
+        reviewId: "chk-1",
+        reviewBody: advApprovedReviewBody({
+          unresolved_required_checks: ["ci-lint"],
+          unresolved_required_checks_total: 1,
+        }),
+      }),
+    ).not.toBeNull();
+  });
+
+  it("never holds a finding whose approval binds to an older head (push invalidates)", async () => {
+    setHoldMode();
+    // The approval names the previous head; the PR has since moved.
+    advisoryReviewMocks.fetchPullRequestReviews.mockResolvedValue([
+      advLiveReview({ commitId: ADV_OTHER_HEAD }),
+    ]);
+    const client = makeLedgerClient();
+    const key = await ingestReviewEvent(client as any, ADV_APPROVED_REVIEW);
+    expect(key).not.toBeNull();
+    expect(client.items).toHaveLength(1);
+  });
+
+  it("never holds a late advisory event whose head the PR has moved past (#1901 review)", async () => {
+    setHoldMode();
+    // The event observed the previous head and its approval still binds that
+    // head, but the PR's LIVE head has moved: the suppression basis is gone,
+    // and the hand-out/recovery gates bind to the live head. The event
+    // dispatches exactly as before, and the released hold skips the reviews
+    // read entirely.
+    advisoryReviewMocks.fetchPullRequestHeadSha.mockResolvedValue(ADV_OTHER_HEAD);
+    advisoryReviewMocks.fetchPullRequestReviews.mockResolvedValue([advLiveReview()]);
+    const client = makeLedgerClient();
+    const key = await ingestReviewEvent(client as any, ADV_APPROVED_REVIEW);
+    expect(key).not.toBeNull();
+    expect(client.items).toHaveLength(1);
+    expect(advisoryReviewMocks.fetchPullRequestReviews).not.toHaveBeenCalled();
+  });
+
+  it("never holds when the live head is unreadable (#1901 review)", async () => {
+    setHoldMode();
+    advisoryReviewMocks.fetchPullRequestHeadSha.mockResolvedValue(null);
+    advisoryReviewMocks.fetchPullRequestReviews.mockResolvedValue([advLiveReview()]);
+    const client = makeLedgerClient();
+    const key = await ingestReviewEvent(client as any, ADV_APPROVED_REVIEW);
+    expect(key).not.toBeNull();
+    expect(client.items).toHaveLength(1);
+    expect(advisoryReviewMocks.fetchPullRequestReviews).not.toHaveBeenCalled();
+  });
+
+  it("holds when the live head matches the event head case-insensitively (#1901 review)", async () => {
+    setHoldMode();
+    advisoryReviewMocks.fetchPullRequestHeadSha.mockResolvedValue(ADV_HEAD.toUpperCase());
+    advisoryReviewMocks.fetchPullRequestReviews.mockResolvedValue([advLiveReview()]);
+    const client = makeLedgerClient();
+    const key = await ingestReviewEvent(client as any, ADV_APPROVED_REVIEW);
+    expect(key).toBeNull();
+    expect(client.items).toHaveLength(0);
+  });
+
+  it("never holds when another reviewer's changes request still stands", async () => {
+    setHoldMode();
+    advisoryReviewMocks.fetchPullRequestReviews.mockResolvedValue([
+      advLiveReview({ actor: ADV_HUMAN, id: 1 }),
+      advLiveReview({ actor: ADV_REVIEWER, id: 2, state: "CHANGES_REQUESTED" }),
+    ]);
+    const client = makeLedgerClient();
+    const key = await ingestReviewEvent(client as any, ADV_APPROVED_REVIEW);
+    expect(key).not.toBeNull();
+    expect(client.items).toHaveLength(1);
+  });
+
+  it("fails open on an unreadable forge, legacy telemetry, and unweighted prose", async () => {
+    setHoldMode();
+    // Unreadable forge: no approval facts, no suppression.
+    advisoryReviewMocks.fetchPullRequestReviews.mockResolvedValue(null);
+    const unreadable = makeLedgerClient();
+    expect(await ingestReviewEvent(unreadable as any, ADV_APPROVED_REVIEW)).not.toBeNull();
+
+    // Legacy telemetry without severities: no machine proof of advisory-only.
+    advisoryReviewMocks.fetchPullRequestReviews.mockResolvedValue([advLiveReview()]);
+    const legacy = makeLedgerClient();
+    expect(
+      await ingestReviewEvent(legacy as any, {
+        ...ADV_APPROVED_REVIEW,
+        reviewId: "legacy-1",
+        reviewBody: `<!-- ai-pr-reviewer:{"review_result":"findings","head_sha":"${ADV_HEAD}"} -->`,
+      }),
+    ).not.toBeNull();
+
+    // Prose-only inline finding: no machine surface weights it.
+    const prose = makeLedgerClient();
+    expect(
+      await ingestReviewCommentEvent(prose as any, {
+        repoFullName: "org/repo",
+        headRepoFullName: "org/repo",
+        prNumber: 79,
+        branch: "fix/test",
+        url: "https://github.com/org/repo/pull/79",
+        title: "Fix test",
+        author: "itsmiso-ai",
+        commentBody: "This test could be named more clearly.",
+        commentId: "rc-prose",
+        path: "tests/a.test.ts",
+        line: 1,
+        actorLogin: ADV_REVIEWER,
+        headSha: ADV_HEAD,
+        threadResolved: false,
+        source: "sync",
+      }),
+    ).not.toBeNull();
+  });
+
+  it("never holds a major inline finding under an approval", async () => {
+    setHoldMode();
+    advisoryReviewMocks.fetchPullRequestReviews.mockResolvedValue([
+      advLiveReview({ actor: ADV_HUMAN, id: 6394192735 }),
+    ]);
+    const client = makeLedgerClient();
+    const key = await ingestReviewCommentEvent(client as any, {
+      repoFullName: "org/repo",
+      headRepoFullName: "org/repo",
+      prNumber: 80,
+      branch: "fix/test",
+      url: "https://github.com/org/repo/pull/80",
+      title: "Fix test",
+      author: "itsmiso-ai",
+      commentBody:
+        '<!-- ai-pr-reviewer:{"review_result":"findings","open_findings":[{"severity":"major","message":"real bug"}]} -->',
+      commentId: "rc-major",
+      path: "tests/a.test.ts",
+      line: 1,
+      actorLogin: ADV_REVIEWER,
+      headSha: ADV_HEAD,
+      threadResolved: false,
+      source: "sync",
+    });
+    expect(key).not.toBeNull();
+    expect(client.items).toHaveLength(1);
+  });
+
+  it("never holds a truncated envelope whose unlisted severities are unknown", async () => {
+    setHoldMode();
+    advisoryReviewMocks.fetchPullRequestReviews.mockResolvedValue([advLiveReview()]);
+    const client = makeLedgerClient();
+    const key = await ingestReviewEvent(client as any, {
+      ...ADV_APPROVED_REVIEW,
+      reviewId: "trunc-1",
+      reviewBody: advApprovedReviewBody({ items_total: 3, items_truncated: true }),
+    });
+    expect(key).not.toBeNull();
+    expect(client.items).toHaveLength(1);
   });
 });
