@@ -1,0 +1,12 @@
+-- #1900: origin record for BLOCKED/human_decision holds. A no-change run
+-- arrives as a `blocked` report and settles the item BLOCKED mechanically,
+-- so recovery policy row 16 used to protect those machine-made holds as if
+-- a human owned them and fresh change-request evidence only ever gained the
+-- stale-disposition flag. This column records whether the hold is an
+-- explicit human/operator decision ("human") or a machine settlement through
+-- the report chain ("machine"). NULL = unrecorded (legacy row or non-BLOCKED
+-- row): recovery fails closed and row 16 holds it. Only a "machine" hold
+-- with no human-owned claimant and no live hand-out at the generation
+-- reactivates on fresh actionable change-request evidence (row 16a, charged
+-- and recovery-cooldown paced like row 8).
+ALTER TABLE "PrFixQueueItem" ADD COLUMN IF NOT EXISTS "blockedOrigin" TEXT;

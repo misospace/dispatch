@@ -188,6 +188,9 @@ export async function requeuePrFixItem(client: PrFixQueueClient, rawInput: Reque
       disposedAt: null,
       disposedEvidence: null,
       recoveryAppliedAt: null,
+      // #1900: the operator reset releases the hold; its origin record
+      // dies with it.
+      blockedOrigin: null,
       ...freshAttemptGeneration(),
       fixAttempts: 1,
       // Operator reset: the consecutive-stagnation budget restarts too (#1543).
