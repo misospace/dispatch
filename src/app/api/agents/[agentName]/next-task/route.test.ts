@@ -4495,6 +4495,21 @@ describe("GET /api/agents/[agentName]/next-task — approved-advisory hand-out h
     const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
     expect(body.type).toBe("followup-pr");
   });
+
+  it("hands the row out under hold mode without any forge read when the stored feedback carries no machine surface", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue(advApproval());
+    // Prose feedback carries no machine surface: the set is unprovable under
+    // ANY head binding, so the binding-agnostic floor skips both forge reads
+    // for a row that can never be held (#1901 review: per-poll cost).
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow(["This test could be named more clearly."])]);
+    const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
+    expect(body.type).toBe("followup-pr");
+    expect(body.prFixItem.id).toBe("prfix-901");
+    expect(mocks.gprsHeadSha).not.toHaveBeenCalled();
+    expect(mocks.gprsReviews).not.toHaveBeenCalled();
+  });
 });
 
 // ─── #1503: escalation-lane (frontier) exclusivity at hand-out ──────────────

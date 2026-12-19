@@ -17,9 +17,12 @@ import { approvedAdvisoryMode, approvedAdvisoryProofFromPublishedBodies, decideA
  * re-decides — a head move or a withdrawn approval releases it. Every read
  * fails open to a normal hand-out/reclaim: an unreadable head/reviews pair,
  * an unprovable evidence shape (no machine surface in the stored feedback),
- * or a mandatory finding proceeds exactly as before. The cheap stored-evidence
- * proof runs before the reviews read, so the second forge call is paid only
- * for a row the machine surface already proves advisory.
+ * or a mandatory finding proceeds exactly as before. A binding-agnostic floor
+ * runs before any forge read — a set unprovable under ANY head binding stays
+ * unprovable under the live head, so rows that can never be held pay nothing —
+ * and the bound stored-evidence proof runs before the reviews read, so the
+ * second forge call is paid only for a row the machine surface already proves
+ * advisory.
  *
  * #1901 review: the stored feedback carries publisher provenance
  * (`feedbackPublishers`, index-aligned), and a machine surface is suppression
@@ -35,6 +38,13 @@ export async function approvedAdvisoryRowHold(item: {
   feedbackPublishers?: (string | null)[] | null;
 }): Promise<boolean> {
   try {
+    // Binding-agnostic floor: a set unprovable under ANY head binding (no
+    // reviewer machine surface, no recorded publisher, unparseable surface)
+    // stays unprovable under the live head — skip the forge reads for rows
+    // that can never be held. Mandatory/advisory floors must proceed: head
+    // binding can skip a mandatory envelope, so only `!proven` short-circuits.
+    const floor = approvedAdvisoryProofFromPublishedBodies(item.feedback ?? [], item.feedbackPublishers ?? []);
+    if (!floor.proven) return false;
     const headSha = await fetchPullRequestHeadSha(item.repo, item.pr);
     if (!headSha) return false;
     const proof = approvedAdvisoryProofFromPublishedBodies(item.feedback ?? [], item.feedbackPublishers ?? [], headSha);

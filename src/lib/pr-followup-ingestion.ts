@@ -15,7 +15,7 @@ import { rebaseWorkItem } from "@/lib/pr-fix-rebase";
 import { extractFailureMarker, extractFailureWorkflow, isScanFailure } from "@/lib/ci-failure-ingestion";
 import { getConfiguredLanes, getEscalationLane } from "@/lib/lane-config";
 import { PARKED_COMMENT_MARKER, DISPATCH_FIX_REPLY_MARKER } from "@/lib/pr-fix-surfacing";
-import { fetchPullRequestReviews } from "@/lib/github-prs";
+import { fetchPullRequestHeadSha, fetchPullRequestReviews } from "@/lib/github-prs";
 import {
   conditionEvidenceKey,
   computeEvidenceContentSignature,
@@ -602,10 +602,10 @@ function reviewEventActionable(event: PrFollowupEvent): boolean {
  * #1901: the approved-advisory hold decision for one event. It runs only
  * under `hold` mode and only for review-surface events from a configured
  * reviewer publisher whose own machine surface proves every outstanding item
- * informational. The live-review read is paid only after that cheap
- * synchronous pre-check passes, and it fails open: an unreadable forge, an
- * unbound head, a standing change request, or an unproven item set never
- * suppresses — the event dispatches exactly as before.
+ * informational. The live head and review reads are paid only after that
+ * cheap synchronous pre-check passes, and they fail open: an unreadable head
+ * or forge, a head the PR has moved past, a standing change request, or an
+ * unproven item set never suppresses — the event dispatches exactly as before.
  */
 async function approvedAdvisoryHoldDecision(event: PrFollowupEvent): Promise<boolean> {
   if (approvedAdvisoryMode() !== "hold") return false;
@@ -624,6 +624,11 @@ async function approvedAdvisoryHoldDecision(event: PrFollowupEvent): Promise<boo
   // about the current head's findings (#1901: suppression never crosses heads).
   const proof = approvedAdvisoryProofFromBody(event.body, headSha);
   if (!proof.proven || !proof.advisory) return false;
+  // The event's head is a suppression basis only while it is still the PR's
+  // live head (the hand-out/recovery gates bind to the live head): a late
+  // event on a head the PR moved past dispatches as before. Unreadable → open.
+  const liveHeadSha = await fetchPullRequestHeadSha(event.repoFullName, event.prNumber);
+  if (!liveHeadSha || liveHeadSha.trim().toLowerCase() !== headSha.toLowerCase()) return false;
   const reviews = await fetchPullRequestReviews(event.repoFullName, event.prNumber);
   const approval = deriveAdvisoryApproval(
     reviews?.map((review) => ({

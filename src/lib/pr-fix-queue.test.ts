@@ -4877,6 +4877,24 @@ describe("approved-advisory reclaim hold (#1901)", () => {
     ).toBe(1);
   });
 
+  it("skips every advisory-gate forge read for a row whose stored feedback carries no machine surface (#1901 review)", async () => {
+    holdMode();
+    // The approval is live and the head readable: were the gate to consult
+    // them, the row would hold. The binding-agnostic floor proves the prose
+    // set unprovable under ANY head binding, so neither read is paid and the
+    // sweep reclaims exactly as before (#1901 review: per-sweep cost).
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue(advApprovalLive());
+    await seedStaleReviewRow(314, ["This test could be named more clearly."]);
+    const report = await reclaimStalePrFixHandouts(client, {
+      now: STALE_NOW_R,
+      isPrMergedOrClosed: async () => false,
+    });
+    expect(report.reclaimed).toBe(1);
+    expect(report.approvedAdvisoryHeld).toBe(0);
+    expect(githubPrsMocks.fetchPullRequestHeadSha).not.toHaveBeenCalled();
+    expect(githubPrsMocks.fetchPullRequestReviews).not.toHaveBeenCalled();
+  });
+
   it("never gates non-REVIEW_FEEDBACK rows", async () => {
     holdMode();
     githubPrsMocks.fetchPullRequestReviews.mockResolvedValue(advApprovalLive());
@@ -4921,6 +4939,8 @@ describe("approved-advisory reclaim hold (#1901)", () => {
     await seedStaleReviewRow(312, [ADV_AI_INFO]);
     // A legacy row (or any row whose bodies predate the provenance column):
     // the machine surface proves nothing, so the sweep fails open (#1901).
+    // The binding-agnostic floor proves the set unprovable before any forge
+    // read (#1901 review).
     client.items[0].feedbackPublishers = [];
     const report = await reclaimStalePrFixHandouts(client, {
       now: STALE_NOW_R,
@@ -4928,6 +4948,8 @@ describe("approved-advisory reclaim hold (#1901)", () => {
     });
     expect(report.reclaimed).toBe(1);
     expect(report.approvedAdvisoryHeld).toBe(0);
+    expect(githubPrsMocks.fetchPullRequestHeadSha).not.toHaveBeenCalled();
+    expect(githubPrsMocks.fetchPullRequestReviews).not.toHaveBeenCalled();
   });
 
   it("reclaims a row whose machine surface was published by a foreign publisher", async () => {
@@ -4936,7 +4958,8 @@ describe("approved-advisory reclaim hold (#1901)", () => {
     await seedStaleReviewRow(313, [ADV_AI_INFO]);
     // The look-alike attack (#1901 review): an advisory machine surface that
     // was not published by a configured reviewer is no suppression authority
-    // — the row reclaims exactly as before.
+    // — the row reclaims exactly as before, without paying the forge reads
+    // (#1901 review: the binding-agnostic floor skips them).
     client.items[0].feedbackPublishers = ["someone-else"];
     const report = await reclaimStalePrFixHandouts(client, {
       now: STALE_NOW_R,
@@ -4944,6 +4967,8 @@ describe("approved-advisory reclaim hold (#1901)", () => {
     });
     expect(report.reclaimed).toBe(1);
     expect(report.approvedAdvisoryHeld).toBe(0);
+    expect(githubPrsMocks.fetchPullRequestHeadSha).not.toHaveBeenCalled();
+    expect(githubPrsMocks.fetchPullRequestReviews).not.toHaveBeenCalled();
   });
 });
 

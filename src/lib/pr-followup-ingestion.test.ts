@@ -50,13 +50,23 @@ vi.mock("./pr-fix-queue", async (importOriginal) => {
 // event. The mock defaults to null (forge unreadable → the gate fails open),
 // so every pre-existing test in this file keeps its exact behavior; the #1901
 // block below programs the approval facts it needs.
+//
+// #1901 review: the gate also reads the PR's LIVE head and holds only while
+// the event's head is still it (a late event on a head the PR moved past
+// dispatches as before). The head mock defaults to the fixture head ADV_HEAD;
+// tests that move the head program the release.
 const advisoryReviewMocks = vi.hoisted(() => ({
   fetchPullRequestReviews: vi.fn(async (_repo: string, _pr: number): Promise<any[] | null> => null),
+  fetchPullRequestHeadSha: vi.fn(async (_repo: string, _pr: number): Promise<string | null> => "76cb576500000000000000000000000000000000"),
 }));
 
 vi.mock("./github-prs", async (importOriginal) => {
   const original = await importOriginal<typeof import("./github-prs")>();
-  return { ...original, fetchPullRequestReviews: advisoryReviewMocks.fetchPullRequestReviews };
+  return {
+    ...original,
+    fetchPullRequestReviews: advisoryReviewMocks.fetchPullRequestReviews,
+    fetchPullRequestHeadSha: advisoryReviewMocks.fetchPullRequestHeadSha,
+  };
 });
 
 
@@ -4552,6 +4562,8 @@ describe("approved-advisory hold mode (#1901)", () => {
     evidenceEnqueueInputs.length = 0;
     advisoryReviewMocks.fetchPullRequestReviews.mockReset();
     advisoryReviewMocks.fetchPullRequestReviews.mockResolvedValue(null);
+    advisoryReviewMocks.fetchPullRequestHeadSha.mockReset();
+    advisoryReviewMocks.fetchPullRequestHeadSha.mockResolvedValue(ADV_HEAD);
   });
 
   afterEach(() => {
@@ -4574,6 +4586,7 @@ describe("approved-advisory hold mode (#1901)", () => {
     expect(key).toBeNull();
     expect(client.items).toHaveLength(0);
     expect(evidenceEnqueueInputs).toHaveLength(0);
+    expect(advisoryReviewMocks.fetchPullRequestHeadSha).toHaveBeenCalledTimes(1);
     expect(advisoryReviewMocks.fetchPullRequestReviews).toHaveBeenCalledTimes(1);
   });
 
@@ -4747,6 +4760,43 @@ describe("approved-advisory hold mode (#1901)", () => {
     const key = await ingestReviewEvent(client as any, ADV_APPROVED_REVIEW);
     expect(key).not.toBeNull();
     expect(client.items).toHaveLength(1);
+  });
+
+  it("never holds a late advisory event whose head the PR has moved past (#1901 review)", async () => {
+    setHoldMode();
+    // The event observed the previous head and its approval still binds that
+    // head, but the PR's LIVE head has moved: the suppression basis is gone,
+    // and the hand-out/recovery gates bind to the live head. The event
+    // dispatches exactly as before, and the released hold skips the reviews
+    // read entirely.
+    advisoryReviewMocks.fetchPullRequestHeadSha.mockResolvedValue(ADV_OTHER_HEAD);
+    advisoryReviewMocks.fetchPullRequestReviews.mockResolvedValue([advLiveReview()]);
+    const client = makeLedgerClient();
+    const key = await ingestReviewEvent(client as any, ADV_APPROVED_REVIEW);
+    expect(key).not.toBeNull();
+    expect(client.items).toHaveLength(1);
+    expect(advisoryReviewMocks.fetchPullRequestReviews).not.toHaveBeenCalled();
+  });
+
+  it("never holds when the live head is unreadable (#1901 review)", async () => {
+    setHoldMode();
+    advisoryReviewMocks.fetchPullRequestHeadSha.mockResolvedValue(null);
+    advisoryReviewMocks.fetchPullRequestReviews.mockResolvedValue([advLiveReview()]);
+    const client = makeLedgerClient();
+    const key = await ingestReviewEvent(client as any, ADV_APPROVED_REVIEW);
+    expect(key).not.toBeNull();
+    expect(client.items).toHaveLength(1);
+    expect(advisoryReviewMocks.fetchPullRequestReviews).not.toHaveBeenCalled();
+  });
+
+  it("holds when the live head matches the event head case-insensitively (#1901 review)", async () => {
+    setHoldMode();
+    advisoryReviewMocks.fetchPullRequestHeadSha.mockResolvedValue(ADV_HEAD.toUpperCase());
+    advisoryReviewMocks.fetchPullRequestReviews.mockResolvedValue([advLiveReview()]);
+    const client = makeLedgerClient();
+    const key = await ingestReviewEvent(client as any, ADV_APPROVED_REVIEW);
+    expect(key).toBeNull();
+    expect(client.items).toHaveLength(0);
   });
 
   it("never holds when another reviewer's changes request still stands", async () => {
