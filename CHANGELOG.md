@@ -1,5 +1,51 @@
 # Changelog
 
+## [0.5.79](https://github.com/misospace/dispatch/compare/v0.5.78...v0.5.79) (2026-12-19)
+
+
+### Features
+
+* **deps:** update dependency jsdom (31.2.0 → 31.3.0) ([#1863](https://github.com/misospace/dispatch/issues/1863)) ([5685f0b](https://github.com/misospace/dispatch/commit/5685f0b934d1ee287c3bbd0cb60d45fe8efc7994))
+* **deps:** update dependency lucide-react (1.91.0 → 1.92.0) ([#1874](https://github.com/misospace/dispatch/issues/1874)) ([c2dc21e](https://github.com/misospace/dispatch/commit/c2dc21ee43c6daa7b395d7b95847037ded3cac50))
+* **deps:** update dependency lucide-react (1.92.0 → 1.93.0) ([#1888](https://github.com/misospace/dispatch/issues/1888)) ([7e5743f](https://github.com/misospace/dispatch/commit/7e5743f62200d80a34264d528c8a28cc31b6a92e))
+* **deps:** update dependency lucide-react (1.93.0 → 1.94.0) ([#1891](https://github.com/misospace/dispatch/issues/1891)) ([eb19a26](https://github.com/misospace/dispatch/commit/eb19a269c5f34b175d85768612e834edfe4c7c25))
+* **groomer:** add an authenticated undo endpoint for applied mutations ([#1738](https://github.com/misospace/dispatch/issues/1738)) ([#1845](https://github.com/misospace/dispatch/issues/1845)) ([c0b6899](https://github.com/misospace/dispatch/commit/c0b68993d9aaf9e6a73e3499280b67b9d31d1094))
+* **groomer:** add an authenticated undo-preview endpoint for applied mutations ([#1737](https://github.com/misospace/dispatch/issues/1737)) ([#1846](https://github.com/misospace/dispatch/issues/1846)) ([ee84a12](https://github.com/misospace/dispatch/commit/ee84a1294c6750cc7c13ab164447b0e16301b81a))
+* **groomer:** add undo control and undo docs to the operator UI ([#1739](https://github.com/misospace/dispatch/issues/1739)) ([#1869](https://github.com/misospace/dispatch/issues/1869)) ([bde023e](https://github.com/misospace/dispatch/commit/bde023e059691adc2605c2acb483d0a2fe489600))
+* **pr-fix-queue:** separate rebase lane eligibility from the rebase-executor claimant exclusion for an explicit dual-role agent ([#1701](https://github.com/misospace/dispatch/issues/1701)) ([#1873](https://github.com/misospace/dispatch/issues/1873)) ([67c87a4](https://github.com/misospace/dispatch/commit/67c87a46619900f2a9192d36117d7d61c482d43e))
+
+
+### Bug Fixes
+
+* **deps:** update dependency @modelcontextprotocol/sdk (1.32.2 → 1.32.3) ([#1895](https://github.com/misospace/dispatch/issues/1895)) ([401b68c](https://github.com/misospace/dispatch/commit/401b68c757d8d10aa61c667718c3d0a1ee9d513f))
+* **deps:** update dependency @radix-ui/react-slot (1.5.3 → 1.5.4) ([#1896](https://github.com/misospace/dispatch/issues/1896)) ([9cfc7d4](https://github.com/misospace/dispatch/commit/9cfc7d4344a8329b233bea66890b782de6cdc198))
+* **deps:** update dependency @types/react (19.3.3 → 19.3.4) ([#1872](https://github.com/misospace/dispatch/issues/1872)) ([f8946b0](https://github.com/misospace/dispatch/commit/f8946b086e7a0215ed04545017be330877d7690f))
+* **deps:** update dependency astro (7.5.1 → 7.5.2) ([#1884](https://github.com/misospace/dispatch/issues/1884)) ([b39764b](https://github.com/misospace/dispatch/commit/b39764b256ed0c34433207913b50f21ff7edeb56))
+* **deps:** update dependency eslint-config-next (16.5.1 → 16.5.2) ([#1885](https://github.com/misospace/dispatch/issues/1885)) ([2f50b06](https://github.com/misospace/dispatch/commit/2f50b06ae7c72aea37278b37a1cee66990b8bb3a))
+* **deps:** update dependency eslint-config-next (16.5.2 → 16.5.3) ([#1889](https://github.com/misospace/dispatch/issues/1889)) ([3d6e265](https://github.com/misospace/dispatch/commit/3d6e2652e66ba0967d88aed1d518d00fa38c6972))
+* **deps:** update dependency next (16.5.1 → 16.5.2) ([#1886](https://github.com/misospace/dispatch/issues/1886)) ([e093fb7](https://github.com/misospace/dispatch/commit/e093fb73f32c934b49d4ec9e383feba17edef14e))
+* **deps:** update dependency next (16.5.2 → 16.5.3) ([#1890](https://github.com/misospace/dispatch/issues/1890)) ([3cb5386](https://github.com/misospace/dispatch/commit/3cb5386c8fb4842936588bd1319facd3ed4025b2))
+* **deps:** update node.js (26.15.0 → v26.15.1) ([#1892](https://github.com/misospace/dispatch/issues/1892)) ([3bf89ca](https://github.com/misospace/dispatch/commit/3bf89ca443f4a651888203f8b389e96b27c6b38b))
+* **groomer:** return 401 for unauthenticated undo-preview requests ([#1880](https://github.com/misospace/dispatch/issues/1880)) ([eac0d8e](https://github.com/misospace/dispatch/commit/eac0d8ee27d3694b0407737e724bb66b2cae6ad0))
+* **mcp:** prevent claim_work from leaking a live claim when the status update fails ([#1878](https://github.com/misospace/dispatch/issues/1878)) ([05e5fb8](https://github.com/misospace/dispatch/commit/05e5fb8581288d84e26bda04b29487e3fd76e785))
+* **pr-fix:** configurable suppression of advisory findings under a current-head approval ([#1901](https://github.com/misospace/dispatch/issues/1901)) ([#1904](https://github.com/misospace/dispatch/issues/1904)) ([38f836e](https://github.com/misospace/dispatch/commit/38f836e9c38a450241b71a98eaa71338ed07dc45))
+* **pr-fix:** retire the ended attempt's hand-out at settlement ([#1864](https://github.com/misospace/dispatch/issues/1864)) ([#1866](https://github.com/misospace/dispatch/issues/1866)) ([e66cc3c](https://github.com/misospace/dispatch/commit/e66cc3c4383745ee0dfbf30de2794c995d5a59c3))
+* **pr-fix:** roll back the dispatch stamp on post-stamp next-task refusals ([#1867](https://github.com/misospace/dispatch/issues/1867)) ([#1868](https://github.com/misospace/dispatch/issues/1868)) ([d5deba5](https://github.com/misospace/dispatch/commit/d5deba534109031ef360ef8b25ecf21fc8db001d))
+
+
+### Chores
+
+* **audit:** index AuditLog (issueId, action, createdAt DESC) for the undo receipt lookup ([#1857](https://github.com/misospace/dispatch/issues/1857)) ([#1858](https://github.com/misospace/dispatch/issues/1858)) ([0b3f2a7](https://github.com/misospace/dispatch/commit/0b3f2a7134b8b6bbb2af9528f57ab5cd6116734e))
+* **ci:** migrate Kanmon to v4 ([#1899](https://github.com/misospace/dispatch/issues/1899)) ([0dfb885](https://github.com/misospace/dispatch/commit/0dfb885165da422e570363f9f285e968801b5bfa))
+* **db:** reconcile remaining schema/migration drift: four defaults + TIMESTAMPTZ annotations ([#1860](https://github.com/misospace/dispatch/issues/1860)) ([#1862](https://github.com/misospace/dispatch/issues/1862)) ([9fda415](https://github.com/misospace/dispatch/commit/9fda4156af9e2bbcf87b813b8666ed25bc745db8))
+* **db:** reconcile schema/migration drift: five declared AgentRun/Lease indexes ([#1859](https://github.com/misospace/dispatch/issues/1859)) ([#1861](https://github.com/misospace/dispatch/issues/1861)) ([0d61cda](https://github.com/misospace/dispatch/commit/0d61cda53243a8b82c97fb795ba1cbc468f2de11))
+* **deps:** lock file maintenance ([#1870](https://github.com/misospace/dispatch/issues/1870)) ([3b07825](https://github.com/misospace/dispatch/commit/3b07825fb616da675da19806094c9163912b2749))
+
+
+### Refactors
+
+* **pr-fix-queue:** drop dead review-evidence helper, hoist invariant audit strings ([#1882](https://github.com/misospace/dispatch/issues/1882)) ([1f08ddd](https://github.com/misospace/dispatch/commit/1f08ddd22393f3dc27cad3ddd52a426062bdc266))
+
 ## [0.5.78](https://github.com/misospace/dispatch/compare/v0.5.77...v0.5.78) (2026-12-13)
 
 
