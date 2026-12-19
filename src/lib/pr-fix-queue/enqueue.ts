@@ -536,6 +536,13 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
               hasValidExternalWait:
                 snapshot.status === "WAITING_EXTERNAL" ? !!parseStoredExternalWait(snapshot.externalWait) : false,
               freshEvidence,
+              // #1900 row 16a kind gate: only reviewer feedback (the ledger's
+              // text-bearing kinds) reopens a machine no-change hold; a check
+              // run, merge condition, or unknown kind fails closed to row 16.
+              changeRequestEvidence:
+                evidenceKind === "review" ||
+                evidenceKind === "review_comment" ||
+                evidenceKind === "comment",
               // #1253 control 8: a REACTIVATION requires durable-ledger
               // provenance — an observation the pre-#1249 cache semantics
               // call fresh but no ledger row recorded cannot mint one. The

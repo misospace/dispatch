@@ -39,10 +39,13 @@
  *   the report chain settled mechanically (`blockedOrigin: "machine"` — no
  *   recorded human/operator decision, no human-owned claimant, no live
  *   hand-out at the generation) reactivates on fresh actionable
- *   change-request evidence after the recovery cooldown — charged, one
- *   fresh generation, like row 8. Every gate fails closed to the row 16
- *   hold: unrecorded origin, a human-owned claimant, or a live writer all
- *   keep the hold.
+ *   change-request evidence (`review`/`review_comment`/`comment` kind —
+ *   reviewer feedback, not a check run or merge condition) after the
+ *   recovery cooldown — charged, one fresh generation, like row 8. Every
+ *   gate fails closed to the row 16 hold: unrecorded origin, a human-owned
+ *   claimant, a live writer, or non-change-request evidence (fresh CI or
+ *   merge-state observation, unknown kind) all keep the hold, with the
+ *   evidence surfaced as a stale disposition.
  * - row 19 — STALE/IGNORED: terminal; hold, never flag, operator-only.
  *
  * Negative controls honored (design doc):
@@ -159,6 +162,15 @@ export interface RecoveryEvaluationInput {
    * never timestamps on this row.
    */
   freshEvidence: boolean;
+  /**
+   * The observation is reviewer change-request feedback (`review`,
+   * `review_comment` or `comment` evidence kind — the ledger's text-bearing
+   * kinds), not a check run or merge condition. Row 16a (#1900) reopens a
+   * machine-origin hold only on change-request evidence; every other kind —
+   * including an unknown/absent kind — fails closed to the row 16 hold with
+   * the evidence surfaced as a stale disposition.
+   */
+  changeRequestEvidence?: boolean;
   /**
    * Whether the observation carries durable-ledger provenance (#1249):
    * `ledgerView.records` in enqueue terms — the caller actually recorded a
@@ -278,8 +290,15 @@ function decideRecovery(input: RecoveryEvaluationInput): RecoveryDecision {
     // evidence is new work. It reactivates exactly like a budget-available
     // PARKED (row 8): charged, cooldown-paced, one fresh generation.
     // Every gate fails closed to the row 16 hold: an unrecorded or human
-    // origin, a human-owned claimant, or a live writer all keep the hold.
+    // origin, a human-owned claimant, a live writer, or evidence that is
+    // not reviewer change-request feedback all keep the hold.
     if (input.blockedOrigin === "machine" && !input.humanOwned && !input.activeHandout) {
+      if (!input.changeRequestEvidence) {
+        return HOLD(
+          "Fresh actionable evidence arrived while BLOCKED (machine no-change hold) but is not reviewer change-request feedback; surfaced as a stale disposition, not reopened (#1900).",
+          true,
+        );
+      }
       // Cooldown anchor: the same latest-hold-timestamp rule as row 8 — a
       // re-park's fresh `disposedAt` re-arms the cooldown even when a
       // previous cycle's `recoveryAppliedAt` survives it.

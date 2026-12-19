@@ -115,6 +115,7 @@ describe("evaluateRecovery — BLOCKED machine no-change hold (row 16a, #1900)",
     status: "BLOCKED",
     outcome: "human_decision",
     blockedOrigin: "machine",
+    changeRequestEvidence: true,
   } as const;
 
   it("reactivates charged on fresh change-request evidence after the cooldown", () => {
@@ -151,6 +152,16 @@ describe("evaluateRecovery — BLOCKED machine no-change hold (row 16a, #1900)",
   it("holds without flagging on duplicate evidence, regardless of the cooldown", () => {
     const decision = evaluateRecovery(base({ ...machine, freshEvidence: false }));
     expect(decision).toMatchObject({ action: "hold", charged: false, setStaleDisposition: false });
+  });
+
+  it("holds and flags fresh evidence that is not reviewer change-request feedback (kind gate)", () => {
+    // A fresh CI failure or merge condition is not a change request: the
+    // hold stays, the evidence is only surfaced (docs row 16a).
+    for (const changeRequestEvidence of [false, undefined]) {
+      const decision = evaluateRecovery(base({ ...machine, changeRequestEvidence }));
+      expect(decision).toMatchObject({ action: "hold", charged: false, setStaleDisposition: true });
+      expect(decision.reason).toContain("not reviewer change-request feedback");
+    }
   });
 
   it("fails closed to the row 16 hold on a recorded operator decision (control 13)", () => {

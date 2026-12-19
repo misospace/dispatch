@@ -720,6 +720,32 @@ describe("machine no-change BLOCKED hold reactivation (row 16a, #1900)", () => {
     expect(row.staleDisposition).toBe(true);
   });
 
+  it("a fresh non-change-request observation surfaces without reopening (row 16a kind gate)", async () => {
+    // Row 16a reopens only on reviewer change-request feedback. A fresh
+    // failing check (or merge condition) after the cooldown is surfaced as
+    // a stale disposition, not a charged reopen.
+    await seedMachineBlocked({ disposedAt: new Date(Date.now() - 7 * HOUR) });
+    const row = await enqueuePrFixItem(client, {
+      repo: "acme/widgets",
+      pr: 7,
+      lane: "NORMAL",
+      type: "CI_FAILURE",
+      reason: "CI failing: unit-tests",
+      feedback: "job failed",
+      headSha: "aaa1",
+      evidenceKey: "check_run:acme/widgets#7:ci-9",
+      evidenceKind: "check_run",
+      evidenceVersion: "head=aaa1|status=completed|conclusion=failure",
+      evidenceActionable: true,
+      evidenceHeadSha: "aaa1",
+    });
+    expect(row.status).toBe("BLOCKED");
+    expect(row.generation).toBe(1);
+    expect(row.fixAttempts).toBe(1);
+    expect(row.staleDisposition).toBe(true);
+    expect(row.blockedOrigin).toBe("machine");
+  });
+
   it("bounds the reactivation at the stagnation cap (row 9 semantics)", async () => {
     await seedMachineBlocked({
       stagnationCount: 4,
