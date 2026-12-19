@@ -506,11 +506,16 @@ export async function requeuePrFix(input: {
 //
 // Tuning rule: raise this bound to at least the exploration budget
 // (DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS, else the DISPATCH_GROOMER_CONTEXT_MODE
-// preset or window-derived value, 300s max) plus twice the groomer LLM cap
-// (DISPATCH_GROOMER_TIMEOUT_MS, else its context-scaled default, 300s max).
+// preset or window-derived value) plus twice the groomer LLM cap
+// (DISPATCH_GROOMER_TIMEOUT_MS, else its context-scaled default). The 300s
+// ceilings are the computed defaults only: an explicit value for either server
+// knob is not clamped above, so size this bound from the numbers you configure.
 // So DISPATCH_GROOMER_CONTEXT_MODE=large, a declared model window, or a raised
 // DISPATCH_GROOMER_TIMEOUT_MS all require raising this bound to match. It stays
-// independently tunable without re-loosening every other call.
+// independently tunable without re-loosening every other call. The shipped
+// default tracks the default stage sum, not the ceiling configuration: a bound
+// sized for the largest possible server budget would hang a stalled call for
+// minutes on every deployment.
 const DEFAULT_MCP_GROOMER_RUN_TIMEOUT_MS = 390_000;
 const MCP_GROOMER_RUN_TIMEOUT_ENV = "DISPATCH_MCP_GROOMER_TIMEOUT_MS";
 
