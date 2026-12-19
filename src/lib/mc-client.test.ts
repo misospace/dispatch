@@ -751,7 +751,7 @@ describe("claimWork with refreshBeforeClaim", () => {
     const result = await claimWork("org/repo", 42, "test-agent");
 
     expect(result.issueId).toBe("issue-cuid-1");
-    expect(result.taskContract).toContain("was not in cache");
+    expect(result.taskContract).toContain("was refreshed from GitHub");
   });
 
   it("does not refresh when refreshBeforeClaim is false", async () => {
@@ -811,8 +811,8 @@ describe("claimWork with refreshBeforeClaim", () => {
     expect(fetchMock.mock.calls[0][0]).toContain("/api/issues/refresh");
     expect(fetchMock.mock.calls[1][0]).toContain("/api/issues?repo=org%2Frepo");
     expect(result.issueId).toBe("issue-cuid-1");
-    // No cache-miss note: the issue was in the cache
-    expect(result.taskContract).not.toContain("was not in cache");
+    // No refresh note: the issue was in the cache and no retry happened
+    expect(result.taskContract).not.toContain("was refreshed from GitHub");
   });
 
   it("still attempts to claim when the pre-claim refresh fails", async () => {
@@ -828,6 +828,46 @@ describe("claimWork with refreshBeforeClaim", () => {
 
     const result = await claimWork("org/repo", 42, "test-agent");
     expect(result.issueId).toBe("issue-cuid-1");
+  });
+
+  it("gives a transient 500 from the first resolve one refresh-and-retry (#1876)", async () => {
+    const { claimWork } = await import("./mc-client");
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // pre-claim refresh
+      .mockResolvedValueOnce(errorResponse("server error", 500)) // first resolve: transient 500
+      .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // retry refresh
+      .mockResolvedValueOnce(jsonResponse([mockIssue])) // retry resolve
+      .mockResolvedValueOnce(jsonResponse([mockIssue])) // resolve (inside claimIssue)
+      .mockResolvedValueOnce(jsonResponse({ success: true, labels: [] })); // claim
+    fetchMock.mockResolvedValueOnce(jsonResponse([mockIssue])); // resolve (inside setIssueStatus)
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ success: true, status: "status/in-progress", labels: [] }),
+    ); // set status
+
+    const result = await claimWork("org/repo", 42, "test-agent");
+
+    expect(result.issueId).toBe("issue-cuid-1");
+    expect(fetchMock).toHaveBeenCalledTimes(8);
+  });
+
+  it("surfaces a persistent 500 as itself, not a 'not found after refresh' 404 (#1876)", async () => {
+    const { claimWork } = await import("./mc-client");
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // pre-claim refresh
+      .mockResolvedValueOnce(errorResponse("server error", 500)) // first resolve: 500
+      .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // retry refresh
+      .mockResolvedValueOnce(errorResponse("server error", 500)); // retry resolve: still 500
+
+    const error = (await claimWork("org/repo", 42, "test-agent").catch((e: unknown) => e)) as {
+      message?: string;
+      statusCode?: number | null;
+    };
+
+    expect(error.message).toMatch(/server error/);
+    expect(error.message).not.toMatch(/after refresh/);
+    expect(error.statusCode).toBe(500);
   });
 });
 
@@ -955,6 +995,22 @@ describe("mcFetch timeout (#1876)", () => {
     expect(mcFetchTimeoutMs()).toBe(30_000);
   });
 
+  it("normalizes fractional and oversized values into the supported integer range", async () => {
+    const { mcFetchTimeoutMs } = await import("./mc-client");
+    // AbortSignal.timeout rejects a fractional delay with a RangeError.
+    process.env.DISPATCH_MCP_TIMEOUT_MS = "1000.5";
+    expect(mcFetchTimeoutMs()).toBe(1_000);
+    expect(() => AbortSignal.timeout(mcFetchTimeoutMs())).not.toThrow();
+    process.env.DISPATCH_MCP_TIMEOUT_MS = "45000.75";
+    expect(mcFetchTimeoutMs()).toBe(45_000);
+    // >= 2^31 overflows the 32-bit timer down to 1ms; >= 2^32 throws RangeError.
+    process.env.DISPATCH_MCP_TIMEOUT_MS = "2147483648";
+    expect(mcFetchTimeoutMs()).toBe(2_147_483_647);
+    process.env.DISPATCH_MCP_TIMEOUT_MS = "4294967296";
+    expect(mcFetchTimeoutMs()).toBe(2_147_483_647);
+    expect(() => AbortSignal.timeout(mcFetchTimeoutMs())).not.toThrow();
+  });
+
   it("passes an AbortSignal on every outgoing request", async () => {
     const { listIssues } = await import("./mc-client");
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse([]));
@@ -1031,15 +1087,88 @@ describe("mcFetch timeout (#1876)", () => {
     await expect(listIssues()).rejects.toThrow(/terminated/);
   });
 
+  it("rethrows a caller abort that beats the bound instead of reporting a timeout", async () => {
+    const { mcFetch } = await import("./mc-client");
+    process.env.DISPATCH_MCP_TIMEOUT_MS = "10"; // floored to 1000ms
+    const controller = new AbortController();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(stalledFetch());
+
+    const promise = mcFetch("/api/issues", { method: "GET", signal: controller.signal });
+    setTimeout(() => controller.abort(), 50); // well before the bound fires
+
+    const error = (await promise.catch((e: unknown) => e)) as { name?: string; message?: string };
+    expect(error.name).not.toBe("DispatchClientError");
+    expect(error.message ?? "").not.toMatch(/timed out/);
+  });
+
+  it("rethrows an unrelated failure that lands after the bound fired", async () => {
+    const { listIssues } = await import("./mc-client");
+    process.env.DISPATCH_MCP_TIMEOUT_MS = "10"; // floored to 1000ms
+
+    // The bound fires at 1000ms, but the request fails with a network error at
+    // 1100ms: the failure is not the bound's abort, so it is not a timeout.
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      () =>
+        new Promise<Response>((_resolve, reject) => {
+          setTimeout(() => reject(new TypeError("connection reset")), 1_100);
+        }),
+    );
+
+    await expect(listIssues()).rejects.toThrow(/connection reset/);
+  });
+
+  it("normalizes a bound timeout during body read even when the caller aborts after the bound won", async () => {
+    const { mcJson } = await import("./mc-client");
+    process.env.DISPATCH_MCP_TIMEOUT_MS = "10"; // floored to 1000ms
+    const controller = new AbortController();
+
+    // Headers arrive; the body stalls. The bound fires at 1000ms and the body
+    // read settles 100ms later — after the caller aborts at 1050ms. The first
+    // cause is still the bound's, so the clear timeout error must win over the
+    // caller's later abort.
+    vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) => {
+      const signal = init?.signal;
+      if (!signal) {
+        return Promise.reject(new Error("fetch called without a signal"));
+      }
+      const response = {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: () =>
+          new Promise<string>((_resolve, reject) => {
+            if (signal.aborted) {
+              reject(signal.reason);
+              return;
+            }
+            signal.addEventListener("abort", () => {
+              setTimeout(() => reject(signal.reason), 100);
+            });
+          }),
+      };
+      return Promise.resolve(response as unknown as Response);
+    });
+
+    setTimeout(() => controller.abort(), 1_050);
+
+    await expect(
+      mcJson<unknown>("/api/issues", { method: "GET", signal: controller.signal }),
+    ).rejects.toThrow(/timed out after 1000ms.*DISPATCH_MCP_TIMEOUT_MS/);
+  });
+
   it("propagates a resolve timeout as a timeout, not a 'not found after refresh' 404", async () => {
     const { claimWork } = await import("./mc-client");
     process.env.DISPATCH_MCP_TIMEOUT_MS = "10"; // floored to 1000ms
 
-    vi.spyOn(globalThis, "fetch").mockImplementation(stalledFetch());
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(stalledFetch());
 
     await expect(claimWork("org/repo", 42, "test-agent")).rejects.toThrow(
       /timed out after 1000ms.*DISPATCH_MCP_TIMEOUT_MS/,
     );
+    // A timeout does not earn the refresh-and-retry: the best-effort pre-claim
+    // refresh plus the first resolve only, no second round.
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("propagates a timeout in the retry's second resolve, not a 'not found after refresh' 404", async () => {

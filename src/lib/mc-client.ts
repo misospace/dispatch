@@ -127,12 +127,16 @@ export function getDispatchConfig(): { baseUrl: string; token: string } {
 
 const DEFAULT_MCP_FETCH_TIMEOUT_MS = 30_000;
 const MCP_FETCH_TIMEOUT_FLOOR_MS = 1_000;
+// AbortSignal.timeout accepts only integers in [0, 2^31 - 1]: fractional or
+// >= 2^32 values throw RangeError, and values >= 2^31 overflow the 32-bit
+// timer down to 1ms. Clamp the env value into that supported range.
+const MCP_FETCH_TIMEOUT_MAX_MS = 2_147_483_647;
 
-/** #1876: per-request bound on every Dispatch HTTP call, configurable via `DISPATCH_MCP_TIMEOUT_MS` (floored at 1s). */
+/** #1876: per-request bound on every Dispatch HTTP call, configurable via `DISPATCH_MCP_TIMEOUT_MS` (floored at 1s, capped at the AbortSignal.timeout maximum, normalized to an integer). */
 export function mcFetchTimeoutMs(): number {
   const raw = Number(process.env.DISPATCH_MCP_TIMEOUT_MS);
   if (!Number.isFinite(raw) || raw <= 0) return DEFAULT_MCP_FETCH_TIMEOUT_MS;
-  return Math.max(raw, MCP_FETCH_TIMEOUT_FLOOR_MS);
+  return Math.min(Math.max(Math.floor(raw), MCP_FETCH_TIMEOUT_FLOOR_MS), MCP_FETCH_TIMEOUT_MAX_MS);
 }
 
 /**
@@ -145,7 +149,50 @@ function thrownName(error: unknown): string {
   return typeof name === "string" ? name : "";
 }
 
-export async function mcFetch(path: string, options: RequestInit): Promise<Response> {
+interface McFetchBound {
+  timeoutMs: number;
+  timeoutSignal: AbortSignal;
+  signal: AbortSignal;
+}
+
+/**
+ * #1876: one bound per request, captured once so the same timeout and composed
+ * signal cover the fetch and the response-body read. A caller-supplied signal
+ * is composed, never replaced; `AbortSignal.any` propagates whichever abort
+ * happens first as the composed signal's reason.
+ */
+function createMcFetchBound(options: RequestInit): McFetchBound {
+  const timeoutMs = mcFetchTimeoutMs();
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signal = options.signal
+    ? AbortSignal.any([options.signal, timeoutSignal])
+    : timeoutSignal;
+  return { timeoutMs, timeoutSignal, signal };
+}
+
+/**
+ * #1876: normalize only when the bound won the race and the failure is that
+ * abort — the composed signal's first reason is the timeout's, and the thrown
+ * failure is that reason. A caller abort that fired first, or an unrelated
+ * failure that merely lands after the bound fired, propagates unchanged.
+ */
+function isBoundTimeoutFailure(error: unknown, bound: McFetchBound): boolean {
+  if (!bound.timeoutSignal.aborted) return false;
+  if (bound.signal.reason !== bound.timeoutSignal.reason) return false;
+  return error === bound.signal.reason || thrownName(error) === "TimeoutError";
+}
+
+function mcTimeoutError(path: string, bound: McFetchBound): DispatchClientError {
+  return new DispatchClientError(
+    `Dispatch request ${path} timed out after ${bound.timeoutMs}ms (DISPATCH_MCP_TIMEOUT_MS).`,
+  );
+}
+
+async function mcFetchWithBound(
+  path: string,
+  options: RequestInit,
+  bound: McFetchBound,
+): Promise<Response> {
   const { baseUrl, token } = getDispatchConfig();
   const url = `${baseUrl}${path}`;
 
@@ -161,40 +208,38 @@ export async function mcFetch(path: string, options: RequestInit): Promise<Respo
 
   // #1876: bound every request so a stalled Dispatch connection cannot hang the
   // MCP server; composed with any caller-supplied signal.
-  const timeoutMs = mcFetchTimeoutMs();
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  const signals = options.signal ? [options.signal, timeoutSignal] : [timeoutSignal];
-
   try {
     return await fetch(url, {
       ...options,
       headers,
-      signal: AbortSignal.any(signals),
+      signal: bound.signal,
     });
   } catch (error) {
-    if (timeoutSignal.aborted) {
-      throw new DispatchClientError(
-        `Dispatch request ${path} timed out after ${timeoutMs}ms (DISPATCH_MCP_TIMEOUT_MS).`,
-      );
+    if (isBoundTimeoutFailure(error, bound)) {
+      throw mcTimeoutError(path, bound);
     }
     throw error;
   }
 }
 
-async function mcJson<T>(path: string, options: RequestInit): Promise<T> {
-  const response = await mcFetch(path, options);
+export async function mcFetch(path: string, options: RequestInit): Promise<Response> {
+  return mcFetchWithBound(path, options, createMcFetchBound(options));
+}
 
-  // #1876: fetch resolves when headers arrive, so the bound must stay armed
-  // through body consumption. The composed signal aborts with `TimeoutError`
-  // only when our bound fired; a caller cancel keeps its own reason.
+// Exported for the #1876 body-guard classification tests: the bound must stay
+// armed through body consumption under the same composed signal as the fetch.
+export async function mcJson<T>(path: string, options: RequestInit): Promise<T> {
+  const bound = createMcFetchBound(options);
+  const response = await mcFetchWithBound(path, options, bound);
+
+  // #1876: fetch resolves when headers arrive, so the shared bound classifies
+  // a body-read abort the same way it classifies a fetch abort.
   let text: string;
   try {
     text = await response.text();
   } catch (error) {
-    if (thrownName(error) === "TimeoutError" && !options.signal?.aborted) {
-      throw new DispatchClientError(
-        `Dispatch request ${path} timed out after ${mcFetchTimeoutMs()}ms (DISPATCH_MCP_TIMEOUT_MS).`,
-      );
+    if (isBoundTimeoutFailure(error, bound)) {
+      throw mcTimeoutError(path, bound);
     }
     throw error;
   }
@@ -485,9 +530,10 @@ export async function claimWork(
   try {
     resolved = await resolveIssue(repoFullName, issueNumber);
   } catch (error) {
-    // #1876: only a cache-miss 404 earns the refresh-and-retry; a timeout
-    // (statusCode null) or other error propagates unchanged, not as a 404.
-    if (!refreshEnabled || !(error instanceof DispatchClientError) || error.statusCode !== 404) {
+    // #1876: a server-reported error (404 cache miss, transient 5xx) earns one
+    // refresh-and-retry; a timeout (statusCode null) or a non-client error
+    // propagates unchanged instead of tripling the wait on a stalled server.
+    if (!refreshEnabled || !(error instanceof DispatchClientError) || error.statusCode === null) {
       throw error;
     }
 
@@ -541,7 +587,7 @@ Lane: ${resolved.lane || getClaimableLanes()[0]?.id || "local"}
 Status: ${status}
 Labels: ${statusResult.labels.join(", ") || "none"}
 Agent: ${resolvedAgent}
-${refreshSucceeded ? "\nNote: Issue was refreshed from GitHub before claiming (was not in cache).\n" : ""}
+${refreshSucceeded ? "\nNote: Issue was refreshed from GitHub before claiming.\n" : ""}
 
 Scope of work:
 - Only work on this specific issue. Do not pick up other issues.
