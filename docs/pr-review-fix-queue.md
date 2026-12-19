@@ -250,6 +250,150 @@ The #1689 collapse keeps a review row on the review lane while its findings stan
 - **Hand-out wall:** a REBASE-lane hand-out whose row carries no persisted mechanical wall — the prerequisite-flipped review row keeps its review reason and feedback for the restore — ships the canonical `rebaseWorkItem` contract instead, so the rebase executor receives the mechanical-only rules and the structured-refusal instruction, not review findings it must not act on. A pure rebase row ships its persisted wall untouched, and the model-assist path keeps its own composition.
 - **Restore:** when the conflict clears, `clearResolvedConflictItems` re-queues a prerequisite row onto the review lane as a fresh attempt — but only on a verified `MERGEABLE` observation (`UNKNOWN` defers), and only when the row is verified **undispatched** at the current generation: any current dispatch evidence (dispatch stamp, hand-out, receipt, ack) defers the whole clear and keeps the marker, whatever the attempt-writer telemetry says. The classifier is generation-level advisory telemetry (#1842) and never authorizes clearing a hand-out — a finished old report alongside a current receipt still leaves a rotated writer the gate cannot see — and a live or settling run defers as well. The row waits for its normal settlement (a landed report settles the row `FIXED`, and the reopen below restores the review work) or the operator's explicit dead-writer release (#1842). The restore write is pinned to the exact generation, dispatch stamp, hand-out records, and evidence sequence the decision read, so a concurrent hand-out, transfer, or settlement misses the pin and the next sweep re-decides. The premise is re-reconciled at restore: a finding the reviewer's own later review at the observed head superseded is done, and the row settles instead of restoring. A restored row keeps its claimant, lane, reason, and feedback. A `FIXED` row restores too, because a rebase report completes the prerequisite and not the review work; a transferred repair row (#1675) that still holds standing review evidence restores the same way instead of settling `FIXED` (the same undispatched gate applies). A row that holds no standing review evidence keeps the old behavior: the marker clears and the row settles `FIXED`.
 
+## Addressed review feedback and the review-owned wait (#1871)
+
+A review-fix attempt can finish its work — the worker addresses the findings and
+publishes a candidate — while the human re-review is still pending. The queue
+must not re-dispatch a coding attempt against addressed feedback just because
+the reviewer has not withdrawn the stale `CHANGES_REQUESTED` review: a head move
+alone never withdraws a request (#1817), and the periodic re-read keeps
+re-observing the same evidence every sweep. Two gates treated that stale
+evidence as work; the #1866 incident had the same shape here.
+
+- **The #940 tombstone net measures against the attempt baseline, and trusts
+  the tombstone ONLY on a recorded wait for review evidence.** A `FIXED` row
+  whose PR head has not moved since the attempt's immutable baseline
+  (`attemptHeadSha`, legacy `headSha` fallback — the same baseline the
+  settlement-side head-moved guard uses) is an untrusted tombstone, and
+  re-detected known evidence reopens it (the #940 false-FIXED recovery). A head
+  move past the baseline does NOT by itself make the tombstone trusted: an
+  unrelated push, or a settlement without an authoritative approving review,
+  must not permanently suppress recovery of known actionable evidence at the
+  newer head. The row stays trusted ONLY while the settlement-recorded
+  review-owned wait (`reviewWaitHeadSha`) names the observed head — a reopened
+  row re-earns the wait on fresh proof. The wait retires REVIEW evidence only:
+  check and other non-review evidence keeps the pre-#1871 #940 scope (the
+  row's last observed head equals the observed head) and a recorded wait never
+  suppresses that recovery, so CI and non-review recovery stay independent of
+  reviewer approval. Comparing against the mutable last-observed `headSha` read
+  "unchanged" one sweep after the worker's push (the last observation already
+  named the candidate head) and re-dispatched the addressed feedback; trusting
+  the head move alone lost the #940 recovery net instead.
+- **The post-dispatch evidence gate carries a review-owned wait proof (#1871).**
+  The #1119 gate reopens a `FIXED` settlement on recorded post-dispatch
+  review/comment entries. Such entries do not reopen ONLY when every fact is
+  positively proven (`reviewWaitProofHolds` in
+  `src/lib/pr-fix-queue/evidence.ts`): the settling attempt published a
+  candidate (its observed head advanced past the attempt baseline); the
+  authoritative head is readable; an approval at that head stands as the
+  effective review disposition (`approvalAtHead`, read through
+  `fetchPullRequestReviewWaitState`) — per-reviewer, never a global timestamp
+  winner: the NEWEST disposition-bearing review (APPROVED / CHANGES_REQUESTED,
+  ordered by `submitted_at` then id) of a CONFIGURED reviewer identity
+  (`PR_REVIEWER_IDENTITIES`) is an APPROVED review submitted at that head,
+  carrying a POSITIVELY approving handoff bound to that exact head — the
+  producer's `approve` verdict with a non-abstaining review result
+  (`handoffApprovalSurface`; a `partial` result is the producer's coverage
+  abstention and never authorizes approval) — and no newer review of that
+  reviewer carrying a withheld or no-verdict handoff at that head
+  (`newerWithheldReviewSurface`), so a later abstaining re-review is not ignored
+  in favor of the earlier approval; any reviewer whose newest disposition is a
+  changes-request at that head blocks it (a stale changes-request at an older
+  head does not); CI at that head is proven green (no failing check run, none in
+  flight, a completed run whose conclusion is not an explicitly
+  success-equivalent one — `success`, `skipped`, `neutral` — is not green, and
+  a malformed or truncated read is not settled green); no review/comment entry
+  names the current head or an unrecorded head; and — the consumption proof —
+  EVERY remaining entry is
+  authoritatively superseded: its review identity is withdrawn by the SAME
+  reviewer's own newer disposition-bearing review at the candidate head (the
+  #1817 convention `supersededByOwnersLaterReview`). Head inequality alone is
+  never consumption proof: a comment that first arrived after the hand-out may
+  never have been seen by the worker, so delayed old-head comments, inline
+  threads, and issue comments keep reopening. The approval fact is deliberately
+  NOT the aggregate `deriveReviewDecision` rule: that rule lets a standing
+  changes-request from ANY reviewer mask an approval at the candidate head,
+  which is exactly the #1866 shape the wait exists to retire. A stale
+  `CHANGES_REQUESTED` at an older head is not the newest disposition, so it
+  does not block the wait; a changes-request newer than the approval (a current
+  changes-request) is the newest disposition, so it does. The authoritative read
+  runs OUTSIDE any transaction, is bounded, and fails closed: an unreadable
+  state is no proof and the entries keep their #1119 as-is actionability.
+- **The settled row records the wait.** When the proof's facts hold at a
+  `FIXED` settlement (`reviewWaitRecordHead`), the settlement writes
+  `reviewWaitHeadSha` = the candidate head on the SAME guarded write — including
+  the #1866 shape where no post-dispatch entries exist (the standing request
+  predates the hand-out; the wait retires the WORK, not the request). The
+  re-decision loop re-earns the record from the fresh row and fresh entries, so
+  a proof that stopped holding in the gap writes no record. The history note
+  carries the deterministic reason. The record is cleared by every fresh attempt
+  (`freshAttemptGeneration`) and terminal dispositions (STALE/IGNORED), so a
+  reopened row re-earns it on fresh proof. The enqueue #940 net reads it — for
+  review evidence it is the only thing that makes a moved-head tombstone
+  trusted; non-review evidence never consults it. The record is not
+  settlement-only: the enqueue net also RE-DERIVES it when the approval followed
+  the report (the bullet below), so a wait the settlement could not yet certify
+  is not lost.
+- **New work still reopens.** Genuine new actionable review feedback, comments
+  at the current head, or failing required checks reopen work on the current
+  head. The proof never fires when an entry names the current head or an
+  unrecorded head, when no approval at the current head stands as the effective
+  disposition (a current changes-request, an approval only at an older head, a
+  non-configured reviewer, or no disposition at all), when CI is not proven
+  green, when the attempt published no candidate, when any recorded entry lacks
+  its owner's supersession at the candidate head, or when the authoritative
+  state cannot be read. A reviewer approval at the candidate head — the
+  withdrawal of the stale request — is exactly the shape the wait retires; a
+  fresh changes-requested is not. Evidence that lands while the settlement is
+  in flight re-decides the proof on the fresh row: the gap reopen wins and the
+  held wait never absorbs it.
+- **The enqueue #940 net RE-DERIVES the wait when the approval followed the
+  report.** The settlement-side proof can record the wait only when the
+  authoritative approval ALREADY stands at settle time, but the ordinary
+  ordering is the reverse: the worker pushes the candidate, reports, the attempt
+  settles `FIXED` with no record, and the reviewer's approval lands after the
+  push. Without a later path, every sweep would re-dispatch the addressed
+  feedback through the #940 net — each reopen bumping the generation and
+  charging the stagnation budget until the row parks, the #1866 failure class.
+  So when a re-detected REPLAY of known review evidence (the stored version is
+  unchanged) would reopen a `FIXED` row through the #940 net with no wait
+  recorded at the observed head, the enqueue reads the authoritative state
+  OUTSIDE the transaction (the same bounded, fail-closed read) and re-evaluates
+  the acceptance proof (`reviewWaitRederivationHead` in
+  `src/lib/pr-fix-queue/evidence.ts`): the authoritative head IS the observed
+  head; an approval stands as the effective disposition at it (the same
+  per-reviewer `approvalAtHead` derivation); CI is proven green; no recorded
+  ACTIONABLE review-feedback ledger row and no post-dispatch entry names the
+  observed head or an unrecorded head; and every recorded post-dispatch review
+  entry is authoritatively consumed. When the proof holds, the row RE-EARNS the
+  wait on the same generation-pinned guarded write and stays `FIXED` — no
+  hand-out, no stagnation charge — and the history note carries the
+  deterministic reason. The re-derivation deliberately does NOT require the
+  settlement proof's candidate publication: trust comes from the forge's
+  acceptance at the observed head, never from which attempt published, so a row
+  that settled already-addressed earns the same wait when its head is approved,
+  and any head move past the record invalidates it on the next observation.
+  Non-actionable ledger rows are excluded from the naming fact by design: the
+  approval itself is one (a record-only observation naming the candidate), and
+  it is the acceptance the wait stands on, not feedback against it. A NEW
+  version of any identity is new evidence and reopens as before; every unproven
+  fact — an unreadable state, a head mismatch, a current changes-request, a
+  not-green CI, recorded feedback at the candidate — keeps the #940 reopen
+  exactly as before.
+- **Remaining path: no approval while the row churns.** The re-derivation
+  re-earns the wait only while the row is `FIXED` and the forge accepts the
+  observed head. When the approval never lands — or lands only after the
+  consecutive-stagnation budget is exhausted — the preserved #940 recovery
+  reopens the row on EVERY sweep: each reopen dispatches a hand-out and charges
+  the budget until the row parks at `PR_FIX_MAX_STAGNATION` (default 5). The
+  consequence is repeated hand-outs plus a park notice, not a single bounded
+  one — the untrusted-tombstone recovery working as designed (a `FIXED` claim
+  without authoritative acceptance stays recoverable), with the park notice as
+  the operator surface. Whether Courier should report "implementation complete,
+  awaiting reviewer" instead of a no-change NeedsHuman in that shape is a
+  cross-repo contract question (#1871): the Dispatch-side wait cannot certify a
+  proof the forge did not yet hold.
+
 ## Endpoints
 
 ### Enqueue

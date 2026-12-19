@@ -296,6 +296,25 @@ model PrFixQueueItem {
   // head was observable, so its conflict-clearing-sweep marker survives.
   // Cleared by every fresh attempt (`freshAttemptGeneration`).
   deferredHeadSha          String?
+  // Candidate head at which a review-owned wait was established (#1871).
+  // Written by the FIXED settlement when the wait proof positively holds (the
+  // attempt published a candidate at this head, an authoritative configured
+  // reviewer's approval stands at it, CI is proven green, no feedback names the
+  // candidate, and every recorded review entry is authoritatively consumed —
+  // superseded by its owner's own later review at the candidate head, never
+  // head inequality alone). It is ALSO re-derived by the enqueue #940 net: when
+  // a re-detected REPLAY of known review evidence would otherwise reopen a
+  // FIXED tombstone (the approval followed the report, so the settlement
+  // recorded nothing), the enqueue reads the authoritative state OUTSIDE the
+  // transaction and re-earns the wait on the same guarded write when the proof
+  // now positively holds at the observed head — every unproven fact keeps the
+  // #940 reopen. The enqueue #940 tombstone net reads it: a FIXED row whose
+  // head moved past the attempt baseline is a trusted tombstone ONLY while this
+  // record names the observed head — a head move alone never makes a tombstone
+  // trusted. Null = no wait on record; cleared by every fresh attempt
+  // (`freshAttemptGeneration`) and terminal dispositions, so a reopened row
+  // re-earns the wait on fresh proof.
+  reviewWaitHeadSha        String?
   // The PR-fix lane this attempt was handed out as (#1327): stamped with the
   // first hand-out of each generation. The row's `type` is mutable — every
   // re-enqueue overwrites it, mid-attempt included — so the terminal rebase

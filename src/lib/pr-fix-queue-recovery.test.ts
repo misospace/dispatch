@@ -25,6 +25,10 @@ const { surfacingMocks, githubPrsMocks } = vi.hoisted(() => ({
     // Controls external-wait trigger evaluation: { state: "merged" } →
     // satisfied; { state: null } → unknown.
     fetchPullRequestState: vi.fn(async (_repo: string, _pr: number): Promise<{ state: string | null; mergedAt: string | null }> => ({ state: null, mergedAt: null })),
+    // #1871: the authoritative review-wait read. Default null (unreadable)
+    // keeps these tests on the legacy behavior — the wait proof fails closed
+    // and no wait record is written.
+    fetchPullRequestReviewWaitState: vi.fn(async (): Promise<any> => null),
   },
 }));
 
@@ -40,6 +44,7 @@ vi.mock("./github-prs", () => ({
   fetchPullRequestMergeState: githubPrsMocks.fetchPullRequestMergeState,
   fetchPullRequestHeadSha: githubPrsMocks.fetchPullRequestHeadSha,
   fetchPullRequestState: githubPrsMocks.fetchPullRequestState,
+  fetchPullRequestReviewWaitState: githubPrsMocks.fetchPullRequestReviewWaitState,
 }));
 
 import {

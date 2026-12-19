@@ -1,5 +1,11 @@
 import type { CheckFailure, PrHealthInput } from "./linked-pr-health";
-import { classifyReviewerObservation, hasReviewerIdentitiesConfigured, isReviewerIdentity } from "./reviewer-observation";
+import {
+  classifyReviewerObservation,
+  hasReviewerIdentitiesConfigured,
+  isReviewerIdentity,
+  parseReviewerHandoff,
+  parseReviewerHandoffBlock,
+} from "./reviewer-observation";
 import { GITHUB_API, getHeadersAsync, getNextLink, fetchPaginated, fetchWithRetry } from "./github-auth";
 
 /**
@@ -776,6 +782,250 @@ export async function fetchPullRequestCheckFailures(repoFullName: string, ref: s
   } catch {
     return [];
   }
+}
+
+export type PullRequestCheckStatus = "green" | "failing" | "unknown";
+
+/**
+ * #1871: the tri-state CI verdict for one commit ref. "failing" — a check run
+ * concluded with a failure conclusion; "unknown" — the read failed, the shape
+ * is unknown, a run is still in flight, or a completed run's conclusion is not
+ * an explicitly success-equivalent one (`stale`, `startup_failure`, empty, or
+ * any other string decides nothing: green is NOT proven by absence); "green" —
+ * the read succeeded, the response is well-formed and complete, and every check
+ * run concluded `success`, `skipped`, or `neutral`. An empty check-run set is
+ * vacuously green: there is no CI to wait for. A malformed (missing
+ * `check_runs`) or truncated (>one page) response is NOT settled green — the
+ * reader paginates to the end and refuses a non-array shape (#1871 review).
+ */
+export async function fetchPullRequestCheckStatus(
+  repoFullName: string,
+  ref: string,
+): Promise<PullRequestCheckStatus> {
+  const FAILURE_CONCLUSIONS = new Set(["failure", "cancelled", "timed_out", "action_required"]);
+  const SUCCESS_CONCLUSIONS = new Set(["success", "skipped", "neutral"]);
+  try {
+    const runs = await fetchPaginated<{ status?: string | null; conclusion?: string | null }>(
+      `${GITHUB_API}/repos/${repoFullName}/commits/${encodeURIComponent(ref)}/check-runs?per_page=100`,
+      Infinity,
+      (data) => {
+        const checkRuns = (data as { check_runs?: unknown }).check_runs;
+        if (!Array.isArray(checkRuns)) {
+          throw new Error("check-runs response is missing the check_runs array");
+        }
+        return checkRuns as Array<{ status?: string | null; conclusion?: string | null }>;
+      },
+    );
+    for (const run of runs) {
+      if (!run || typeof run !== "object") return "unknown";
+      const conclusion = (run.conclusion ?? "").trim().toLowerCase();
+      if (FAILURE_CONCLUSIONS.has(conclusion)) return "failing";
+      if (run.status !== "completed") return "unknown";
+      // A completed run is green only on an explicitly success-equivalent
+      // conclusion (#1871 review): anything else proves nothing.
+      if (!SUCCESS_CONCLUSIONS.has(conclusion)) return "unknown";
+    }
+    return "green";
+  } catch {
+    return "unknown";
+  }
+}
+
+export interface PullRequestReviewWaitState {
+  /** The PR's live head at read time. */
+  headSha: string;
+  /** #1871: whether an AUTHORITATIVE approval at `headSha` stands as the
+   *  effective review disposition for the review-owned wait. The certification
+   *  is per-reviewer, never a global timestamp winner: a CONFIGURED reviewer
+   *  identity (`PR_REVIEWER_IDENTITIES`) whose NEWEST disposition-bearing
+   *  review (APPROVED / CHANGES_REQUESTED, ordered by submittedAt then id) is
+   *  an APPROVED review submitted at this head, carrying a POSITIVELY
+   *  approving handoff bound to that exact head (the producer's `approve`
+   *  verdict with a non-abstaining review result) and no newer withheld or
+   *  no-verdict surface of theirs at that head. An unrelated (non-configured)
+   *  approval never certifies the wait, and any reviewer whose newest
+   *  disposition is a CHANGES_REQUESTED at this head blocks it (a stale
+   *  changes-request at an older head does not). `null` when the review read
+   *  failed — the wait fails closed. This is deliberately NOT the aggregate
+   *  `deriveReviewDecision` rule: that rule lets a standing changes-request
+   *  from any reviewer mask an approval at the candidate head, which is exactly
+   *  the #1866 shape the wait exists to retire. */
+  approvalAtHead: boolean | null;
+  /** The tri-state CI verdict at `headSha`. */
+  checkStatus: PullRequestCheckStatus;
+  /** #1871: the live reviews the approval fact was derived from, so the
+   *  settlement-side wait proof can decide which recorded review identities are
+   *  authoritatively superseded (the reviewer's own later review at the current
+   *  head withdrew them) instead of treating head inequality as consumption.
+   *  `null` when the review read failed. */
+  reviews: PullRequestReview[] | null;
+}
+
+/** The producer's own approving verdict word on a `review-handoff/v1` document. */
+const HANDOFF_APPROVING_VERDICT = "approve";
+/** The producer's review-result words that pair with an approving verdict: a
+ *  `partial` result is the producer's coverage abstention and `issues` names a
+ *  blocking defect — neither authorizes approval (#1871 review). */
+const HANDOFF_APPROVING_RESULTS = new Set(["clean", "findings"]);
+
+/**
+ * Whether one review body carries a supported handoff bound to `head` that
+ * POSITIVELY authorizes approval: a document the existing parser accepts,
+ * naming this exact head, with the producer's approving verdict and a
+ * non-abstaining review result. `null` when the body carries no supported
+ * machine surface bound to this head (absent, malformed, refused, or stale):
+ * such a surface decides nothing about approval authorship (#1871 review —
+ * `classifyReviewerObservation` separates PR-owned work from reviewer-owned
+ * holds; it never certifies approval, so certification reads the document).
+ */
+function handoffApprovalSurface(body: string, head: string): boolean | null {
+  const block = parseReviewerHandoffBlock(body);
+  if (block.status !== "ok") return null;
+  const parsed = parseReviewerHandoff(block.payload);
+  if (!parsed.ok) return null;
+  if (parsed.doc.head_sha.trim().toLowerCase() !== head) return null;
+  return (
+    parsed.doc.verdict === HANDOFF_APPROVING_VERDICT &&
+    HANDOFF_APPROVING_RESULTS.has(parsed.doc.review_result)
+  );
+}
+
+/**
+ * Whether the reviewer posted a NEWER review (submittedAt, then id) carrying a
+ * supported handoff bound to `head` that does NOT positively authorize approval
+ * — a no-verdict or withheld surface, e.g. the COMMENTED re-review the producer
+ * publishes when it abstains. That later word is not ignored in favor of an
+ * earlier approval (#1871 review): the approval fact fails closed. A newer
+ * review with no surface bound to this head decides nothing and never vetoes.
+ */
+function newerWithheldReviewSurface(
+  reference: { login: string; submittedAt: number; id: number },
+  reviews: readonly PullRequestReview[],
+  head: string,
+): boolean {
+  for (const review of reviews) {
+    if ((review.user ?? "").trim() !== reference.login) continue;
+    const parsed = review.submittedAt ? Date.parse(review.submittedAt) : NaN;
+    const submittedAt = Number.isFinite(parsed) ? parsed : 0;
+    const id = review.id ?? 0;
+    if (
+      submittedAt < reference.submittedAt ||
+      (submittedAt === reference.submittedAt && id <= reference.id)
+    ) {
+      continue;
+    }
+    if (handoffApprovalSurface(review.body ?? "", head) === false) return true;
+  }
+  return false;
+}
+
+/**
+ * #1871: the review-owned wait's approval fact. The wait retires addressed
+ * feedback only when an AUTHORITATIVE approval at the candidate head stands as
+ * the effective disposition. The derivation is per-reviewer — never a global
+ * timestamp winner (#1871 review):
+ *
+ * - Each reviewer's NEWEST disposition-bearing review (APPROVED /
+ *   CHANGES_REQUESTED, ordered by submittedAt then id — the same convention
+ *   `review-reconciliation` and `deriveBlockingReview` use) is that reviewer's
+ *   current disposition. A PENDING draft, a COMMENTED-only review, and a
+ *   DISMISSED re-review carry no disposition and never decide.
+ * - BLOCK: any reviewer whose newest disposition is a CHANGES_REQUESTED at the
+ *   candidate head — a current changes-request. A stale changes-request at an
+ *   older head is not the candidate's disposition, so it does not block (the
+ *   #1866 shape: the human has not re-reviewed since the candidate).
+ * - CERTIFY: a CONFIGURED reviewer identity (`PR_REVIEWER_IDENTITIES`) whose
+ *   newest disposition is an APPROVED review submitted at the candidate head,
+ *   carrying a POSITIVELY approving handoff bound to that exact head (the
+ *   producer's `approve` verdict with a non-abstaining review result —
+ *   `handoffApprovalSurface`), and no newer review of theirs carrying a
+ *   withheld/no-verdict surface at that head (`newerWithheldReviewSurface`).
+ *   An unrelated (non-configured) approval never certifies the wait, a native
+ *   APPROVED over a non-approving or partial handoff is contradictory proof and
+ *   certifies nothing, and a later withheld re-review is not ignored in favor
+ *   of the earlier approval.
+ *
+ * `null` when the review read failed, so the caller fails closed.
+ */
+function deriveApprovalAtHead(
+  reviews: PullRequestReview[] | null,
+  headSha: string,
+): boolean | null {
+  if (!reviews) return null;
+  const head = headSha.trim().toLowerCase();
+  const newestByReviewer = new Map<
+    string,
+    { approved: boolean; commitId: string; submittedAt: number; id: number; login: string; body: string }
+  >();
+  for (const review of reviews) {
+    const state = (review.state ?? "").trim().toUpperCase();
+    if (state !== "APPROVED" && state !== "CHANGES_REQUESTED") continue;
+    const login = (review.user ?? "").trim();
+    const parsed = review.submittedAt ? Date.parse(review.submittedAt) : NaN;
+    const submittedAt = Number.isFinite(parsed) ? parsed : 0;
+    const id = review.id ?? 0;
+    const prev = newestByReviewer.get(login);
+    if (
+      !prev ||
+      submittedAt > prev.submittedAt ||
+      (submittedAt === prev.submittedAt && id > prev.id)
+    ) {
+      newestByReviewer.set(login, {
+        approved: state === "APPROVED",
+        commitId: (review.commitId ?? "").trim().toLowerCase(),
+        submittedAt,
+        id,
+        login,
+        body: review.body ?? "",
+      });
+    }
+  }
+  if (newestByReviewer.size === 0) return false;
+  // A current changes-request blocks: any reviewer whose newest disposition is
+  // a CHANGES_REQUESTED at the candidate head.
+  for (const newest of newestByReviewer.values()) {
+    if (!newest.approved && newest.commitId === head) return false;
+  }
+  // The certification: a configured reviewer's newest disposition is an
+  // APPROVED review at the candidate head whose body carries a positively
+  // approving handoff bound to that head, and no newer review of theirs
+  // withholds it.
+  for (const newest of newestByReviewer.values()) {
+    if (!isReviewerIdentity(newest.login)) continue;
+    if (!newest.approved) continue;
+    if (newest.commitId !== head) continue;
+    if (handoffApprovalSurface(newest.body, head) !== true) continue;
+    if (newerWithheldReviewSurface(newest, reviews, head)) continue;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * #1871: the authoritative state a review-owned wait is proved against, read
+ * in one bounded pass for the caller to use OUTSIDE any transaction: the live
+ * head, whether an approval at that head stands as the effective disposition,
+ * and the CI verdict at that head. Null when the head itself is unreadable —
+ * every fact downstream of it would be unproven, and the caller fails closed
+ * (an unreadable state never suppresses work). Never throws: every read
+ * degrades to null/"unknown"/false on its own.
+ */
+export async function fetchPullRequestReviewWaitState(
+  repoFullName: string,
+  prNumber: number,
+): Promise<PullRequestReviewWaitState | null> {
+  const headSha = await fetchPullRequestHeadSha(repoFullName, prNumber);
+  if (!headSha) return null;
+  const [reviews, checkStatus] = await Promise.all([
+    fetchPullRequestReviews(repoFullName, prNumber),
+    fetchPullRequestCheckStatus(repoFullName, headSha),
+  ]);
+  return {
+    headSha,
+    approvalAtHead: deriveApprovalAtHead(reviews, headSha),
+    checkStatus,
+    reviews,
+  };
 }
 
 /**
