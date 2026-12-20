@@ -118,7 +118,7 @@ Dispatch can optionally run issue grooming itself by calling an OpenAI-compatibl
 | `DISPATCH_GROOMER_MODEL` | Conditional | Model name sent to the chat completions API. Required when hosted grooming is enabled. Also the plan and repair stage's model (#1789). |
 | `DISPATCH_GROOMER_EXPLORE_MODEL` | No | Model for the repository exploration stage only (#1789). Unset means the exploration stage uses `DISPATCH_GROOMER_MODEL`. The plan and repair stages always use `DISPATCH_GROOMER_MODEL`. |
 | `DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS` | No | The exploration model's context window in tokens (#1789). It sets the ceiling of the exploration tool output, and it sizes the exploration stage's issue context. A set but malformed value fails at config load. |
-| `DISPATCH_GROOMER_TIMEOUT_MS` | No | LLM request timeout. Defaults to a scaled value of `60s + 5s/KB of maxContextBytes`, clamped to 60s–300s. |
+| `DISPATCH_GROOMER_TIMEOUT_MS` | No | LLM request timeout. Defaults to a scaled value of `60s + 5s/KB of maxContextBytes`, clamped to 60s–300s. An explicit value is floored at 1s and capped at 2147483647ms; a malformed value falls back to the scaled default. |
 | `DISPATCH_GROOMER_MAX_CONTEXT_BYTES` | No | Issue context budget sent to the model. Defaults to `8192`. |
 | `DISPATCH_CI_FAILURES_INTERVAL_MS` | No | Interval for the `ci-failures` scheduler job, which files an issue when a workflow fails twice in a row on a repo's default branch and closes it when the workflow goes green. Defaults to `1800000` (30m). |
 | `DISPATCH_CI_FAILURE_LABELS` | No | Comma-separated labels applied to those issues. Defaults to `type/bug,status/ready`. Set to an empty string to apply none. |

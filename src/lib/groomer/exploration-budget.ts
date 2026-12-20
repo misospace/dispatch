@@ -81,6 +81,9 @@ const WINDOW_SHARE = 0.35;
 
 const LARGE_PRESET_BYTES = 98_304;
 
+// AbortSignal.timeout accepts only integers in [0, 2^31 - 1] (#1902, #1914).
+const EXPLORE_TIMEOUT_MAX_MS = 2_147_483_647;
+
 const MODES: Record<ContextMode, ExplorationBudgetLimits> = {
   small: { maxTotalBytes: 8_192, maxFileBytes: 4_096, timeoutMs: 90_000 },
   medium: { maxTotalBytes: 24_576, maxFileBytes: 8_192, timeoutMs: 150_000 },
@@ -185,7 +188,13 @@ export function resolveExplorationBudget(
 
   const totalOverride = parseIntEnv(env.DISPATCH_GROOMER_EXPLORE_MAX_BYTES, 1024);
   const fileOverride = parseIntEnv(env.DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES, 512);
-  const timeoutOverride = parseIntEnv(env.DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS, 1_000);
+  // #1914: the timeout reaches the loop's LLM requests as an AbortSignal.timeout
+  // value, which only accepts integers up to 2^31 - 1 (mirrors the #1902 fetch
+  // timeouts). Floor and integer-normalization come from parseIntEnv; the cap
+  // lives here so the record still shows what the operator asked for.
+  const requestedTimeout = parseIntEnv(env.DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS, 1_000);
+  const timeoutOverride =
+    requestedTimeout === null ? null : Math.min(requestedTimeout, EXPLORE_TIMEOUT_MAX_MS);
 
   // #1789: with a declared exploration window the derived budget is the
   // ceiling of the tool output. An explicit byte budget above it contradicts
@@ -222,11 +231,11 @@ export function resolveExplorationBudget(
       effective: maxFileBytes,
     });
   }
-  if (timeoutOverride !== null) {
+  if (requestedTimeout !== null) {
     overrides.push({
       name: "DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS",
-      requested: timeoutOverride,
-      effective: timeoutOverride,
+      requested: requestedTimeout,
+      effective: timeoutOverride ?? requestedTimeout,
     });
   }
 

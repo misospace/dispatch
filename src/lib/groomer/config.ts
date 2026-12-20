@@ -86,6 +86,23 @@ function computeDefaultTimeoutMs(maxContextBytes: number): number {
   );
 }
 
+// AbortSignal.timeout accepts only integers in [0, 2^31 - 1]: fractional or
+// oversized values throw RangeError (#1902). The groomer timeout reaches every
+// plan/repair request, so normalize the explicit env value the same way and
+// fall back to the computed default when it is malformed (#1914).
+const GROOMER_TIMEOUT_FLOOR_MS = 1_000;
+const GROOMER_TIMEOUT_MAX_MS = 2_147_483_647;
+
+function parseGroomerTimeoutMs(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return null;
+  return Math.min(
+    Math.max(Math.floor(parsed), GROOMER_TIMEOUT_FLOOR_MS),
+    GROOMER_TIMEOUT_MAX_MS,
+  );
+}
+
 /**
  * #1741 security invariant: `fetch` rejects a URL with userinfo via a `TypeError`
  * that echoes the FULL URL, and the groomer persists thrown messages verbatim
@@ -251,10 +268,11 @@ export function getHostedGroomerConfig(): HostedGroomerConfig {
     externalReplyPolicy,
   };
 
-  // timeoutMs: env override wins; otherwise scale with maxContextBytes.
-  config.timeoutMs = process.env.DISPATCH_GROOMER_TIMEOUT_MS
-    ? parseInt(process.env.DISPATCH_GROOMER_TIMEOUT_MS, 10)
-    : computeDefaultTimeoutMs(config.maxContextBytes);
+  // timeoutMs: normalized env override wins; malformed values fall back to the
+  // scaled default instead of poisoning every request with a RangeError (#1914).
+  config.timeoutMs =
+    parseGroomerTimeoutMs(process.env.DISPATCH_GROOMER_TIMEOUT_MS) ??
+    computeDefaultTimeoutMs(config.maxContextBytes);
 
   // #1789: each stage's own declared window. The plan stage's declaration is
   // parsed leniently (legacy semantics: an unusable value leaves the window
