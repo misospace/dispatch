@@ -99,6 +99,20 @@ function readTriggers(path: string): string {
   return end === -1 ? text : text.slice(0, end);
 }
 
+// One event block of the trigger section (events sit at two-space indent;
+// their keys at four). Used to pin `paths:` filters per event.
+function eventTrigger(triggers: string, event: string): string {
+  const lines = triggers.split("\n");
+  const start = lines.findIndex((line) => line === `  ${event}:`);
+  if (start === -1) throw new Error(`no ${event}: trigger found`);
+  const section: string[] = [];
+  for (const line of lines.slice(start + 1)) {
+    if (line.trim() !== "" && /^ {0,2}\S/.test(line)) break;
+    section.push(line);
+  }
+  return section.join("\n");
+}
+
 // The step that audits the SITE tree: it runs the pinned gate command AND
 // points the working directory at site/. The working-directory pin keeps
 // the site gate distinguishable from any app-tree npm invocation, which is
@@ -209,6 +223,45 @@ describe("site/ npm audit gate (#1566)", () => {
     expect(triggers).toMatch(/pull_request:/);
     expect(triggers).toMatch(/push:/);
     expect(triggers).not.toMatch(/paths-ignore:/);
+  });
+
+  // #1907: the validate job runs scripts/site-npm-audit.mjs, so that script
+  // is part of what this pipeline validates. While it sat outside the
+  // `paths:` filters, a pull request changing only the audit policy never
+  // exercised the gate here, and on a non-main target branch no workflow
+  // exercised it at all.
+  it("the Pages path filters cover the shared audit script on push and pull_request (#1907)", () => {
+    const triggers = readTriggers(PAGES_WORKFLOW);
+    for (const event of ["push", "pull_request"]) {
+      const section = eventTrigger(triggers, event);
+      // The narrow paths filter is what keeps unrelated pull requests from
+      // running the workflow; it must stay narrow and carry the gate
+      // script next to the site tree.
+      expect(section, event).toMatch(/^ {4}paths:/m);
+      expect(section, event).not.toMatch(/^\s*-\s*"?\*\*"?/m);
+      expect(section, event).toContain('"site/**"');
+      expect(section, event).toContain('"scripts/site-npm-audit.mjs"');
+    }
+  });
+
+  it("the Pages pull_request trigger runs for any target branch (#1907)", () => {
+    // A branches: filter would drop the non-main targets the Pages
+    // workflow exists to cover; Security Audit only runs for main.
+    const section = eventTrigger(readTriggers(PAGES_WORKFLOW), "pull_request");
+    expect(section).not.toMatch(/^ {4}branches:/m);
+  });
+
+  it("a pull request validates but never publishes Pages (#1907)", () => {
+    const jobs = readJobs(PAGES_WORKFLOW);
+    for (const jobName of ["build", "deploy"]) {
+      const job = jobs.find((candidate) => candidate.name === jobName);
+      expect(job, `pages.yaml must have a ${jobName} job`).toBeDefined();
+      const ifLine = job?.body.match(/^ {4}if:\s*(.+)$/m);
+      expect(ifLine, `${jobName} must stay gated to non-PR events`).not.toBeNull();
+      expect(ifLine![1]).toContain("github.event_name == 'push'");
+      expect(ifLine![1]).toContain("github.event_name == 'workflow_dispatch'");
+      expect(ifLine![1]).not.toContain("pull_request");
+    }
   });
 
   it("the Pages publish depends on the validation, so a red gate blocks it", () => {

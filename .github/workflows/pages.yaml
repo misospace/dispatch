@@ -5,10 +5,12 @@ on:
     branches: [main]
     paths:
       - "site/**"
+      - "scripts/site-npm-audit.mjs"
       - ".github/workflows/pages.yaml"
   pull_request:
     paths:
       - "site/**"
+      - "scripts/site-npm-audit.mjs"
       - ".github/workflows/pages.yaml"
   workflow_dispatch:
 
@@ -31,9 +33,11 @@ jobs:
       # Pages site unnoticed (#1566). The same command the Security Audit
       # workflow runs against site/ runs here, so this pipeline refuses to
       # build a tree with a known high-severity advisory. It is kept
-      # separate from that workflow on purpose: this one is scoped to
-      # site/** paths, so it also covers pull requests that target a branch
-      # other than main, which the Security Audit workflow does not run for.
+      # separate from that workflow on purpose: its paths follow what the
+      # gate validates — the site tree and the shared audit script itself
+      # (#1907) — so a pull request that changes the policy exercises it
+      # too, and it also covers pull requests that target a branch other
+      # than main, which the Security Audit workflow does not run for.
       # Same script the Security Audit workflow runs (#1566), including the
       # one reviewed, time-boxed advisory exception (#1653). The gate stays
       # blocking for every advisory that is not on its admitted list.
