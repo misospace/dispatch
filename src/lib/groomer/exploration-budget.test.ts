@@ -96,6 +96,20 @@ describe("resolveExplorationBudget", () => {
     ]);
   });
 
+  it("caps an oversized exploration timeout at the AbortSignal.timeout maximum (#1914)", () => {
+    const b = resolveExplorationBudget({
+      DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS: "2147483648",
+    });
+    expect(b.timeoutMs).toBe(2_147_483_647);
+    expect(b.overrides).toEqual([
+      {
+        name: "DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS",
+        requested: 2_147_483_648,
+        effective: 2_147_483_647,
+      },
+    ]);
+  });
+
   it("ignores non-numeric and out-of-range overrides", () => {
     const b = resolveExplorationBudget({
       DISPATCH_GROOMER_EXPLORE_MAX_BYTES: "not-a-number",
