@@ -242,12 +242,13 @@ describe("site/ npm audit gate (#1566)", () => {
     expect(triggers).not.toMatch(/paths-ignore:/);
   });
 
-  // #1907: the validate job runs scripts/site-npm-audit.mjs, so that script
-  // is part of what this pipeline validates. While it sat outside the
-  // `paths:` filters, a pull request changing only the audit policy never
-  // exercised the gate here, and on a non-main target branch no workflow
-  // exercised it at all.
-  it("the Pages path filters cover the shared audit script on push and pull_request (#1907)", () => {
+  // #1907: the validate job runs scripts/site-npm-audit.mjs, so a pull
+  // request changing only the audit policy must exercise the gate here —
+  // on any target branch, which the Security Audit workflow does not cover.
+  // The push filter deliberately omits the script: a script-only push
+  // publishes nothing new, and the Security Audit workflow already runs
+  // the gate on every push to main.
+  it("the Pages path filters stay narrow and carry the audit script on pull_request (#1907)", () => {
     const triggers = readTriggers(PAGES_WORKFLOW);
     // Every entry must be one of these; anything else (a bare `**` or
     // `**/*` catch-all, an unrelated wide tree like `src/**`) widens the
@@ -260,8 +261,7 @@ describe("site/ npm audit gate (#1566)", () => {
     for (const event of ["push", "pull_request"]) {
       const section = eventTrigger(triggers, event);
       // The narrow paths filter is what keeps unrelated pull requests from
-      // running the workflow; it must stay narrow and carry the gate
-      // script next to the site tree.
+      // running the workflow; it must stay narrow and carry the site tree.
       const items = pathFilterItems(section, event);
       expect(items.length, `${event}: paths filter must not be empty`).toBeGreaterThan(0);
       for (const item of items) {
@@ -271,8 +271,16 @@ describe("site/ npm audit gate (#1566)", () => {
         ).toBe(true);
       }
       expect(items).toContain("site/**");
-      expect(items).toContain("scripts/site-npm-audit.mjs");
     }
+    // The script rides the pull_request filter (the #1907 fix) and stays
+    // out of the push filter (a script-only push republishes nothing).
+    const pullRequestItems = pathFilterItems(
+      eventTrigger(triggers, "pull_request"),
+      "pull_request",
+    );
+    expect(pullRequestItems).toContain("scripts/site-npm-audit.mjs");
+    const pushItems = pathFilterItems(eventTrigger(triggers, "push"), "push");
+    expect(pushItems).not.toContain("scripts/site-npm-audit.mjs");
   });
 
   it("the Pages pull_request trigger runs for any target branch (#1907)", () => {
