@@ -157,8 +157,8 @@ export function mcFetchTimeoutMs(): number {
 export interface McRequestOptions extends RequestInit {
   /** Long-running per-call bound in ms; extends the global bound, never shrinks it. */
   timeoutMs?: number;
-  /** Names the bound's source in the timeout error message (env var or built-in default). */
-  timeoutEnv?: string;
+  /** Display label naming the bound's source in the timeout error message; never read as an env var. */
+  timeoutSource?: string;
 }
 
 /**
@@ -184,7 +184,7 @@ function resolveMcFetchTimeout(options: McRequestOptions): { timeoutMs: number; 
   if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
     const overrideMs = normalizeMcTimeoutMs(raw);
     if (overrideMs > globalMs) {
-      return { timeoutMs: overrideMs, envName: options.timeoutEnv || "per-call timeout override" };
+      return { timeoutMs: overrideMs, envName: options.timeoutSource || "per-call timeout override" };
     }
   }
   return { timeoutMs: globalMs, envName: "DISPATCH_MCP_TIMEOUT_MS" };
@@ -243,8 +243,8 @@ async function mcFetchWithBound(
 
   // #1876: bound every request so a stalled Dispatch connection cannot hang the
   // MCP server; composed with any caller-supplied signal.
-  // #1903: timeoutMs/timeoutEnv are client-only; never leak them into the fetch init.
-  const { timeoutMs, timeoutEnv, ...fetchInit } = options;
+  // #1903: timeoutMs/timeoutSource are client-only; never leak them into the fetch init.
+  const { timeoutMs, timeoutSource, ...fetchInit } = options;
   try {
     return await fetch(url, {
       ...fetchInit,
@@ -523,7 +523,11 @@ export function mcGroomerRunTimeout(): { timeoutMs: number; source: string } {
   };
 }
 
-/** #1903: effective endpoint-local bound for `POST /api/groomer/run` in ms. */
+/**
+ * #1903: endpoint-local bound configured for `POST /api/groomer/run` in ms. A
+ * request applies the larger of this and the global `DISPATCH_MCP_TIMEOUT_MS`
+ * bound (the override only extends, never shrinks).
+ */
 export function mcGroomerRunTimeoutMs(): number {
   return mcGroomerRunTimeout().timeoutMs;
 }
@@ -537,7 +541,7 @@ export async function runGroomer(target?: {
     method: "POST",
     body: JSON.stringify(target ?? {}),
     timeoutMs,
-    timeoutEnv: source,
+    timeoutSource: source,
   });
 }
 

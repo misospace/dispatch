@@ -1459,7 +1459,7 @@ describe("per-call timeout override (#1903)", () => {
 
     const init = fetchSpy.mock.calls[0]?.[1] as Record<string, unknown>;
     expect(init).not.toHaveProperty("timeoutMs");
-    expect(init).not.toHaveProperty("timeoutEnv");
+    expect(init).not.toHaveProperty("timeoutSource");
   });
 
   it("the groomer override does not apply to ordinary calls", async () => {
@@ -1489,7 +1489,7 @@ describe("per-call timeout override (#1903)", () => {
     await mcFetch("/api/issues", {
       method: "GET",
       timeoutMs: 5_000,
-      timeoutEnv: "DISPATCH_MCP_GROOMER_TIMEOUT_MS",
+      timeoutSource: "DISPATCH_MCP_GROOMER_TIMEOUT_MS",
     });
     expect(delays).toEqual([45_000]);
   });
