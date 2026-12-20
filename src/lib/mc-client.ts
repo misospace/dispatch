@@ -500,9 +500,11 @@ export async function requeuePrFix(input: {
 // #1903: the hosted groomer runs synchronously server-side, and its stages are
 // sequential with per-stage budgets: exploration (default 150s wall clock), the
 // plan request (config.timeoutMs, default 100s), and one repair turn (capped at
-// the same budget) — ~350s summed in the default configuration, plus evidence
-// fetch and apply overhead. The default here covers that sum so the client
-// cannot time out while the run still lands server-side.
+// the same budget) — ~350s summed in the default configuration. This default
+// covers that sum with ~40s of headroom, not evidence fetch or apply overhead:
+// auto mode runs several sequential GitHub mutations each bounded per attempt by
+// DISPATCH_GITHUB_TIMEOUT_MS (default 30s), so a slow GitHub can still push the
+// run past this bound. Size the bound from your configured budgets (rule below).
 //
 // Tuning rule: raise this bound to at least the exploration budget
 // (DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS, else the DISPATCH_GROOMER_CONTEXT_MODE
