@@ -332,6 +332,21 @@ describe("groomer config", () => {
     expect(config.exploreWindow.maxContextBytes).toBe(8192);
   });
 
+  it("falls back to the default context budget for a zero or negative DISPATCH_GROOMER_MAX_CONTEXT_BYTES (#1914)", () => {
+    process.env.DISPATCH_HOSTED_GROOMER_ENABLED = "true";
+    process.env.DISPATCH_LLM_BASE_URL = "https://llm.example.com";
+    process.env.DISPATCH_LLM_API_KEY = "test-key";
+    process.env.DISPATCH_GROOMER_MODEL = "gpt-4o-mini";
+    // A zero or negative budget would truncate the issue body to empty.
+    process.env.DISPATCH_GROOMER_MAX_CONTEXT_BYTES = "0";
+    let config = getHostedGroomerConfig();
+    expect(config.maxContextBytes).toBe(8192);
+    expect(config.timeoutMs).toBe(100_000);
+    process.env.DISPATCH_GROOMER_MAX_CONTEXT_BYTES = "-1";
+    config = getHostedGroomerConfig();
+    expect(config.maxContextBytes).toBe(8192);
+  });
+
   it("throws when enabled but missing baseUrl", () => {
     process.env.DISPATCH_HOSTED_GROOMER_ENABLED = "true";
     process.env.DISPATCH_LLM_API_KEY = "test-key";
