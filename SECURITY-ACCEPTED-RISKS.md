@@ -1,6 +1,6 @@
 # Accepted Security Risks
 
-**Last updated: 2026-12-10**
+**Last updated: 2026-12-20**
 
 There are currently no accepted npm advisories in the app dependency tree; the `site/` tree carries exactly one, recorded under [Site Dependency Tree](#site-dependency-tree).
 
@@ -14,7 +14,7 @@ One of those seven is kept clear only by a consumer-scoped npm `overrides` shim 
 
 - **Mitigation:** the audit gate runs against `site/` (working directory `site/`) in two places, and fails the build on high/critical vulnerabilities:
   - the `audit-site` job in `.github/workflows/security-audit.yaml` — every push to `main` and every pull request targeting `main`;
-  - the validate job in `.github/workflows/pages.yaml` — every push or pull request that touches `site/**`, which also covers pull requests that target a branch other than `main`. The Pages build and deploy depend on that job, so a red gate stops the publish instead of only turning the workflow red.
+  - the validate job in `.github/workflows/pages.yaml` — every push to `main` or pull request that touches `site/**`, `scripts/site-npm-audit.mjs`, or the workflow file itself (#1907 widened the filter so a pull request that changes only the audit script exercises the gate here too), which also covers pull requests that target a branch other than `main`. The Pages build and deploy depend on that job, so a red gate stops the publish instead of only turning the workflow red.
 - Both call sites run the one gate script `scripts/site-npm-audit.mjs`, which invokes `npm audit --include=dev --audit-level=high` (plus the fetch-retry flags) and adjudicates the JSON report against a reviewed exception list. `site-package-audit.test.ts` pins both call sites to the identical script command, pins the script's audit scope and threshold, and pins the exception list and its expiry against this document, so neither the gate nor the exception can drift silently.
 - The dev-inclusive scope covers the whole site tree today: the site declares no `devDependencies` and its lockfile flags no package as dev-only, so the gate resolves to exactly the tree the build installs. A future site `devDependency` would widen the blocking scope past the app's prod-only gate (`#1166`) — deliberate, because a build-time dependency still shapes the published artifact.
 - The `--audit-level=high` threshold keeps moderate advisories non-fatal, the same severity policy the app gate uses.
