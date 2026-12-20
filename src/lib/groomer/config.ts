@@ -250,7 +250,7 @@ export function getHostedGroomerConfig(): HostedGroomerConfig {
     exploreModel: exploreModel || model,
     responseFormat: parseBool(process.env.DISPATCH_LLM_RESPONSE_FORMAT, true),
     timeoutMs: 0, // computed below after maxContextBytes is resolved
-    maxContextBytes: process.env.DISPATCH_GROOMER_MAX_CONTEXT_BYTES ? parseInt(process.env.DISPATCH_GROOMER_MAX_CONTEXT_BYTES, 10) : 8192,
+    maxContextBytes: parseIntEnv(process.env.DISPATCH_GROOMER_MAX_CONTEXT_BYTES, 8192),
     repoContextEnabled: parseBool(process.env.DISPATCH_GROOMER_REPO_CONTEXT_ENABLED, false),
     maxContextFiles: parseIntEnv(process.env.DISPATCH_GROOMER_MAX_CONTEXT_FILES, 5),
     maxSearches: parseIntEnv(process.env.DISPATCH_GROOMER_MAX_SEARCHES, 3),
@@ -271,6 +271,7 @@ export function getHostedGroomerConfig(): HostedGroomerConfig {
 
   // timeoutMs: normalized env override wins; malformed values fall back to the
   // scaled default instead of an oversized delay aborting every request (#1914).
+  // maxContextBytes uses the same guarded parsing, so the derived default is never NaN.
   config.timeoutMs =
     parseGroomerTimeoutMs(process.env.DISPATCH_GROOMER_TIMEOUT_MS) ??
     computeDefaultTimeoutMs(config.maxContextBytes);

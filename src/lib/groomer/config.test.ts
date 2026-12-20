@@ -317,6 +317,21 @@ describe("groomer config", () => {
     expect(config.maxContextBytes).toBe(8192);
   });
 
+  it("falls back to the default context budget for a malformed DISPATCH_GROOMER_MAX_CONTEXT_BYTES (#1914)", () => {
+    process.env.DISPATCH_HOSTED_GROOMER_ENABLED = "true";
+    process.env.DISPATCH_LLM_BASE_URL = "https://llm.example.com";
+    process.env.DISPATCH_LLM_API_KEY = "test-key";
+    process.env.DISPATCH_GROOMER_MODEL = "gpt-4o-mini";
+    process.env.DISPATCH_GROOMER_MAX_CONTEXT_BYTES = "abc";
+    // A bare parseInt would yield NaN, poisoning the derived default timeout
+    // (setTimeout treats NaN as ~1ms) and the legacy stage budgets.
+    const config = getHostedGroomerConfig();
+    expect(config.maxContextBytes).toBe(8192);
+    expect(config.timeoutMs).toBe(100_000);
+    expect(config.planWindow.maxContextBytes).toBe(8192);
+    expect(config.exploreWindow.maxContextBytes).toBe(8192);
+  });
+
   it("throws when enabled but missing baseUrl", () => {
     process.env.DISPATCH_HOSTED_GROOMER_ENABLED = "true";
     process.env.DISPATCH_LLM_API_KEY = "test-key";
