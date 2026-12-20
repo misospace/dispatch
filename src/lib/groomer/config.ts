@@ -86,10 +86,11 @@ function computeDefaultTimeoutMs(maxContextBytes: number): number {
   );
 }
 
-// AbortSignal.timeout accepts only integers in [0, 2^31 - 1]: fractional or
-// oversized values throw RangeError (#1902). The groomer timeout reaches every
-// plan/repair request, so normalize the explicit env value the same way and
-// fall back to the computed default when it is malformed (#1914).
+// The groomer timeout is the abort delay for every plan/repair and exploration
+// request (AbortController + setTimeout). Node clamps a delay above 2^31 - 1 to
+// 1ms, so an oversized value aborts every request at once; normalize into the
+// integer range the #1902 helpers guard and fall back to the computed default
+// when malformed (#1914).
 const GROOMER_TIMEOUT_FLOOR_MS = 1_000;
 const GROOMER_TIMEOUT_MAX_MS = 2_147_483_647;
 
@@ -269,7 +270,7 @@ export function getHostedGroomerConfig(): HostedGroomerConfig {
   };
 
   // timeoutMs: normalized env override wins; malformed values fall back to the
-  // scaled default instead of poisoning every request with a RangeError (#1914).
+  // scaled default instead of an oversized delay aborting every request (#1914).
   config.timeoutMs =
     parseGroomerTimeoutMs(process.env.DISPATCH_GROOMER_TIMEOUT_MS) ??
     computeDefaultTimeoutMs(config.maxContextBytes);

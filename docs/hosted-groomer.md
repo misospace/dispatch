@@ -40,7 +40,7 @@ The feature is disabled by default.
 | `DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS` | unset | The plan model's real context window in tokens. When set, the exploration budget is derived from it and `DISPATCH_GROOMER_CONTEXT_MODE` is ignored. The derived budget has no fixed byte cap, and it never exceeds the share of the window reserved for exploration. When the exploration stage is explicitly bound, the same value also bounds the plan stage's complete request; alone, it keeps its legacy meaning and changes nothing for the plan stage. |
 | `DISPATCH_GROOMER_EXPLORE_MAX_BYTES` | from mode | Overrides the exploration byte budget. When an exploration window is declared, a value above that window's ceiling fails at config load. |
 | `DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES` | from mode | Overrides bytes per file returned to the model. Never exceeds the total budget. |
-| `DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS` | from mode | Overrides the wall-clock cap on the exploration loop. Floored at 1s, capped at 2147483647ms. |
+| `DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS` | from mode | Overrides the wall-clock cap on the exploration loop. A value below 1000ms is ignored and the mode/derived preset applies; a value above 2147483647ms is capped. |
 | `DISPATCH_GROOMER_TOKEN` | unset | Optional bearer token for scheduled or admin groomer invocations. When set, `POST /api/groomer/run` accepts this token in addition to `DISPATCH_AGENT_TOKEN`. |
 | `DISPATCH_GROOMER_TRUSTED_LOGINS` | empty | Comma- or newline-separated GitHub logins treated as trusted participants for the external-participant reply gate. |
 | `DISPATCH_GROOMER_EXTERNAL_REPLIES` | `pending` | `pending` queues externally-engaged comments for operator approval; `off` suppresses them without queueing. |

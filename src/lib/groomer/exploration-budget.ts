@@ -81,7 +81,8 @@ const WINDOW_SHARE = 0.35;
 
 const LARGE_PRESET_BYTES = 98_304;
 
-// AbortSignal.timeout accepts only integers in [0, 2^31 - 1] (#1902, #1914).
+// Exploration timeout cap: it is a setTimeout abort delay (explore.ts), and Node
+// clamps a delay above 2^31 - 1 down to 1ms (#1902 range, #1914).
 const EXPLORE_TIMEOUT_MAX_MS = 2_147_483_647;
 
 const MODES: Record<ContextMode, ExplorationBudgetLimits> = {
@@ -188,10 +189,10 @@ export function resolveExplorationBudget(
 
   const totalOverride = parseIntEnv(env.DISPATCH_GROOMER_EXPLORE_MAX_BYTES, 1024);
   const fileOverride = parseIntEnv(env.DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES, 512);
-  // #1914: the timeout reaches the loop's LLM requests as an AbortSignal.timeout
-  // value, which only accepts integers up to 2^31 - 1 (mirrors the #1902 fetch
-  // timeouts). Floor and integer-normalization come from parseIntEnv; the cap
-  // lives here so the record still shows what the operator asked for.
+  // #1914: the timeout is the exploration loop's abort delay (setTimeout in
+  // explore.ts); Node clamps a delay above 2^31 - 1 down to 1ms. parseIntEnv
+  // rejects values below 1000 (the preset then applies) and integer-normalizes;
+  // the cap lives here so the record still shows what the operator asked for.
   const requestedTimeout = parseIntEnv(env.DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS, 1_000);
   const timeoutOverride =
     requestedTimeout === null ? null : Math.min(requestedTimeout, EXPLORE_TIMEOUT_MAX_MS);
