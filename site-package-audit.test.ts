@@ -113,6 +113,23 @@ function eventTrigger(triggers: string, event: string): string {
   return section.join("\n");
 }
 
+// The `paths:` list items of an event section, quotes stripped. Used to pin
+// the filter narrow by allowlist: a deny-shape regex only catches the exact
+// spelling it was written against, while an allowlist rejects every other
+// catch-all or unrelated-wide entry (`**/*`, `'**'`, `src/**`, ...).
+function pathFilterItems(section: string, event: string): string[] {
+  const lines = section.split("\n");
+  const start = lines.findIndex((line) => /^ {4}paths:\s*$/.test(line));
+  if (start === -1) throw new Error(`no paths: filter in ${event} trigger`);
+  const items: string[] = [];
+  for (const line of lines.slice(start + 1)) {
+    const match = line.match(/^ {6}-\s+(.+?)\s*$/);
+    if (!match) break;
+    items.push(match[1].replace(/^(['"])(.*)\1$/, "$2"));
+  }
+  return items;
+}
+
 // The step that audits the SITE tree: it runs the pinned gate command AND
 // points the working directory at site/. The working-directory pin keeps
 // the site gate distinguishable from any app-tree npm invocation, which is
@@ -232,15 +249,29 @@ describe("site/ npm audit gate (#1566)", () => {
   // exercised it at all.
   it("the Pages path filters cover the shared audit script on push and pull_request (#1907)", () => {
     const triggers = readTriggers(PAGES_WORKFLOW);
+    // Every entry must be one of these; anything else (a bare `**` or
+    // `**/*` catch-all, an unrelated wide tree like `src/**`) widens the
+    // trigger beyond what this pipeline validates.
+    const narrowEntries = [
+      /^site\/\*\*$/,
+      /^scripts\/site-npm-audit\.mjs$/,
+      /^\.github\/workflows\/pages\.yaml$/,
+    ];
     for (const event of ["push", "pull_request"]) {
       const section = eventTrigger(triggers, event);
       // The narrow paths filter is what keeps unrelated pull requests from
       // running the workflow; it must stay narrow and carry the gate
       // script next to the site tree.
-      expect(section, event).toMatch(/^ {4}paths:/m);
-      expect(section, event).not.toMatch(/^\s*-\s*"?\*\*"?/m);
-      expect(section, event).toContain('"site/**"');
-      expect(section, event).toContain('"scripts/site-npm-audit.mjs"');
+      const items = pathFilterItems(section, event);
+      expect(items.length, `${event}: paths filter must not be empty`).toBeGreaterThan(0);
+      for (const item of items) {
+        expect(
+          narrowEntries.some((entry) => entry.test(item)),
+          `${event}: paths entry "${item}" widens the filter`,
+        ).toBe(true);
+      }
+      expect(items).toContain("site/**");
+      expect(items).toContain("scripts/site-npm-audit.mjs");
     }
   });
 
