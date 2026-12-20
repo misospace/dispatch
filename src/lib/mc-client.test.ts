@@ -1422,6 +1422,25 @@ describe("per-call timeout override (#1903)", () => {
     expect(mcGroomerRunTimeoutMs()).toBe(120_000);
   });
 
+  it("mcGroomerRunTimeout names the env var as the source only when one is set", async () => {
+    const { mcGroomerRunTimeout } = await import("./mc-client");
+    expect(mcGroomerRunTimeout()).toEqual({
+      timeoutMs: 390_000,
+      source: "built-in default; set DISPATCH_MCP_GROOMER_TIMEOUT_MS to override",
+    });
+    process.env.DISPATCH_MCP_GROOMER_TIMEOUT_MS = "120000";
+    expect(mcGroomerRunTimeout()).toEqual({
+      timeoutMs: 120_000,
+      source: "DISPATCH_MCP_GROOMER_TIMEOUT_MS",
+    });
+    // An unusable value falls back to the default, so the source must not blame the env var.
+    process.env.DISPATCH_MCP_GROOMER_TIMEOUT_MS = "not-a-number";
+    expect(mcGroomerRunTimeout()).toEqual({
+      timeoutMs: 390_000,
+      source: "built-in default; set DISPATCH_MCP_GROOMER_TIMEOUT_MS to override",
+    });
+  });
+
   it("run_groomer runs under the longer endpoint bound, not the 30s global", async () => {
     const { runGroomer } = await import("./mc-client");
     const delays = spyTimeoutDelays();

@@ -157,7 +157,7 @@ export function mcFetchTimeoutMs(): number {
 export interface McRequestOptions extends RequestInit {
   /** Long-running per-call bound in ms; extends the global bound, never shrinks it. */
   timeoutMs?: number;
-  /** Env var naming the override, for the timeout error message. */
+  /** Names the bound's source in the timeout error message (env var or built-in default). */
   timeoutEnv?: string;
 }
 
@@ -243,7 +243,7 @@ async function mcFetchWithBound(
 
   // #1876: bound every request so a stalled Dispatch connection cannot hang the
   // MCP server; composed with any caller-supplied signal.
-  // #1903 review: timeoutMs/timeoutEnv are client-only; never leak them into the fetch init.
+  // #1903: timeoutMs/timeoutEnv are client-only; never leak them into the fetch init.
   const { timeoutMs, timeoutEnv, ...fetchInit } = options;
   try {
     return await fetch(url, {
@@ -497,47 +497,47 @@ export async function requeuePrFix(input: {
   });
 }
 
-// #1903: the hosted groomer runs synchronously server-side, and its stages are
-// sequential with per-stage budgets: exploration (default 150s wall clock), the
-// plan request (config.timeoutMs, default 100s), and one repair turn (capped at
-// the same budget) — ~350s summed in the default configuration. This default
-// covers that sum with ~40s of headroom, not evidence fetch or apply overhead:
-// auto mode runs several sequential GitHub mutations each bounded per attempt by
-// DISPATCH_GITHUB_TIMEOUT_MS (default 30s), so a slow GitHub can still push the
-// run past this bound. Size the bound from your configured budgets (rule below).
-//
-// Tuning rule: raise this bound to at least the exploration budget
-// (DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS, else the DISPATCH_GROOMER_CONTEXT_MODE
-// preset or window-derived value) plus twice the groomer LLM cap
-// (DISPATCH_GROOMER_TIMEOUT_MS, else its context-scaled default). The 300s
-// ceilings are the computed defaults only: an explicit value for either server
-// knob is not clamped above, so size this bound from the numbers you configure.
-// So DISPATCH_GROOMER_CONTEXT_MODE=large, a declared model window, or a raised
-// DISPATCH_GROOMER_TIMEOUT_MS all require raising this bound to match. It stays
-// independently tunable without re-loosening every other call. The shipped
-// default tracks the default stage sum, not the ceiling configuration: a bound
-// sized for the largest possible server budget would hang a stalled call for
-// minutes on every deployment.
+// #1903: per-endpoint bound for the synchronous run_groomer call. The shipped
+// default covers the default stage-budget sum; size it from your configured
+// server budgets per the tuning rule in .env.example / AGENTS.md.
 const DEFAULT_MCP_GROOMER_RUN_TIMEOUT_MS = 390_000;
 const MCP_GROOMER_RUN_TIMEOUT_ENV = "DISPATCH_MCP_GROOMER_TIMEOUT_MS";
+const MCP_GROOMER_DEFAULT_SOURCE =
+  "built-in default; set DISPATCH_MCP_GROOMER_TIMEOUT_MS to override";
 
-/** #1903: effective endpoint-local bound for `POST /api/groomer/run`, overridable via `DISPATCH_MCP_GROOMER_TIMEOUT_MS` (floored at 1s, capped at the AbortSignal.timeout maximum, normalized to an integer). */
-export function mcGroomerRunTimeoutMs(): number {
+/**
+ * #1903: effective endpoint-local bound for `POST /api/groomer/run`, overridable
+ * via `DISPATCH_MCP_GROOMER_TIMEOUT_MS` (floored at 1s, capped at the
+ * AbortSignal.timeout maximum, normalized to an integer). `source` names where
+ * the bound came from so the timeout error does not blame the env var when the
+ * built-in default is in force.
+ */
+export function mcGroomerRunTimeout(): { timeoutMs: number; source: string } {
   const raw = Number(process.env[MCP_GROOMER_RUN_TIMEOUT_ENV]);
-  return Number.isFinite(raw) && raw > 0
-    ? normalizeMcTimeoutMs(raw)
-    : DEFAULT_MCP_GROOMER_RUN_TIMEOUT_MS;
+  const configured = Number.isFinite(raw) && raw > 0;
+  return {
+    timeoutMs: configured
+      ? normalizeMcTimeoutMs(raw)
+      : DEFAULT_MCP_GROOMER_RUN_TIMEOUT_MS,
+    source: configured ? MCP_GROOMER_RUN_TIMEOUT_ENV : MCP_GROOMER_DEFAULT_SOURCE,
+  };
+}
+
+/** #1903: effective endpoint-local bound for `POST /api/groomer/run` in ms. */
+export function mcGroomerRunTimeoutMs(): number {
+  return mcGroomerRunTimeout().timeoutMs;
 }
 
 export async function runGroomer(target?: {
   repoFullName?: string;
   issueNumber?: number;
 }): Promise<unknown> {
+  const { timeoutMs, source } = mcGroomerRunTimeout();
   return mcJson<unknown>("/api/groomer/run", {
     method: "POST",
     body: JSON.stringify(target ?? {}),
-    timeoutMs: mcGroomerRunTimeoutMs(),
-    timeoutEnv: MCP_GROOMER_RUN_TIMEOUT_ENV,
+    timeoutMs,
+    timeoutEnv: source,
   });
 }
 
