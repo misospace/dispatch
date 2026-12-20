@@ -3,6 +3,7 @@ import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BOARD_COLUMNS, Issue } from "@/types";
 import { KanbanBoard } from "./kanban-board";
+import type { KanbanBoardRef } from "./kanban-board";
 
 const dnd = vi.hoisted(() => ({
   latestProps: null as null | { onDragEnd: (event: { active: { id: string }; over: { id: string } | null }) => Promise<void> },
@@ -61,6 +62,34 @@ function expectedRefreshLabel(date: Date) {
     hour: "numeric",
     minute: "2-digit",
   })}`;
+}
+
+type BoardResponse = { ok: boolean; json: () => Promise<Issue[]> };
+
+function deferredBoardFetch() {
+  let resolve!: (value: BoardResponse) => void;
+  const promise = new Promise<BoardResponse>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+function boardResponse(ok: boolean, issues: Issue[] = []): BoardResponse {
+  return { ok, json: () => Promise.resolve(issues) };
+}
+
+// Resolves a deferred board response, then drains the doRefresh microtask
+// chain (fetch await -> json await -> guard/commit) before act flushes renders.
+async function settleDeferredBoardResponse(
+  resolve: (value: BoardResponse) => void,
+  response: BoardResponse
+) {
+  await act(async () => {
+    resolve(response);
+    for (let i = 0; i < 10; i++) {
+      await Promise.resolve();
+    }
+  });
 }
 
 describe("KanbanBoard refresh status", () => {
@@ -445,5 +474,138 @@ describe("KanbanBoard un-routable column interaction (#1590)", () => {
     });
 
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("KanbanBoard superseded refresh guard (#1905)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(new Date("2026-05-25T19:22:00.000Z"));
+    window.history.replaceState(null, "", "/board");
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  function deferredPair() {
+    const older = deferredBoardFetch();
+    const newer = deferredBoardFetch();
+    const fetchMock = vi.fn()
+      .mockReturnValueOnce(older.promise)
+      .mockReturnValueOnce(newer.promise);
+    vi.stubGlobal("fetch", fetchMock);
+    return { older, newer };
+  }
+
+  function renderBoardWithRef() {
+    const ref = React.createRef<KanbanBoardRef>();
+    render(<KanbanBoard ref={ref} initialIssues={[issue()]} />);
+    return ref;
+  }
+
+  it("keeps the newer refresh result when an older refresh settles last", async () => {
+    const { older, newer } = deferredPair();
+    const ref = renderBoardWithRef();
+    await screen.findByText("Existing issue");
+
+    act(() => { void ref.current?.refresh(); });
+    act(() => { void ref.current?.refresh(); });
+
+    vi.setSystemTime(new Date("2026-05-25T19:30:00.000Z"));
+    await settleDeferredBoardResponse(newer.resolve, boardResponse(true, [issue({ id: "issue-2", title: "Fresh issue" })]));
+
+    expect(screen.getByText("Fresh issue")).toBeInTheDocument();
+    expect(screen.getByText(/Last refreshed/)).toHaveTextContent(
+      expectedRefreshLabel(new Date("2026-05-25T19:30:00.000Z"))
+    );
+
+    vi.setSystemTime(new Date("2026-05-25T19:25:00.000Z"));
+    await settleDeferredBoardResponse(older.resolve, boardResponse(true, [issue({ id: "issue-3", title: "Stale issue" })]));
+
+    expect(screen.getByText("Fresh issue")).toBeInTheDocument();
+    expect(screen.queryByText("Stale issue")).not.toBeInTheDocument();
+    expect(screen.getByText(/Last refreshed/)).toHaveTextContent(
+      expectedRefreshLabel(new Date("2026-05-25T19:30:00.000Z"))
+    );
+  });
+
+  it("does not surface an error when a superseded older refresh fails after a newer success", async () => {
+    const { older, newer } = deferredPair();
+    const ref = renderBoardWithRef();
+    await screen.findByText("Existing issue");
+
+    act(() => { void ref.current?.refresh(); });
+    act(() => { void ref.current?.refresh(); });
+
+    await settleDeferredBoardResponse(newer.resolve, boardResponse(true, [issue({ id: "issue-2", title: "Fresh issue" })]));
+    await settleDeferredBoardResponse(older.resolve, boardResponse(false));
+
+    expect(screen.getByText("Fresh issue")).toBeInTheDocument();
+    expect(screen.queryByText("Board refresh failed. Showing previous state.")).not.toBeInTheDocument();
+  });
+
+  it("keeps the post-move refresh when an older pre-move refresh settles last", async () => {
+    const preMove = deferredBoardFetch();
+    const postMove = deferredBoardFetch();
+    let boardReads = 0;
+    const fetchMock = vi.fn((url: string) => {
+      if (url === "/api/issues/move") {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true }) });
+      }
+      if (url === "/api/sync") {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ syncedCount: 1 }) });
+      }
+      boardReads += 1;
+      return boardReads === 1 ? preMove.promise : postMove.promise;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const ref = React.createRef<KanbanBoardRef>();
+    render(<KanbanBoard ref={ref} initialIssues={[issue({ labels: ["status/ready"] })]} />);
+    await screen.findByText("Existing issue");
+
+    act(() => { void ref.current?.refresh(); });
+
+    await act(async () => {
+      void dnd.latestProps?.onDragEnd({
+        active: { id: "issue-1" },
+        over: { id: "status/in-progress" },
+      });
+    });
+    expect(boardReads).toBe(2);
+
+    vi.setSystemTime(new Date("2026-05-25T19:30:00.000Z"));
+    await settleDeferredBoardResponse(postMove.resolve, boardResponse(true, [issue({ labels: ["status/in-progress"] })]));
+
+    expect(screen.getByRole("region", { name: "In Progress" })).toHaveTextContent("Existing issue");
+
+    vi.setSystemTime(new Date("2026-05-25T19:25:00.000Z"));
+    await settleDeferredBoardResponse(preMove.resolve, boardResponse(true, [issue({ labels: ["status/ready"] })]));
+
+    expect(screen.getByRole("region", { name: "In Progress" })).toHaveTextContent("Existing issue");
+    expect(screen.getByRole("region", { name: "Ready" })).not.toHaveTextContent("Existing issue");
+  });
+
+  it("keeps the loading indicator on while the current refresh is in flight after a superseded one settles", async () => {
+    const { older, newer } = deferredPair();
+    const ref = renderBoardWithRef();
+    await screen.findByText("Existing issue");
+
+    act(() => { void ref.current?.refresh(); });
+    act(() => { void ref.current?.refresh(); });
+
+    expect(screen.getByRole("button", { name: "Refreshing..." })).toBeDisabled();
+
+    await settleDeferredBoardResponse(older.resolve, boardResponse(false));
+
+    expect(screen.getByRole("button", { name: "Refreshing..." })).toBeDisabled();
+    expect(screen.queryByText("Board refresh failed. Showing previous state.")).not.toBeInTheDocument();
+
+    await settleDeferredBoardResponse(newer.resolve, boardResponse(true, [issue({ id: "issue-2", title: "Fresh issue" })]));
+
+    expect(screen.getByRole("button", { name: "Refresh board" })).toBeEnabled();
+    expect(screen.getByText("Fresh issue")).toBeInTheDocument();
   });
 });
