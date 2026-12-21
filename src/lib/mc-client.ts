@@ -660,8 +660,12 @@ export async function claimWork(
       throw error;
     }
     const reason = error instanceof Error ? error.message : String(error);
+    // #1881 review: a forced retry strips the current owner, so retry guidance branches on force.
+    const retryGuidance = options?.force
+      ? `Verify who holds the claim, then retry claim_work without force: the retry is an idempotent refresh when this attempt committed, and fails closed with 409 when another agent holds the claim. Re-running with force is a new takeover decision, not a safe replay: it strips the current owner's lease and ownership label.`
+      : `Retry claim_work without force: the retry is an idempotent refresh when this attempt committed, and fails closed with 409 when another agent holds the claim.`;
     throw new DispatchClientError(
-      `Claim attempt for issue #${issueNumber} in ${repoFullName} failed: ${reason}. The client cannot prove the claim request did not commit server-side, so the issue may remain claimed by ${resolvedAgent}. Retry claim_work (an idempotent refresh, preserving the attempt token) or unclaim_issue to release the claim.`,
+      `Claim attempt for issue #${issueNumber} in ${repoFullName} failed: ${reason}. The client cannot prove the claim request did not commit server-side, so the issue may remain claimed by ${resolvedAgent}. ${retryGuidance} To release the claim, call unclaim_issue; if the failure followed the ownership write, the retained claim guard may answer it with 409 until a claim_work retry for the same agent finishes.`,
       error instanceof DispatchClientError ? error.statusCode : null,
     );
   }

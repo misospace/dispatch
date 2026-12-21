@@ -617,6 +617,24 @@ describe("claimWork", () => {
     expect(fetchSpy.mock.calls.some((c) => String(c[0]).includes("/api/issues/status"))).toBe(false);
   });
 
+  it("frames a forced retry as a takeover decision, not a safe replay", async () => {
+    const { claimWork, DispatchClientError: ClaimWorkClientError } = await import("./mc-client");
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    fetchSpy
+      .mockResolvedValueOnce(jsonResponse({ success: true, repo: "org/repo", issueNumber: 42, action: "updated", error: null })) // refresh (best-effort)
+      .mockResolvedValueOnce(jsonResponse([mockIssue]))  // resolve
+      .mockRejectedValueOnce(new Error("socket hang up")); // claim POST sent, response lost
+
+    const error = await claimWork("org/repo", 42, "test-agent", { force: true }).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ClaimWorkClientError);
+    const message = (error as Error).message;
+    expect(message).toContain("takeover decision");
+    expect(message).toContain("strips the current owner");
+    // The unclaim guard caveat must not present unclaim_issue as unconditionally available.
+    expect(message).toContain("claim guard");
+  });
+
   it("reports a possibly-committed claim and keeps the status code when the claim POST fails with a 5xx", async () => {
     const { claimWork, DispatchClientError: ClaimWorkClientError } = await import("./mc-client");
     const fetchSpy = vi.spyOn(globalThis, "fetch");
