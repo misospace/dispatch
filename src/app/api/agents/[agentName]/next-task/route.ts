@@ -694,13 +694,15 @@ export async function GET(
       number == null ? undefined : pendingEscalations.get(issueKey(repo, number));
     // #1918 review: the idle response cannot hand the issues out, so it names
     // ALL of them — several filtered issues sharing this destination would
-    // otherwise hide behind the single oldest brief. Applied-first order, as
-    // the queue fetch returns it.
+    // otherwise hide behind the single oldest brief. #1918 review (round 5):
+    // every entry carries its OWN full brief, not just coordinates — if the
+    // oldest issue stays un-claimable, a later escalation's question must
+    // still reach the destination instead of surfacing only as a bare ref.
+    // Applied-first order, as the queue fetch returns it.
     const pendingEscalationRefs: PendingEscalationRef[] = escalations.map((entry) => ({
+      ...entry.escalation,
       repo: entry.repoFullName,
       issueNumber: entry.issueNumber,
-      target: entry.escalation.target,
-      lane: entry.escalation.lane,
     }));
     // Insertion order is applied-first (the queue fetch orders it), so the
     // answer is deterministic.

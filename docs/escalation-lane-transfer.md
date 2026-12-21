@@ -218,6 +218,20 @@ live labels, writes only the missing labels, and commits the mirror and the
 `escalated` event. A report that carries an idempotency key and lands in the
 duplicate branch still finishes an INCOMPLETE transfer.
 
+If the transfer's PROCESS dies mid-write rather than merely failing one
+call, the per-issue mutation guard is left `executing`, and only a retry of
+the same report can finish the half-applied hand-off. So a retry that is the
+SAME `escalation-transfer` operation from the SAME agent may re-enter a guard
+whose holder has gone SILENT past the operator override's own window —
+evidence no live holder can produce (the heartbeat, the bounded remote calls,
+and the fenced region's commit-time re-stamp all keep a live row fresh, and a
+steal attempt against a fenced region serializes behind its row lock and
+fails the silence predicate there). A merely-slow holder keeps its anchor:
+the takeover CAS misses and the retry waits with `issue-busy` as before. No
+other operation and no other agent gets this re-entry, and the takeover only
+opens the door to the durable row — the epoch classification, the ownership
+proof, and the fenced writes still gate everything the retry may do.
+
 The row also carries the report's idempotency key — the REPORT epoch. The
 duplicate branch is scoped to its OWN report: it finishes its own incomplete
 transfer and replays its own applied one. It never resumes — or overwrites
@@ -279,12 +293,16 @@ is offered again on the next poll.
 Every delivered `escalation` block carries its issue coordinates (`repo`,
 `issueNumber`): the idle response names no item, so without them the
 destination could not tell which issue the decision belongs to. And because
-the idle response delivers only the OLDEST brief in full, it additionally
-carries `pendingEscalations` — every unconsumed hand-off addressed to this
-identity, oldest-applied first, each with its coordinates, target, and lane —
-so several filtered issues sharing one destination never hide behind the same
-oldest brief. The listing is scope-identical to the brief itself: the
-destination identity's own, unconsumed, open-issue hand-offs only.
+the idle response's single `escalation` block is only the OLDEST brief, it
+additionally carries `pendingEscalations` — every unconsumed hand-off
+addressed to this identity, oldest-applied first, each entry carrying its OWN
+full brief (the same bounded block: decision, alternatives, evidence,
+work-completed, lane, identity) with REQUIRED coordinates. The destination
+may not be able to claim the oldest issue at all, so a later escalation listed
+without its decision text would stay unreadable while the oldest one holds;
+every entry must therefore be self-contained. The listing is scope-identical
+to the brief itself: the destination identity's own, unconsumed, open-issue
+hand-offs only.
 
 ## What is deliberately NOT touched
 
@@ -335,4 +353,4 @@ outcome" — never a wait for a particular release.
 | Endpoint | Method | Purpose |
 |---|---|---|
 | `/api/agents/{agentName}/tasks/report` | POST | Report the `escalated` outcome with the bounded brief. |
-| `/api/agents/{agentName}/next-task` | GET | Pick up the transferred item; the `implement` hand-out, a `followup-pr` hand-out for the same issue, and an otherwise-`idle` poll all carry the `escalation` block (with its issue coordinates) for the destination identity. The idle response also lists every unconsumed hand-off in `pendingEscalations`. |
+| `/api/agents/{agentName}/next-task` | GET | Pick up the transferred item; the `implement` hand-out, a `followup-pr` hand-out for the same issue, and an otherwise-`idle` poll all carry the `escalation` block (with its issue coordinates) for the destination identity. The idle response also lists every unconsumed hand-off in `pendingEscalations`, each entry carrying its own full brief. |

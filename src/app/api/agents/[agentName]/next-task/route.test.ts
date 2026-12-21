@@ -5387,11 +5387,13 @@ describe("GET next-task escalation-brief delivery (#1917 review)", () => {
     expect(body.pendingEscalations).toBeUndefined();
   });
 
-  it("names EVERY pending hand-off on the idle response (#1918 review)", async () => {
+  it("delivers EVERY pending hand-off's full brief on the idle response (#1918 review)", async () => {
     // Several filtered issues sharing this destination used to hide behind
-    // the single oldest brief on every idle poll. The response now lists all
-    // of them with their coordinates; `escalation` stays the oldest full
-    // brief, and the reason names every issue.
+    // the single oldest brief on every idle poll, and listing the later ones
+    // without their decision text kept them unreadable while the oldest issue
+    // stayed on hold. Every entry now carries its OWN brief with coordinates;
+    // `escalation` stays the oldest full brief, and the reason names every
+    // issue.
     const LATER_AT = new Date("2026-12-02T00:00:00.000Z");
     mocks.escalationHandoffFindMany.mockResolvedValue([
       handoffRow(),
@@ -5413,9 +5415,16 @@ describe("GET next-task escalation-brief delivery (#1917 review)", () => {
     expect(body.type).toBe("idle");
     expect(body.escalation.issueNumber).toBe(42);
     expect(body.pendingEscalations).toEqual([
-      { repo: "org/repo", issueNumber: 42, target: "design-review-lane", lane: "local" },
-      { repo: "org/repo", issueNumber: 43, target: "arch-review-lane", lane: "local" },
+      BRIEF,
+      {
+        ...BRIEF,
+        target: "arch-review-lane",
+        decisionNeeded: "Which provider owns the retry policy?",
+        issueNumber: 43,
+      },
     ]);
+    // The oldest issue's claimability never gates the newer question.
+    expect(body.pendingEscalations[1].decisionNeeded).toBe("Which provider owns the retry policy?");
     expect(body.reason).toContain("2 escalations");
     expect(body.reason).toContain("org/repo#42");
     expect(body.reason).toContain("org/repo#43");

@@ -312,6 +312,72 @@ describe("issue mutation guard", () => {
     expect(callback).toHaveBeenCalledOnce();
   });
 
+  it("re-admits a silent escalation-transfer guard to the same agent (#1918 review)", async () => {
+    // A process that died mid-transfer leaves the anchor `executing`, and the
+    // half-applied hand-off is only finishable by a retry of the same report.
+    // Silence past the override window is the crash evidence; the takeover is
+    // exact on operation AND agent, so the retry — never another writer —
+    // re-enters and the durable hand-off row still gates what it may do.
+    vi.mocked(prisma.issueMutationGuard.create)
+      .mockRejectedValueOnce({ code: "P2002" } as never)
+      .mockResolvedValueOnce({} as never);
+    vi.mocked(prisma.issueMutationGuard.findUnique)
+      .mockResolvedValueOnce(
+        row({ operation: "escalation-transfer", agentName: "alpha", executing: true, updatedAt: new Date(Date.now() - 10 * 60_000) }) as never,
+      )
+      .mockResolvedValueOnce(row({ ownerToken: "fresh", operation: "escalation-transfer", agentName: "alpha", executing: true }) as never);
+    vi.mocked(prisma.issueMutationGuard.deleteMany as any)
+      .mockResolvedValueOnce({ count: 1 })
+      .mockResolvedValueOnce({ count: 1 });
+    const callback = vi.fn(async () => ({ complete: true, value: "transfer finished" }));
+    await expect(
+      withIssueMutationGuard({ issueId: "issue-1", operation: "escalation-transfer", agentName: "alpha" }, callback),
+    ).resolves.toMatchObject({ status: "completed", value: "transfer finished" });
+    expect(callback).toHaveBeenCalledOnce();
+    expect(prisma.issueMutationGuard.deleteMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ ownerToken: "existing", executing: true, updatedAt: { lte: expect.any(Date) } }),
+      }),
+    );
+  });
+
+  it("keeps a live escalation-transfer holder's guard fail-closed to its retry (#1918 review)", async () => {
+    // Silence is the evidence, not the retry itself: a holder stamped inside
+    // the override window is provably alive (heartbeat, or a fenced region's
+    // commit-time re-stamp), the takeover CAS misses, and the retry waits
+    // with `busy` — the slow-holder race stays closed.
+    vi.mocked(prisma.issueMutationGuard.create).mockRejectedValue({ code: "P2002" } as never);
+    vi.mocked(prisma.issueMutationGuard.findUnique).mockResolvedValue(
+      row({ operation: "escalation-transfer", agentName: "alpha", executing: true, updatedAt: new Date() }) as never,
+    );
+    vi.mocked(prisma.issueMutationGuard.deleteMany as any).mockImplementation(
+      async ({ where }: any) => ({ count: where.updatedAt.lte >= new Date() ? 1 : 0 }),
+    );
+    const callback = vi.fn();
+    expect(
+      await withIssueMutationGuard({ issueId: "issue-1", operation: "escalation-transfer", agentName: "alpha" }, callback),
+    ).toMatchObject({ status: "busy" });
+    expect(callback).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { operation: "escalation-transfer", agentName: "beta" },
+    { operation: "claim", agentName: "alpha" },
+    { operation: "escalation-transfer" },
+  ])("never lets a mismatched writer ($operation/$agentName) take over a silent escalation-transfer guard", async (attempt) => {
+    // The takeover is the crashed writer's OWN retry, nobody else's: a
+    // different agent, a different operation, or an anonymous request still
+    // gets `busy` and touches nothing.
+    vi.mocked(prisma.issueMutationGuard.create).mockRejectedValue({ code: "P2002" } as never);
+    vi.mocked(prisma.issueMutationGuard.findUnique).mockResolvedValue(
+      row({ operation: "escalation-transfer", agentName: "alpha", executing: true, updatedAt: new Date(Date.now() - 10 * 60_000) }) as never,
+    );
+    const callback = vi.fn();
+    expect(await withIssueMutationGuard({ issueId: "issue-1", ...attempt }, callback)).toMatchObject({ status: "busy" });
+    expect(callback).not.toHaveBeenCalled();
+    expect(prisma.issueMutationGuard.deleteMany).not.toHaveBeenCalled();
+  });
+
   it("stamps the guard while a live holder runs, and stops on release (#1254 round 4)", async () => {
     vi.useFakeTimers();
     try {

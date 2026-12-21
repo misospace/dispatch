@@ -107,21 +107,23 @@ export interface IdleTask {
    * oldest-applied first — the idle response cannot hand out the issues, so
    * it must at least name them: `escalation` alone carries only the oldest
    * brief, and several filtered issues sharing a destination would otherwise
-   * hide behind it. The destination opens/claims each issue by its
-   * coordinates; the full brief for an issue rides on its own hand-out.
+   * hide behind it. Each entry carries its OWN full brief (#1918 review
+   * round 5): the destination may not be able to claim the oldest issue, and
+   * a later escalation whose question is only listed — never delivered —
+   * stays unreadable while the oldest holds. The full brief for a claimed
+   * or handed-out issue still rides on its own task.
    */
   pendingEscalations?: PendingEscalationRef[];
 }
 
 /**
- * #1918 review: one entry of `IdleTask.pendingEscalations` — the issue
- * coordinates and the target of a hand-off addressed to this identity.
+ * #1918 review: one entry of `IdleTask.pendingEscalations` — a full hand-off
+ * brief addressed to this identity, with the issue coordinates required (the
+ * idle response names no issue otherwise).
  */
-export interface PendingEscalationRef {
+export interface PendingEscalationRef extends EscalationHandoff {
   repo: string;
   issueNumber: number;
-  target: string;
-  lane: string;
 }
 
 /**
