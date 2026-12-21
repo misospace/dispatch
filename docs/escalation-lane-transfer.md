@@ -301,8 +301,9 @@ original worker and the worker escalated again) is a NEW transfer, with a new
  what landed on the forge — including "both sides landed" right after a fully
  successful label write — and the resume only continues while the live labels
  still match that progress: the destination label the transfer installed must
- still be live, and the source label may only be live while the row still
- owes its removal. If an operator unassigned the destination or handed the
+  still be live, and the source label may only be live while the row still
+  owes its removal (or while it IS the destination's own label — the shared
+  case below). If an operator unassigned the destination or handed the
  item back to the original worker after the forge writes (and the local
  completion transaction died before the applied mark), replaying the original
  report refuses with `assignment-revoked` instead of reinstalling the
@@ -345,14 +346,23 @@ original worker and the worker escalated again) is a NEW transfer, with a new
  marker, the crash would strand the issue between owners with its brief
  undelivered.
 
- With that progress in place, the resume refuses in three cases. The
- destination label the transfer installed is gone. The source label is live
- again while the row does not owe its removal. The source label is gone while
- the row still owes its removal AND no removal was ever attempted, which
- means somebody else removed it. In the third case the assignment was revoked
- before the transfer wrote anything, so the replay refuses with
- `assignment-revoked` instead of moving the item to the escalation identity
- over the operator's decision.
+  With that progress in place, the resume refuses in three cases. The
+  destination label the transfer installed is gone. The source label is live
+  again while the row does not owe its removal. The source label is gone while
+  the row still owes its removal AND no removal was ever attempted, which
+  means somebody else removed it. In the third case the assignment was revoked
+  before the transfer wrote anything, so the replay refuses with
+  `assignment-revoked` instead of moving the item to the escalation identity
+  over the operator's decision.
+
+  The second case does NOT apply when the escalation destination is the
+  reporting identity itself (#1918 review): an operator may map a target onto
+  the same agent on another lane, and then the source label IS the destination
+  label, its removal was never owed, and its liveness is the expected state.
+  Reading it as a re-grant would terminally revoke an unchanged assignment on
+  every retry after a failed local completion. The first case still catches an
+  operator removing the shared label, and a third agent's label is still an
+  ownership conflict.
 
  That refusal is TERMINAL for the report key that produced it (#1918 review):
  the row is marked REVOKED, the result is stored on the report's dedupe row,
@@ -378,7 +388,12 @@ the change against an unconsumed hand-off: a claim or assign by an agent other
 than the destination identity, or the removal of the destination's own
 `agent/*` label, marks a PENDING row REVOKED and strips deliverability from an
 APPLIED row (its completed record stays, so the report retry still replays
-`applied`). The label snapshot the resume fence reads cannot tell a
+`applied`). Marking the PENDING row REVOKED also stores the terminal
+`assignment-revoked` result on the OWNING report's dedupe row (#1918 review):
+the hand-off row is replaceable — a newer escalation supersedes it — and a
+revocation that lived only on the row would disappear with it, letting the
+original key's later retry pass a fresh ownership proof and re-transfer the
+issue on its stale brief once the item returned to the original reporter. The label snapshot the resume fence reads cannot tell a
 force-claim landing inside the unconfirmed-add window from the transfer's own
 crash — both read "source label live, add unconfirmed" — so the change is
 recorded where it happens: the brief stops, and the report retry replays the
