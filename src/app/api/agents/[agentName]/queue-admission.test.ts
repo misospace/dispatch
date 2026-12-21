@@ -98,6 +98,15 @@ vi.mock("@/lib/github", async (importOriginal) => ({
   fetchPullRequestHeadRepo: mocks.fetchPullRequestHeadRepo,
 }));
 
+// #1922: the successor evidence reconciliation reads the PR head and the PR
+// reviews through github-prs directly before every non-REBASE hand-out. The
+// reads must succeed here, so the queued rows keep dispatching.
+vi.mock("@/lib/github-prs", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/github-prs")>()),
+  fetchPullRequestHeadSha: vi.fn().mockResolvedValue("46c3e2764d9b3f1a2c4e5f60718293a4b5c6d7e8"),
+  fetchPullRequestReviews: vi.fn().mockResolvedValue([]),
+}));
+
 vi.mock("@/lib/lease", () => ({ findLeasedIssueIds: mocks.findLeasedIssueIds }));
 
 import { GET as nextTask } from "./next-task/route";

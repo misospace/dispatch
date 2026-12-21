@@ -719,6 +719,54 @@ reviewers said the work was done.
   `CHANGES_REQUESTED` review event is never held, whatever other reviewers
   approved.
 
+### Successor evidence reconciliation before a hand-out (#1922)
+Dispatch issued a successor PR-fix attempt with the evidence of an older
+attempt. The PR had already been pushed, and a reviewer had requested
+changes against the new head. The successor attempt still carried the older
+commit as its baseline, and its review evidence did not hold the review at
+all. The new worker repeated the previous worker's work. The worker could
+also claim credit for the earlier push, because the FIXED publication guard
+compares the live head with the attempt baseline, and the stale baseline
+made that guard pass for a push that never happened.
+
+Before Dispatch grants a PR-fix hand-out, it now reconciles the recorded
+evidence of the row with the live state of the PR. The reconciliation reads
+the live head and the live reviews through the configured forge capability
+(`fetchPullRequestHeadSha` and `fetchPullRequestReviews`). It runs outside
+the issuance transaction, because the repository does not allow a network
+call inside one. The result is one of three outcomes:
+
+- **issue.** The attempt is granted. The hand-out carries the findings that
+  the recorded evidence did not hold, so the worker receives every finding
+  that stands at the verified head. The attempt's baseline is anchored to the
+  verified head, so the FIXED publication guard accepts only a push that
+  lands after the attempt started. A repeated finding is added once: a
+  review that the durable ledger already records is not added again.
+- **defer.** The forge did not answer, or it did not answer completely. The
+  row stays `QUEUED`. Dispatch writes no dispatch stamp, records no hand-out,
+  consumes no attempt, and bumps no generation. The next poll retries the
+  row, in the same way that the CI-park, rebase-only-lane, and
+  approved-advisory holds retry. An unreadable fact is never a resolution.
+- **dispose.** Nothing remains to fix at the verified head. The work of the
+  row was review feedback, the durable ledger proves that review evidence
+  exists, every recorded finding is resolved or superseded, and no live
+  review is outstanding. The row is settled through the canonical settlement
+  writer as an already-addressed fix (#1121), so no worker run is spent on
+  work that no longer exists. A row with a live hand-out keeps its own
+  attempt: an issuance-time disposition never settles an active attempt.
+
+The reconciliation changes the payload and the baseline only. It writes no
+durable ledger row and moves no evidence watermark, so the ledger keeps its
+single writer and its dispatch boundary. The baseline is re-anchored only
+when the row has no live hand-out at its current generation, so the baseline
+of an active attempt never changes. The hand-out write is pinned on the head
+values that the reconciliation read, so a head change between the
+reconciliation and the write defers the hand-out to a fresh poll.
+
+The gate applies to the ordinary fix lanes. The mechanical REBASE lane is
+not gated: its work item is derived live by its executor, and its model-phase
+marker is scoped to a head.
+
 ### Audit trail
 
 Every transition appends an immutable `PrFixHistory` row. **Proposed** fields

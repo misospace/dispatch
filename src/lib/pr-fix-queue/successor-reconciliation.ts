@@ -1,0 +1,342 @@
+/**
+ * Successor evidence reconciliation (#1922): the issuance-time check that
+ * reconciles a queued PR-fix row's RECORDED evidence against the LIVE forge
+ * state before a successor attempt is granted.
+ *
+ * The bug it closes: Dispatch issued a successor attempt on a stale baseline.
+ * The previous attempt's PR had already been pushed (head `46c3e2764`) and a
+ * reviewer had submitted a CHANGES_REQUESTED review against that head, yet the
+ * successor attempt was issued with the OLD commit as its baseline and with a
+ * review-evidence snapshot that did not contain the review at all. The new
+ * worker therefore repeated the previous worker's work and — because the FIXED
+ * publication guard compares the live head against the attempt baseline — a
+ * worker that pushed NOTHING still passed that guard and could claim credit
+ * for the earlier push.
+ *
+ * The reconciliation is a PAYLOAD-and-BASELINE correction, never a second
+ * evidence authority: it reads the live head and the live reviews, asks the
+ * #1817 rules what still stands, and issues the attempt on the VERIFIED head.
+ * It writes no ledger row and moves no watermark — the durable evidence ledger
+ * keeps its single writer and its dispatch boundary.
+ *
+ * Three outcomes, decided by the PURE function below:
+ * - `defer`: the forge could not be read. The row stays QUEUED, no attempt is
+ *   consumed, and the next poll retries — an unreadable fact is never a
+ *   resolution (fail closed).
+ * - `dispose`: nothing remains to fix at the verified head. The row's work WAS
+ *   review feedback, the durable ledger proves review evidence exists, every
+ *   recorded finding is authoritatively resolved, and no review is outstanding
+ *   — the #1121 "already addressed" disposition.
+ * - `issue`: the attempt is granted, carrying the reconciled findings and a
+ *   baseline anchored to the verified head.
+ */
+
+import { normalizePrFixType } from "@/types";
+import {
+  fetchPullRequestHeadSha,
+  fetchPullRequestReviews,
+  type PullRequestReview,
+} from "../github-prs";
+import { readReviewEvidenceRows } from "./evidence";
+import {
+  identityObjectId,
+  reconcileReviewEvidence,
+  supersededByOwnersLaterReview,
+  type ReviewEvidenceLedgerIdentity,
+} from "./review-reconciliation";
+import { MAX_EVIDENCE_LENGTH } from "./shared";
+import { type PrFixQueueClient } from "./client";
+
+/**
+ * One live review, projected to what the reconciliation reads. A structural
+ * superset of `ReviewEvidenceLiveReview`: the same fields plus the review's
+ * body, which is what a missing finding is rebuilt from.
+ */
+export interface SuccessorLiveReview {
+  /** The forge's review id, as the ledger identity's trailing segment. */
+  id: string;
+  /** The reviewer's login — a supersession only counts from the SAME actor. */
+  actorLogin: string | null;
+  state: string | null;
+  commitId: string | null;
+  submittedAt: string | null;
+  /** The review body; null/empty means no comment body was published. */
+  body: string | null;
+}
+
+/** What the reconciliation concluded about a successor attempt. */
+export type SuccessorReconciliationOutcome = "issue" | "defer" | "dispose";
+
+export interface SuccessorReconciliationInput {
+  /** The row's recorded head at ingestion (the mutable enqueue-time value). */
+  recordedHeadSha: string | null;
+  /** The immutable per-attempt baseline the FIXED publication guard compares. */
+  attemptHeadSha: string | null;
+  /** The row's stored finding bodies. */
+  recordedFeedback: readonly string[];
+  /** The durable review-evidence ledger rows (#1249). */
+  recordedReviews: readonly ReviewEvidenceLedgerIdentity[];
+  /** Whether the row's work is review feedback (the REVIEW_FEEDBACK lane). */
+  reviewDriven: boolean;
+  /** The PR's live head; null means the forge could not be read. */
+  liveHeadSha: string | null;
+  /** The PR's live reviews; null means the forge could not be read. */
+  liveReviews: readonly SuccessorLiveReview[] | null;
+}
+
+export interface SuccessorReconciliationDecision {
+  outcome: SuccessorReconciliationOutcome;
+  /** Bounded human-readable explanation of the outcome. */
+  reason: string;
+  /** The recorded findings followed by the reconciled additions, de-duplicated. */
+  findings: string[];
+  /** The findings the recorded evidence did not carry. */
+  additionalFindings: string[];
+  /** The live head the attempt is issued against; null when unreadable. */
+  verifiedHeadSha: string | null;
+  /** Whether the recorded attempt baseline differs from the verified head. */
+  staleBaseline: boolean;
+}
+
+/** The row projection the IO adapter reads. */
+export interface SuccessorReconciliationItem {
+  id: string;
+  repo: string;
+  pr: number;
+  headSha?: string | null;
+  attemptHeadSha?: string | null;
+  feedback?: readonly string[] | null;
+  /** The queue row's current lane. */
+  fixType?: string | null;
+  /** The persisted DISPATCHED lane, when the generation was already handed out. */
+  attemptType?: string | null;
+}
+
+function normState(value: string | null | undefined): string {
+  return (value ?? "").trim().toUpperCase();
+}
+
+function normKind(value: string | null | undefined): string {
+  return (value ?? "").trim().toLowerCase();
+}
+
+/**
+ * Whether a live review is still OUTSTANDING at the verified head: it asks for
+ * changes and the reviewer's own newer review has not withdrawn it. The
+ * withdrawal rule is #1817's — a NEWER review by the SAME actor, written
+ * against the verified head, carrying an affirmative disposition (APPROVED or
+ * CHANGES_REQUESTED) — so the successor path and the lane-routing path can
+ * never disagree about what stands.
+ */
+function isOutstandingLiveReview(
+  live: SuccessorLiveReview,
+  liveReviews: readonly SuccessorLiveReview[],
+  headSha: string,
+): boolean {
+  if (normState(live.state) !== "CHANGES_REQUESTED") return false;
+  return !supersededByOwnersLaterReview(live, liveReviews, headSha);
+}
+
+/**
+ * The finding text a missing review contributes to the hand-out: the review's
+ * factual identity plus its body, bounded to `MAX_EVIDENCE_LENGTH`. The
+ * template carries no URL — the worker reads the PR it is already working on.
+ */
+function buildFindingText(review: SuccessorLiveReview): string {
+  const actor = review.actorLogin?.trim() || "unknown";
+  const commit = review.commitId?.trim() || "unknown";
+  const body = review.body?.trim() ?? "";
+  const prefix = `Review ${review.id} requested changes on ${commit} by ${actor}: `;
+  const detail = body || "no comment body was published with the review.";
+  const room = MAX_EVIDENCE_LENGTH - prefix.length;
+  if (room <= 0) return prefix.slice(0, MAX_EVIDENCE_LENGTH);
+  const text = detail.length <= room ? detail : `${detail.slice(0, room - 1)}…`;
+  return `${prefix}${text}`;
+}
+
+/** De-duplicate finding bodies by trimmed text, preserving order. */
+function dedupeFindings(values: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const value of values) {
+    if (typeof value !== "string") continue;
+    const key = value.trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    result.push(value);
+  }
+  return result;
+}
+
+/**
+ * Decide what a successor attempt may be issued on, from the row's recorded
+ * evidence and the forge's live state. Pure: no Prisma, no network.
+ *
+ * The order of the rules is the fail-closed one: an unreadable head or an
+ * unreadable review set defers the attempt (an unprovable fact is never a
+ * resolution), and only a fully proven "nothing remains" disposes of the row.
+ */
+export function decideSuccessorReconciliation(
+  input: SuccessorReconciliationInput,
+): SuccessorReconciliationDecision {
+  const recordedFeedback = Array.isArray(input.recordedFeedback) ? input.recordedFeedback : [];
+  const liveHead = typeof input.liveHeadSha === "string" ? input.liveHeadSha.trim() : "";
+  const attemptBaseline = typeof input.attemptHeadSha === "string" ? input.attemptHeadSha.trim() : "";
+
+  if (!liveHead) {
+    return {
+      outcome: "defer",
+      reason: "The PR head could not be read from the forge; the successor attempt defers until the live head is verifiable (#1922).",
+      findings: dedupeFindings(recordedFeedback),
+      additionalFindings: [],
+      verifiedHeadSha: null,
+      staleBaseline: true,
+    };
+  }
+
+  if (input.liveReviews === null || input.liveReviews === undefined) {
+    return {
+      outcome: "defer",
+      reason: "The PR's review evidence could not be read from the forge; the successor attempt defers until the live reviews are verifiable (#1922).",
+      findings: dedupeFindings(recordedFeedback),
+      additionalFindings: [],
+      verifiedHeadSha: liveHead,
+      staleBaseline: attemptBaseline !== liveHead,
+    };
+  }
+
+  const liveReviews = input.liveReviews;
+  const outstanding = liveReviews.filter((review) => isOutstandingLiveReview(review, liveReviews, liveHead));
+  const reconciliation = reconcileReviewEvidence({
+    headSha: liveHead,
+    ledger: input.recordedReviews,
+    liveReviews,
+  });
+  const standing = reconciliation.standing;
+
+  // The review ids the durable ledger already carries. Only `review` rows name
+  // a review id; an inline `review_comment` identity names a comment id, which
+  // is not the same namespace.
+  const recordedReviewIds = new Set(
+    input.recordedReviews
+      .filter((row) => normKind(row.kind) === "review")
+      .map((row) => identityObjectId(row.identity))
+      .filter((id) => id !== ""),
+  );
+  const recordedFindingTexts = new Set(recordedFeedback.map((entry) => (entry ?? "").trim()));
+
+  const additionalFindings: string[] = [];
+  for (const review of outstanding) {
+    if (recordedReviewIds.has(review.id)) continue;
+    const finding = buildFindingText(review);
+    if (recordedFindingTexts.has(finding.trim())) continue;
+    additionalFindings.push(finding);
+  }
+
+  const findings = dedupeFindings([...recordedFeedback, ...additionalFindings]);
+
+  // Nothing remains to fix: the row's work WAS review feedback, the durable
+  // ledger proves review evidence exists, every recorded finding is resolved
+  // or superseded, and no live review is outstanding at the verified head.
+  // The verdict must be `cleared`: an identity that could not be evaluated
+  // leaves the verdict `unknown`, and an unevaluated finding is not a resolved
+  // one — the row keeps its work.
+  const nothingRemains =
+    input.reviewDriven &&
+    input.recordedReviews.length > 0 &&
+    reconciliation.verdict === "cleared" &&
+    standing.length === 0 &&
+    outstanding.length === 0;
+
+  const staleBaseline = attemptBaseline !== liveHead;
+  const recorded = typeof input.recordedHeadSha === "string" ? input.recordedHeadSha.trim() : "";
+
+  if (nothingRemains) {
+    return {
+      outcome: "dispose",
+      reason: `Nothing remains to fix at the verified head ${liveHead}: every recorded review finding is resolved and no review is outstanding (#1922).`,
+      findings,
+      additionalFindings,
+      verifiedHeadSha: liveHead,
+      staleBaseline,
+    };
+  }
+
+  const baselineNote = staleBaseline
+    ? ` The recorded baseline ${attemptBaseline || "none"} is behind the verified head${recorded && recorded !== attemptBaseline ? ` (recorded head ${recorded})` : ""}, so the attempt is re-anchored to the verified head.`
+    : "";
+  const addedNote =
+    additionalFindings.length > 0
+      ? ` ${additionalFindings.length} live review finding(s) the recorded evidence did not carry are added to the hand-out.`
+      : "";
+  return {
+    outcome: "issue",
+    reason: `The successor attempt is issued on the verified head ${liveHead}.${baselineNote}${addedNote}`,
+    findings,
+    additionalFindings,
+    verifiedHeadSha: liveHead,
+    staleBaseline,
+  };
+}
+
+/** Project one forge review onto the reconciliation's live-review shape. */
+function toSuccessorLiveReview(review: PullRequestReview): SuccessorLiveReview {
+  return {
+    id: review.id === null || review.id === undefined ? "" : String(review.id),
+    actorLogin: review.user ?? null,
+    state: review.state ?? null,
+    commitId: review.commitId ?? null,
+    submittedAt: review.submittedAt ?? null,
+    body: review.body ?? null,
+  };
+}
+
+/**
+ * The IO adapter: read the live head, the live reviews, and the durable
+ * review-evidence ledger rows, then decide. Every forge read goes through the
+ * repo's configured forge capability (`github-prs`); a read that fails is an
+ * unreadable fact and defers the attempt.
+ *
+ * A client without the durable ledger surface cannot prove that the row's
+ * recorded review evidence exists, so the decision can never dispose of such a
+ * row — it issues.
+ */
+export async function reconcileSuccessorEvidence(
+  client: PrFixQueueClient,
+  item: SuccessorReconciliationItem,
+): Promise<SuccessorReconciliationDecision> {
+  let liveHeadSha: string | null = null;
+  try {
+    liveHeadSha = await fetchPullRequestHeadSha(item.repo, item.pr);
+  } catch (error) {
+    console.warn(
+      `[pr-fix-queue] successor head read failed for ${item.repo}#${item.pr}:`,
+      error instanceof Error ? error.message : error,
+    );
+    liveHeadSha = null;
+  }
+
+  let liveReviews: SuccessorLiveReview[] | null = null;
+  try {
+    const reviews = await fetchPullRequestReviews(item.repo, item.pr);
+    liveReviews = reviews === null ? null : reviews.map(toSuccessorLiveReview);
+  } catch (error) {
+    console.warn(
+      `[pr-fix-queue] successor review read failed for ${item.repo}#${item.pr}:`,
+      error instanceof Error ? error.message : error,
+    );
+    liveReviews = null;
+  }
+
+  const recordedReviews = await readReviewEvidenceRows(client, item.id);
+
+  return decideSuccessorReconciliation({
+    recordedHeadSha: item.headSha ?? null,
+    attemptHeadSha: item.attemptHeadSha ?? null,
+    recordedFeedback: item.feedback ?? [],
+    recordedReviews,
+    reviewDriven: normalizePrFixType(item.attemptType ?? item.fixType) === "REVIEW_FEEDBACK",
+    liveHeadSha,
+    liveReviews,
+  });
+}

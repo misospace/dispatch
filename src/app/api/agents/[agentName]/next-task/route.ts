@@ -11,7 +11,7 @@ import {
 } from "@/lib/agent-task";
 import { isBacklogLane, prFixLaneForRequest } from "@/lib/lane-config";
 import { fetchAgentQueueData } from "@/lib/agent-queue-fetch";
-import { agentAlreadyHanded, agentHandoutToken, approvedAdvisoryMode, approvedAdvisoryRowHold, backfillPrFixClaimant, createLinkedPrFixItem, enforcePrFixHandoutLaneExclusivity, evaluatePrFixHandoutOwnership, handoutReceipt, hasInFlightRebaseHandout, isHeadRepoOfBaseRepo, isRebaseLaneAgent, isRebaseModelLaneAgent, linkedIssueEscalationClassified, linkedIssueEscalationClassifiedForModelPhase, linkedIssueEscalationClassifiedLocked, linkedIssueRowAbsent, newHandoutToken, normalizeQueueRepo, prFixOwnershipMode, readMergeConflictFlag, rebaseModelWorkerReachable, stampPrFixDispatch, storedEscalatedParentClass, withHandoutLaneExclusivityFence, withRebaseLaneAdmission, type LinkedIssueEscalationClassification, type PrFixQueueClient } from "@/lib/pr-fix-queue";
+import { agentAlreadyHanded, agentHandoutToken, approvedAdvisoryMode, approvedAdvisoryRowHold, backfillPrFixClaimant, createLinkedPrFixItem, enforcePrFixHandoutLaneExclusivity, evaluatePrFixHandoutOwnership, handoutReceipt, hasInFlightRebaseHandout, isHeadRepoOfBaseRepo, isRebaseLaneAgent, isRebaseModelLaneAgent, linkedIssueEscalationClassified, linkedIssueEscalationClassifiedForModelPhase, linkedIssueEscalationClassifiedLocked, linkedIssueRowAbsent, markPrFixItem, newHandoutToken, normalizeQueueRepo, prFixOwnershipMode, readMergeConflictFlag, rebaseModelWorkerReachable, reconcileSuccessorEvidence, stampPrFixDispatch, storedEscalatedParentClass, withHandoutLaneExclusivityFence, withRebaseLaneAdmission, type LinkedIssueEscalationClassification, type PrFixQueueClient, type SuccessorReconciliationDecision } from "@/lib/pr-fix-queue";
 import { prFixOwnershipEvidence } from "@/lib/pr-fix-ownership";
 import { fetchPullRequestLabels, fetchPullRequestHeadSha, fetchPullRequestHeadRepo } from "@/lib/github";
 import { NEEDS_HUMAN_LABEL } from "@/lib/pr-fix-surfacing";
@@ -47,6 +47,14 @@ type PrFixCandidate = {
   generation: number;
   reason: string;
   feedback: string[];
+  /**
+   * #1922: the PR's recorded head and this attempt's immutable baseline
+   * (#1074). The successor reconciliation compares the baseline with the LIVE
+   * head before the attempt is issued, so a stale baseline can be re-anchored
+   * to the verified head.
+   */
+  headSha?: string | null;
+  attemptHeadSha?: string | null;
   /**
    * #1901: publisher provenance for `feedback`, index-aligned (empty entry =
    * unrecorded = never suppression authority). The approved-advisory hold gate
@@ -897,6 +905,11 @@ export async function GET(
           });
           issuanceToRecord = null;
         };
+        // #1922: the successor evidence reconciliation, decided ONCE per
+        // candidate before its hand-out is issued. It is null for the REBASE
+        // lane, whose work item is re-derived live by its executor and whose
+        // model-phase marker is head-scoped.
+        let successorReconciliation: SuccessorReconciliationDecision | null = null;
         const issueHandout = async (
           client: PrFixQueueClient,
           lockedParentClass: LinkedIssueEscalationClassification | null = null,
@@ -1061,6 +1074,26 @@ export async function GET(
          // releases exactly THIS hand-out — not a newer one for the same agent
          // at the same generation, and never another agent's.
          const handoutToken = newHandoutToken();
+          // #1922: re-anchor this attempt's BASELINE to the VERIFIED head, so
+          // the FIXED publication guard (`assertPrHeadMovedForFix`) can only be
+          // satisfied by a push that lands AFTER this attempt started — a
+          // worker that pushes nothing must not inherit the previous worker's
+          // push as its own. The re-anchor rides the SAME atomic write as the
+          // hand-out append and only applies to a row with NO live hand-out at
+          // its current generation: an ACTIVE attempt's baseline never changes.
+          // The append's `where` pins the empty hand-out list AND the head
+          // values the reconciliation read, so a concurrent hand-out or a head
+          // change between the reconciliation and this write invalidates the
+          // re-anchor (the count-miss path defers the hand-out).
+          const reanchor =
+            successorReconciliation?.staleBaseline === true &&
+            successorReconciliation.verifiedHeadSha &&
+            (candidate.agentHandouts ?? []).length === 0
+              ? {
+                  attemptHeadSha: successorReconciliation.verifiedHeadSha,
+                  headSha: successorReconciliation.verifiedHeadSha,
+                }
+              : null;
          try {
            // Conditional append fences concurrent polls for the same agent/generation,
            // and PINS the lane at issuance: the hand-out may only land while the row
@@ -1077,7 +1110,19 @@ export async function GET(
                generation: confirmed.generation,
                status: "QUEUED",
                 NOT: { agentHandouts: { has: agentHandoutToken(agentName, confirmed.generation) } },
-                ...(dispatchedLane ? { OR: [{ type: dispatchedLane }, { attemptType: dispatchedLane }] } : {}),
+                 ...(dispatchedLane ? { OR: [{ type: dispatchedLane }, { attemptType: dispatchedLane }] } : {}),
+                 // #1922: the baseline re-anchor is conditional on the row
+                 // still carrying NO hand-out at this generation AND on the
+                 // head values the reconciliation read: a concurrent issuance
+                 // or a head change between the reconciliation and this write
+                 // invalidates it, so the hand-out defers to a fresh poll.
+                 ...(reanchor
+                   ? {
+                       agentHandouts: { equals: [] },
+                       headSha: candidate.headSha,
+                       attemptHeadSha: candidate.attemptHeadSha,
+                     }
+                   : {}),
                 AND: [
                   // #495: the same explicit-null-aware CI park guard as the
                   // dispatch stamp — the deferral can activate between the
@@ -1106,18 +1151,26 @@ export async function GET(
                // generation bump; the release/reclaim paths keep it (the
                // attempt they reset was genuinely issued as that lane).
                ...(dispatchedLane ? { attemptType: dispatchedLane } : {}),
+               // #1922: the verified head anchors this attempt's baseline in
+               // the same write as the hand-out record.
+               ...(reanchor ?? {}),
              },
            });
-            if (claimed.count !== 1) {
-              // #1676 re-review: an authority-pin miss is this pass's own
-              // refused issuance — undo its stamp like the gate-refusal path,
-              // so a watermark bounding a payload no worker received cannot
-              // bind the next hand-out of this generation.
-              if (modelPhasePin) {
-                await clearRefusedDispatchStamp(client, candidate.id, confirmed.generation, confirmed.newlyDispatched);
-              }
-              return null;
-            }
+           if (claimed.count !== 1) {
+             // #1676 re-review: an authority-pin miss is this pass's own
+             // refused issuance — undo its stamp like the gate-refusal path,
+             // so a watermark bounding a payload no worker received cannot
+             // bind the next hand-out of this generation.
+             // #1922: the baseline re-anchor pins the head values the
+             // reconciliation read, so a head change between the
+             // reconciliation and this write misses the pin too. That miss is
+             // this pass's own refused issuance as well: the stamp goes back,
+             // and the next poll re-reconciles.
+             if (modelPhasePin || reanchor) {
+               await clearRefusedDispatchStamp(client, candidate.id, confirmed.generation, confirmed.newlyDispatched);
+             }
+             return null;
+           }
           // #1491: defer the durable issuance row to after the commit —
           // `flushIssuance` at the call sites. A terminal report releases
           // the live receipt; the fenced attempt-requeue proves THIS token
@@ -1130,7 +1183,11 @@ export async function GET(
            return null;
          }
 
-          const reasons = [...new Set([confirmed.reason, ...confirmed.feedback].filter(Boolean))];
+          // #1922: the reconciled findings join the row's own reason and
+          // feedback, so a worker receives the review findings the recorded
+          // evidence never carried (the live review that arrived after the row
+          // was enqueued).
+          const reasons = [...new Set([confirmed.reason, ...confirmed.feedback, ...(successorReconciliation?.additionalFindings ?? [])].filter(Boolean))];
           // #1674: a MODEL-REQUIRED REBASE hand-out to a poll granted the
           // `rebase-model-executor:1` capability (whose agent is in the
           // operator model-worker pool) ships the MODEL-ASSIST instruction wall
@@ -1460,7 +1517,90 @@ export async function GET(
            console.error(`next-task pr-fix rebase admission failed for ${candidate.repo}#${candidate.pr} (${reason}); deferring the REBASE hand-out (fail closed, concurrency 1)`);
            return null;
          }
-       }
+        }
+        // #1922: the SUCCESSOR evidence reconciliation, before a successor
+        // attempt is granted. The row's recorded evidence is reconciled
+        // against the LIVE forge state, and the attempt is issued on the
+        // verified head: a stale baseline (the previous attempt's head) and a
+        // missing finding (a review that arrived after the row was enqueued)
+        // must not reach the next worker — the worker would repeat the
+        // previous worker's work, and the FIXED publication guard would accept
+        // a push that never happened.
+        //
+        // The gate runs OUTSIDE any issuance transaction (the repo forbids
+        // network calls inside one — #1124) and AFTER the ownership (#1569)
+        // and lane-exclusivity (#1503) refusals, which stay authoritative. It
+        // does not apply to the REBASE lane: that work item is re-derived live
+        // by its executor and its model-phase marker is head-scoped, so the
+        // REBASE path above returns before this point.
+        const reconciliation = await reconcileSuccessorEvidence(asPrFixQueueClient(prisma), {
+          id: candidate.id,
+          repo: candidate.repo,
+          pr: candidate.pr,
+          headSha: candidate.headSha ?? null,
+          attemptHeadSha: candidate.attemptHeadSha ?? null,
+          feedback: candidate.feedback,
+          fixType: candidate.fixType ?? null,
+          attemptType: candidate.attemptType ?? null,
+        });
+        successorReconciliation = reconciliation;
+        if (reconciliation.outcome === "defer") {
+          // Transient deferral: the row stays QUEUED, no dispatch stamp, no
+          // hand-out, no attempt consumed and no generation bump. The next
+          // poll retries, exactly like the CI-park, rebase-only-lane and
+          // approved-advisory holds.
+          console.info("[next-task-pr-fix]", {
+            repoFullName: candidate.repo,
+            pullRequestNumber: candidate.pr,
+            generation: candidate.generation,
+            phase: "QUEUED",
+            reason: "successor-evidence-defer",
+            detail: reconciliation.reason,
+          });
+          return null;
+        }
+        if (reconciliation.outcome === "dispose" && (candidate.agentHandouts ?? []).length === 0) {
+          // Nothing remains to fix at the verified head: the row's work was
+          // review feedback, the durable ledger proves review evidence
+          // exists, every recorded finding is resolved and no review is
+          // outstanding. The row is settled through the canonical settlement
+          // writer as an ALREADY-ADDRESSED fix (#1121) — which bypasses the
+          // #940 head-moved guard, because no push is expected here — and it
+          // is never handed out. The actor tier stays the fail-closed worker
+          // tier: this is a queue decision, not an operator override.
+          //
+          // A row with a LIVE hand-out is owned by that attempt: its own
+          // settlement decides the outcome, so an issuance-time disposition
+          // never settles an active attempt's row out from under it.
+          const note = `Settled as already addressed: the successor evidence reconciliation found nothing outstanding at the verified head ${reconciliation.verifiedHeadSha ?? "unknown"} — every recorded review finding is resolved and no review is outstanding (#1922).`;
+          try {
+            await markPrFixItem(asPrFixQueueClient(prisma), {
+              repo: candidate.repo,
+              pr: candidate.pr,
+              status: "FIXED",
+              alreadyAddressed: true,
+              expectedGeneration: candidate.generation,
+              note,
+            });
+          } catch (error) {
+            // The row stays QUEUED and the next poll retries: an unsettled row
+            // is recoverable, a wrongly settled one is not.
+            console.error(
+              `next-task pr-fix successor reconciliation settlement failed for ${candidate.repo}#${candidate.pr}:`,
+              error,
+            );
+            return null;
+          }
+          console.info("[next-task-pr-fix]", {
+            repoFullName: candidate.repo,
+            pullRequestNumber: candidate.pr,
+            generation: candidate.generation,
+            phase: "FIXED",
+            reason: "successor-evidence-disposed",
+            detail: reconciliation.reason,
+          });
+          return null;
+        }
         // #1503 review: the non-REBASE hand-out runs inside the lane-exclusivity
         // fence — ONE transaction re-runs the gate and holds a locked read
         // (SELECT ... FOR SHARE) on the linked Issue row until the dispatch
