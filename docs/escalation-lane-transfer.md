@@ -189,9 +189,14 @@ When the report is accepted, Dispatch:
    epoch that authorized the transfer. The writes run inside the per-issue
    mutation guard, so a claim cannot run at the same time and an operator
    override cannot slip between the check and the write;
-5. releases the reporting worker's lease and AgentWork records, so the new
-   owner can take the issue (a live lease keeps the item out of the queue for
-   every other agent). No other agent's records are touched;
+ 5. releases the reporting worker's lease and AgentWork records, so the new
+    owner can take the issue (a live lease keeps the item out of the queue for
+    every other agent). No other agent's records are touched. The release is
+    fenced to the claim the hand-off row RECORDED when the transfer started —
+    the live lease row (id + claim token) and the active AgentWork ids — never
+    to whatever claim the agent holds when the call runs: a same-identity
+    retry whose first attempt already released the claim would otherwise
+    delete the destination's fresh claim by agent+issue (#1918 review);
 6. commits the local mirror (`labels`, `currentLane`), the lane-history row,
    the durable `escalated` lifecycle event, and the applied mark of the
    hand-off row in ONE transaction.
@@ -370,8 +375,21 @@ original worker and the worker escalated again) is a NEW transfer, with a new
  falling through to a fresh ownership proof — a revoked row is neither
  pending nor applied, and the fresh proof would otherwise pass once the
  operator hands the issue back to the source, letting the old report transfer
- it again. A fresh report (another key) is a new escalation decision and
- starts a new transfer over the row.
+  it again. A fresh report (another key) is a new escalation decision and
+  starts a new transfer over the row.
+
+  The claim cleanup is fenced to the claim the row RECORDED (#1918 review).
+  When a NEW transfer starts, it records the source claim it is authorized to
+  release — the live lease row (id + claim token) and the active AgentWork ids
+  — on the hand-off row, and the release at the end of the transfer deletes
+  ONLY that lease (CAS'd on id + token, so a re-claimed row with a fresh token
+  or a re-created row with a fresh id never matches) and releases ONLY those
+  AgentWork ids. A RESUME keeps the row's recorded fence; it never re-reads the
+  live claim. Without the fence, a same-identity transfer — a target mapped onto
+  the reporting identity — whose first attempt released the claim and then died
+  before the final local transaction would have the retry release by
+  agent+issue again, deleting the fresh claim the destination (the same agent)
+  acquired in between. A replacement row records the new transfer's own fence.
 
 A hand-off is CONSUMED when the escalation identity acquires the claim. The
 transfer installs the destination's `agent/<identity>` label, so that claim
@@ -470,15 +488,25 @@ without its decision text would stay unreadable while the oldest one holds;
  hand-offs only.
 
  A brief that is never delivered is lost for good as soon as the destination
- claims the issue, because that claim consumes the hand-off. So a poll that
- cannot load a brief does not dispatch the affected issue. If the consumption
- evidence cannot be read, the affected issues are exactly the loaded hand-offs,
- and the poll defers them. If the hand-off read itself fails, the affected set
- is unknown, so the poll dispatches no issue work at all for that identity. A
- missing hand-off table is the one exception: no hand-off row can exist then,
- so no brief can be lost and the poll keeps today's behavior. The response
- names the deferral in `escalationDeferral`, with the affected issues when they
- are known.
+  claims the issue, because that claim consumes the hand-off. So a poll that
+  cannot load a brief does not dispatch the affected issue. If the consumption
+  evidence cannot be read, the affected issues are exactly the loaded hand-offs,
+  and the poll defers them. If the hand-off read itself fails, the affected set
+  is unknown, so the poll dispatches no issue work at all for that identity. A
+  missing hand-off table is the one exception: no hand-off row can exist then,
+  so no brief can be lost and the poll keeps today's behavior. The response
+  names the deferral in `escalationDeferral`, with the affected issues when they
+  are known.
+
+  The deferral gates PR-fix issuance too (#1918 review). The issue-queue filters
+  cover implement pickup and the linked-PR follow-up path, but a QUEUED PR-fix
+  candidate is a separate list: without the gate, the poll could hand out a
+  `followup-pr` task for the very deferred issue — work on an issue whose
+  decision the destination never received. So a PR-fix candidate whose issue is
+  deferred is not handed out (it stays QUEUED for a healthy poll), and under an
+  unknown affected set no PR-fix candidate is handed out at all. The REBASE-only
+  intake keeps its intended behavior: it serves no issue work, so the deferral
+  gates nothing there and the mechanical lane keeps serving.
 
 
 ## What is deliberately NOT touched
