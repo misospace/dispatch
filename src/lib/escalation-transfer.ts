@@ -14,6 +14,7 @@ import {
   markEscalationHandoffApplied,
   readEscalationHandoff,
   recordEscalationHandoffProgress,
+  recordEscalationRemovalAttempt,
   writeEscalationHandoff,
   type EscalationHandoffClient,
 } from "@/lib/escalation-handoff";
@@ -320,6 +321,7 @@ export async function applyEscalationTransfer(
       // over the operator's decision would overwrite it.
       if (resumingIncomplete) {
         const pendingRemovals = existing?.pendingRemovals ?? [];
+        const attemptedRemovals = existing?.removalsAttempted ?? [];
         const sourceLive = liveLabels.includes(sourceLabel);
         const incomingLive = liveLabels.includes(incomingLabel);
         const revoked =
@@ -329,10 +331,16 @@ export async function applyEscalationTransfer(
           // The source label is live again while the row does not owe its
           // removal: somebody re-granted it after our removal landed.
           (sourceLive && !pendingRemovals.includes(sourceLabel)) ||
-          // The source label is gone while the row STILL owes its removal:
-          // our removal never ran, so somebody ELSE removed it — an operator
-          // revoked the assignment, and re-homing the item would overwrite it.
-          (!sourceLive && pendingRemovals.includes(sourceLabel) && !incomingLive);
+          // The source label is gone while the row STILL owes its removal and
+          // NO removal was ever attempted: somebody ELSE removed it — an
+          // operator revoked the assignment, and re-homing the item would
+          // overwrite it. An ATTEMPTED removal is the transfer's OWN work: a
+          // crash can lose the progress write after the removal landed, and
+          // the resume completes it instead of stranding the item.
+          (!sourceLive &&
+            pendingRemovals.includes(sourceLabel) &&
+            !incomingLive &&
+            !attemptedRemovals.includes(sourceLabel));
         if (revoked) {
           return {
             complete: true,
@@ -400,6 +408,14 @@ export async function applyEscalationTransfer(
       const written = await context.runFencedRemoteWrite(
         async () => {
           try {
+            // #1918 review: the attempt is durable BEFORE the forge call: a
+            // crash between a removal landing and the progress write below
+            // would otherwise leave the row owing a removal this transfer
+            // already performed, and the resume's revoke fence would read the
+            // missing label as an operator's revoke.
+            if (removals.length > 0) {
+              await recordEscalationRemovalAttempt(prisma, row.id, removals);
+            }
             for (const label of removals) {
               await removeIssueLabel(repoFullName, issueNumber, label);
             }

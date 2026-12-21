@@ -67,6 +67,8 @@ export interface EscalationHandoffRow {
   completedReportReceipts?: string[];
   state: string;
   pendingRemovals: string[];
+  /** The labels whose removal the transfer ATTEMPTED before the forge call (#1918). */
+  removalsAttempted?: string[];
   incomingApplied: boolean;
   appliedAt: Date | null;
   consumedAt: Date | null;
@@ -186,6 +188,9 @@ export async function writeEscalationHandoff(
       completedReportReceipts: input.completedReportReceipts,
       state: ESCALATION_HANDOFF_PENDING,
       pendingRemovals: input.pendingRemovals,
+      // A (re)written row has attempted nothing yet: the attempt marker is
+      // written inside the write region, before each forge call.
+      removalsAttempted: [],
       incomingApplied: input.incomingApplied,
       appliedAt: null,
       consumedAt: null,
@@ -206,12 +211,44 @@ export async function writeEscalationHandoff(
       completedReportReceipts: input.completedReportReceipts,
       state: ESCALATION_HANDOFF_PENDING,
       pendingRemovals: input.pendingRemovals,
+      // A replacement has attempted nothing: the marker describes the
+      // CURRENT transfer generation's attempts only.
+      removalsAttempted: [],
       incomingApplied: input.incomingApplied,
       appliedAt: null,
       consumedAt: null,
     },
   });
   return row as EscalationHandoffRow;
+}
+
+/**
+ * Record that the transfer ATTEMPTED a removal, BEFORE the forge call.
+ *
+ * The attempt is the durable evidence the resume's revoke fence needs. The
+ * progress "the removals landed" is written only AFTER the removal calls, so
+ * a process that died between a removal landing and that progress write left
+ * the row still owing the removal while the label was already gone — and the
+ * fence would read the missing label as an operator's revoke, refusing to
+ * finish the transfer and stranding the issue between owners.
+ *
+ * With the marker, a resume can tell the two apart: an ATTEMPTED label that
+ * is gone is this transfer's own removal whose progress write a crash lost,
+ * and the resume completes it; only an UNATTEMPTED label that is gone reads
+ * as an operator revoke.
+ *
+ * The write is on the caller's client, like the progress write: it must
+ * survive a later failure inside the fenced region.
+ */
+export async function recordEscalationRemovalAttempt(
+  client: EscalationHandoffClient,
+  id: string,
+  labels: string[],
+): Promise<void> {
+  await client.escalationHandoff.update({
+    where: { id },
+    data: { removalsAttempted: labels },
+  });
 }
 
 /**

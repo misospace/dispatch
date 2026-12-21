@@ -271,6 +271,11 @@ model EscalationHandoff {
   state                  String   @default("pending")
   // The agent/* labels the transfer still has to remove from the forge.
   pendingRemovals        String[] @default([])
+  // The removals the transfer ATTEMPTED before the forge call (#1918 review):
+  // durable evidence separating "our removal landed and the progress write was
+  // lost by a crash" from "an operator removed the label", so a resume never
+  // reads the transfer's own removal as a revoke. A replacement row resets it.
+  removalsAttempted      String[] @default([])
   // Whether the destination's agent/* label already landed on the forge.
   incomingApplied        Boolean  @default(false)
   // When the transfer completed.

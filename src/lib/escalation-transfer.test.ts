@@ -412,7 +412,11 @@ describe("applyEscalationTransfer (#1917)", () => {
       const plan = client.escalationHandoff.upsert.mock.calls[0][0].create;
       expect(plan.pendingRemovals).toEqual(["agent/alpha"]);
       expect(plan.incomingApplied).toBe(false);
-      const progress = client.escalationHandoff.update.mock.calls[0][0].data;
+      // The attempt marker and the progress both landed: the row records the
+      // removal as this transfer's own, and the progress as done.
+      const progress = client.escalationHandoff.update.mock.calls
+        .map((call: any) => call[0].data)
+        .find((data: any) => data.pendingRemovals !== undefined);
       expect(progress.pendingRemovals).toEqual([]);
       expect(progress.incomingApplied).toBe(false);
     });
@@ -465,11 +469,11 @@ describe("applyEscalationTransfer (#1917)", () => {
     });
 
     it("refuses a resume whose row still owes the source label's removal (#1918 review)", async () => {
-      // The row still owes the source label's removal, so the label's
-      // absence is NOT this transfer's removal: somebody else removed it.
-      // The assignment was revoked before the transfer wrote, and the resume
-      // must not re-home the item on the escalation identity over that
-      // decision.
+      // The row still owes the source label's removal and NEVER attempted
+      // one, so the label's absence is NOT this transfer's removal: somebody
+      // else removed it. The assignment was revoked before the transfer wrote,
+      // and the resume must not re-home the item on the escalation identity
+      // over that decision.
       getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress"]);
       const client = fakePrisma(
         { id: "issue-1", state: "open" },
@@ -498,6 +502,155 @@ describe("applyEscalationTransfer (#1917)", () => {
       expect(addIssueLabelMock).not.toHaveBeenCalled();
       expect(releaseLeaseMock).not.toHaveBeenCalled();
       expect(client.issue.update).not.toHaveBeenCalled();
+    });
+
+    it("finishes a resume whose attempted removal landed but the progress write was lost (#1918 review)", async () => {
+      // The transfer attempted the source label's removal and the removal
+      // landed, but the process died before the progress write recorded it:
+      // the row still owes the removal while the label is already gone. The
+      // attempt marker is this transfer's OWN removal, not an operator's
+      // revoke, so the resume completes the transfer instead of stranding
+      // the issue between owners.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            state: "pending",
+            pendingRemovals: ["agent/alpha"],
+            removalsAttempted: ["agent/alpha"],
+            incomingApplied: false,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, { resumeOnly: true, reportKey: "key-1" });
+
+      expect(result.applied).toBe(true);
+      expect(result.resumed).toBe(true);
+      // The removal already landed, so only the incoming label is written.
+      expect(removeIssueLabelMock).not.toHaveBeenCalled();
+      expect(addIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/beta");
+      expect(client.issueLifecycleEvent.create).toHaveBeenCalledTimes(1);
+    });
+
+    it("redoes a removal the attempt marker shows never landed (#1918 review)", async () => {
+      // The attempt marker is durable but the removal call itself never
+      // landed (the process died between the two): the source label is still
+      // live, so the resume re-attempts the removal and finishes the
+      // transfer. The marker never suppresses a removal that is still owed.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/alpha"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            state: "pending",
+            pendingRemovals: ["agent/alpha"],
+            removalsAttempted: ["agent/alpha"],
+            incomingApplied: false,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, { resumeOnly: true, reportKey: "key-1" });
+
+      expect(result.applied).toBe(true);
+      expect(result.resumed).toBe(true);
+      expect(removeIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/alpha");
+      expect(addIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/beta");
+    });
+
+    it("keeps the attempt marker inert once the removal is no longer owed, and the retry still finishes (#1918 review)", async () => {
+      // The removal landed and the marker is durable, but the add failed:
+      // recordRemainingProgress re-derives the plan (the removal is no longer
+      // owed) and leaves the marker in place. The marker's only consumer is
+      // the fence's owed-removal clause, so the stale marker cannot refuse
+      // the retry — and the retry finishes the transfer.
+      getLiveIssueLabelsMock
+        .mockResolvedValueOnce(["status/in-progress", "agent/alpha"])
+        .mockResolvedValueOnce(["status/in-progress"]);
+      addIssueLabelMock.mockRejectedValueOnce(new Error("github is down"));
+      const firstClient = fakePrisma({ id: "issue-1", state: "open" });
+
+      const first = await transfer(firstClient, { reportKey: "key-1" });
+
+      expect(first).toEqual({ applied: false, reason: "github-label-write-failed" });
+      const updates = firstClient.escalationHandoff.update.mock.calls.map(
+        (call: any) => call[0].data,
+      );
+      expect(updates).toContainEqual({ removalsAttempted: ["agent/alpha"] });
+      expect(updates).toContainEqual({ pendingRemovals: [], incomingApplied: false });
+
+      // The retry sees the marker but NO owed removal, so clause 3 cannot
+      // fire: it adds the destination label and completes.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress"]);
+      const retryClient = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            state: "pending",
+            pendingRemovals: [],
+            removalsAttempted: ["agent/alpha"],
+            incomingApplied: false,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const retry = await transfer(retryClient, { resumeOnly: true, reportKey: "key-1" });
+
+      expect(retry.applied).toBe(true);
+      expect(retry.resumed).toBe(true);
+      // The first attempt's removal is the only one: the retry does not
+      // re-attempt a removal the forge no longer carries.
+      expect(removeIssueLabelMock).toHaveBeenCalledTimes(1);
+      expect(addIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/beta");
+    });
+
+    it("records the removal attempt before the forge call (#1918 review)", async () => {
+      // The marker must be durable BEFORE the removal call: a crash between
+      // the two is the only window the marker closes, so the ordering is the
+      // contract.
+      const client = fakePrisma({ id: "issue-1", state: "open" });
+
+      await transfer(client, { reportKey: "key-1" });
+
+      const attempt = client.escalationHandoff.update.mock.calls
+        .map((call: any) => call[0].data)
+        .find((data: any) => data.removalsAttempted !== undefined);
+      expect(attempt).toEqual({ removalsAttempted: ["agent/alpha"] });
+      const attemptOrder = client.escalationHandoff.update.mock.invocationCallOrder[
+        client.escalationHandoff.update.mock.calls.findIndex(
+          (call: any) => call[0].data.removalsAttempted !== undefined,
+        )
+      ];
+      expect(attemptOrder).toBeLessThan(removeIssueLabelMock.mock.invocationCallOrder[0]);
     });
 
     it("completes a resume whose destination label is live but unrecorded (#1918 review)", async () => {
@@ -1159,12 +1312,14 @@ describe("applyEscalationTransfer (#1917)", () => {
 
       await transfer(client, { reportKey: "key-1" });
 
-      const staged = client.escalationHandoff.update.mock.calls
-        .map((call: any) => call[0].data)
-        .find((data: any) => data.state === undefined && data.pendingRemovals !== undefined);
+      const stagedIndex = client.escalationHandoff.update.mock.calls.findIndex(
+        (call: any) => call[0].data.state === undefined && call[0].data.pendingRemovals !== undefined,
+      );
+      expect(stagedIndex).toBeGreaterThanOrEqual(0);
+      const staged = client.escalationHandoff.update.mock.calls[stagedIndex][0].data;
       expect(staged).toEqual({ pendingRemovals: [], incomingApplied: false });
       // The progress landed before the destination label was written.
-      const stagedOrder = client.escalationHandoff.update.mock.invocationCallOrder[0];
+      const stagedOrder = client.escalationHandoff.update.mock.invocationCallOrder[stagedIndex];
       expect(stagedOrder).toBeLessThan(addIssueLabelMock.mock.invocationCallOrder[0]);
     });
 

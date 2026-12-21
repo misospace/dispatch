@@ -291,13 +291,25 @@ original worker and the worker escalated again) is a NEW transfer, with a new
  label. That write stays outside the fenced transaction on purpose: the
  progress must survive a later failure inside the write region.
 
+ The progress write cannot land before the removals — it records what HAS
+ landed — so a process that died between a removal landing and that write
+ left the row still owing the removal while the label was already gone. The
+ transfer therefore ALSO records the labels whose removal it ATTEMPTED,
+ durably, BEFORE the removal calls (`removalsAttempted`), and a replacement
+ row starts clean. The attempt marker is what lets the resume tell the two
+ apart: an ATTEMPTED label that is gone is this transfer's own removal whose
+ progress write a crash lost, and the resume completes it; without the
+ marker, the crash would strand the issue between owners with its brief
+ undelivered.
+
  With that progress in place, the resume refuses in three cases. The
  destination label the transfer installed is gone. The source label is live
  again while the row does not owe its removal. The source label is gone while
- the row still owes its removal, which means somebody else removed it. In the
- third case the assignment was revoked before the transfer wrote anything, so
- the replay refuses with `assignment-revoked` instead of moving the item to
- the escalation identity over the operator's decision.
+ the row still owes its removal AND no removal was ever attempted, which
+ means somebody else removed it. In the third case the assignment was revoked
+ before the transfer wrote anything, so the replay refuses with
+ `assignment-revoked` instead of moving the item to the escalation identity
+ over the operator's decision.
 
 A hand-off is CONSUMED when the escalation identity acquires the claim. The
 transfer installs the destination's `agent/<identity>` label, so that claim
@@ -386,7 +398,7 @@ The transfer refuses rather than half-applies:
 | The target's lane is not configured | `applied: false`, reason `lane-not-configured` |
  | A retried report faces another report's PENDING hand-off | `applied: false`, reason `no-pending-transfer` |
 | An operator revoked or re-granted the assignment after the transfer's forge writes | `applied: false`, reason `assignment-revoked` — the resume is fenced to the epoch its row records, so a replay cannot reinstall the destination label |
-| An operator revoked the assignment before the transfer wrote anything | `applied: false`, reason `assignment-revoked` — the source label is gone while the row still owes its removal, so the resume does not move the item over that decision |
+| An operator revoked the assignment before the transfer attempted the removal | `applied: false`, reason `assignment-revoked` — the source label is gone while the row still owes its removal and never attempted it, so the resume does not move the item over that decision; a removal the transfer ATTEMPTED is its own, and the resume finishes it |
 | The escalation brief cannot be loaded for an issue | the issue is deferred for that poll (`escalationDeferral`), and no brief is delivered for it |
 | The hand-off read fails, so the affected set is unknown | the poll dispatches no issue work at all for that identity (`escalationDeferral`) |
 

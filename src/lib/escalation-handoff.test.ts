@@ -10,6 +10,7 @@ import {
   markEscalationHandoffConsumed,
   readEscalationHandoff,
   recordEscalationHandoffProgress,
+  recordEscalationRemovalAttempt,
   toEscalationHandoffTransport,
   writeEscalationHandoff,
   type EscalationHandoffClient,
@@ -117,6 +118,41 @@ describe("the escalation hand-off store (#1917)", () => {
         where: { id: "handoff-1" },
         data: { pendingRemovals: [], incomingApplied: true },
       });
+    });
+
+    it("records the removal attempt on the row (#1918 review)", async () => {
+      const { client } = fakeClient();
+      await recordEscalationRemovalAttempt(client, "handoff-1", ["agent/alpha"]);
+      expect(client.escalationHandoff.update).toHaveBeenCalledWith({
+        where: { id: "handoff-1" },
+        data: { removalsAttempted: ["agent/alpha"] },
+      });
+    });
+
+    it("starts a written or replaced row with no attempt recorded (#1918 review)", async () => {
+      const { client } = fakeClient();
+      const upsert = vi.fn().mockResolvedValue({ id: "handoff-1" });
+      (client.escalationHandoff as any).upsert = upsert;
+
+      await writeEscalationHandoff(client, {
+        issueId: "issue-1",
+        repoFullName: "org/repo",
+        issueNumber: 42,
+        sourceAgentName: "alpha",
+        target: "design-review-lane",
+        identity: "beta",
+        lane: "frontier",
+        brief: BRIEF,
+        briefDigest: escalationBriefDigest(BRIEF, "alpha"),
+        reportKey: "key-1",
+        completedReportReceipts: [],
+        pendingRemovals: ["agent/alpha"],
+        incomingApplied: false,
+      });
+
+      // Both branches: the marker describes the CURRENT generation only.
+      expect(upsert.mock.calls[0][0].create.removalsAttempted).toEqual([]);
+      expect(upsert.mock.calls[0][0].update.removalsAttempted).toEqual([]);
     });
   });
 
