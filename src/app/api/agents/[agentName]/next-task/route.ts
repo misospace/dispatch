@@ -1378,7 +1378,14 @@ export async function GET(
             // #1917 review: the transferred issue can still be settled as
             // follow-up PR work. The decision travels with that hand-out too,
             // so PR-fix settlement never delivers the card without the brief.
-            escalation: escalationForIssue(candidate.repo, candidate.issue),
+            // #1918 review: the brief is selected against the CONFIRMED parent,
+            // not the queue-read snapshot — confirmation rereads the linked
+            // issue and can confirm a DIFFERENT one at the same generation (an
+            // enqueue-side relink), so the snapshot's `candidate.issue` could
+            // attach the OLD issue's decision or omit the confirmed parent's.
+            // The deferral gate above already keys on `confirmed.issue`; the
+            // brief must follow it.
+            escalation: escalationForIssue(candidate.repo, confirmed.issue),
           });
        };
 
