@@ -4208,6 +4208,9 @@ describe("POST /api/agents/[agentName]/tasks/report — the escalated outcome (#
         },
         "test-agent",
       ),
+      // The row this test's own first attempt wrote carries the report's key
+      // (#1918): the retry's epoch matches, so it resumes.
+      reportKey: "key-1",
       state: "pending",
       pendingRemovals: [],
       incomingApplied: false,

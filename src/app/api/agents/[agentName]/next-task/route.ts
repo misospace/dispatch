@@ -648,7 +648,7 @@ export async function GET(
     } catch (error) {
       console.error("next-task capacity-handoff read failed; dispatching without capacity suppression:", error);
     }
-    const { laneValid, resolvedLane, rankedQueue, fullQueue, withheldQueue, admissionMode, prFixItems, availableLanes } =
+    const { laneValid, resolvedLane, rankedQueue, fullQueue, withheldQueue, admissionMode, prFixItems, availableLanes, escalations } =
       await fetchAgentQueueData({
         agentName,
         lane,
@@ -675,19 +675,24 @@ export async function GET(
 
     // #1917 review: the escalation brief must reach the destination identity
     // whatever the poll ends up returning. The queue read already scoped the
-    // brief to this agent and dropped consumed hand-offs, so this is only a
+    // hand-offs to this agent and dropped consumed ones, so this is only a
     // lookup: a `followup-pr` hand-out for the escalated issue carries it, and
     // an issue this poll could not hand out (its linked PR belongs to the
-    // PR-fix queue, or a grooming-admission hold / park withholds it) still
-    // surfaces the decision on the idle response, so PR-fix settlement can
-    // never swallow it.
+    // PR-fix queue, a grooming-admission hold / park withholds it, or —
+    // #1918 review — a preserved `status/in-review` label keeps it out of the
+    // implement queue altogether) still surfaces the decision on the idle
+    // response, so PR-fix settlement can never swallow it. The read is by
+    // destination identity, NOT by surviving queue items, precisely so an
+    // escalated issue that implements-eligibility filtering drops cannot take
+    // its brief with it.
     const pendingEscalations = new Map<string, EscalationHandoff>();
-    for (const item of [...fullQueue, ...withheldQueue]) {
-      if (item.escalation) pendingEscalations.set(issueKey(item.repoFullName, item.number), item.escalation);
+    for (const entry of escalations) {
+      pendingEscalations.set(issueKey(entry.repoFullName, entry.issueNumber), entry.escalation);
     }
     const escalationForIssue = (repo: string | null | undefined, number: number | null | undefined) =>
       number == null ? undefined : pendingEscalations.get(issueKey(repo, number));
-    // Insertion order is the queue's ranking, so the answer is deterministic.
+    // Insertion order is applied-first (the queue fetch orders it), so the
+    // answer is deterministic.
     const undeliveredEscalation = (): EscalationHandoff | undefined =>
       pendingEscalations.values().next().value;
 

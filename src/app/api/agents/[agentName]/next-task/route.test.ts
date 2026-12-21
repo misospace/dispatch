@@ -5271,6 +5271,8 @@ describe("GET next-task escalation-brief delivery (#1917 review)", () => {
   function liveHandoff(over: Record<string, unknown> = {}) {
     mocks.escalationHandoffFindMany.mockResolvedValue([{
       issueId: "issue-42",
+      repoFullName: "org/repo",
+      issueNumber: 42,
       identity: BRIEF.identity,
       lane: BRIEF.lane,
       target: BRIEF.target,
@@ -5344,6 +5346,23 @@ describe("GET next-task escalation-brief delivery (#1917 review)", () => {
 
     expect(body.type).toBe("idle");
     expect(body.reason).toContain("deferred");
+    expect(body.escalation).toEqual(BRIEF);
+    expect(body.reason).toContain("design-review-lane");
+  });
+
+  it("delivers the brief when queue eligibility filters the escalated issue out (#1918 review)", async () => {
+    // The transfer preserves status labels: an item that escalated while
+    // `status/in-review` lands on the destination still in-review, which the
+    // default worker queue filters out. The decision must still reach the
+    // destination identity — it is loaded by DESTINATION, not by queue items.
+    liveHandoff();
+    mocks.issueFindMany.mockResolvedValue([
+      independentIssue(42, { labels: ["priority/p2", "status/in-review", "agent/example-agent"] }),
+    ]);
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("idle");
     expect(body.escalation).toEqual(BRIEF);
     expect(body.reason).toContain("design-review-lane");
   });

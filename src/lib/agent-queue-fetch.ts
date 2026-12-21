@@ -28,6 +28,7 @@ import {
   type BlockedExternalParkRow,
 } from "@/lib/blocked-external-park";
 import type { RankedIssue } from "@/lib/agent-queue";
+import type { EscalationHandoff } from "@/lib/agent-task";
 import {
   ESCALATION_HANDOFF_APPLIED,
   toEscalationHandoffTransport,
@@ -88,10 +89,34 @@ export interface AgentQueueFetchResult {
   prFixItems: ReturnType<typeof toAgentQueuePrFixItem>[];
   /** Available lane ids for error messages */
   availableLanes: string[];
+  /**
+   * Hand-offs addressed to the requesting identity that still owe their
+   * brief (#1917, #1918 review). Loaded by destination identity, NOT from
+   * the queue's surviving items: a transfer preserves the issue's status
+   * labels, so the escalated issue can be absent from every queue list and
+   * the decision must still reach the destination (follow-up PR hand-out or
+   * idle response). Empty in rebase-only intake, which serves no issue work.
+   */
+  escalations: PendingEscalation[];
 }
 
 /**
- * Attach the live escalation hand-off to the ranked items (#1917).
+ * One hand-off addressed to the requesting identity, still owed its brief.
+ *
+ * It carries the issue coordinates so a consumer (the next-task route) can
+ * deliver the brief for an issue the queue itself never served — see
+ * `loadPendingEscalations`.
+ */
+export interface PendingEscalation {
+  issueId: string;
+  repoFullName: string;
+  issueNumber: number;
+  escalation: EscalationHandoff;
+}
+
+/**
+ * Load the live escalation hand-offs addressed to the requesting identity
+ * (#1917), and attach each brief to the matching ranked item.
  *
  * The hand-off is SCOPED to the destination identity: only the escalation
  * identity's poll carries the brief. The shared queue serves other agents'
@@ -100,6 +125,16 @@ export interface AgentQueueFetchResult {
  * act on. It carries the decision, the evidence, and what the reporting
  * worker already completed: not another worker's business.
  *
+ * #1918 review: the read is keyed by DESTINATION IDENTITY, not by the queue
+ * items that survived implement filtering. A transfer preserves the issue's
+ * status labels, so a transferred item can keep `status/in-review` (or any
+ * other status the default worker queue filters out) and never appear in the
+ * destination's ranked queue — the brief must still reach that identity (on
+ * a matching follow-up PR hand-out or the idle response), or the escalation
+ * silently strands. The full list is therefore returned to the caller for
+ * delivery independent of queue eligibility; the item-level attach stays as
+ * a convenience for the implement hand-out path.
+ *
  * The hand-off is CONSUMED when the destination acquires the claim. The
  * transfer already installed the destination's `agent/*` label, so the
  * destination's claim changes neither the label nor (usually) the status and
@@ -107,32 +142,34 @@ export interface AgentQueueFetchResult {
  * writes is the consumption point. A claim recorded after the hand-off was
  * applied consumes it as well.
  *
- * The read is bounded by the number of ESCALATIONS, not by the length of the
- * queue's claim history: escalations are rare, and a claim table read over
- * every fetched issue would pull a row per past claim on every worker poll.
+ * The read is bounded by the number of ESCALATIONS addressed to THIS agent,
+ * not by the length of the queue's claim history: escalations are rare, and
+ * a claim table read over every fetched issue would pull a row per past
+ * claim on every worker poll. Hand-offs whose issue is no longer open (or
+ * whose repository was disabled) are excluded: the issue closed, so the
+ * question is answered or moot, and delivery must not outlive it.
  *
  * A failed read must not break the poll: the queue degrades to today's
  * behavior (no brief) and the worker receives the item without one.
  */
-async function attachEscalationHandoffs(
+async function loadPendingEscalations(
   items: RankedIssue[],
   requestingAgentName: string,
-): Promise<void> {
-  const issueIds = items
-    .map((item) => item.issueId)
-    .filter((issueId): issueId is string => typeof issueId === "string" && issueId.length > 0);
-  if (issueIds.length === 0) return;
-
+): Promise<PendingEscalation[]> {
   try {
     const handoffs = await prisma.escalationHandoff.findMany({
       where: {
-        issueId: { in: issueIds },
+        identity: requestingAgentName,
         state: ESCALATION_HANDOFF_APPLIED,
         consumedAt: null,
         appliedAt: { not: null },
+        issue: { state: "open", repository: { enabled: true } },
       },
+      orderBy: { appliedAt: "asc" },
       select: {
         issueId: true,
+        repoFullName: true,
+        issueNumber: true,
         identity: true,
         lane: true,
         target: true,
@@ -143,14 +180,14 @@ async function attachEscalationHandoffs(
         appliedAt: true,
       },
     });
-    if (handoffs.length === 0) return;
 
-    // Only the escalation identity's own polls carry the brief.
+    // Only the escalation identity's own hand-offs are delivered, and the
+    // transport needs the applied timestamp.
     const addressed = handoffs.filter(
       (row): row is typeof row & { appliedAt: Date } =>
         row.identity === requestingAgentName && row.appliedAt !== null,
     );
-    if (addressed.length === 0) return;
+    if (addressed.length === 0) return [];
 
     const consumed = await prisma.issueLifecycleEvent.findMany({
       where: {
@@ -164,18 +201,32 @@ async function attachEscalationHandoffs(
     });
     const consumedIssueIds = new Set(consumed.map((row) => row.issueId));
 
+    const pending: PendingEscalation[] = [];
+    for (const row of addressed) {
+      if (consumedIssueIds.has(row.issueId)) continue;
+      const handoff = toEscalationHandoffTransport(row);
+      if (!handoff) continue;
+      pending.push({
+        issueId: row.issueId,
+        repoFullName: row.repoFullName,
+        issueNumber: row.issueNumber,
+        escalation: handoff,
+      });
+    }
+
+    // The implement hand-out reads the brief off the queue item itself.
+    const byIssueId = new Map(pending.map((entry) => [entry.issueId, entry.escalation]));
     for (const item of items) {
       if (!item.issueId) continue;
-      if (consumedIssueIds.has(item.issueId)) continue;
-      const row = addressed.find((entry) => entry.issueId === item.issueId);
-      if (!row) continue;
-      const handoff = toEscalationHandoffTransport(row);
-      if (handoff) item.escalation = handoff;
+      const brief = byIssueId.get(item.issueId);
+      if (brief) item.escalation = brief;
     }
+    return pending;
   } catch (error) {
     console.warn(
       `[escalation-outcome] escalation hand-off read failed; this poll carries no brief: ${error instanceof Error ? error.message : String(error)}`,
     );
+    return [];
   }
 }
 
@@ -225,6 +276,7 @@ export async function fetchAgentQueueData(
       admissionMode,
       prFixItems: [],
       availableLanes,
+      escalations: [],
     };
   }
   const prFixLane = prFixLaneForRequest(resolvedLane);
@@ -254,6 +306,10 @@ export async function fetchAgentQueueData(
       admissionMode,
       prFixItems: rebaseItems.map(toAgentQueuePrFixItem),
       availableLanes,
+      // Rebase-only intake serves no issue work, so it never surfaces an
+      // escalation brief: the destination identity receives it on its
+      // ordinary poll (#1917 delivery scope).
+      escalations: [],
     };
   }
 
@@ -379,8 +435,10 @@ export async function fetchAgentQueueData(
   );
 
   // #1917: the escalation brief rides the implement task, so it is attached
-  // before the admission annotation copies the items.
-  await attachEscalationHandoffs(rankedQueue, agentName);
+  // before the admission annotation copies the items. #1918 review: the read
+  // is by destination identity, so the returned list also covers escalated
+  // issues the queue filters out — their brief is delivered by the caller.
+  const escalations = await loadPendingEscalations(rankedQueue, agentName);
 
   // Attach park marks before admission annotation so they survive onto the
   // withheld entries (#1506, #1562). The marks are carried in every mode
@@ -423,6 +481,7 @@ export async function fetchAgentQueueData(
       admissionMode,
       prFixItems,
       availableLanes,
+      escalations,
     };
   }
 
@@ -465,6 +524,7 @@ export async function fetchAgentQueueData(
       admissionMode,
       prFixItems,
       availableLanes,
+      escalations,
     };
   }
 
@@ -487,5 +547,6 @@ export async function fetchAgentQueueData(
     admissionMode,
     prFixItems,
     availableLanes,
+    escalations,
   };
 }

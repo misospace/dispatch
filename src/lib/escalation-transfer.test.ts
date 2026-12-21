@@ -14,7 +14,7 @@ const {
   removeIssueLabelMock: vi.fn(),
   releaseLeaseMock: vi.fn(),
   releaseAgentWorkMock: vi.fn(),
-  guardState: { busy: false, guardLost: false },
+  guardState: { busy: false, guardLost: false, inCallback: false },
 }));
 
 vi.mock("@/lib/claim-gate", () => ({ getLiveIssueLabels: getLiveIssueLabelsMock }));
@@ -33,15 +33,22 @@ vi.mock("@/lib/issue-mutation-guard", () => ({
     if (guardState.busy) {
       return { status: "busy", ownerToken: "other", operation: "claim" };
     }
-    const result = await callback(undefined, {
-      resuming: false,
-      stillHoldsGuard: async () => true,
-      runFencedRemoteWrite: async (fn: any) => {
-        if (guardState.guardLost) return { status: "guard-lost" };
-        return { status: "written", value: await fn(undefined) };
-      },
-    });
-    return { status: result.complete ? "completed" : "retained", value: result.value };
+    // `inCallback` lets a test prove the hand-off is read and CLASSIFIED
+    // under the guard: the fake guard sets it only while the callback runs.
+    guardState.inCallback = true;
+    try {
+      const result = await callback(undefined, {
+        resuming: false,
+        stillHoldsGuard: async () => true,
+        runFencedRemoteWrite: async (fn: any) => {
+          if (guardState.guardLost) return { status: "guard-lost" };
+          return { status: "written", value: await fn(undefined) };
+        },
+      });
+      return { status: result.complete ? "completed" : "retained", value: result.value };
+    } finally {
+      guardState.inCallback = false;
+    }
   },
   fencedWriteTimeoutForCalls: (calls: number) => calls * 1000,
 }));
@@ -144,6 +151,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   guardState.busy = false;
   guardState.guardLost = false;
+  guardState.inCallback = false;
   resetLaneConfig();
   setLaneConfig({
     lanes: [
@@ -247,6 +255,24 @@ describe("applyEscalationTransfer (#1917)", () => {
     const addOrder = addIssueLabelMock.mock.invocationCallOrder[0];
     expect(upsertOrder).toBeLessThan(removalOrder);
     expect(upsertOrder).toBeLessThan(addOrder);
+  });
+
+  it("reads and classifies the hand-off under the guard, not on a pre-guard snapshot", async () => {
+    // #1918 review: the replay/resume classification must read the CURRENT
+    // row under the per-issue guard. A snapshot taken before the guard goes
+    // stale the moment a concurrent request completes the same hand-off, and
+    // acting on it would re-emit the escalation event and reset a
+    // consumption mark the destination has already spent.
+    const client = fakePrisma({ id: "issue-1", state: "open" });
+    client.escalationHandoff.findUnique.mockImplementation(async () => {
+      expect(guardState.inCallback).toBe(true);
+      return null;
+    });
+
+    const result = await transfer(client);
+
+    expect(result.applied).toBe(true);
+    expect(client.escalationHandoff.findUnique).toHaveBeenCalledTimes(1);
   });
 
   it("marks the hand-off applied together with the mirror and the event", async () => {
@@ -425,6 +451,105 @@ describe("applyEscalationTransfer (#1917)", () => {
       expect(addIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/beta");
       const plan = client.escalationHandoff.upsert.mock.calls[0][0].create;
       expect(plan.reportKey).toBe("key-1");
+    });
+
+    it("refuses an older report's duplicate against a newer report's pending hand-off", async () => {
+      // #1918 review: the pending row belongs to a NEWER report of the SAME
+      // escalation (same brief, same agent). The older report's duplicate
+      // must not resume it: the proof skip belongs to the report that WROTE
+      // the row, and resuming would also overwrite the newer report's epoch
+      // so that report could no longer recover or replay its own transfer.
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-2",
+            state: "pending",
+            pendingRemovals: [],
+            incomingApplied: false,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, { resumeOnly: true, reportKey: "key-1" });
+
+      expect(result).toEqual({ applied: false, reason: "no-pending-transfer" });
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+      expect(removeIssueLabelMock).not.toHaveBeenCalled();
+      expect(client.escalationHandoff.upsert).not.toHaveBeenCalled();
+      expect(client.issue.update).not.toHaveBeenCalled();
+    });
+
+    it("re-proves ownership for a fresh escalation over another report's pending hand-off", async () => {
+      // Without the resume the older report is an ordinary escalation: it
+      // must show the live `agent/<name>` label, and a refusal must not
+      // touch the newer row's epoch.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/beta"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-2",
+            state: "pending",
+            pendingRemovals: [],
+            incomingApplied: false,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, { reportKey: "key-1" });
+
+      expect(result).toEqual({ applied: false, reason: "not-assigned" });
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+      expect(removeIssueLabelMock).not.toHaveBeenCalled();
+      expect(client.escalationHandoff.upsert).not.toHaveBeenCalled();
+    });
+
+    it("finishes its own pending hand-off when the retry carries the matching key", async () => {
+      // The epoch-matched resume stays available: the report that wrote the
+      // row may still finish the transfer it started.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            state: "pending",
+            pendingRemovals: ["agent/alpha"],
+            incomingApplied: false,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, { resumeOnly: true, reportKey: "key-1" });
+
+      expect(result.applied).toBe(true);
+      expect(result.resumed).toBe(true);
+      expect(addIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/beta");
     });
 
     it("refuses a retry whose key matches no hand-off of this escalation", async () => {

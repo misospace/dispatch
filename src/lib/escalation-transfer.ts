@@ -142,8 +142,10 @@ async function findForeignLiveClaim(
  * label the forge does not carry), and the local mirror and its evidence row
  * commit together.
  *
- * The whole thing runs under the per-issue mutation guard, so a claim
- * cannot interleave with the hand-off: the claim route's guard is the same
+ * The whole thing — including the replay/resume classification of the
+ * hand-off row — runs under the per-issue mutation guard, so a claim cannot
+ * interleave with the hand-off and no request acts on a hand-off snapshot
+ * another request has already superseded: the claim route's guard is the same
  * anchor, and the two writers exclude each other while either is in flight.
  */
 export async function applyEscalationTransfer(
@@ -172,57 +174,71 @@ export async function applyEscalationTransfer(
   const reportKey =
     typeof input.reportKey === "string" && input.reportKey.length > 0 ? input.reportKey : null;
   const digest = escalationBriefDigest(brief, sourceAgentName);
-  const existing = await readEscalationHandoff(prisma, issueId);
-  const sameEscalation =
-    existing !== null &&
-    existing.briefDigest === digest &&
-    existing.sourceAgentName === sourceAgentName;
-
-  // #1918 review: replay is scoped to the REPORT epoch, not to the brief
-  // text. The same brief re-escalated under a fresh key (the operator gave
-  // the item back to the original worker and the worker escalated the same
-  // unresolved question again) is a NEW transfer, not a replay.
-  if (
-    existing !== null &&
-    existing.state === ESCALATION_HANDOFF_APPLIED &&
-    reportKey !== null &&
-    existing.reportKey === reportKey &&
-    existing.sourceAgentName === sourceAgentName
-  ) {
-    // This exact report already transferred the item. Nothing to write —
-    // and nothing to write AGAIN, which is what an idempotent replay must
-    // not do.
-    return {
-      applied: true,
-      lane: existing.lane,
-      identity: existing.identity,
-      outgoingAgent: existing.sourceAgentName,
-      resumed: true,
-    };
-  }
-
-  // Only an INCOMPLETE row resumes, and only for its own escalation: the
-  // proof skip below is justified by the removal this row already made. An
-  // APPLIED row never resumes — its item already moved, so a fresh report
-  // must re-prove ownership like any other transfer.
-  const resumingIncomplete =
-    existing !== null &&
-    existing.state === ESCALATION_HANDOFF_PENDING &&
-    sameEscalation;
-
-  if (resumeOnly && existing !== null && !resumingIncomplete) {
-    // A retried report resumes or replays its OWN hand-off; it never starts
-    // a new one and never touches one that belongs to a different report.
-    return { applied: false, reason: "no-pending-transfer" };
-  }
-  // A retried report whose row never existed never got as far as the
-  // durable write (e.g. the issue was busy on the first attempt): the
-  // report's own side effect never started, so the retry runs the full
-  // transfer instead of stranding it.
 
   const guarded = await withIssueMutationGuard(
     { issueId, operation: "escalation-transfer", agentName: sourceAgentName },
     async (_tx, context) => {
+      // #1918 review: the hand-off is read and CLASSIFIED under the guard. A
+      // pre-guard snapshot goes stale the moment another request completes
+      // this hand-off, and acting on it would re-emit the escalation event
+      // and re-open a consumption mark the destination has already spent.
+      const existing = await readEscalationHandoff(prisma, issueId);
+      const sameEscalation =
+        existing !== null &&
+        existing.briefDigest === digest &&
+        existing.sourceAgentName === sourceAgentName;
+
+      // #1918 review: replay is scoped to the REPORT epoch, not to the brief
+      // text. The same brief re-escalated under a fresh key (the operator
+      // gave the item back to the original worker and the worker escalated
+      // the same unresolved question again) is a NEW transfer, not a replay.
+      if (
+        existing !== null &&
+        existing.state === ESCALATION_HANDOFF_APPLIED &&
+        reportKey !== null &&
+        existing.reportKey === reportKey &&
+        sameEscalation
+      ) {
+        // This exact report already transferred the item. Nothing to write —
+        // and nothing to write AGAIN, which is what an idempotent replay
+        // must not do.
+        return {
+          complete: true,
+          value: {
+            applied: true,
+            lane: existing.lane,
+            identity: existing.identity,
+            outgoingAgent: existing.sourceAgentName,
+            resumed: true,
+          } as EscalationTransferResult,
+        };
+      }
+
+      // Only an INCOMPLETE row resumes, and only for its OWN report epoch:
+      // the proof skip below is justified by the ownership proof the report
+      // that WROTE this row already passed. An older report's duplicate must
+      // not resume — and must not overwrite the key of — a newer report's
+      // pending hand-off, and an APPLIED row never resumes.
+      const resumingIncomplete =
+        existing !== null &&
+        existing.state === ESCALATION_HANDOFF_PENDING &&
+        sameEscalation &&
+        (existing.reportKey ?? null) === reportKey;
+
+      if (resumeOnly && existing !== null && !resumingIncomplete) {
+        // A retried report resumes or replays its OWN hand-off; it never
+        // starts a new one and never touches one that belongs to a different
+        // report.
+        return {
+          complete: true,
+          value: { applied: false, reason: "no-pending-transfer" } as EscalationTransferResult,
+        };
+      }
+      // A retried report whose row never existed never got as far as the
+      // durable write (e.g. the issue was busy on the first attempt): the
+      // report's own side effect never started, so the retry runs the full
+      // transfer instead of stranding it.
+
       let liveLabels: string[];
       try {
         liveLabels = await getLiveIssueLabels(repoFullName, issueNumber);
