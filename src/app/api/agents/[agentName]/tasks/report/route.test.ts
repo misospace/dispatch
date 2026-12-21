@@ -4231,8 +4231,9 @@ describe("POST /api/agents/[agentName]/tasks/report — the escalated outcome (#
   });
 
   it("finishes an incomplete transfer when the report is retried", async () => {
-    // The first attempt removed the outgoing label and then died before the
-    // destination's label could land. The retried report carries the same
+    // The first attempt died on the destination add. Because the add runs
+    // BEFORE the source's removal, the outgoing label is still on the forge:
+    // the item never lost its owner. The retried report carries the same
     // idempotency key, so it must finish the hand-off instead of skipping it.
     addIssueLabelMock.mockRejectedValueOnce(new Error("github is down"));
 
@@ -4243,8 +4244,10 @@ describe("POST /api/agents/[agentName]/tasks/report — the escalated outcome (#
       applied: false,
       reason: "github-label-write-failed",
     });
-    // The outgoing label is gone on the forge; the destination's is not.
-    expect(removeIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/test-agent");
+    // The destination's add was attempted and the outgoing label was NOT
+    // removed, so the item is still owned while the hand-off is unfinished.
+    expect(addIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/beta");
+    expect(removeIssueLabelMock).not.toHaveBeenCalled();
     expect(prismaMock.escalationHandoff.upsert).toHaveBeenCalledTimes(1);
 
     // The retry: the same body lands in the duplicate branch, and the
@@ -4279,12 +4282,15 @@ describe("POST /api/agents/[agentName]/tasks/report — the escalated outcome (#
       // (#1918): the retry's epoch matches, so it resumes.
       reportKey: "key-1",
       state: "pending",
-      pendingRemovals: [],
+      // The shape the failed attempt left behind: the add never landed (the
+      // reconciled progress cleared its attempt marker) and the source's
+      // removal is still owed.
+      pendingRemovals: ["agent/test-agent"],
       incomingApplied: false,
       appliedAt: null,
       consumedAt: null,
     } as never);
-    getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress"]);
+    getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/test-agent"]);
 
     const res = await postRequest(escalatedBody({ idempotencyKey: "key-1" }));
 
@@ -4293,8 +4299,9 @@ describe("POST /api/agents/[agentName]/tasks/report — the escalated outcome (#
     expect(body.duplicate).toBe(true);
     expect(body.escalationTransfer.applied).toBe(true);
     expect(body.escalationTransfer.resumed).toBe(true);
-    // Only the missing write is issued.
+    // The retry issues the add it still owed, then the removal it still owed.
     expect(removeIssueLabelMock).toHaveBeenCalledTimes(1);
+    expect(removeIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/test-agent");
     expect(addIssueLabelMock).toHaveBeenLastCalledWith("org/repo", 42, "agent/beta");
     const escalationEvent = prismaMock.issueLifecycleEvent.create.mock.calls
       .map((c: any[]) => c[0].data)

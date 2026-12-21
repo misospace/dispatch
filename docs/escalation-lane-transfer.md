@@ -171,11 +171,13 @@ When the report is accepted, Dispatch:
    label. A foreign claim or a foreign label means the item changed hands
    after the escalation was authorized, so the transfer refuses;
 3. writes the durable hand-off row (see below) BEFORE any GitHub write;
-4. removes the outgoing `agent/<name>` label and adds `agent/<identity>` —
-   additive label writes only, never a whole-label-set write. The writes run
-   inside the per-issue mutation guard, so a claim cannot run at the same
-   time and an operator override cannot slip between the check and the
-   write;
+4. adds `agent/<identity>` FIRST and only then removes the outgoing
+   `agent/<name>` label — additive label writes only, never a whole-label-set
+   write. The order is the crash-window contract: the item never sits with no
+   `agent/*` label at all, so a retry always reads the source label as the
+   epoch that authorized the transfer. The writes run inside the per-issue
+   mutation guard, so a claim cannot run at the same time and an operator
+   override cannot slip between the check and the write;
 5. releases the reporting worker's lease and AgentWork records, so the new
    owner can take the issue (a live lease keeps the item out of the queue for
    every other agent). No other agent's records are touched;
@@ -286,10 +288,19 @@ original worker and the worker escalated again) is a NEW transfer, with a new
  destination label over the operator's decision.
 
  The row records each step of the write, so the resume can tell its own work
- from somebody else's. The transfer writes the progress "the removals landed"
- right after the label removals succeed and before it adds the destination
- label. That write stays outside the fenced transaction on purpose: the
- progress must survive a later failure inside the write region.
+ from somebody else's. The transfer writes the progress "the destination's
+ label landed" right after the add succeeds — with the removals STILL owed —
+ and the progress "the removals landed" after the removals succeed. Those
+ writes stay outside the fenced transaction on purpose: the progress must
+ survive a later failure inside the write region.
+
+ Because the add lands first, the source label is the ONLY epoch the resume
+ reads: while it is live, an add that the row recorded as attempted but never
+ confirmed is this transfer's own unfinished work and the retry re-adds it;
+ a crash there never leaves the item without an owner. (An older ordering
+ removed the source label first, which left a window with no `agent/*` label
+ at all, where the retry could not tell its own missing add from an operator's
+ revoke.)
 
  The progress write cannot land before the removals — it records what HAS
  landed — so a process that died between a removal landing and that write
@@ -417,6 +428,7 @@ The transfer refuses rather than half-applies:
  | A retried report faces another report's PENDING hand-off | `applied: false`, reason `no-pending-transfer` |
 | An operator revoked or re-granted the assignment after the transfer's forge writes | `applied: false`, reason `assignment-revoked` — the resume is fenced to the epoch its row records, so a replay cannot reinstall the destination label |
 | An operator revoked the assignment before the transfer attempted the removal | `applied: false`, reason `assignment-revoked` — the source label is gone while the row still owes its removal and never attempted it, so the resume does not move the item over that decision; a removal the transfer ATTEMPTED is its own, and the resume finishes it |
+| The process died after the add was ATTEMPTED but before it landed | the retry re-adds the destination label, then performs the removal it still owes — the add runs before any removal, so the source label is still live and the unfinished add is this transfer's own work, never a strand |
 | The escalation brief cannot be loaded for an issue | the issue is deferred for that poll (`escalationDeferral`), and no brief is delivered for it |
 | The hand-off read fails, so the affected set is unknown | the poll dispatches no issue work at all for that identity (`escalationDeferral`) |
 

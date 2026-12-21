@@ -74,8 +74,9 @@ export interface EscalationHandoffRow {
    * recorded BEFORE the add (#1918 review). Distinct from `incomingApplied`
    * (the add is CONFIRMED landed): the confirmation write runs after the forge
    * call, so a crash between the two leaves the label on the forge while the
-   * row still says it never landed. The attempt marker closes the window the
-   * revoke fence cannot otherwise see — see the resume's revoke clause.
+   * row still says it never landed — the add is re-run from the LIVE labels,
+   * which is safe because the destination's label lands BEFORE the source's is
+   * removed, so an unfinished add never leaves the item unowned.
    */
   incomingAddAttempted: boolean;
   /**
@@ -282,17 +283,12 @@ export async function recordEscalationRemovalAttempt(
  * Record that the transfer ATTEMPTED the destination label's add, BEFORE the
  * forge call (#1918 review).
  *
- * The mirror image of the removal-attempt marker. `incomingApplied` is the
- * CONFIRMATION that the label landed, written after the forge call; a crash
- * between the add landing and that confirmation left the destination's label
- * on the forge while the row still claimed it never landed. The resume's
- * revoke fence keys its "the label we installed is gone" arm on
- * `incomingApplied`, so with the confirmation lost it could not see an
- * operator's revoke and re-installed the destination label over it.
- *
- * The attempt marker is the durable fact that survives that crash: a resume
- * that sees the add ATTEMPTED but unconfirmed and the label now absent reads
- * it as an operator's revoke, not its own unfinished work.
+ * The mirror image of the removal-attempt marker: the row describes what the
+ * transfer tried, and `incomingApplied` (written after the call) is the
+ * confirmation the queue and the revoke fence read. Because the add runs
+ * BEFORE any removal, an attempted-but-unconfirmed add still has the source's
+ * label on the forge, so the retry re-adds it from the live labels instead of
+ * stranding the item; the marker itself is never revoke authority.
  */
 export async function recordEscalationIncomingAddAttempt(
   client: EscalationHandoffClient,
@@ -311,9 +307,7 @@ export async function recordEscalationIncomingAddAttempt(
  * about the forge, not about a database transaction, so it must survive a
  * crash between two label writes. `incomingAddAttempted` is reconciled here
  * only when the caller passes it: the failure path re-derives it from the
- * live labels (a failed add means the add did not land, so a retry may re-add
- * without the revoke fence mistaking it for an operator's revoke), while the
- * success writes leave it untouched.
+ * live labels, so a row never claims an add the forge does not carry.
  */
 export async function recordEscalationHandoffProgress(
   client: EscalationHandoffClient,

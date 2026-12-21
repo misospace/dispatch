@@ -159,9 +159,11 @@ async function findForeignLiveClaim(
  * The order matters: the live labels are read BEFORE any write (the cache can
  * lag GitHub), the durable hand-off row is written BEFORE the forge writes (a
  * transfer that dies half-way must leave a record a retry can finish), the
- * GitHub writes come before the local mirror (the mirror must never claim a
- * label the forge does not carry), and the local mirror and its evidence row
- * commit together.
+ * destination's label is ADDED BEFORE the source's is removed (so no crash
+ * window leaves the item with no `agent/*` label, and the source label is the
+ * one epoch the resume's revoke fence reads), the GitHub writes come before
+ * the local mirror (the mirror must never claim a label the forge does not
+ * carry), and the local mirror and its evidence row commit together.
  *
  * The whole thing — including the replay/resume classification of the
  * hand-off row — runs under the per-issue mutation guard, so a claim cannot
@@ -332,7 +334,6 @@ export async function applyEscalationTransfer(
       if (resumingIncomplete) {
         const pendingRemovals = existing?.pendingRemovals ?? [];
         const attemptedRemovals = existing?.removalsAttempted ?? [];
-        const attemptedIncomingAdd = existing?.incomingAddAttempted === true;
         const sourceLive = liveLabels.includes(sourceLabel);
         const incomingLive = liveLabels.includes(incomingLabel);
         const revoked =
@@ -348,21 +349,19 @@ export async function applyEscalationTransfer(
           // overwrite it. An ATTEMPTED removal is the transfer's OWN work: a
           // crash can lose the progress write after the removal landed, and
           // the resume completes it instead of stranding the item.
+          // #1918 review: this arm is also what catches a revoke of an
+          // unfinished DESTINATION add. The add lands before any removal, so a
+          // row whose add is attempted-but-unconfirmed still owes the source
+          // label's removal: while the source label is live, that add is this
+          // transfer's own unfinished work and the retry re-runs it; the item
+          // is never left with no owner. Once the source label is gone without
+          // our attempt, the operator removed it. (If the destination's label
+          // IS live, the item already sits with the escalation identity, so
+          // the resume stays allowed — its plan derives no forge write.)
           (!sourceLive &&
             pendingRemovals.includes(sourceLabel) &&
             !incomingLive &&
-            !attemptedRemovals.includes(sourceLabel)) ||
-          // #1918 review: the destination add was ATTEMPTED but never
-          // CONFIRMED landed, and the label is absent now. The confirmation
-          // write runs after the forge call, so a crash between the add
-          // landing and that write leaves this exact shape — and the first
-          // clause, keyed on the confirmation, cannot see the operator's
-          // revoke. The attempt marker is the durable fact that survives the
-          // crash: an attempted-but-unconfirmed add whose label is now gone
-          // is an operator's revoke, so the resume must NOT reinstall it.
-          (attemptedIncomingAdd &&
-            existing?.incomingApplied !== true &&
-            !incomingLive);
+            !attemptedRemovals.includes(sourceLabel));
         if (revoked) {
           return {
             complete: true,
@@ -447,40 +446,40 @@ export async function applyEscalationTransfer(
       const written = await context.runFencedRemoteWrite(
         async () => {
           try {
-            // #1918 review: the attempt is durable BEFORE the forge call: a
-            // crash between a removal landing and the progress write below
-            // would otherwise leave the row owing a removal this transfer
-            // already performed, and the resume's revoke fence would read the
-            // missing label as an operator's revoke.
-            if (removals.length > 0) {
-              await recordEscalationRemovalAttempt(prisma, row.id, removals);
-            }
-            for (const label of removals) {
-              await removeIssueLabel(repoFullName, issueNumber, label);
-            }
-            // #1918 review: the removals landed. The progress is written on
-            // the caller's client, NOT the region's transaction handle: it
-            // must survive a later failure in the region, so a crash here
-            // never reads as an operator's revoke on the resume.
-            if (removals.length > 0) {
-              await recordEscalationHandoffProgress(prisma, row.id, {
-                pendingRemovals: [],
-                incomingApplied,
-              });
-            }
+            // #1918 review: the destination's label lands BEFORE the source's
+            // is removed. The order is what keeps every crash window
+            // readable: while the add is in flight the source label is still
+            // live, so the row's unfinished add is the transfer's own work,
+            // and a missing source label always means somebody else removed
+            // it. Removing first left a window in which the issue carried NO
+            // agent label at all, where the retry could not tell its own
+            // missing add from an operator's revoke — and an item stranded
+            // between owners is the failure this row exists to prevent.
             if (!incomingApplied) {
-              // #1918 review: the attempt is durable BEFORE the add, exactly
-              // like the removal marker. If the add lands and a crash loses the
-              // confirmation write below, the resume's revoke fence still knows
-              // this transfer reached the add and must not reinstall the
-              // destination label over an operator's revoke.
+              // The attempt is durable BEFORE the forge call: a crash between
+              // the add landing and the confirmation below would otherwise
+              // leave the row claiming the label never landed.
               await recordEscalationIncomingAddAttempt(prisma, row.id);
               await addIssueLabel(repoFullName, issueNumber, incomingLabel);
-              // #1918 review: the destination's label landed, so the row is
-              // DELIVERABLE from here on: the brief must reach the
-              // destination even when the transfer's final local transaction
-              // fails. The write is on the caller's client, NOT the region's
-              // transaction handle, so it survives that failure.
+              // The destination's label landed, so the row is DELIVERABLE from
+              // here on: the brief must reach the destination even when the
+              // transfer's final local transaction fails, and the removals are
+              // still owed. The write is on the caller's client, NOT the
+              // region's transaction handle, so it survives that failure.
+              await recordEscalationHandoffProgress(prisma, row.id, {
+                pendingRemovals: removals,
+                incomingApplied: true,
+              });
+            }
+            if (removals.length > 0) {
+              // The attempt is durable BEFORE the forge call, for the same
+              // reason: a crash between a removal landing and the progress
+              // write below must not make the missing label read as an
+              // operator's revoke.
+              await recordEscalationRemovalAttempt(prisma, row.id, removals);
+              for (const label of removals) {
+                await removeIssueLabel(repoFullName, issueNumber, label);
+              }
               await recordEscalationHandoffProgress(prisma, row.id, {
                 pendingRemovals: [],
                 incomingApplied: true,
@@ -658,9 +657,9 @@ async function recordRemainingProgress(
       pendingRemovals,
       incomingApplied: liveLabels.includes(incomingLabel),
       // #1918 review: the add either landed or it did not. When it did not,
-      // the attempt marker must be cleared so the retry re-adds the
-      // destination label instead of the revoke fence mistaking a failed add
-      // for an operator's revoke; when it landed, both markers agree.
+      // the attempt marker is cleared so the row describes the forge rather
+      // than the call it attempted; the epoch fence reads the source label,
+      // not this marker.
       incomingAddAttempted: liveLabels.includes(incomingLabel),
     });
   } catch (error) {
