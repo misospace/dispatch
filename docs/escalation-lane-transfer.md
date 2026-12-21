@@ -89,6 +89,17 @@ is written: no agent run, no queue item, no claimant change.
 | The report has no issue coordinates | `an escalated report requires repoFullName and issueNumber` |
 | The target is not configured | `escalation target "<target>" is not a configured escalation target` |
 
+The target row above applies only to a report that has never been accepted.
+An EXACT retry — the same agent replaying an idempotency key whose dedupe row
+already exists — passes this gate even when the operator removed the target
+or made its lane non-claimable since, so a transfer that was already
+authorized and half-applied can still finish against the destination the
+hand-off row persisted. A retry whose transfer was never durably authorized
+then refuses inside the transfer with the non-terminal
+`target-unavailable` reason (a later retry proceeds once the operator
+restores the target); every other already-accepted retry replays or resumes
+as described under "The durable hand-off".
+
 An `escalation` block on a report whose outcome is NOT `escalated` is ignored
 completely: it is not parsed, not hashed, not persisted, and never refused.
 
@@ -482,6 +493,7 @@ The transfer refuses rather than half-applies:
 | The anchor was lost before the GitHub write | `applied: false`, reason `guard-lost` |
 | A GitHub label write fails | `applied: false`, reason `github-label-write-failed` — the local mirror is NOT committed, and the hand-off row stays pending so a retry can finish the transfer |
 | The target's lane is not configured | `applied: false`, reason `lane-not-configured` |
+| An accepted report's retry finds no current target, and its transfer was never durably authorized | `applied: false`, reason `target-unavailable` — non-terminal, so a later retry proceeds once the operator restores the target; a retry that DOES face its own pending hand-off resumes against the row's persisted destination regardless of the current configuration |
  | A retried report faces another report's PENDING hand-off | `applied: false`, reason `no-pending-transfer` |
  | An operator revoked or re-granted the assignment after the transfer recorded the landing | `applied: false`, reason `assignment-revoked` — the resume is fenced to the epoch its row records, so a replay cannot reinstall the destination label. An assignment change through Dispatch that lands inside the unconfirmed-add window is recorded against the hand-off itself (the label snapshot cannot tell it from the transfer's own crash), so the retry replays the terminal revocation there too |
  | An authoritative assignment change takes the issue away from an unconsumed hand-off (claim, assign, unclaim, unassign, or operator reassign by/away from another identity) | the hand-off ends where the change happens: a pending row is marked REVOKED, an applied row loses deliverability (its completed record stays), so the brief stops and the report retry refuses with `assignment-revoked` instead of reinstalling the destination's labels over the operator's decision |
@@ -493,9 +505,11 @@ The transfer refuses rather than half-applies:
 | The hand-off read fails, so the affected set is unknown | the poll dispatches no issue work at all for that identity (`escalationDeferral`) |
 
 A refused transfer never fails the report: the run stays recorded and the
-response carries the refusal in `escalationTransfer`. A report that names an
-unconfigured target is refused BEFORE the run is created, so it leaves no run,
-no item, and no claimant change.
+response carries the refusal in `escalationTransfer`. A report whose key was
+never accepted and that names an unconfigured target is refused BEFORE the run
+is created, so it leaves no run, no item, and no claimant change; an exact
+retry of an already-accepted key is never refused by that gate, so a
+half-applied transfer stays recoverable after the operator removes the target.
 
 ## Enablement: compatible peers and valid grants
 

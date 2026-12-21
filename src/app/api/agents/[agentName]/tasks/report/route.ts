@@ -550,11 +550,13 @@ export async function POST(
   }
 
   // #1917: the `escalated` outcome carries the design question the worker
-  // could not answer. The brief is bounded and validated here, and the target
-  // is resolved against the operator configuration BEFORE anything is
-  // written: an unconfigured target is refused with no run, no item and no
-  // claimant change (fail closed). On every other outcome an `escalation`
-  // block is ignored, exactly like `evidence`.
+  // could not answer. The brief is bounded and validated here. The target is
+  // resolved against the operator configuration only AFTER the idempotency
+  // key is parsed (#1918 review), so an exact retry of an already-accepted
+  // report can still reach the transfer's recovery; a report whose key was
+  // never accepted is refused with no run, no item and no claimant change
+  // (fail closed). On every other outcome an `escalation` block is ignored,
+  // exactly like `evidence`.
   const isEscalated = (outcome as ValidOutcome) === "escalated";
   let escalation: EscalationBrief | undefined;
   let escalationTarget: EscalationTargetConfig | undefined;
@@ -575,14 +577,6 @@ export async function POST(
     ) {
       return errorResponse("an escalated report requires repoFullName and issueNumber", 400);
     }
-    const resolvedTarget = resolveEscalationTarget(escalation.target);
-    if (!resolvedTarget) {
-      return errorResponse(
-        `escalation target "${escalation.target}" is not a configured escalation target`,
-        400,
-      );
-    }
-    escalationTarget = resolvedTarget;
   }
 
   // #1143: the already_done close proposal. The worker supplies per-criterion
@@ -681,6 +675,44 @@ export async function POST(
   }
   if (idempotencyKey !== undefined && idempotencyKey.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
     return errorResponse(`idempotencyKey must be at most ${MAX_IDEMPOTENCY_KEY_LENGTH} characters`, 400);
+  }
+
+  // #1917 / #1918 review: resolve the reported target against the CURRENT
+  // operator configuration — but only refuse a report whose key was never
+  // accepted. An exact retry (same agent + key, dedupe row already present)
+  // must still reach the hand-off's persisted destination so a transfer
+  // already authorized and half-applied can finish even after the operator
+  // removed the target or made its lane non-claimable. The transfer resumes
+  // against the ROW's destination (never the current mapping), so an
+  // unavailable current target cannot re-home the item; only a new report is
+  // fail-closed refused here.
+  if (isEscalated) {
+    const resolvedTarget = resolveEscalationTarget(escalation!.target);
+    if (resolvedTarget) {
+      escalationTarget = resolvedTarget;
+    } else {
+      let retryOfAccepted = false;
+      if (typeof idempotencyKey === "string") {
+        try {
+          const priorClaim = await prisma.agentReportDedupe.findUnique({
+            where: { agentName_idempotencyKey: { agentName, idempotencyKey } },
+            select: { id: true },
+          });
+          retryOfAccepted = Boolean(priorClaim);
+        } catch {
+          // A read failure is not proof the key was never accepted: answering
+          // 400 here could permanently strand a recoverable retry, while a
+          // 5xx keeps the worker retrying until the lookup works again.
+          return errorResponse("could not verify whether this report was already accepted", 500);
+        }
+      }
+      if (!retryOfAccepted) {
+        return errorResponse(
+          `escalation target "${escalation!.target}" is not a configured escalation target`,
+          400,
+        );
+      }
+    }
   }
 
   // #1143: an already_done close targets one concrete issue and must carry a
@@ -1017,7 +1049,7 @@ export async function POST(
             repoFullName: report.repoFullName!,
             issueNumber: report.issueNumber!,
             sourceAgentName: agentName,
-            target: escalationTarget!,
+            target: escalationTarget,
             brief: escalation!,
             resumeOnly: duplicate,
             reportKey: typeof idempotencyKey === "string" ? idempotencyKey : null,

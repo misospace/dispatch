@@ -81,7 +81,16 @@ export interface EscalationTransferInput {
   issueNumber: number;
   /** The reporting agent (the outgoing claimant). */
   sourceAgentName: string;
-  target: EscalationTargetConfig;
+  /**
+   * The CURRENT operator mapping for the reported target. OPTIONAL (#1918
+   * review): an exact retry may arrive after the operator removed the target
+   * or made its lane non-claimable, and the recovery it exists to finish is
+   * authorized by the hand-off row, not by today's configuration. A resume
+   * never reads it; a path that would START a new transfer without it refuses
+   * with the non-terminal `target-unavailable`, so a restored configuration
+   * lets a later retry through.
+   */
+  target?: EscalationTargetConfig;
   brief: EscalationBrief;
   /**
    * #1917 review: finish an INCOMPLETE transfer instead of starting a new
@@ -332,16 +341,23 @@ export async function applyEscalationTransfer(
       // the full transfer instead of being refused forever; the live-ownership
       // proof — which no resume skips — gates the spent row's replacement.
 
-      // #1918 review: the lane a transfer writes is the decision it carries.
-      // A RESUME finishes the transfer the ROW authorized, and the row's lane
-      // was validated when it was written — the CURRENT mapping's lane must
-      // not gate it, or an operator remap between the write and the retry
-      // would strand a half-applied transfer. Every other path validates the
-      // configured lane here.
+      // #1918 review: the lane and the destination a RESUME writes come from
+      // the ROW, never from the CURRENT mapping: the row's lane was validated
+      // when it was written, and the operator may have remapped or even
+      // removed the target between the write and the retry. The row is the
+      // durable record of the authorization the forge already carries —
+      // resuming against a remapped identity would read the new identity's
+      // missing label as a revoke and re-home the item to an identity the
+      // escalation never named. A path that would START a new transfer needs
+      // the current configuration: without it the escalation was never
+      // authorized here, so it refuses with the non-terminal
+      // `target-unavailable` before any durable or forge write.
       let lane: string;
+      let effectiveTarget: { target: string; identity: string };
       if (resumingIncomplete && existing !== null) {
         lane = existing.lane;
-      } else {
+        effectiveTarget = { target: existing.target, identity: existing.identity };
+      } else if (target) {
         try {
           const resolved = assertValidLaneForWrite(target.lane);
           if (typeof resolved !== "string") {
@@ -354,20 +370,13 @@ export async function applyEscalationTransfer(
             value: { applied: false, reason: "lane-not-configured" } as EscalationTransferResult,
           };
         }
+        effectiveTarget = { target: target.target, identity: target.identity };
+      } else {
+        return {
+          complete: true,
+          value: { applied: false, reason: "target-unavailable" } as EscalationTransferResult,
+        };
       }
-
-      // #1918 review: the resume derives its forge writes and its mirror from
-      // the destination the ROW persisted, never from the CURRENT mapping: the
-      // operator may have remapped the target since the row was written, and
-      // the row is the durable record of the decision the forge already
-      // carries. Resuming against a remapped identity would read the new
-      // identity's missing label as a revoke, clear the original destination's
-      // brief while it still owns the issue, and re-home the item to an
-      // identity the escalation never named.
-      const effectiveTarget =
-        resumingIncomplete && existing !== null
-          ? { target: existing.target, identity: existing.identity }
-          : { target: target.target, identity: target.identity };
 
       let liveLabels: string[];
       try {

@@ -2206,5 +2206,78 @@ describe("applyEscalationTransfer (#1917)", () => {
       expect(addIssueLabelMock).not.toHaveBeenCalled();
       expect(client.issue.update).not.toHaveBeenCalled();
     });
+
+    it("finishes a resume for its own key after the operator removed the target (#1918 review)", async () => {
+      // The destination label landed and the source removal is still owed
+      // when the retry arrives; the operator removed the target configuration
+      // in between. The retry must still finish the transfer the ROW
+      // authorized: the row, not today's configuration, is the durable record
+      // of the decision the forge already carries.
+      getLiveIssueLabelsMock.mockResolvedValue([
+        "status/in-progress",
+        "agent/alpha",
+        "agent/beta",
+      ]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            target: "design-review-lane",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            state: "pending",
+            pendingRemovals: ["agent/alpha"],
+            incomingApplied: true,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, {
+        target: undefined,
+        resumeOnly: true,
+        reportKey: "key-1",
+      });
+
+      expect(result.applied).toBe(true);
+      expect(result.resumed).toBe(true);
+      expect(result.identity).toBe("beta");
+      expect(result.lane).toBe("frontier");
+      expect(removeIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/alpha");
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+      expect(client.issue.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ currentLane: "frontier" }),
+        }),
+      );
+    });
+
+    it("refuses an accepted retry whose transfer was never durably authorized when the target is gone (#1918 review)", async () => {
+      // No hand-off row means the first attempt died before its durable
+      // write: with no current configuration the escalation was never
+      // authorized, so the retry writes nothing. The refusal is non-terminal,
+      // so a later retry runs the full transfer once the operator restores
+      // the target.
+      const client = fakePrisma({ id: "issue-1", state: "open" });
+
+      const result = await transfer(client, {
+        target: undefined,
+        resumeOnly: true,
+        reportKey: "key-1",
+      });
+
+      expect(result).toEqual({ applied: false, reason: "target-unavailable" });
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+      expect(removeIssueLabelMock).not.toHaveBeenCalled();
+      expect(client.escalationHandoff.upsert).not.toHaveBeenCalled();
+      expect(client.issue.update).not.toHaveBeenCalled();
+      expect(client.issueLifecycleEvent.create).not.toHaveBeenCalled();
+    });
   });
 });

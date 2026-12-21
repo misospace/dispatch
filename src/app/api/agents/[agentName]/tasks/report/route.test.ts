@@ -4349,6 +4349,140 @@ describe("POST /api/agents/[agentName]/tasks/report — the escalated outcome (#
     expect(addIssueLabelMock).toHaveBeenLastCalledWith("org/repo", 42, "agent/beta");
   });
 
+  it("finishes a half-applied hand-off on retry after the operator removed the target (#1918 review)", async () => {
+    // The first attempt died on the destination add, leaving the forge
+    // mid-transfer with the hand-off row PENDING. The operator then removed
+    // the target. Validating the CURRENT configuration before duplicate
+    // detection used to 400 every later retry, so the item could never
+    // finish moving; the exact retry must instead resume against the
+    // destination the row persisted.
+    addIssueLabelMock.mockRejectedValueOnce(new Error("github is down"));
+    const first = await postRequest(escalatedBody({ idempotencyKey: "esc-gone" }));
+    expect(first.status).toBe(200);
+    const payloadHash = mockDedupe.create.mock.calls[0][0].data.payloadHash;
+
+    process.env.DISPATCH_ESCALATION_TARGETS = "[]";
+    mockDedupe.create.mockRejectedValueOnce(
+      new Prisma.PrismaClientKnownRequestError("unique", { code: "P2002", clientVersion: "test" }),
+    );
+    // Two reads on the retry: the recovery gate's acceptance check, then the
+    // duplicate branch's own lookup of the claimed row.
+    const acceptedClaim = {
+      id: "claim-2",
+      agentName: "test-agent",
+      idempotencyKey: "esc-gone",
+      payloadHash,
+      agentRunId: "run-1",
+      prFixResolution: null,
+      closeResolution: null,
+      escalationTransfer: null,
+    } as never;
+    mockDedupe.findUnique.mockResolvedValueOnce(acceptedClaim).mockResolvedValueOnce(acceptedClaim);
+    prismaMock.escalationHandoff.findUnique.mockResolvedValueOnce({
+      id: "handoff-1",
+      issueId: "issue-42",
+      sourceAgentName: "test-agent",
+      target: "design-review-lane",
+      identity: "beta",
+      lane: "frontier",
+      briefDigest: escalationBriefDigest(
+        {
+          target: "design-review-lane",
+          decisionNeeded: "Which schema owns the retry budget?",
+          alternativesConsidered: ["Retry per call", "Retry per batch"],
+        },
+        "test-agent",
+      ),
+      reportKey: "esc-gone",
+      state: "pending",
+      pendingRemovals: ["agent/test-agent"],
+      incomingApplied: false,
+      appliedAt: null,
+      consumedAt: null,
+    } as never);
+    addIssueLabelMock.mockClear();
+    removeIssueLabelMock.mockClear();
+
+    const res = await postRequest(escalatedBody({ idempotencyKey: "esc-gone" }));
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.duplicate).toBe(true);
+    expect(body.escalationTransfer.applied).toBe(true);
+    expect(body.escalationTransfer.resumed).toBe(true);
+    expect(body.escalationTransfer.identity).toBe("beta");
+    // The transfer completes against the ROW's destination, not any current
+    // mapping: the add it owed and the removal it owed both land.
+    expect(addIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/beta");
+    expect(removeIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/test-agent");
+  });
+
+  it("replays the stored completion after the operator removed the target (#1918 review)", async () => {
+    // A completed report's retry must replay the terminal result stored with
+    // the dedupe claim, not 400 on the removed configuration.
+    const first = await postRequest(escalatedBody({ idempotencyKey: "esc-gone" }));
+    expect(first.status).toBe(200);
+    const payloadHash = mockDedupe.create.mock.calls[0][0].data.payloadHash;
+
+    process.env.DISPATCH_ESCALATION_TARGETS = "[]";
+    mockDedupe.create.mockRejectedValueOnce(
+      new Prisma.PrismaClientKnownRequestError("unique", { code: "P2002", clientVersion: "test" }),
+    );
+    const completedClaim = {
+      id: "claim-2",
+      agentName: "test-agent",
+      idempotencyKey: "esc-gone",
+      payloadHash,
+      agentRunId: "run-1",
+      prFixResolution: null,
+      closeResolution: null,
+      escalationTransfer: {
+        applied: true,
+        lane: "frontier",
+        identity: "beta",
+        outgoingAgent: "test-agent",
+        resumed: false,
+      },
+    } as never;
+    // The recovery gate reads the claim first, then the duplicate branch.
+    mockDedupe.findUnique
+      .mockResolvedValueOnce(completedClaim)
+      .mockResolvedValueOnce(completedClaim);
+    addIssueLabelMock.mockClear();
+    removeIssueLabelMock.mockClear();
+    prismaMock.escalationHandoff.upsert.mockClear();
+
+    const res = await postRequest(escalatedBody({ idempotencyKey: "esc-gone" }));
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.duplicate).toBe(true);
+    expect(body.escalationTransfer).toEqual({
+      applied: true,
+      lane: "frontier",
+      identity: "beta",
+      outgoingAgent: "test-agent",
+      resumed: true,
+    });
+    expect(addIssueLabelMock).not.toHaveBeenCalled();
+    expect(prismaMock.escalationHandoff.upsert).not.toHaveBeenCalled();
+  });
+
+  it("still refuses a never-accepted report once the operator removes the target (#1918 review)", async () => {
+    // The recovery exception covers exact retries only: a report whose key
+    // was never accepted still fails closed, before any run is written.
+    process.env.DISPATCH_ESCALATION_TARGETS = "[]";
+
+    const res = await postRequest(escalatedBody({ idempotencyKey: "esc-new-key" }));
+
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    expect(body.error).toContain("design-review-lane");
+    expect(mockAgentRun.create).not.toHaveBeenCalled();
+    expect(prismaMock.escalationHandoff.upsert).not.toHaveBeenCalled();
+    expect(addIssueLabelMock).not.toHaveBeenCalled();
+  });
+
   // #1918 review: the revocation is a TERMINAL result for the report key. The
   // first retry records it and marks the hand-off row revoked; a second retry
   // of the same key must replay the revocation — not fall through to a fresh
