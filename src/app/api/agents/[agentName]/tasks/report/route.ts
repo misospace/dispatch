@@ -42,6 +42,7 @@ import {
 import { resolveEscalationTarget, type EscalationTargetConfig } from "@/lib/escalation-target";
 import {
   applyEscalationTransfer,
+  isTerminalEscalationTransferResult,
   type EscalationTransferClient,
   type EscalationTransferResult,
 } from "@/lib/escalation-transfer";
@@ -1001,10 +1002,12 @@ export async function POST(
     if (isEscalated) {
       if (!issueId) {
         escalationTransfer = { applied: false, reason: "issue-not-tracked" };
-      } else if (duplicate && storedEscalationTransfer?.applied === true) {
-        // #1918 review: the completion stored on the dedupe row replays with
-        // the key, so no capped receipt or superseded hand-off row can make
-        // this completed report look un-started and re-run the transfer.
+      } else if (duplicate && isTerminalEscalationTransferResult(storedEscalationTransfer)) {
+        // #1918 review: the TERMINAL result stored on the dedupe row replays
+        // with the key — an applied completion, or the revocation an operator's
+        // assignment change produced — so no capped receipt, superseded
+        // hand-off row, or second retry of the same key can make this report
+        // look un-started and re-run the transfer.
         escalationTransfer = { ...storedEscalationTransfer, resumed: true };
       } else {
         try {
@@ -1031,12 +1034,15 @@ export async function POST(
           `[escalation-transfer] ${agentName} reported escalated for ${report.repoFullName}#${report.issueNumber}; the transfer did not apply (${escalationTransfer.reason})`,
         );
       }
-      if (escalationTransfer.applied && typeof idempotencyKey === "string") {
-        // #1918 review: persist the completion WITH the dedupe claim, the same
-        // pattern as the PR-fix and close resolutions: awaited, so a failure
-        // surfaces as a 5xx on THIS response and the retry — duplicate with no
-        // stored marker yet — re-derives the completion from the hand-off
+      if (isTerminalEscalationTransferResult(escalationTransfer) && typeof idempotencyKey === "string") {
+        // #1918 review: persist the TERMINAL result WITH the dedupe claim, the
+        // same pattern as the PR-fix and close resolutions: awaited, so a
+        // failure surfaces as a 5xx on THIS response and the retry — duplicate
+        // with no stored marker yet — re-derives the result from the hand-off
         // row's report-key replay or per-report receipt and persists again.
+        // The revocation is terminal too: a second retry of the same key
+        // replays it from here instead of treating the revoked row as neither
+        // pending nor applied and transferring the issue again.
         await prisma.agentReportDedupe.update({
           where: { agentName_idempotencyKey: { agentName, idempotencyKey } },
           data: { escalationTransfer: escalationTransfer as unknown as Prisma.InputJsonValue },

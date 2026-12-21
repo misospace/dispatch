@@ -4348,4 +4348,113 @@ describe("POST /api/agents/[agentName]/tasks/report — the escalated outcome (#
     expect(removeIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/test-agent");
     expect(addIssueLabelMock).toHaveBeenLastCalledWith("org/repo", 42, "agent/beta");
   });
+
+  // #1918 review: the revocation is a TERMINAL result for the report key. The
+  // first retry records it and marks the hand-off row revoked; a second retry
+  // of the same key must replay the revocation — not fall through to a fresh
+  // ownership proof the revoked row (neither pending nor applied) would
+  // allow — and transfer the issue again once the operator hands it back.
+  const revokedRowSetup = (reportKey: string) => {
+    prismaMock.escalationHandoff.findUnique.mockResolvedValue({
+      id: "handoff-1",
+      issueId: "issue-42",
+      sourceAgentName: "test-agent",
+      identity: "beta",
+      lane: "frontier",
+      briefDigest: escalationBriefDigest(
+        {
+          target: "design-review-lane",
+          decisionNeeded: "Which schema owns the retry budget?",
+          alternativesConsidered: ["Retry per call", "Retry per batch"],
+        },
+        "test-agent",
+      ),
+      reportKey,
+      state: "pending",
+      pendingRemovals: ["agent/test-agent"],
+      incomingApplied: false,
+      appliedAt: null,
+      consumedAt: null,
+    } as never);
+    // The operator revoked the assignment before the transfer wrote anything:
+    // the source label is gone while the row still owes its removal.
+    getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress"]);
+  };
+
+  it("stores a terminal revocation on the dedupe row (#1918 review)", async () => {
+    revokedRowSetup("esc-rev-1");
+
+    const res = await postRequest(escalatedBody({ idempotencyKey: "esc-rev-1" }));
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.escalationTransfer).toEqual({
+      applied: false,
+      reason: "assignment-revoked",
+    });
+    // The hand-off row is marked revoked (non-deliverable)...
+    expect(prismaMock.escalationHandoff.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: "handoff-1" },
+        data: expect.objectContaining({ state: "revoked", incomingApplied: false }),
+      }),
+    );
+    // ...and the TERMINAL revocation lives with the dedupe claim, so a later
+    // retry of the same key replays it instead of re-deriving it.
+    const stored = mockDedupe.update.mock.calls
+      .map((c: any[]) => c[0])
+      .find((arg: any) => arg.data.escalationTransfer !== undefined);
+    expect(stored).toBeDefined();
+    expect(stored.where).toEqual({
+      agentName_idempotencyKey: { agentName: "test-agent", idempotencyKey: "esc-rev-1" },
+    });
+    expect(stored.data.escalationTransfer).toEqual({
+      applied: false,
+      reason: "assignment-revoked",
+    });
+  });
+
+  it("replays the stored revocation on a duplicate without re-running the transfer (#1918 review)", async () => {
+    revokedRowSetup("esc-rev-2");
+
+    const first = await postRequest(escalatedBody({ idempotencyKey: "esc-rev-2" }));
+    expect((await first.json()).escalationTransfer).toEqual({
+      applied: false,
+      reason: "assignment-revoked",
+    });
+    const payloadHash = mockDedupe.create.mock.calls[0][0].data.payloadHash;
+
+    // The second retry of the same key: the dedupe row carries the stored
+    // terminal revocation, and the hand-off row may since have been replaced
+    // — the stored result is the durable answer for this key.
+    mockDedupe.create.mockRejectedValueOnce(
+      new Prisma.PrismaClientKnownRequestError("unique", { code: "P2002", clientVersion: "test" }),
+    );
+    mockDedupe.findUnique.mockResolvedValueOnce({
+      id: "claim-2",
+      agentName: "test-agent",
+      idempotencyKey: "esc-rev-2",
+      payloadHash,
+      agentRunId: "run-1",
+      prFixResolution: null,
+      escalationTransfer: { applied: false, reason: "assignment-revoked" },
+    } as never);
+    prismaMock.escalationHandoff.findUnique.mockClear();
+    prismaMock.escalationHandoff.upsert.mockClear();
+    getLiveIssueLabelsMock.mockClear();
+
+    const res = await postRequest(escalatedBody({ idempotencyKey: "esc-rev-2" }));
+    const body = await res.json();
+
+    expect(body.duplicate).toBe(true);
+    expect(body.escalationTransfer).toEqual({
+      applied: false,
+      reason: "assignment-revoked",
+      resumed: true,
+    });
+    // The transfer never re-executes: no row read, no row write, no label read.
+    expect(prismaMock.escalationHandoff.findUnique).not.toHaveBeenCalled();
+    expect(prismaMock.escalationHandoff.upsert).not.toHaveBeenCalled();
+    expect(getLiveIssueLabelsMock).not.toHaveBeenCalled();
+  });
 });

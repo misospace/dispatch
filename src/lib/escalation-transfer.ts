@@ -8,6 +8,7 @@ import { fencedWriteTimeoutForCalls, withIssueMutationGuard } from "@/lib/issue-
 import {
   ESCALATION_HANDOFF_APPLIED,
   ESCALATION_HANDOFF_PENDING,
+  ESCALATION_HANDOFF_REVOKED,
   appendEscalationReportReceipt,
   escalationBriefDigest,
   escalationReportReceipt,
@@ -109,6 +110,22 @@ export interface EscalationTransferResult {
   outgoingAgent?: string | null;
   /** True when this call continued an existing hand-off instead of starting one. */
   resumed?: boolean;
+}
+
+/**
+ * A result that must never re-execute for the same report key: an applied
+ * transfer, or the TERMINAL revocation an operator's assignment change
+ * produced. Every other non-applied reason is retryable — the next attempt
+ * re-derives it — so only these two are stored with the dedupe claim as the
+ * report's durable answer (#1918 review).
+ */
+export function isTerminalEscalationTransferResult(
+  result: EscalationTransferResult | undefined,
+): result is EscalationTransferResult {
+  return (
+    result !== undefined &&
+    (result.applied === true || result.reason === "assignment-revoked")
+  );
 }
 
 /** The AgentWork states that count as a live claim. */
@@ -262,6 +279,29 @@ export async function applyEscalationTransfer(
             lane: existing.lane,
             identity: existing.identity,
             outgoingAgent: existing.sourceAgentName,
+            resumed: true,
+          } as EscalationTransferResult,
+        };
+      }
+
+      // #1918 review: a REVOKED row is a TERMINAL result for its report
+      // epoch. The revocation was already decided and recorded; a retry of
+      // the same key replays it instead of falling through to a fresh
+      // ownership proof — which the row being "neither pending nor applied"
+      // would otherwise allow — and transferring the issue again once the
+      // operator handed it back to the source. A FRESH report carries a
+      // different key, so it still starts a new transfer over the row.
+      if (
+        existing !== null &&
+        existing.state === ESCALATION_HANDOFF_REVOKED &&
+        reportKey !== null &&
+        existing.reportKey === reportKey
+      ) {
+        return {
+          complete: true,
+          value: {
+            applied: false,
+            reason: "assignment-revoked",
             resumed: true,
           } as EscalationTransferResult,
         };

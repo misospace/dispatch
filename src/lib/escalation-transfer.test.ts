@@ -1647,6 +1647,83 @@ describe("applyEscalationTransfer (#1917)", () => {
       expect(addIssueLabelMock).not.toHaveBeenCalled();
     });
 
+    it("replays the terminal revocation on a second retry of the same key (#1918 review)", async () => {
+      // The first retry recorded the revocation and marked the row revoked.
+      // The second retry must replay that TERMINAL result: a revoked row is
+      // neither pending nor applied, and falling through to a fresh ownership
+      // proof would let the old report transfer the issue again once the
+      // operator handed it back to the source.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/alpha"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            state: "revoked",
+            pendingRemovals: [],
+            incomingApplied: false,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, { resumeOnly: true, reportKey: "key-1" });
+
+      expect(result).toEqual({
+        applied: false,
+        reason: "assignment-revoked",
+        resumed: true,
+      });
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+      expect(removeIssueLabelMock).not.toHaveBeenCalled();
+      expect(releaseLeaseMock).not.toHaveBeenCalled();
+      expect(client.issue.update).not.toHaveBeenCalled();
+      // The revoked row is terminal: it is not replaced, and the completion
+      // is not recorded — the revocation already is the result.
+      expect(client.escalationHandoff.upsert).not.toHaveBeenCalled();
+      expect(client.agentReportDedupe.updateMany).not.toHaveBeenCalled();
+    });
+
+    it("starts a new transfer for a fresh report key over a revoked row (#1918 review)", async () => {
+      // The revocation is terminal for ITS report key only: a fresh report
+      // (another key) with the issue back on the source is a new escalation
+      // decision and may start a new transfer over the row.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/alpha"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            state: "revoked",
+            pendingRemovals: [],
+            incomingApplied: false,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, { reportKey: "key-2" });
+
+      expect(result.applied).toBe(true);
+      expect(client.escalationHandoff.upsert).toHaveBeenCalledTimes(1);
+      expect(addIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/beta");
+      expect(removeIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/alpha");
+    });
+
     it("records that both forge sides landed before the local completion (#1918 review)", async () => {
       // The epoch fence reads this progress: a row must never claim it still
       // owes a removal whose label the transfer already wrote.

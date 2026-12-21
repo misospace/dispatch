@@ -269,6 +269,16 @@ the original worker its live label would justify re-running the stale brief
  in the same transaction as the applied mark, so the completion and the mark
  appear together or not at all.
 
+ The TERMINAL revocation (`assignment-revoked`) is stored and replayed the
+ same way (#1918 review): a revocation is a decided result, not a retryable
+ refusal, so the route persists it on the dedupe row and a duplicate replays
+ it — before any hand-off row is consulted. The transfer backs that up: a
+ REVOKED row is terminal for its own report key, so a retry that replays the
+ revocation directly (the persist having failed, say) also never falls
+ through to a fresh ownership proof and transfers the issue again. A FRESH
+ report — another key — still starts a new transfer over a revoked row: the
+ revocation is terminal for its key only.
+
 Replay is scoped to the epoch, NOT to the brief text: the same question
 re-escalated under a FRESH key (the operator gave the item back to the
 original worker and the worker escalated again) is a NEW transfer, with a new
@@ -321,6 +331,15 @@ original worker and the worker escalated again) is a NEW transfer, with a new
  before the transfer wrote anything, so the replay refuses with
  `assignment-revoked` instead of moving the item to the escalation identity
  over the operator's decision.
+
+ That refusal is TERMINAL for the report key that produced it (#1918 review):
+ the row is marked REVOKED, the result is stored on the report's dedupe row,
+ and every later retry of the same key replays the revocation instead of
+ falling through to a fresh ownership proof — a revoked row is neither
+ pending nor applied, and the fresh proof would otherwise pass once the
+ operator hands the issue back to the source, letting the old report transfer
+ it again. A fresh report (another key) is a new escalation decision and
+ starts a new transfer over the row.
 
 A hand-off is CONSUMED when the escalation identity acquires the claim. The
 transfer installs the destination's `agent/<identity>` label, so that claim
@@ -428,6 +447,7 @@ The transfer refuses rather than half-applies:
  | A retried report faces another report's PENDING hand-off | `applied: false`, reason `no-pending-transfer` |
 | An operator revoked or re-granted the assignment after the transfer recorded the landing | `applied: false`, reason `assignment-revoked` — the resume is fenced to the epoch its row records, so a replay cannot reinstall the destination label. An operator edit that lands INSIDE the unconfirmed-add window is indistinguishable from the transfer's own crash, and the retry converges on the forge there |
 | An operator revoked the assignment before the transfer attempted the removal | `applied: false`, reason `assignment-revoked` — the source label is gone while the row still owes its removal and never attempted it, so the resume does not move the item over that decision; a removal the transfer ATTEMPTED is its own, and the resume finishes it |
+| A retry of a report whose transfer was revoked | the revocation replays as a TERMINAL result for that report key — stored on the dedupe row, and a REVOKED row is terminal for its own key — so a second retry never falls through to a fresh ownership proof and transfers the issue again; a fresh report (another key) still starts a new transfer |
 | The process died after the add was ATTEMPTED but before it landed | the retry re-adds the destination label, then performs the removal it still owes — the add runs before any removal, so the source label is still live and the unfinished add is this transfer's own work, never a strand |
 | The escalation brief cannot be loaded for an issue | the issue is deferred for that poll (`escalationDeferral`), and no brief is delivered for it |
 | The hand-off read fails, so the affected set is unknown | the poll dispatches no issue work at all for that identity (`escalationDeferral`) |
