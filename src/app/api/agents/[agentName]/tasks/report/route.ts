@@ -805,6 +805,7 @@ export async function POST(
     let duplicate = false;
     let storedResolution: ResolvePrFixFromAgentReportResult | undefined;
     let storedCloseResolution: ResolveAlreadyDoneResult | undefined;
+    let storedEscalationTransfer: EscalationTransferResult | undefined;
 
     if (typeof idempotencyKey === "string") {
       // Idempotent reporting (#1044): claim the key and create the AgentRun in
@@ -851,6 +852,12 @@ export async function POST(
           (existing.prFixResolution as ResolvePrFixFromAgentReportResult | null) ?? undefined;
         storedCloseResolution =
           (existing.closeResolution as ResolveAlreadyDoneResult | null) ?? undefined;
+        // #1918 review: the transfer completion stored WITH the dedupe claim.
+        // The hand-off row's per-report receipts are capped, so this is the
+        // durable record of "this report's transfer completed" for exactly as
+        // long as the key is recognized as a duplicate.
+        storedEscalationTransfer =
+          (existing.escalationTransfer as EscalationTransferResult | null) ?? undefined;
       }
     } else {
       run = await prisma.agentRun.create({ data: runData });
@@ -994,6 +1001,11 @@ export async function POST(
     if (isEscalated) {
       if (!issueId) {
         escalationTransfer = { applied: false, reason: "issue-not-tracked" };
+      } else if (duplicate && storedEscalationTransfer?.applied === true) {
+        // #1918 review: the completion stored on the dedupe row replays with
+        // the key, so no capped receipt or superseded hand-off row can make
+        // this completed report look un-started and re-run the transfer.
+        escalationTransfer = { ...storedEscalationTransfer, resumed: true };
       } else {
         try {
           escalationTransfer = await applyEscalationTransfer({
@@ -1018,6 +1030,17 @@ export async function POST(
         console.warn(
           `[escalation-transfer] ${agentName} reported escalated for ${report.repoFullName}#${report.issueNumber}; the transfer did not apply (${escalationTransfer.reason})`,
         );
+      }
+      if (escalationTransfer.applied && typeof idempotencyKey === "string") {
+        // #1918 review: persist the completion WITH the dedupe claim, the same
+        // pattern as the PR-fix and close resolutions: awaited, so a failure
+        // surfaces as a 5xx on THIS response and the retry — duplicate with no
+        // stored marker yet — re-derives the completion from the hand-off
+        // row's report-key replay or per-report receipt and persists again.
+        await prisma.agentReportDedupe.update({
+          where: { agentName_idempotencyKey: { agentName, idempotencyKey } },
+          data: { escalationTransfer: escalationTransfer as unknown as Prisma.InputJsonValue },
+        });
       }
     }
 

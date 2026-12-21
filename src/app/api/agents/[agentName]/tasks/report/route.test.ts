@@ -4061,6 +4061,73 @@ describe("POST /api/agents/[agentName]/tasks/report — the escalated outcome (#
     });
   });
 
+  it("stores the transfer completion on the dedupe row with the idempotency key (#1918 review)", async () => {
+    const res = await postRequest(escalatedBody({ idempotencyKey: "esc-1" }));
+    expect((await res.json()).escalationTransfer.applied).toBe(true);
+
+    // The completion lives with the dedupe claim, so it outlives the capped
+    // per-report receipts on the hand-off row.
+    const stored = mockDedupe.update.mock.calls
+      .map((c: any[]) => c[0])
+      .find((arg: any) => arg.data.escalationTransfer !== undefined);
+    expect(stored).toBeDefined();
+    expect(stored.where).toEqual({
+      agentName_idempotencyKey: { agentName: "test-agent", idempotencyKey: "esc-1" },
+    });
+    expect(stored.data.escalationTransfer).toMatchObject({
+      applied: true,
+      lane: "frontier",
+      identity: "beta",
+      outgoingAgent: "test-agent",
+    });
+  });
+
+  it("replays the stored completion on a duplicate without touching the hand-off row (#1918 review)", async () => {
+    const first = await postRequest(escalatedBody({ idempotencyKey: "esc-2" }));
+    expect((await first.json()).escalationTransfer.applied).toBe(true);
+    const payloadHash = mockDedupe.create.mock.calls[0][0].data.payloadHash;
+
+    mockDedupe.create.mockRejectedValueOnce(
+      new Prisma.PrismaClientKnownRequestError("unique", { code: "P2002", clientVersion: "test" }),
+    );
+    mockDedupe.findUnique.mockResolvedValueOnce({
+      id: "claim-2",
+      agentName: "test-agent",
+      idempotencyKey: "esc-2",
+      payloadHash,
+      agentRunId: "run-1",
+      prFixResolution: null,
+      // The receipt may have been trimmed or the row replaced: the stored
+      // completion is the durable answer for this key.
+      escalationTransfer: {
+        applied: true,
+        lane: "frontier",
+        identity: "beta",
+        outgoingAgent: "test-agent",
+        resumed: false,
+      },
+    } as never);
+    prismaMock.escalationHandoff.findUnique.mockClear();
+    prismaMock.escalationHandoff.upsert.mockClear();
+    getLiveIssueLabelsMock.mockClear();
+
+    const res = await postRequest(escalatedBody({ idempotencyKey: "esc-2" }));
+    const body = await res.json();
+
+    expect(body.duplicate).toBe(true);
+    expect(body.escalationTransfer).toEqual({
+      applied: true,
+      lane: "frontier",
+      identity: "beta",
+      outgoingAgent: "test-agent",
+      resumed: true,
+    });
+    // The transfer never re-executes: no row read, no row write, no label read.
+    expect(prismaMock.escalationHandoff.findUnique).not.toHaveBeenCalled();
+    expect(prismaMock.escalationHandoff.upsert).not.toHaveBeenCalled();
+    expect(getLiveIssueLabelsMock).not.toHaveBeenCalled();
+  });
+
   it("refuses an unconfigured target before any write", async () => {
     const res = await postRequest(
       escalatedBody({

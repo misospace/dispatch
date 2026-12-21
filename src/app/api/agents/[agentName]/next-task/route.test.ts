@@ -5375,6 +5375,26 @@ describe("GET next-task escalation-brief delivery (#1917 review)", () => {
     expect(body.reason).toContain("design-review-lane");
   });
 
+  it("carries the pending briefs on a NON-idle hand-out of unrelated work (#1918 review)", async () => {
+    // The escalated issue stays filtered out of the implement queue while the
+    // destination keeps receiving other work: every poll would return the
+    // unrelated task before any idle response, so the pending list rides the
+    // hand-out — delivery of the decision is not gated on the poll finding
+    // no other work.
+    liveHandoff();
+    mocks.issueFindMany.mockResolvedValue([
+      independentIssue(42, { labels: ["priority/p2", "status/in-review", "agent/example-agent"] }),
+      independentIssue(7),
+    ]);
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("implement");
+    expect(body.issue.number).toBe(7);
+    expect(body.escalation).toBeUndefined();
+    expect(body.pendingEscalations).toEqual([BRIEF]);
+  });
+
   it("never delivers another identity's brief", async () => {
     liveHandoff({ identity: "beta" });
     mocks.issueFindMany.mockResolvedValue([independentIssue(42)]);

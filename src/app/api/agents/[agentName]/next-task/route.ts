@@ -619,10 +619,21 @@ export async function GET(
     }
     return true;
   };
-  const respond = (task: ReturnType<typeof createIdleTask> | ReturnType<typeof createImplementTask> | ReturnType<typeof createFollowupPrTask>) =>
-    NextResponse.json(exclusionVersion === "1"
-      ? { ...task, prFixExclusions: { version: 1, skipped: [...skipped.values()] } }
-      : task);
+  // #1918 review (round 6): every unconsumed hand-off addressed to this
+  // identity, filled once the queue read returns (see the pending-escalation
+  // block below). `respond` attaches it to EVERY response, idle or not: the
+  // brief for an issue this poll cannot hand out must not hide behind an
+  // unrelated implement or follow-up task on every single poll.
+  let pendingEscalationRefs: PendingEscalationRef[] = [];
+  const respond = (task: ReturnType<typeof createIdleTask> | ReturnType<typeof createImplementTask> | ReturnType<typeof createFollowupPrTask>) => {
+    const withBriefs =
+      task.type !== "idle" && pendingEscalationRefs.length > 0
+        ? { ...task, pendingEscalations: pendingEscalationRefs }
+        : task;
+    return NextResponse.json(exclusionVersion === "1"
+      ? { ...withBriefs, prFixExclusions: { version: 1, skipped: [...skipped.values()] } }
+      : withBriefs);
+  };
 
   // External grooming is retired. Reject before any candidate or queue reads.
   if (mode === "groom") {
@@ -698,8 +709,9 @@ export async function GET(
     // every entry carries its OWN full brief, not just coordinates — if the
     // oldest issue stays un-claimable, a later escalation's question must
     // still reach the destination instead of surfacing only as a bare ref.
-    // Applied-first order, as the queue fetch returns it.
-    const pendingEscalationRefs: PendingEscalationRef[] = escalations.map((entry) => ({
+    // Applied-first order, as the queue fetch returns it. Round 6: this is
+    // the hoisted list, so a non-idle hand-out response carries it too.
+    pendingEscalationRefs = escalations.map((entry) => ({
       ...entry.escalation,
       repo: entry.repoFullName,
       issueNumber: entry.issueNumber,

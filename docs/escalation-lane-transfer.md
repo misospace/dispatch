@@ -251,19 +251,37 @@ owns the item again.
 though: once a NEWER escalation replaces the row, a completed report and a
 never-started one are indistinguishable, and when the issue later returns to
 the original worker its live label would justify re-running the stale brief
-again. Each completion therefore leaves a RECEIPT — a digest binding the
-reporting agent to the idempotency key — written with the applied mark and
-carried across later replacements. A duplicate that finds its own receipt
-replays as already applied and writes nothing. The agent is part of the
-receipt because keys are unique only per agent, and the row keeps a bounded
-window of the most recent receipts.
+ again. Each completion therefore leaves a RECEIPT — a digest binding the
+ reporting agent to the idempotency key — written with the applied mark and
+ carried across later replacements. A duplicate that finds its own receipt
+ replays as already applied and writes nothing. The agent is part of the
+ receipt because keys are unique only per agent, and the row keeps a bounded
+ window of the most recent receipts.
+
+ Because that window is bounded, the completion is ALSO stored on the report's
+ dedupe row (`escalationTransfer`), the same pattern as the PR-fix and close
+ resolutions: the duplicate branch replays that stored result before it ever
+ consults a hand-off row, so "this report's transfer completed" lives exactly
+ as long as the duplicate detection that trusts it. A completion reached by a
+ resume is persisted the same way.
 
 Replay is scoped to the epoch, NOT to the brief text: the same question
 re-escalated under a FRESH key (the operator gave the item back to the
 original worker and the worker escalated again) is a NEW transfer, with a new
-hand-off row, a new `escalated` event, and a freshly-armed brief. Only an
-INCOMPLETE resume skips the ownership proof (its row already shows the
-transfer owned the label); a fresh key re-proves it.
+ hand-off row, a new `escalated` event, and a freshly-armed brief. Only an
+ INCOMPLETE resume skips the ownership proof (its row already shows the
+ transfer owned the label); a fresh key re-proves it.
+
+ The resume is fenced to the ASSIGNMENT EPOCH it authorized. The row records
+ what landed on the forge — including "both sides landed" right after a fully
+ successful label write — and the resume only continues while the live labels
+ still match that progress: the destination label the transfer installed must
+ still be live, and the source label may only be live while the row still
+ owes its removal. If an operator unassigned the destination or handed the
+ item back to the original worker after the forge writes (and the local
+ completion transaction died before the applied mark), replaying the original
+ report refuses with `assignment-revoked` instead of reinstalling the
+ destination label over the operator's decision.
 
 A hand-off is CONSUMED when the escalation identity acquires the claim. The
 transfer installs the destination's `agent/<identity>` label, so that claim
@@ -288,16 +306,20 @@ is that same issue (the transfer can land while the earlier lane's PR is still
 settling), and — when the poll could not hand the issue out at all, because
 the PR-fix queue owns its linked PR, an issue-side hold withholds it, or a
 preserved `status/*` label keeps the issue out of the implement queue — the
-`idle` response, whose `reason` also names the target. The decision therefore
-never disappears behind PR-fix settlement. Delivery does not consume the
+`idle` response, whose `reason` also names the target. And because a
+destination kept busy with UNRELATED work would otherwise never see an idle
+response, every next-task response — idle or not — carries
+`pendingEscalations` when this identity has one (#1918 review round 6). The
+decision therefore never disappears behind PR-fix settlement or unrelated
+dispatch. Delivery does not consume the
 hand-off; only the destination's claim does, so a brief that was not acted on
 is offered again on the next poll.
 
 Every delivered `escalation` block carries its issue coordinates (`repo`,
 `issueNumber`): the idle response names no item, so without them the
-destination could not tell which issue the decision belongs to. And because
-the idle response's single `escalation` block is only the OLDEST brief, it
-additionally carries `pendingEscalations` — every unconsumed hand-off
+destination could not tell which issue the decision belongs to. And because a
+single `escalation` block is only the OLDEST brief, the response additionally
+carries `pendingEscalations` — every unconsumed hand-off
 addressed to this identity, oldest-applied first, each entry carrying its OWN
 full brief (the same bounded block: decision, alternatives, evidence,
 work-completed, lane, identity) with REQUIRED coordinates. The destination
@@ -334,7 +356,8 @@ The transfer refuses rather than half-applies:
 | The anchor was lost before the GitHub write | `applied: false`, reason `guard-lost` |
 | A GitHub label write fails | `applied: false`, reason `github-label-write-failed` — the local mirror is NOT committed, and the hand-off row stays pending so a retry can finish the transfer |
 | The target's lane is not configured | `applied: false`, reason `lane-not-configured` |
-| A retried report faces another report's PENDING hand-off | `applied: false`, reason `no-pending-transfer` |
+ | A retried report faces another report's PENDING hand-off | `applied: false`, reason `no-pending-transfer` |
+| An operator revoked or re-granted the assignment after the transfer's forge writes | `applied: false`, reason `assignment-revoked` — the resume is fenced to the epoch its row records, so a replay cannot reinstall the destination label |
 
 A refused transfer never fails the report: the run stays recorded and the
 response carries the refusal in `escalationTransfer`. A report that names an
@@ -356,4 +379,4 @@ outcome" — never a wait for a particular release.
 | Endpoint | Method | Purpose |
 |---|---|---|
 | `/api/agents/{agentName}/tasks/report` | POST | Report the `escalated` outcome with the bounded brief. |
-| `/api/agents/{agentName}/next-task` | GET | Pick up the transferred item; the `implement` hand-out, a `followup-pr` hand-out for the same issue, and an otherwise-`idle` poll all carry the `escalation` block (with its issue coordinates) for the destination identity. The idle response also lists every unconsumed hand-off in `pendingEscalations`, each entry carrying its own full brief. |
+| `/api/agents/{agentName}/next-task` | GET | Pick up the transferred item; the `implement` hand-out, a `followup-pr` hand-out for the same issue, and an otherwise-`idle` poll all carry the `escalation` block (with its issue coordinates) for the destination identity. Every response — idle or not — also lists every unconsumed hand-off in `pendingEscalations`, each entry carrying its own full brief. |

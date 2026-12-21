@@ -111,7 +111,10 @@ export interface IdleTask {
    * round 5): the destination may not be able to claim the oldest issue, and
    * a later escalation whose question is only listed — never delivered —
    * stays unreadable while the oldest holds. The full brief for a claimed
-   * or handed-out issue still rides on its own task.
+   * or handed-out issue still rides on its own task. #1918 review (round 6):
+   * the same list rides on EVERY next-task response, idle or not, so a
+   * destination that keeps receiving unrelated tasks is never served the
+   * other work's card without this identity's pending decisions.
    */
   pendingEscalations?: PendingEscalationRef[];
 }
@@ -170,6 +173,13 @@ export interface ImplementTask {
   intake?: IntakeAck;
   /** #1917: the escalation brief (see `EscalationHandoff`). */
   escalation?: EscalationHandoff;
+  /**
+   * #1918 review (round 6): every unconsumed hand-off addressed to this
+   * identity, attached to EVERY next-task response (see `IdleTask
+   * .pendingEscalations`) — a destination kept busy with unrelated work must
+   * still receive the escalation of an issue this poll could not hand out.
+   */
+  pendingEscalations?: PendingEscalationRef[];
 }
 
 export interface FollowupPrTask {
@@ -233,6 +243,13 @@ export interface FollowupPrTask {
    * follow-up hand-out must not deliver the card without the decision.
    */
   escalation?: EscalationHandoff;
+  /**
+   * #1918 review (round 6): every unconsumed hand-off addressed to this
+   * identity, attached to EVERY next-task response (see `IdleTask
+   * .pendingEscalations`) — a destination kept busy with unrelated work must
+   * still receive the escalation of an issue this poll could not hand out.
+   */
+  pendingEscalations?: PendingEscalationRef[];
 }
 
 export type AgentTask = IdleTask | ImplementTask | FollowupPrTask;

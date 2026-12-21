@@ -846,6 +846,12 @@ model AgentReportDedupe {
   // digest), persisted so an idempotent retry replays the close outcome instead
   // of re-running the GitHub close.
   closeResolution Json?
+  // #1918 review: the escalation transfer result, persisted WITH the dedupe
+  // claim. The hand-off row's per-report receipts are capped, so a completed
+  // report could outlive its receipt and re-run the transfer with a stale
+  // brief; here the completion lives exactly as long as the duplicate
+  // detection that trusts it.
+  escalationTransfer Json?
   createdAt       DateTime  @default(now())
 
   @@unique([agentName, idempotencyKey])

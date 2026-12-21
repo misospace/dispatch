@@ -293,12 +293,34 @@ export async function applyEscalationTransfer(
       // lag it. Without this proof a worker could replace ANOTHER worker's
       // assignment and release that worker's claim records. Only resuming an
       // INCOMPLETE transfer skips the proof — its row already shows the
-      // transfer owned the label, which a retry may have already removed.
+      // transfer owned the label, which a retry may have already removed,
+      // and the epoch fence below keeps that skip from surviving a revoke.
       if (!resumingIncomplete && !liveLabels.includes(sourceLabel)) {
         return {
           complete: true,
           value: { applied: false, reason: "not-assigned" } as EscalationTransferResult,
         };
+      }
+
+      // #1918 review: the resume is fenced to the assignment epoch that
+      // authorized it. The row records what landed on the forge, so the
+      // resume can tell "my write is still missing" from "the assignment
+      // changed after my write landed": the destination label the transfer
+      // installed must still be live, and the source label may only be live
+      // while the row still owes its removal. An operator unassign or
+      // re-assignment ends the hand-off — reinstalling the destination label
+      // over the operator's decision would overwrite it.
+      if (resumingIncomplete) {
+        const revoked =
+          (existing?.incomingApplied === true && !liveLabels.includes(incomingLabel)) ||
+          (liveLabels.includes(sourceLabel) &&
+            !(existing?.pendingRemovals ?? []).includes(sourceLabel));
+        if (revoked) {
+          return {
+            complete: true,
+            value: { applied: false, reason: "assignment-revoked" } as EscalationTransferResult,
+          };
+        }
       }
 
       // The transfer may only ever touch the reporting worker's own label
@@ -400,6 +422,16 @@ export async function applyEscalationTransfer(
           value: { applied: false, reason: "github-label-write-failed" } as EscalationTransferResult,
         };
       }
+
+      // #1918 review: record that BOTH forge sides landed before anything
+      // else, so the row is never left claiming the transfer still owes a
+      // removal it already performed — the epoch fence above reads this
+      // progress, and a crash before the local completion transaction must
+      // not let a later resume mistake an operator revoke for missing work.
+      await recordEscalationHandoffProgress(prisma, row.id, {
+        pendingRemovals: [],
+        incomingApplied: true,
+      });
 
       // The outgoing claimant's local claim records are released so the new
       // owner can take the issue: a live lease keeps the item out of the
