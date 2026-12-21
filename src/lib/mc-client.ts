@@ -662,10 +662,10 @@ export async function claimWork(
     const reason = error instanceof Error ? error.message : String(error);
     // #1881 review: a forced retry strips the current owner, so retry guidance branches on force.
     const retryGuidance = options?.force
-      ? `Verify who holds the claim, then retry claim_work without force: the retry is an idempotent refresh when this attempt committed, and fails closed with 409 when another agent holds the claim. Re-running with force is a new takeover decision, not a safe replay: it strips the current owner's lease and ownership label.`
+      ? `Verify who holds the claim, then retry claim_work without force: the retry is an idempotent refresh when this attempt committed, and fails closed with 409 when another agent holds the claim or a live park blocks the retry. Re-running with force is a new takeover decision, not a safe replay: it strips the current owner's lease and ownership label. If a park blocks the retry, an operator must clear it first; until then the claim can be neither renewed nor released.`
       : `Retry claim_work without force: the retry is an idempotent refresh when this attempt committed, and fails closed with 409 when another agent holds the claim.`;
     throw new DispatchClientError(
-      `Claim attempt for issue #${issueNumber} in ${repoFullName} failed: ${reason}. The client cannot prove the claim request did not commit server-side, so the issue may remain claimed by ${resolvedAgent}. ${retryGuidance} To release the claim, call unclaim_issue; if the failure followed the ownership write, the retained claim guard may answer it with 409 until a claim_work retry for the same agent finishes.`,
+      `Claim attempt for issue #${issueNumber} in ${repoFullName} failed: ${reason}. The client cannot prove the claim request did not commit server-side, so the issue may remain claimed by ${resolvedAgent}. ${retryGuidance} To release the claim, call unclaim_issue; after a failure that followed the ownership write, it may answer 409 (retained claim guard) or 400 (stale local mirror) until a claim_work retry for the same agent finishes.`,
       error instanceof DispatchClientError ? error.statusCode : null,
     );
   }

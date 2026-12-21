@@ -631,8 +631,12 @@ describe("claimWork", () => {
     const message = (error as Error).message;
     expect(message).toContain("takeover decision");
     expect(message).toContain("strips the current owner");
-    // The unclaim guard caveat must not present unclaim_issue as unconditionally available.
+    // The parked-issue stranding must point at the operator clear, not a blind retry.
+    expect(message).toContain("park");
+    expect(message).toContain("operator");
+    // The unclaim caveat must not present unclaim_issue as unconditionally available.
     expect(message).toContain("claim guard");
+    expect(message).toContain("stale local mirror");
   });
 
   it("reports a possibly-committed claim and keeps the status code when the claim POST fails with a 5xx", async () => {
