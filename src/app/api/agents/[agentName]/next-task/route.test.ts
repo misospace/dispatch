@@ -5474,6 +5474,54 @@ describe("GET next-task escalation-brief delivery (#1917 review)", () => {
     });
   });
 
+  it("defers the PR-fix candidate for a deferred issue when its brief cannot be loaded (#1918 review)", async () => {
+    // The hand-off loaded but the consumption evidence could not be read, so
+    // issue 42 is deferred. Its queued PR-fix candidate must NOT be handed out
+    // as a follow-up without the brief: the worker would act on the PR without
+    // ever receiving the decision. The candidate stays QUEUED for a healthy
+    // poll, and the poll ends idle saying why.
+    liveHandoff();
+    mocks.lifecycleEventFindMany.mockRejectedValueOnce(new Error("claim table unavailable"));
+    mocks.issueFindMany.mockResolvedValue([independentIssue(42)]);
+    prFixStore([queueRow(12, "QUEUED")]);
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.prFixItem).toBeUndefined();
+    expect(body.reason).toContain("escalation brief could not be loaded");
+    expect(body.escalationDeferral).toMatchObject({ scope: "issues" });
+  });
+
+  it("still hands out a PR-fix candidate for an UNRELATED issue under a scoped deferral (#1918 review)", async () => {
+    // The deferral is scoped: only issue 42's brief could not be loaded. A
+    // queued PR-fix item for a different issue is not deferred and still
+    // dispatches with its (absent) brief, exactly as before.
+    liveHandoff();
+    mocks.lifecycleEventFindMany.mockRejectedValueOnce(new Error("claim table unavailable"));
+    mocks.issueFindMany.mockResolvedValue([independentIssue(43)]);
+    prFixStore([queueRow(13, "QUEUED", { issue: 43 })]);
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("followup-pr");
+    expect(body.pullRequest.number).toBe(13);
+  });
+
+  it("dispatches no PR-fix work when the hand-off read fails (#1918 review)", async () => {
+    // The affected set is unknown, so the poll fails closed for PR-fix
+    // issuance too: no candidate is handed out without its brief.
+    mocks.escalationHandoffFindMany.mockRejectedValueOnce(new Error("connection reset"));
+    mocks.issueFindMany.mockResolvedValue([independentIssue(42)]);
+    prFixStore([queueRow(12, "QUEUED")]);
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.prFixItem).toBeUndefined();
+    expect(body.escalationDeferral).toMatchObject({ scope: "all" });
+  });
+
   it("dispatches no issue work and says so when the hand-off read fails (#1918 review)", async () => {
     // The affected set is unknown, so the poll fails closed: no issue work
     // is dispatched and the worker is told why.

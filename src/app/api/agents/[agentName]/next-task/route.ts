@@ -752,6 +752,24 @@ export async function GET(
             .map((entry) => `${entry.repoFullName}#${entry.issueNumber}`)
             .join(", ")}): they are deferred until the brief loads`;
 
+    // #1918 review: the deferral gates PR-fix issuance too. A linked follow-up
+    // hand-out for a deferred issue would dispatch work on an issue whose
+    // decision the destination never received — the same brief-less dispatch
+    // the deferral exists to prevent, on the path the issue-queue filters
+    // already cover. The REBASE-only intake keeps its intended behavior: it
+    // serves no issue work, so the deferral gates nothing there.
+    const deferredEscalationIssueKeys = new Set(
+      escalationDeferral?.scope === "issues"
+        ? escalationDeferral.issues.map((entry) => issueKey(entry.repoFullName, entry.issueNumber))
+        : [],
+    );
+    const isEscalationDeferred = (repo: string | null | undefined, issue: number | null | undefined): boolean => {
+      if (escalationDeferral === null) return false;
+      // The affected set is unknown: fail closed for every candidate.
+      if (escalationDeferral.scope === "all") return true;
+      return issue != null && deferredEscalationIssueKeys.has(issueKey(repo, issue));
+    };
+
     // #1532: how many REBASE candidates this poll could not hand out, and how
     // many of them were withheld because this client never declared the
     // `rebase-executor:1` capability. The counts reach the operator through
@@ -1575,6 +1593,20 @@ export async function GET(
     // skipped or contested candidate falls through to the next one, and
     // only a fully undispatchable PR-fix queue falls through to issue work.
     for (const candidate of prFixItems) {
+      // #1918 review: a PR-fix candidate for an escalation-deferred issue is
+      // not dispatchable on this poll — the follow-up hand-out would carry no
+      // brief. The candidate stays QUEUED; the next healthy poll re-derives.
+      // The REBASE-only intake is exempt (it serves no issue work).
+      if (!rebaseOnly && isEscalationDeferred(candidate.repo, candidate.issue)) {
+        console.info("[next-task-pr-fix] deferring a PR-fix candidate whose issue is escalation-deferred (its brief could not be loaded)", {
+          repoFullName: candidate.repo,
+          pullRequestNumber: candidate.pr,
+          generation: candidate.generation,
+          phase: "QUEUED",
+          reason: "escalation-brief-deferral",
+        });
+        continue;
+      }
       const task = await dispatchPrFixCandidate(candidate);
       if (task) return respond(task);
       // #1532: a candidate this poll could not hand out. In the rebase-only
