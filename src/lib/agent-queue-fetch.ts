@@ -140,7 +140,8 @@ export interface PendingEscalation {
  * destination's claim changes neither the label nor (usually) the status and
  * the claim recorder emits no event: the durable `consumedAt` mark the claim
  * writes is the consumption point. A claim recorded after the hand-off was
- * applied consumes it as well.
+ * applied consumes it as well — only ever a claim by the destination
+ * identity; another agent's claim never suppresses this identity's brief.
  *
  * The read is bounded by the number of ESCALATIONS addressed to THIS agent,
  * not by the length of the queue's claim history: escalations are rare, and
@@ -189,11 +190,16 @@ async function loadPendingEscalations(
     );
     if (addressed.length === 0) return [];
 
+    // #1918 review: only the DESTINATION's claim consumes — a later claim by
+    // another agent (an operator force-claim for someone else) must not
+    // suppress this identity's brief, the same agentName match the
+    // consumption mark's updateMany applies.
     const consumed = await prisma.issueLifecycleEvent.findMany({
       where: {
         OR: addressed.map((row) => ({
           issueId: row.issueId,
           kind: "claim",
+          agentName: requestingAgentName,
           occurredAt: { gt: row.appliedAt },
         })),
       },

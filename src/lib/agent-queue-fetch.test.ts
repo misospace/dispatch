@@ -568,10 +568,32 @@ describe("fetchAgentQueueData — the escalation hand-off (#1917)", () => {
     const r = await fetchAgentQueueData(params({ agentName: "beta" }));
 
     expect(r.rankedQueue[0].escalation).toBeUndefined();
-    // The claim read is scoped to the claims that could consume the hand-off.
+    // The claim read is scoped to the claims that could consume the hand-off:
+    // the DESTINATION's own claims only (#1918 review) — another agent's
+    // force-claim must not suppress this identity's brief.
     expect(mocks.escalationFindMany.mock.calls[0][0].where.OR).toEqual([
-      { issueId: "escalated-issue", kind: "claim", occurredAt: { gt: APPLIED_AT } },
+      { issueId: "escalated-issue", kind: "claim", agentName: "beta", occurredAt: { gt: APPLIED_AT } },
     ]);
+  });
+
+  it("keeps the brief when only another agent claimed after the hand-off", async () => {
+    // An operator force-claimed the issue for a third agent while this
+    // destination never polled: the destination never acquired the claim, so
+    // the identity-matched read returns nothing and the brief stays owed.
+    escalationQueue();
+    mocks.escalationHandoffFindMany.mockResolvedValue([handoffRow()]);
+    mocks.escalationFindMany.mockImplementation(async ({ where }: any) => {
+      const clauses: any[] = where.OR ?? [];
+      return clauses.some(
+        (c) => c.issueId === "escalated-issue" && c.agentName === "intruder",
+      )
+        ? [{ issueId: "escalated-issue" }]
+        : [];
+    });
+
+    const r = await fetchAgentQueueData(params({ agentName: "beta" }));
+
+    expect(r.rankedQueue[0].escalation).toEqual(brief);
   });
 
   it("keeps the brief when the claim is older than the hand-off", async () => {

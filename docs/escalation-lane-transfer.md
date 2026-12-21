@@ -270,7 +270,10 @@ transfer installs the destination's `agent/<identity>` label, so that claim
 changes neither a label nor (usually) a status, and the claim recorder emits
 no event. The claim writes the consumption mark instead, and a later poll of
 the escalation identity carries no brief. A claim recorded after the
-hand-off was applied consumes it as well.
+hand-off was applied consumes it as well — but only ever a claim BY THE
+DESTINATION IDENTITY: a later claim by another agent (an operator
+force-claim for someone else) leaves the brief undelivered-but-owed, not
+consumed.
 
 The brief is delivered to the escalation identity alone. The shared queue
 serves the items of other agents too (`includeClaimed=true` returns them
