@@ -38,6 +38,9 @@ export const ESCALATION_HANDOFF_PENDING = "pending";
 /** The transfer completed: the item is on the escalation identity's lane. */
 export const ESCALATION_HANDOFF_APPLIED = "applied";
 
+/** The assignment was revoked after the destination's label landed: the brief is no longer owed (#1918). */
+export const ESCALATION_HANDOFF_REVOKED = "revoked";
+
 /**
  * The write surface the hand-off store needs. The argument types are
  * deliberately loose (`any`), the same way the other hand-rolled client
@@ -144,6 +147,25 @@ export function appendEscalationReportReceipt(receipts: unknown, receipt: string
   const next =
     receipt === null || known.includes(receipt) ? known : [...known, receipt];
   return next.slice(-MAX_COMPLETED_ESCALATION_REPORT_RECEIPTS);
+}
+
+/**
+ * Mark a deliverable hand-off REVOKED: the operator took the assignment away
+ * from the destination after its `agent/*` label had already landed.
+ *
+ * Clearing `incomingApplied` makes the row non-deliverable (the queue selects
+ * on it) and non-consumable (the consumption `updateMany` requires it), so the
+ * former destination stops receiving an actionable brief for an issue it no
+ * longer owns. The `state` is recorded for the operator's inspection.
+ */
+export async function markEscalationHandoffRevoked(
+  client: EscalationHandoffClient,
+  id: string,
+): Promise<void> {
+  await client.escalationHandoff.update({
+    where: { id },
+    data: { state: ESCALATION_HANDOFF_REVOKED, incomingApplied: false, pendingRemovals: [] },
+  });
 }
 
 /** Read the hand-off row of an issue, or null when it carries none. */

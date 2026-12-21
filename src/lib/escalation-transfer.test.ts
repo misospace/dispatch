@@ -543,6 +543,15 @@ describe("applyEscalationTransfer (#1917)", () => {
       expect(addIssueLabelMock).not.toHaveBeenCalled();
       expect(releaseLeaseMock).not.toHaveBeenCalled();
       expect(client.issue.update).not.toHaveBeenCalled();
+      // #1918 review: the revoked hand-off is marked non-deliverable so the
+      // former destination stops receiving an actionable brief for an issue
+      // the operator took away.
+      expect(client.escalationHandoff.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: "handoff-1" },
+          data: expect.objectContaining({ state: "revoked", incomingApplied: false }),
+        }),
+      );
     });
 
     it("finishes a resume whose attempted removal landed but the progress write was lost (#1918 review)", async () => {

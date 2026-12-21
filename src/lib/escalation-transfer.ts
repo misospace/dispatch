@@ -12,6 +12,7 @@ import {
   escalationBriefDigest,
   escalationReportReceipt,
   markEscalationHandoffApplied,
+  markEscalationHandoffRevoked,
   readEscalationHandoff,
   recordEscalationHandoffProgress,
   recordEscalationIncomingAddAttempt,
@@ -363,6 +364,13 @@ export async function applyEscalationTransfer(
             !incomingLive &&
             !attemptedRemovals.includes(sourceLabel));
         if (revoked) {
+          // #1918 review: stop delivering a brief the operator has taken away.
+          // The row landed the destination's label, so it reads DELIVERABLE;
+          // leaving it so would keep handing the former destination an
+          // actionable brief for an issue the operator reassigned. Marking it
+          // revoked clears the deliverability flag the queue and the
+          // consumption mark both require.
+          await markEscalationHandoffRevoked(prisma, existing!.id);
           return {
             complete: true,
             value: { applied: false, reason: "assignment-revoked" } as EscalationTransferResult,
