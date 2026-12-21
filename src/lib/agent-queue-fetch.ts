@@ -206,11 +206,19 @@ async function loadPendingEscalations(
       if (consumedIssueIds.has(row.issueId)) continue;
       const handoff = toEscalationHandoffTransport(row);
       if (!handoff) continue;
+      // #1918 review: the brief travels WITH its issue coordinates. A queued
+      // item already names the issue, but the idle response has no item —
+      // without them the destination could not tell which issue to open.
+      const located: EscalationHandoff = {
+        ...handoff,
+        repo: row.repoFullName,
+        issueNumber: row.issueNumber,
+      };
       pending.push({
         issueId: row.issueId,
         repoFullName: row.repoFullName,
         issueNumber: row.issueNumber,
-        escalation: handoff,
+        escalation: located,
       });
     }
 

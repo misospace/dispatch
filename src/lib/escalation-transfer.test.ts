@@ -682,7 +682,12 @@ describe("applyEscalationTransfer (#1917)", () => {
       expect(client.issue.update).not.toHaveBeenCalled();
     });
 
-    it("refuses a retry of a key whose transfer already applied under a different key", async () => {
+    it("re-runs the full transfer for a retry whose own write never landed behind an applied row", async () => {
+      // #1918 review: the fresh report recorded its run but hit `issue-busy`
+      // BEFORE replacing the earlier report's applied row. Every later retry
+      // used to answer "no-pending-transfer" forever. The retry still holds
+      // the live `agent/alpha` label, so it re-proves ownership and starts
+      // its own transfer against the spent row.
       const client = fakePrisma(
         { id: "issue-1", state: "open" },
         {
@@ -705,9 +710,47 @@ describe("applyEscalationTransfer (#1917)", () => {
 
       const result = await transfer(client, { resumeOnly: true, reportKey: "key-1" });
 
-      expect(result).toEqual({ applied: false, reason: "no-pending-transfer" });
+      expect(result.applied).toBe(true);
+      expect(result.resumed).toBe(false);
+      expect(removeIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/alpha");
+      expect(addIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/beta");
+      expect(client.issueLifecycleEvent.create).toHaveBeenCalledTimes(1);
+      const plan = client.escalationHandoff.upsert.mock.calls[0][0].create;
+      expect(plan.reportKey).toBe("key-1");
+      expect(plan.state).toBe("pending");
+    });
+
+    it("refuses a retry against another report's applied row when its own claim is gone", async () => {
+      // The recovery re-proves, it does not assume: a retry whose worker no
+      // longer holds the live `agent/<name>` label writes nothing at all —
+      // the earlier report's applied row survives untouched.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/beta"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-2",
+            state: "applied",
+            pendingRemovals: [],
+            incomingApplied: true,
+            appliedAt: new Date(),
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, { resumeOnly: true, reportKey: "key-1" });
+
+      expect(result).toEqual({ applied: false, reason: "not-assigned" });
       expect(addIssueLabelMock).not.toHaveBeenCalled();
       expect(removeIssueLabelMock).not.toHaveBeenCalled();
+      expect(client.escalationHandoff.upsert).not.toHaveBeenCalled();
       expect(client.issue.update).not.toHaveBeenCalled();
     });
 

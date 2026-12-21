@@ -5233,12 +5233,16 @@ describe("GET next-task PR-fix ownership evidence (#1569)", () => {
 
 describe("GET next-task escalation-brief delivery (#1917 review)", () => {
   const APPLIED_AT = new Date("2026-12-01T00:00:00.000Z");
+  // #1918 review: the delivered brief carries its issue coordinates — an
+  // idle response names no issue otherwise.
   const BRIEF = {
     target: "design-review-lane",
     decisionNeeded: "Which schema owns the retry budget?",
     alternativesConsidered: ["Per-call budget"],
     lane: "local",
     identity: "example-agent",
+    repo: "org/repo",
+    issueNumber: 42,
   };
 
   beforeEach(() => {
@@ -5268,8 +5272,8 @@ describe("GET next-task escalation-brief delivery (#1917 review)", () => {
     });
   }
 
-  function liveHandoff(over: Record<string, unknown> = {}) {
-    mocks.escalationHandoffFindMany.mockResolvedValue([{
+  function handoffRow(over: Record<string, unknown> = {}) {
+    return {
       issueId: "issue-42",
       repoFullName: "org/repo",
       issueNumber: 42,
@@ -5282,7 +5286,11 @@ describe("GET next-task escalation-brief delivery (#1917 review)", () => {
       workCompleted: null,
       appliedAt: APPLIED_AT,
       ...over,
-    }]);
+    };
+  }
+
+  function liveHandoff(over: Record<string, unknown> = {}) {
+    mocks.escalationHandoffFindMany.mockResolvedValue([handoffRow(over)]);
   }
 
   function prFixStore(items: any[]) {
@@ -5376,5 +5384,40 @@ describe("GET next-task escalation-brief delivery (#1917 review)", () => {
 
     expect(body.type).toBe("followup-pr");
     expect(body.escalation).toBeUndefined();
+    expect(body.pendingEscalations).toBeUndefined();
+  });
+
+  it("names EVERY pending hand-off on the idle response (#1918 review)", async () => {
+    // Several filtered issues sharing this destination used to hide behind
+    // the single oldest brief on every idle poll. The response now lists all
+    // of them with their coordinates; `escalation` stays the oldest full
+    // brief, and the reason names every issue.
+    const LATER_AT = new Date("2026-12-02T00:00:00.000Z");
+    mocks.escalationHandoffFindMany.mockResolvedValue([
+      handoffRow(),
+      handoffRow({
+        issueId: "issue-43",
+        issueNumber: 43,
+        target: "arch-review-lane",
+        decisionNeeded: "Which provider owns the retry policy?",
+        appliedAt: LATER_AT,
+      }),
+    ]);
+    mocks.issueFindMany.mockResolvedValue([
+      independentIssue(42, { labels: ["priority/p2", "status/in-review", "agent/example-agent"] }),
+      independentIssue(43, { labels: ["priority/p2", "status/in-review", "agent/example-agent"] }),
+    ]);
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.escalation.issueNumber).toBe(42);
+    expect(body.pendingEscalations).toEqual([
+      { repo: "org/repo", issueNumber: 42, target: "design-review-lane", lane: "local" },
+      { repo: "org/repo", issueNumber: 43, target: "arch-review-lane", lane: "local" },
+    ]);
+    expect(body.reason).toContain("2 escalations");
+    expect(body.reason).toContain("org/repo#42");
+    expect(body.reason).toContain("org/repo#43");
   });
 });

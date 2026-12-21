@@ -461,12 +461,16 @@ describe("fetchAgentQueueData — repeated blocked-external settlement park (#15
 });
 
 describe("fetchAgentQueueData — the escalation hand-off (#1917)", () => {
+  // #1918 review: the delivered brief carries its issue coordinates — the
+  // idle delivery has no queue item to name the issue.
   const brief = {
     target: "design-review-lane",
     decisionNeeded: "Which schema owns the retry budget?",
     alternativesConsidered: ["Retry per call"],
     lane: "frontier",
     identity: "beta",
+    repo: "org/repo",
+    issueNumber: 42,
   };
 
   const APPLIED_AT = new Date("2026-12-01T00:00:00.000Z");

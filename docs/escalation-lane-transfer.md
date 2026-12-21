@@ -220,11 +220,18 @@ duplicate branch still finishes an INCOMPLETE transfer.
 
 The row also carries the report's idempotency key — the REPORT epoch. The
 duplicate branch is scoped to its OWN report: it finishes its own incomplete
-transfer, replays its own applied one, and never starts a new one or touches
-one that belongs to a different report. When the first attempt died BEFORE
-the durable write (e.g. the issue was busy), the retry finds no row and runs
-the full transfer — the report's own side effect never started, so skipping
-it would strand the item forever.
+transfer and replays its own applied one. It never resumes — or overwrites
+the epoch of — another report's IN-FLIGHT (pending) hand-off: that is
+`no-pending-transfer`. What it may do against a row that is no longer in
+flight is start its own transfer: when the first attempt died BEFORE its
+durable write (the issue was busy — including while an earlier report's
+APPLIED row sat on the issue and a different request held the guard), the
+retry runs the full transfer, whether it finds no row at all or a spent
+(applied) row of another epoch. The report's own side effect never started,
+so stranding it would lose the escalation forever; the full transfer
+re-proves the live `agent/<name>` ownership before it replaces the spent
+row, so a stale replay cannot write anything unless its worker provably
+owns the item again.
 
 Replay is scoped to the epoch, NOT to the brief text: the same question
 re-escalated under a FRESH key (the operator gave the item back to the
@@ -251,11 +258,22 @@ still carrying the hand-off: the `escalation` block rides the `implement`
 hand-out of the transferred issue, a `followup-pr` hand-out whose linked issue
 is that same issue (the transfer can land while the earlier lane's PR is still
 settling), and — when the poll could not hand the issue out at all, because
-the PR-fix queue owns its linked PR or an issue-side hold withholds it — the
+the PR-fix queue owns its linked PR, an issue-side hold withholds it, or a
+preserved `status/*` label keeps the issue out of the implement queue — the
 `idle` response, whose `reason` also names the target. The decision therefore
 never disappears behind PR-fix settlement. Delivery does not consume the
 hand-off; only the destination's claim does, so a brief that was not acted on
 is offered again on the next poll.
+
+Every delivered `escalation` block carries its issue coordinates (`repo`,
+`issueNumber`): the idle response names no item, so without them the
+destination could not tell which issue the decision belongs to. And because
+the idle response delivers only the OLDEST brief in full, it additionally
+carries `pendingEscalations` — every unconsumed hand-off addressed to this
+identity, oldest-applied first, each with its coordinates, target, and lane —
+so several filtered issues sharing one destination never hide behind the same
+oldest brief. The listing is scope-identical to the brief itself: the
+destination identity's own, unconsumed, open-issue hand-offs only.
 
 ## What is deliberately NOT touched
 
@@ -284,7 +302,7 @@ The transfer refuses rather than half-applies:
 | The anchor was lost before the GitHub write | `applied: false`, reason `guard-lost` |
 | A GitHub label write fails | `applied: false`, reason `github-label-write-failed` — the local mirror is NOT committed, and the hand-off row stays pending so a retry can finish the transfer |
 | The target's lane is not configured | `applied: false`, reason `lane-not-configured` |
-| A retried report finds no pending hand-off | `applied: false`, reason `no-pending-transfer` |
+| A retried report faces another report's PENDING hand-off | `applied: false`, reason `no-pending-transfer` |
 
 A refused transfer never fails the report: the run stays recorded and the
 response carries the refusal in `escalationTransfer`. A report that names an
@@ -306,4 +324,4 @@ outcome" — never a wait for a particular release.
 | Endpoint | Method | Purpose |
 |---|---|---|
 | `/api/agents/{agentName}/tasks/report` | POST | Report the `escalated` outcome with the bounded brief. |
-| `/api/agents/{agentName}/next-task` | GET | Pick up the transferred item; the `implement` hand-out, a `followup-pr` hand-out for the same issue, and an otherwise-`idle` poll all carry the `escalation` block for the destination identity. |
+| `/api/agents/{agentName}/next-task` | GET | Pick up the transferred item; the `implement` hand-out, a `followup-pr` hand-out for the same issue, and an otherwise-`idle` poll all carry the `escalation` block (with its issue coordinates) for the destination identity. The idle response also lists every unconsumed hand-off in `pendingEscalations`. |

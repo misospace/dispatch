@@ -225,19 +225,26 @@ export async function applyEscalationTransfer(
         sameEscalation &&
         (existing.reportKey ?? null) === reportKey;
 
-      if (resumeOnly && existing !== null && !resumingIncomplete) {
-        // A retried report resumes or replays its OWN hand-off; it never
-        // starts a new one and never touches one that belongs to a different
-        // report.
+      if (
+        resumeOnly &&
+        existing !== null &&
+        existing.state === ESCALATION_HANDOFF_PENDING &&
+        !resumingIncomplete
+      ) {
+        // A retried report never resumes — or overwrites the epoch of —
+        // another report's IN-FLIGHT hand-off.
         return {
           complete: true,
           value: { applied: false, reason: "no-pending-transfer" } as EscalationTransferResult,
         };
       }
-      // A retried report whose row never existed never got as far as the
-      // durable write (e.g. the issue was busy on the first attempt): the
-      // report's own side effect never started, so the retry runs the full
-      // transfer instead of stranding it.
+      // #1918 review: a retried report whose row never existed, or whose row
+      // was superseded and already APPLIED under another report's epoch,
+      // never got as far as its OWN durable write (e.g. the issue was busy
+      // before the row was replaced). Refusing it would strand the fresh
+      // escalation forever, so the retry runs the full transfer — including
+      // the live-ownership proof, which no resume skips — and replaces the
+      // spent row only when the reporting worker provably owns the item.
 
       let liveLabels: string[];
       try {

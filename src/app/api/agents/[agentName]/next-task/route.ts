@@ -8,6 +8,7 @@ import {
   createImplementTask,
   createFollowupPrTask,
   type EscalationHandoff,
+  type PendingEscalationRef,
   type PrFixMergeConflictFlag,
 } from "@/lib/agent-task";
 import { isBacklogLane, prFixLaneForRequest } from "@/lib/lane-config";
@@ -691,6 +692,16 @@ export async function GET(
     }
     const escalationForIssue = (repo: string | null | undefined, number: number | null | undefined) =>
       number == null ? undefined : pendingEscalations.get(issueKey(repo, number));
+    // #1918 review: the idle response cannot hand the issues out, so it names
+    // ALL of them — several filtered issues sharing this destination would
+    // otherwise hide behind the single oldest brief. Applied-first order, as
+    // the queue fetch returns it.
+    const pendingEscalationRefs: PendingEscalationRef[] = escalations.map((entry) => ({
+      repo: entry.repoFullName,
+      issueNumber: entry.issueNumber,
+      target: entry.escalation.target,
+      lane: entry.escalation.lane,
+    }));
     // Insertion order is applied-first (the queue fetch orders it), so the
     // answer is deterministic.
     const undeliveredEscalation = (): EscalationHandoff | undefined =>
@@ -1807,11 +1818,22 @@ export async function GET(
     // #1917 review: an escalation addressed to this identity, whose issue this
     // poll could not hand out, is delivered anyway — the decision must not
     // disappear behind PR-fix settlement or an issue-side hold.
+    // #1918 review: the delivered brief carries its issue coordinates, and
+    // every remaining hand-off is listed so none hides behind the oldest.
     const escalationHandoff = undeliveredEscalation();
-    const escalationNote = escalationHandoff
-      ? `escalation "${escalationHandoff.target}" awaits this agent on an issue this poll could not hand out`
-      : null;
-    const idleOptions = { intake: intakeAck, escalation: escalationHandoff };
+    const escalationNote =
+      pendingEscalationRefs.length === 1
+        ? `escalation "${pendingEscalationRefs[0].target}" awaits this agent on ${pendingEscalationRefs[0].repo}#${pendingEscalationRefs[0].issueNumber}, an issue this poll could not hand out`
+        : pendingEscalationRefs.length > 1
+          ? `${pendingEscalationRefs.length} escalations await this agent on issues this poll could not hand out (${pendingEscalationRefs
+              .map((entry) => `${entry.repo}#${entry.issueNumber}`)
+              .join(", ")})`
+          : null;
+    const idleOptions = {
+      intake: intakeAck,
+      escalation: escalationHandoff,
+      pendingEscalations: pendingEscalationRefs,
+    };
 
     if (withheldQueue.length > 0) {
       // #1506/#1562: tell a grooming-admission hold apart from a park — an

@@ -102,6 +102,26 @@ export interface IdleTask {
    * hold, or a park). The decision must not be lost behind settlement.
    */
   escalation?: EscalationHandoff;
+  /**
+   * #1918 review: EVERY unconsumed hand-off addressed to this identity,
+   * oldest-applied first — the idle response cannot hand out the issues, so
+   * it must at least name them: `escalation` alone carries only the oldest
+   * brief, and several filtered issues sharing a destination would otherwise
+   * hide behind it. The destination opens/claims each issue by its
+   * coordinates; the full brief for an issue rides on its own hand-out.
+   */
+  pendingEscalations?: PendingEscalationRef[];
+}
+
+/**
+ * #1918 review: one entry of `IdleTask.pendingEscalations` — the issue
+ * coordinates and the target of a hand-off addressed to this identity.
+ */
+export interface PendingEscalationRef {
+  repo: string;
+  issueNumber: number;
+  target: string;
+  lane: string;
 }
 
 /**
@@ -126,6 +146,13 @@ export interface EscalationHandoff {
   workCompleted?: string;
   lane: string;
   identity: string;
+  /**
+   * #1918 review: the coordinates of the escalated issue. A hand-out already
+   * names its issue, but an `idle` response carries none — without them the
+   * destination cannot tell which issue the decision belongs to.
+   */
+  repo?: string;
+  issueNumber?: number;
 }
 
 export interface ImplementTask {
@@ -234,7 +261,11 @@ const FOLLOWUP_PR_FORBIDDEN = [
 
 export function createIdleTask(
   reason: string,
-  options: { intake?: IntakeAck; escalation?: EscalationHandoff } = {},
+  options: {
+    intake?: IntakeAck;
+    escalation?: EscalationHandoff;
+    pendingEscalations?: PendingEscalationRef[];
+  } = {},
 ): IdleTask {
   return {
     type: "idle",
@@ -242,6 +273,9 @@ export function createIdleTask(
     reason,
     ...(options.intake ? { intake: options.intake } : {}),
     ...(options.escalation ? { escalation: options.escalation } : {}),
+    ...(options.pendingEscalations && options.pendingEscalations.length > 0
+      ? { pendingEscalations: options.pendingEscalations }
+      : {}),
   };
 }
 
