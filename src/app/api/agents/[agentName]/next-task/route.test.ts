@@ -53,6 +53,11 @@ const { mocks } = vi.hoisted(() => ({
     // #1569: the live Lease read the ownership gate's lazy claimant
     // re-resolution performs (the client's `lease` model).
     leaseFindFirst: vi.fn(),
+    // #1917: the escalation hand-off read (queue fetch) and the claim read that
+    // decides whether a hand-off was already consumed. The implementation is
+    // passed to `vi.fn` so `clearAllMocks` cannot strip the empty default.
+    escalationHandoffFindMany: vi.fn(async (): Promise<Record<string, unknown>[]> => []),
+    lifecycleEventFindMany: vi.fn(async (): Promise<Record<string, unknown>[]> => []),
   },
 }));
 
@@ -128,6 +133,9 @@ vi.mock("@/lib/prisma", () => {
         findMany: mocks.capacityHandoffFindMany,
         deleteMany: mocks.capacityHandoffDeleteMany,
       },
+      // #1917: the escalation hand-off reads the shared queue fetch performs.
+      escalationHandoff: { findMany: mocks.escalationHandoffFindMany },
+      issueLifecycleEvent: { findMany: mocks.lifecycleEventFindMany },
       // The #1327 REBASE admission transaction runs the concurrency gate,
       // the dispatch stamp, and the hand-out push on the TRANSACTION client;
       // it mirrors the top-level surface here. $executeRaw is a no-op
@@ -5213,5 +5221,141 @@ describe("GET next-task PR-fix ownership evidence (#1569)", () => {
     // implement pickup with it): no row is manufactured.
     expect(body.reason).toContain("deferred");
     expect(mocks.prFixCreate).not.toHaveBeenCalled();
+  });
+});
+
+// ─── #1917 review: escalation-brief delivery is not tied to task type ─────
+//
+// The transfer installs the destination's assignment; the decision it carries
+// must reach that identity whatever the poll returns. A transferred issue can
+// still be settled as PR-fix work, and it can be un-dispatchable entirely
+// (the PR-fix queue owns its linked PR) — neither state may swallow the brief.
+
+describe("GET next-task escalation-brief delivery (#1917 review)", () => {
+  const APPLIED_AT = new Date("2026-12-01T00:00:00.000Z");
+  const BRIEF = {
+    target: "design-review-lane",
+    decisionNeeded: "Which schema owns the retry budget?",
+    alternativesConsidered: ["Per-call budget"],
+    lane: "local",
+    identity: "example-agent",
+  };
+
+  beforeEach(() => {
+    delete process.env.DISPATCH_AUTH_MODE;
+    resetAuthCaches();
+    vi.clearAllMocks();
+    mocks.prFixFindMany.mockResolvedValue([]);
+    mocks.prFixUpdateMany.mockResolvedValue({ count: 1 });
+    mocks.prFixHistoryCreate.mockResolvedValue({});
+    mocks.prFixFindUniqueByRepo.mockResolvedValue(null);
+    mocks.issueFindMany.mockResolvedValue([]);
+    // #1503: the lane-exclusivity read says "not escalation-classified" unless
+    // a test opts in; the claimant-fact read must see the real issue row.
+    mocks.issueFindFirst.mockImplementation(async ({ where, select }: any = {}) => {
+      if (select?.id === undefined && select?.labels === undefined) return null;
+      const rows = (await mocks.issueFindMany()) ?? [];
+      return rows.find((row: any) => row.number === where?.number) ?? null;
+    });
+    mocks.issueFindFirstLocked.mockResolvedValue(null);
+    mocks.findLeasedIssueIds.mockResolvedValue([]);
+    mocks.fetchPullRequestLabels.mockResolvedValue([]);
+  });
+
+  function poll() {
+    return GET(request("/api/agents/example-agent/next-task?lane=local"), {
+      params: Promise.resolve({ agentName: "example-agent" }),
+    });
+  }
+
+  function liveHandoff(over: Record<string, unknown> = {}) {
+    mocks.escalationHandoffFindMany.mockResolvedValue([{
+      issueId: "issue-42",
+      identity: BRIEF.identity,
+      lane: BRIEF.lane,
+      target: BRIEF.target,
+      decisionNeeded: BRIEF.decisionNeeded,
+      alternativesConsidered: BRIEF.alternativesConsidered,
+      evidence: null,
+      workCompleted: null,
+      appliedAt: APPLIED_AT,
+      ...over,
+    }]);
+  }
+
+  function prFixStore(items: any[]) {
+    mocks.prFixFindMany.mockImplementation(async ({ where }: any = {}) => {
+      let result = items.slice();
+      if (where?.status) {
+        result = Array.isArray(where.status.in)
+          ? result.filter((i) => where.status.in.includes(i.status))
+          : result.filter((i) => i.status === where.status);
+      }
+      if (where?.lane) result = result.filter((i) => i.lane === where.lane);
+      return result;
+    });
+  }
+
+  function queueRow(pr: number, status: string, extra: Record<string, unknown> = {}) {
+    return {
+      id: `prfix-${pr}`, repo: "org/repo", pr, issue: 42, branch: "fix/x",
+      url: `https://github.com/org/repo/pull/${pr}`, title: "Fix", lane: "NORMAL",
+      status, reason: "PR review: CHANGES_REQUESTED", feedback: [],
+      evidenceKeys: ["review:1"], author: "bot", generation: 1,
+      queuedAt: new Date("2026-01-01T00:00:00Z"),
+      updatedAt: new Date("2026-01-01T00:00:00Z"),
+      agentHandouts: [],
+      ...extra,
+    };
+  }
+
+  it("carries the brief on the implement hand-out of the escalated issue", async () => {
+    liveHandoff();
+    mocks.issueFindMany.mockResolvedValue([independentIssue(42)]);
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("implement");
+    expect(body.issue.number).toBe(42);
+    expect(body.escalation).toEqual(BRIEF);
+  });
+
+  it("carries the brief on a follow-up PR hand-out for the same issue", async () => {
+    liveHandoff();
+    mocks.issueFindMany.mockResolvedValue([independentIssue(42)]);
+    prFixStore([queueRow(12, "QUEUED")]);
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("followup-pr");
+    expect(body.pullRequest.number).toBe(12);
+    expect(body.escalation).toEqual(BRIEF);
+  });
+
+  it("delivers the brief on the idle response when the PR-fix queue owns the issue", async () => {
+    // A BLOCKED row is never handed out, and the linked-PR pass defers the
+    // issue from implement pickup (#1145). The poll ends idle: the decision is
+    // still delivered instead of being lost behind the settlement.
+    liveHandoff();
+    mocks.issueFindMany.mockResolvedValue([linkedIssue(42, 12)]);
+    mocks.prFixFindUniqueByRepo.mockResolvedValue({ generation: 1, status: "BLOCKED" });
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.reason).toContain("deferred");
+    expect(body.escalation).toEqual(BRIEF);
+    expect(body.reason).toContain("design-review-lane");
+  });
+
+  it("never delivers another identity's brief", async () => {
+    liveHandoff({ identity: "beta" });
+    mocks.issueFindMany.mockResolvedValue([independentIssue(42)]);
+    prFixStore([queueRow(12, "QUEUED")]);
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("followup-pr");
+    expect(body.escalation).toBeUndefined();
   });
 });

@@ -96,16 +96,27 @@ export interface IdleTask {
    * an ordinary consumer's task stays byte-identical to the pre-#1532 shape.
    */
   intake?: IntakeAck;
+  /**
+   * #1917 review: the escalation brief for an item this identity owns but the
+   * poll could not hand out (PR-fix queue ownership, a grooming-admission
+   * hold, or a park). The decision must not be lost behind settlement.
+   */
+  escalation?: EscalationHandoff;
 }
 
 /**
- * #1917: the escalation hand-off carried on an implement task.
+ * #1917: the escalation hand-off carried on a task.
  *
  * The escalated item IS the transferred issue, so the question the reporting
  * worker could not answer has to travel with the hand-out — otherwise the
- * escalation identity receives a card with no brief. The block is present
- * only for an issue that carries an unconsumed escalation; every other issue
- * keeps its byte-identical task.
+ * escalation identity receives a card with no brief. Delivery is NOT tied to
+ * the task type: the destination also receives it on a `followup-pr` hand-out
+ * for the same issue, and on an `idle` response when the issue could not be
+ * handed out at all (its linked PR belongs to the PR-fix queue, or a hold
+ * withholds it), so PR-fix settlement can never swallow the decision.
+ *
+ * The block is present only for an issue that carries an unconsumed escalation
+ * addressed to the polling identity; every other task stays byte-identical.
  */
 export interface EscalationHandoff {
   target: string;
@@ -186,6 +197,13 @@ export interface FollowupPrTask {
   forbiddenActions: string[];
   /** #1532: the versioned intake acknowledgment (see `IdleTask.intake`). */
   intake?: IntakeAck;
+  /**
+   * #1917 review: the escalation brief of the row's linked issue, when that
+   * issue carries an unconsumed escalation addressed to this identity. The
+   * transfer can land while the PR-fix queue still owns the item, so the
+   * follow-up hand-out must not deliver the card without the decision.
+   */
+  escalation?: EscalationHandoff;
 }
 
 export type AgentTask = IdleTask | ImplementTask | FollowupPrTask;
@@ -214,12 +232,16 @@ const FOLLOWUP_PR_FORBIDDEN = [
   "Claiming another issue while this PR is queued",
 ];
 
-export function createIdleTask(reason: string, options: { intake?: IntakeAck } = {}): IdleTask {
+export function createIdleTask(
+  reason: string,
+  options: { intake?: IntakeAck; escalation?: EscalationHandoff } = {},
+): IdleTask {
   return {
     type: "idle",
     shouldRun: false,
     reason,
     ...(options.intake ? { intake: options.intake } : {}),
+    ...(options.escalation ? { escalation: options.escalation } : {}),
   };
 }
 
@@ -269,6 +291,8 @@ export interface FollowupPrTaskInput {
   forbiddenActions?: string[];
   /** #1532: the versioned intake acknowledgment (see `IdleTask.intake`). */
   intake?: IntakeAck;
+  /** #1917: the escalation brief (see `FollowupPrTask.escalation`). */
+  escalation?: EscalationHandoff;
 }
 
 export function createFollowupPrTask(input: FollowupPrTaskInput): FollowupPrTask {
@@ -288,6 +312,7 @@ export function createFollowupPrTask(input: FollowupPrTaskInput): FollowupPrTask
     ...(input.rebaseModel ? { rebaseModel: input.rebaseModel } : {}),
     ...(input.mergeConflict ? { mergeConflict: input.mergeConflict } : {}),
     ...(input.intake ? { intake: input.intake } : {}),
+    ...(input.escalation ? { escalation: input.escalation } : {}),
   };
 }
 

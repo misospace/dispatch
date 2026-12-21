@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   buildIntakeAck,
   LEGACY_KNOWN_CAPABILITIES,
@@ -357,6 +357,20 @@ describe("mixed-version negotiation contract (#1674)", () => {
 
 describe("parseIntakeRequest — the escalation-outcome capability (#1917)", () => {
   const ESCALATION_DECLARATION = `${ESCALATION_OUTCOME_CAPABILITY}:${ESCALATION_OUTCOME_CAPABILITY_VERSION}`;
+  const originalTargets = process.env.DISPATCH_ESCALATION_TARGETS;
+
+  // The grant is a promise that this deployment can honor an `escalated`
+  // report, so it needs a usable target; the withholding cases below clear it.
+  beforeEach(() => {
+    process.env.DISPATCH_ESCALATION_TARGETS = JSON.stringify([
+      { target: "design-review-lane", lane: "frontier", identity: "beta" },
+    ]);
+  });
+  afterEach(() => {
+    if (originalTargets === undefined) delete process.env.DISPATCH_ESCALATION_TARGETS;
+    else process.env.DISPATCH_ESCALATION_TARGETS = originalTargets;
+    vi.restoreAllMocks();
+  });
 
   it("grants the exact escalation-outcome capability", () => {
     const negotiation = negotiationOf(`capabilities=${ESCALATION_DECLARATION}`);
@@ -395,6 +409,64 @@ describe("parseIntakeRequest — the escalation-outcome capability (#1917)", () 
     expect(ack.capabilities).toEqual([
       { name: ESCALATION_OUTCOME_CAPABILITY, requested: 1, granted: true },
     ]);
+  });
+
+  it("withholds the grant when no escalation target is configured", () => {
+    // The grant is the peer's licence to report `escalated` INSTEAD of its own
+    // blocked fallback. With no usable target every such report is refused
+    // here, so an unconfigured deployment must not grant it.
+    delete process.env.DISPATCH_ESCALATION_TARGETS;
+
+    const negotiation = negotiationOf(`capabilities=${ESCALATION_DECLARATION}`);
+
+    expect(negotiation.escalationOutcomeGranted).toBe(false);
+    expect(negotiation.capabilities).toEqual([
+      { name: ESCALATION_OUTCOME_CAPABILITY, requested: 1, granted: false, reason: "not-configured" },
+    ]);
+    // Withholding is not a rejection: the poll still negotiated.
+    expect(negotiation.optedIn).toBe(true);
+  });
+
+  it("withholds the grant when the only configured target sits on a non-claimable lane", () => {
+    // Same resolution rule as the report endpoint: a target whose lane nobody
+    // can pick up from would strand the item, so it is not a usable target.
+    process.env.DISPATCH_ESCALATION_TARGETS = JSON.stringify([
+      { target: "holding-lane", lane: "backlog", identity: "beta" },
+    ]);
+
+    expect(negotiationOf(`capabilities=${ESCALATION_DECLARATION}`).escalationOutcomeGranted).toBe(false);
+  });
+
+  it("withholds the grant on a malformed target configuration", () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    process.env.DISPATCH_ESCALATION_TARGETS = "{not json";
+
+    expect(negotiationOf(`capabilities=${ESCALATION_DECLARATION}`).escalationOutcomeGranted).toBe(false);
+  });
+
+  it("withholds only the escalation grant: the other capabilities are untouched", () => {
+    delete process.env.DISPATCH_ESCALATION_TARGETS;
+
+    const negotiation = negotiationOf(
+      `capabilities=${REBASE_EXECUTOR_CAPABILITY}:${REBASE_EXECUTOR_CAPABILITY_VERSION},${PR_OWNERSHIP_EVIDENCE_CAPABILITY}:${PR_OWNERSHIP_EVIDENCE_CAPABILITY_VERSION},${REBASE_MODEL_EXECUTOR_CAPABILITY}:${REBASE_MODEL_EXECUTOR_CAPABILITY_VERSION},${ESCALATION_DECLARATION}`,
+    );
+
+    expect(negotiation.rebaseExecutorGranted).toBe(true);
+    expect(negotiation.prOwnershipEvidenceGranted).toBe(true);
+    expect(negotiation.rebaseModelExecutorGranted).toBe(true);
+    expect(negotiation.escalationOutcomeGranted).toBe(false);
+  });
+
+  it("grants again as soon as the operator configures a usable target", () => {
+    // The configuration is read per poll, so the peer's next poll sees the
+    // grant without either side restarting.
+    delete process.env.DISPATCH_ESCALATION_TARGETS;
+    expect(negotiationOf(`capabilities=${ESCALATION_DECLARATION}`).escalationOutcomeGranted).toBe(false);
+
+    process.env.DISPATCH_ESCALATION_TARGETS = JSON.stringify([
+      { target: "design-review-lane", lane: "frontier", identity: "beta" },
+    ]);
+    expect(negotiationOf(`capabilities=${ESCALATION_DECLARATION}`).escalationOutcomeGranted).toBe(true);
   });
 
   it("NEW DISPATCH / OLD COURIER: a peer that never declared it is unaffected", () => {

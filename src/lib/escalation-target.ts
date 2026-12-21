@@ -128,3 +128,18 @@ export function resolveEscalationTarget(target: string): EscalationTargetConfig 
   if (!isClaimableLane(match.lane)) return null;
   return match;
 }
+
+/**
+ * Whether THIS deployment can honor any escalated report at all.
+ *
+ * The escalation-outcome capability grant is a promise about the report
+ * endpoint: a peer that is granted it sends `escalated` instead of its own
+ * blocked fallback. Withholding the grant when no configured target resolves
+ * (none configured, or every configured lane is non-claimable) keeps that
+ * promise honest — otherwise the peer gives up its fallback and every report
+ * is then refused here. Same resolution rule as `resolveEscalationTarget`, so
+ * the grant and the endpoint can never disagree.
+ */
+export function hasUsableEscalationTarget(): boolean {
+  return getEscalationTargets().some((candidate) => isClaimableLane(candidate.lane));
+}

@@ -107,7 +107,14 @@ Dispatch answers with a verdict in the intake acknowledgment:
 { "name": "escalation-outcome", "requested": 1, "granted": true }
 ```
 
-- `escalation-outcome` at version 1 is granted.
+- `escalation-outcome` at version 1 is granted ONLY when the deployment has a
+  usable target (see the operator configuration below). With no target that
+  resolves — none configured, none valid, or every configured lane
+  non-claimable — the verdict is `{ "granted": false, "reason":
+  "not-configured" }`: a grant is a promise that the report endpoint can honor
+  the outcome, and a peer that took that promise would give up its own blocked
+  fallback for a report this instance then refuses. The configuration is read
+  per poll, so the grant appears as soon as the operator configures a target.
 - Any other version is not granted (`unsupported-version`).
 - A peer that never declared it is unaffected: nothing about its polls,
   hand-outs, or settlements changes.
@@ -135,7 +142,9 @@ configuration below.
 The rules:
 
 - Unset or empty configures no target. Every `escalated` report is then
-  refused (fail closed).
+  refused (fail closed), and `escalation-outcome:1` is not granted either, so
+  a peer keeps its own blocked fallback instead of reporting an outcome that
+  cannot land.
 - The value must be valid JSON and an array. Anything else configures no
   target and is reported once on stderr.
 - Each entry is validated INDEPENDENTLY: a bad entry is dropped with a
@@ -146,7 +155,9 @@ The rules:
 - `target` must be a non-empty string without surrounding whitespace; `lane`
   and `identity` must be non-empty strings (trimmed).
 - A target whose `lane` is not a configured CLAIMABLE lane never resolves: an
-  escalation lane nobody can pick up from would strand the item.
+  escalation lane nobody can pick up from would strand the item. If that is
+  true of EVERY entry, the deployment has no usable target and the capability
+  is not granted either.
 
 ## What the transfer does
 
@@ -221,6 +232,17 @@ directly), so the brief never rides along with an item the requesting agent
 cannot act on. It carries the decision, the evidence, and what the reporting
 worker completed.
 
+Delivery is NOT tied to the task type, only to the identity and to the issue
+still carrying the hand-off: the `escalation` block rides the `implement`
+hand-out of the transferred issue, a `followup-pr` hand-out whose linked issue
+is that same issue (the transfer can land while the earlier lane's PR is still
+settling), and — when the poll could not hand the issue out at all, because
+the PR-fix queue owns its linked PR or an issue-side hold withholds it — the
+`idle` response, whose `reason` also names the target. The decision therefore
+never disappears behind PR-fix settlement. Delivery does not consume the
+hand-off; only the destination's claim does, so a brief that was not acted on
+is offered again on the next poll.
+
 ## What is deliberately NOT touched
 
 An escalation is a transfer, not a failed attempt. Dispatch does not:
@@ -270,4 +292,4 @@ outcome" — never a wait for a particular release.
 | Endpoint | Method | Purpose |
 |---|---|---|
 | `/api/agents/{agentName}/tasks/report` | POST | Report the `escalated` outcome with the bounded brief. |
-| `/api/agents/{agentName}/next-task` | GET | Pick up the transferred item; the task carries the `escalation` block. |
+| `/api/agents/{agentName}/next-task` | GET | Pick up the transferred item; the `implement` hand-out, a `followup-pr` hand-out for the same issue, and an otherwise-`idle` poll all carry the `escalation` block for the destination identity. |

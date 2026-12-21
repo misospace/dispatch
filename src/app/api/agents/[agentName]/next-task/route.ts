@@ -7,6 +7,7 @@ import {
   createIdleTask,
   createImplementTask,
   createFollowupPrTask,
+  type EscalationHandoff,
   type PrFixMergeConflictFlag,
 } from "@/lib/agent-task";
 import { isBacklogLane, prFixLaneForRequest } from "@/lib/lane-config";
@@ -672,6 +673,24 @@ export async function GET(
     // re-creating the loop this fix removes.
     const deferredIssues = new Set<string>();
 
+    // #1917 review: the escalation brief must reach the destination identity
+    // whatever the poll ends up returning. The queue read already scoped the
+    // brief to this agent and dropped consumed hand-offs, so this is only a
+    // lookup: a `followup-pr` hand-out for the escalated issue carries it, and
+    // an issue this poll could not hand out (its linked PR belongs to the
+    // PR-fix queue, or a grooming-admission hold / park withholds it) still
+    // surfaces the decision on the idle response, so PR-fix settlement can
+    // never swallow it.
+    const pendingEscalations = new Map<string, EscalationHandoff>();
+    for (const item of [...fullQueue, ...withheldQueue]) {
+      if (item.escalation) pendingEscalations.set(issueKey(item.repoFullName, item.number), item.escalation);
+    }
+    const escalationForIssue = (repo: string | null | undefined, number: number | null | undefined) =>
+      number == null ? undefined : pendingEscalations.get(issueKey(repo, number));
+    // Insertion order is the queue's ranking, so the answer is deterministic.
+    const undeliveredEscalation = (): EscalationHandoff | undefined =>
+      pendingEscalations.values().next().value;
+
     // #1532: how many REBASE candidates this poll could not hand out, and how
     // many of them were withheld because this client never declared the
     // `rebase-executor:1` capability. The counts reach the operator through
@@ -1259,8 +1278,12 @@ export async function GET(
             // the versioned `ownership` block above as authoritative.
             // Additive for every other consumer.
             prFixItem: { id: candidate.id, generation: confirmed.generation, handoutToken, fixType: confirmed.attemptType ?? candidate.fixType, originalClaimant: ownershipClaimant ?? undefined, claimantSource: ownershipClaimantSource ?? undefined },
-           reasons: taskReasons,
+            reasons: taskReasons,
             intake: intakeAck,
+            // #1917 review: the transferred issue can still be settled as
+            // follow-up PR work. The decision travels with that hand-out too,
+            // so PR-fix settlement never delivers the card without the brief.
+            escalation: escalationForIssue(candidate.repo, candidate.issue),
           });
        };
 
@@ -1776,6 +1799,15 @@ export async function GET(
     // candidate did not exist.
     const rebaseModelNote = modelHoldReason();
 
+    // #1917 review: an escalation addressed to this identity, whose issue this
+    // poll could not hand out, is delivered anyway — the decision must not
+    // disappear behind PR-fix settlement or an issue-side hold.
+    const escalationHandoff = undeliveredEscalation();
+    const escalationNote = escalationHandoff
+      ? `escalation "${escalationHandoff.target}" awaits this agent on an issue this poll could not hand out`
+      : null;
+    const idleOptions = { intake: intakeAck, escalation: escalationHandoff };
+
     if (withheldQueue.length > 0) {
       // #1506/#1562: tell a grooming-admission hold apart from a park — an
       // operator un-parks a concluded or blocked-parked issue differently
@@ -1798,19 +1830,15 @@ export async function GET(
         .filter(Boolean)
         .join(" and ");
       return respond(
-        createIdleTask(`No work available (${[withheldNote, deferredNote, excludedNote, capacityNote, rebaseNote, rebaseModelNote].filter(Boolean).join("; ")})`, { intake: intakeAck }),
+        createIdleTask(`No work available (${[withheldNote, deferredNote, excludedNote, capacityNote, rebaseNote, rebaseModelNote, escalationNote].filter(Boolean).join("; ")})`, idleOptions),
       );
     }
 
-    if (deferredNote || excludedNote || capacityNote || rebaseNote || rebaseModelNote) {
-      return respond(createIdleTask(`No work available (${[deferredNote, excludedNote, capacityNote, rebaseNote, rebaseModelNote].filter(Boolean).join("; ")})`, { intake: intakeAck }));
+    if (deferredNote || excludedNote || capacityNote || rebaseNote || rebaseModelNote || escalationNote) {
+      return respond(createIdleTask(`No work available (${[deferredNote, excludedNote, capacityNote, rebaseNote, rebaseModelNote, escalationNote].filter(Boolean).join("; ")})`, idleOptions));
     }
 
-    if (deferredNote || excludedNote || capacityNote) {
-      return respond(createIdleTask(`No work available (${[deferredNote, excludedNote, capacityNote].filter(Boolean).join("; ")})`, { intake: intakeAck }));
-    }
-
-    return respond(createIdleTask("No work available", { intake: intakeAck }));
+    return respond(createIdleTask("No work available", idleOptions));
   } catch (error) {
     return handleApiError("fetch next task", error);
   }

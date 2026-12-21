@@ -76,6 +76,7 @@ import {
   ESCALATION_OUTCOME_CAPABILITY,
   ESCALATION_OUTCOME_CAPABILITY_VERSION,
 } from "@/lib/escalation-outcome";
+import { hasUsableEscalationTarget } from "@/lib/escalation-target";
 
 /**
  * The only work-scope version defined in contract version 1. The scope
@@ -117,8 +118,12 @@ export interface CapabilityNegotiation {
   name: string;
   requested: number;
   granted: boolean;
-  /** Present only when `granted` is false. */
-  reason?: "unsupported-version" | "unknown-capability";
+  /**
+   * Present only when `granted` is false. `not-configured` means the version
+   * is supported but the OPERATOR configuration makes the contract unhonorable
+   * here (see `CAPABILITY_AVAILABILITY`), so a peer keeps its own fallback.
+   */
+  reason?: "unsupported-version" | "unknown-capability" | "not-configured";
 }
 
 /**
@@ -192,6 +197,17 @@ export const LEGACY_KNOWN_CAPABILITIES: Record<string, number> = {
 };
 
 /**
+ * Capability names whose grant additionally depends on the OPERATOR
+ * configuration, not only on this deployment knowing the version. A grant is a
+ * promise that the report endpoint can honor the contract, so a capability no
+ * configuration can satisfy must NOT be granted: the peer would give up its
+ * own fallback for a report this instance then refuses.
+ */
+const CAPABILITY_AVAILABILITY: Record<string, () => boolean> = {
+  [ESCALATION_OUTCOME_CAPABILITY]: hasUsableEscalationTarget,
+};
+
+/**
  * The verdict for one declared capability against a knowledge set.
  *
  * - A known name at its exact supported version → granted.
@@ -221,10 +237,17 @@ export function negotiateCapabilityAgainst(
 
 /**
  * The verdict for one declared capability against THIS deployment's
- * knowledge set (see `negotiateCapabilityAgainst`).
+ * knowledge set (see `negotiateCapabilityAgainst`), narrowed further by the
+ * operator configuration: a supported version whose contract this instance
+ * cannot honor is refused with `not-configured`, so the acknowledgment never
+ * promises what the endpoint would refuse.
  */
 function negotiateCapability(name: string, version: number): CapabilityNegotiation {
-  return negotiateCapabilityAgainst(KNOWN_CAPABILITIES, name, version);
+  const verdict = negotiateCapabilityAgainst(KNOWN_CAPABILITIES, name, version);
+  if (verdict.granted && CAPABILITY_AVAILABILITY[name]?.() === false) {
+    return { name, requested: version, granted: false, reason: "not-configured" };
+  }
+  return verdict;
 }
 
 /**
@@ -312,6 +335,7 @@ export function parseIntakeRequest(
 
   const scope: IntakeScope | null = scopeParam === REBASE_ONLY_SCOPE ? REBASE_ONLY_SCOPE : null;
   const rebaseExecutor = capabilities.find((capability) => capability.name === REBASE_EXECUTOR_CAPABILITY);
+
   if (scope === REBASE_ONLY_SCOPE) {
     // The rebase-only scope is a CLAIM about the client's execution
     // capability. Without the granted capability the claim cannot be
