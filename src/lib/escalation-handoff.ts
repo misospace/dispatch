@@ -63,6 +63,8 @@ export interface EscalationHandoffRow {
   lane: string;
   briefDigest: string;
   reportKey?: string | null;
+  /** Digests of the reports whose transfers this row has completed (#1918). */
+  completedReportReceipts?: string[];
   state: string;
   pendingRemovals: string[];
   incomingApplied: boolean;
@@ -87,6 +89,43 @@ export function escalationBriefDigest(brief: EscalationBrief, sourceAgentName: s
   return createHash("sha256")
     .update(canonicalJson({ brief, sourceAgentName }))
     .digest("hex");
+}
+
+/** How many completion receipts a row keeps: a row only replays recent reports. */
+export const MAX_COMPLETED_ESCALATION_REPORT_RECEIPTS = 64;
+
+/**
+ * The per-report completion receipt (#1918 review): a digest binding the
+ * REPORTING AGENT to the idempotency key of one completed transfer.
+ *
+ * The agent is part of the receipt because idempotency keys are unique only
+ * per agent: another worker reusing the same key string must not inherit the
+ * earlier agent's completion.
+ */
+export function escalationReportReceipt(agentName: string, reportKey: string): string {
+  return createHash("sha256")
+    .update(canonicalJson({ agentName, reportKey }))
+    .digest("hex");
+}
+
+/**
+ * The receipt set for a row in which `receipt` has completed.
+ *
+ * The row outlives its own escalations — a newer escalation replaces it — so
+ * the completed reports' receipts must be carried across the replacement:
+ * otherwise a completed report's retry becomes indistinguishable from a
+ * report that never started, and it re-runs the transfer with its stale
+ * brief once the issue returns to the original worker. Trimming the oldest
+ * receipts bounds the row; a report can only re-run its transfer after 64
+ * further completions on the same issue, and the proof chain still gates it.
+ */
+export function appendEscalationReportReceipt(receipts: unknown, receipt: string | null): string[] {
+  const known = Array.isArray(receipts)
+    ? receipts.filter((entry): entry is string => typeof entry === "string")
+    : [];
+  const next =
+    receipt === null || known.includes(receipt) ? known : [...known, receipt];
+  return next.slice(-MAX_COMPLETED_ESCALATION_REPORT_RECEIPTS);
 }
 
 /** Read the hand-off row of an issue, or null when it carries none. */
@@ -120,6 +159,8 @@ export async function writeEscalationHandoff(
     briefDigest: string;
     /** The idempotency key of the report that owns this transfer (#1918). */
     reportKey: string | null;
+    /** The completed reports' receipts carried from the row being replaced (#1918). */
+    completedReportReceipts: string[];
     /** The agent/* labels the transfer still has to remove from the forge. */
     pendingRemovals: string[];
     /** Whether the destination's agent/* label already landed on the forge. */
@@ -142,6 +183,7 @@ export async function writeEscalationHandoff(
       workCompleted: input.brief.workCompleted ?? null,
       briefDigest: input.briefDigest,
       reportKey: input.reportKey,
+      completedReportReceipts: input.completedReportReceipts,
       state: ESCALATION_HANDOFF_PENDING,
       pendingRemovals: input.pendingRemovals,
       incomingApplied: input.incomingApplied,
@@ -159,6 +201,9 @@ export async function writeEscalationHandoff(
       workCompleted: input.brief.workCompleted ?? null,
       briefDigest: input.briefDigest,
       reportKey: input.reportKey,
+      // The replacement supersedes this escalation, not the earlier reports'
+      // completions: their receipts must survive so their retries replay.
+      completedReportReceipts: input.completedReportReceipts,
       state: ESCALATION_HANDOFF_PENDING,
       pendingRemovals: input.pendingRemovals,
       incomingApplied: input.incomingApplied,
@@ -190,15 +235,27 @@ export async function recordEscalationHandoffProgress(
   });
 }
 
-/** Mark the transfer completed. */
+/**
+ * Mark the transfer completed, recording the report key that completed it.
+ *
+ * `completedReportReceipts` is the FINAL receipt set (carried receipts plus
+ * this transfer's receipt): the caller holds the guarded row, so the set is
+ * written whole rather than re-read.
+ */
 export async function markEscalationHandoffApplied(
   client: EscalationHandoffClient,
   id: string,
   appliedAt: Date,
+  completedReportReceipts: string[],
 ): Promise<void> {
   await client.escalationHandoff.update({
     where: { id },
-    data: { state: ESCALATION_HANDOFF_APPLIED, appliedAt, pendingRemovals: [] },
+    data: {
+      state: ESCALATION_HANDOFF_APPLIED,
+      appliedAt,
+      pendingRemovals: [],
+      completedReportReceipts,
+    },
   });
 }
 

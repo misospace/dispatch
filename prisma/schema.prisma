@@ -262,6 +262,12 @@ model EscalationHandoff {
   // owns this transfer. An applied hand-off replays only to its own report;
   // the same brief re-escalated under a fresh key is a NEW transfer.
   reportKey              String?
+  // Per-report completion receipts (#1918 review): digests binding the
+  // reporting agent to the idempotency key of every transfer this row has
+  // COMPLETED. The row is one-per-issue and a newer escalation replaces it, so
+  // without the carried receipts a completed report's retry would look like a
+  // report whose durable write never landed and would re-run the transfer.
+  completedReportReceipts String[] @default([])
   state                  String   @default("pending")
   // The agent/* labels the transfer still has to remove from the forge.
   pendingRemovals        String[] @default([])

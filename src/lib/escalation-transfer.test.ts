@@ -54,7 +54,7 @@ vi.mock("@/lib/issue-mutation-guard", () => ({
 }));
 
 import { applyEscalationTransfer, type EscalationTransferClient } from "./escalation-transfer";
-import { escalationBriefDigest } from "./escalation-handoff";
+import { escalationBriefDigest, escalationReportReceipt } from "./escalation-handoff";
 import type { EscalationBrief } from "./escalation-outcome";
 import type { EscalationTargetConfig } from "./escalation-target";
 
@@ -718,6 +718,122 @@ describe("applyEscalationTransfer (#1917)", () => {
       const plan = client.escalationHandoff.upsert.mock.calls[0][0].create;
       expect(plan.reportKey).toBe("key-1");
       expect(plan.state).toBe("pending");
+    });
+
+    it("replays a completed report whose applied row a newer escalation replaced", async () => {
+      // #1918 review: report key-1 transferred and went APPLIED; key-2's newer
+      // escalation then replaced the row, and the operator gave the issue
+      // back to alpha. The OLD report's retry finds its own live label and
+      // must replay — re-running it would spend the new claim on the stale
+      // brief and re-emit the old escalation event.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/alpha"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf({ ...BRIEF, decisionNeeded: "a newer question" }),
+            reportKey: "key-2",
+            completedReportReceipts: [
+              escalationReportReceipt("alpha", "key-1"),
+              escalationReportReceipt("alpha", "key-2"),
+            ],
+            state: "applied",
+            pendingRemovals: [],
+            incomingApplied: true,
+            appliedAt: new Date(),
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, { resumeOnly: true, reportKey: "key-1" });
+
+      expect(result.applied).toBe(true);
+      expect(result.resumed).toBe(true);
+      expect(removeIssueLabelMock).not.toHaveBeenCalled();
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+      expect(client.escalationHandoff.upsert).not.toHaveBeenCalled();
+      expect(client.escalationHandoff.update).not.toHaveBeenCalled();
+      expect(client.issueLifecycleEvent.create).not.toHaveBeenCalled();
+      expect(client.issue.update).not.toHaveBeenCalled();
+    });
+
+    it("records the report's receipt on completion and carries it across a replacement", async () => {
+      const carried = escalationReportReceipt("alpha", "key-1");
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            completedReportReceipts: [carried],
+            state: "applied",
+            pendingRemovals: [],
+            incomingApplied: true,
+            appliedAt: new Date(),
+            consumedAt: null,
+          },
+        },
+      );
+
+      // A fresh escalation of the same brief is a NEW transfer (#1918): its
+      // durable write carries the earlier receipt, and its own receipt lands
+      // with the applied mark.
+      const result = await transfer(client, { reportKey: "key-2" });
+
+      expect(result.applied).toBe(true);
+      expect(result.resumed).toBe(false);
+      const plan = client.escalationHandoff.upsert.mock.calls[0][0].create;
+      expect(plan.completedReportReceipts).toEqual([carried]);
+      const applied = client.escalationHandoff.update.mock.calls.at(-1)?.[0].data;
+      expect(applied.completedReportReceipts).toEqual([
+        carried,
+        escalationReportReceipt("alpha", "key-2"),
+      ]);
+    });
+
+    it("does not let another agent reuse a receipt for the same key string", async () => {
+      // Idempotency keys are unique only PER AGENT: alpha's report under
+      // "key-1" never completed even though gamma completed one under the
+      // same string — alpha's retry must still transfer, not replay.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/alpha"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "gamma",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            completedReportReceipts: [escalationReportReceipt("gamma", "key-1")],
+            state: "applied",
+            pendingRemovals: [],
+            incomingApplied: true,
+            appliedAt: new Date(),
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, { resumeOnly: true, reportKey: "key-1" });
+
+      expect(result.applied).toBe(true);
+      expect(result.resumed).toBe(false);
+      expect(removeIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/alpha");
+      expect(addIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/beta");
     });
 
     it("refuses a retry against another report's applied row when its own claim is gone", async () => {

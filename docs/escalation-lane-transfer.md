@@ -233,6 +233,17 @@ re-proves the live `agent/<name>` ownership before it replaces the spent
 row, so a stale replay cannot write anything unless its worker provably
 owns the item again.
 
+"my durable write never landed" must not be provable by ABSENCE alone,
+though: once a NEWER escalation replaces the row, a completed report and a
+never-started one are indistinguishable, and when the issue later returns to
+the original worker its live label would justify re-running the stale brief
+again. Each completion therefore leaves a RECEIPT — a digest binding the
+reporting agent to the idempotency key — written with the applied mark and
+carried across later replacements. A duplicate that finds its own receipt
+replays as already applied and writes nothing. The agent is part of the
+receipt because keys are unique only per agent, and the row keeps a bounded
+window of the most recent receipts.
+
 Replay is scoped to the epoch, NOT to the brief text: the same question
 re-escalated under a FRESH key (the operator gave the item back to the
 original worker and the worker escalated again) is a NEW transfer, with a new

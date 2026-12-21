@@ -8,7 +8,9 @@ import { fencedWriteTimeoutForCalls, withIssueMutationGuard } from "@/lib/issue-
 import {
   ESCALATION_HANDOFF_APPLIED,
   ESCALATION_HANDOFF_PENDING,
+  appendEscalationReportReceipt,
   escalationBriefDigest,
+  escalationReportReceipt,
   markEscalationHandoffApplied,
   readEscalationHandoff,
   recordEscalationHandoffProgress,
@@ -174,6 +176,8 @@ export async function applyEscalationTransfer(
   const reportKey =
     typeof input.reportKey === "string" && input.reportKey.length > 0 ? input.reportKey : null;
   const digest = escalationBriefDigest(brief, sourceAgentName);
+  const reportReceipt =
+    reportKey === null ? null : escalationReportReceipt(sourceAgentName, reportKey);
 
   const guarded = await withIssueMutationGuard(
     { issueId, operation: "escalation-transfer", agentName: sourceAgentName },
@@ -187,6 +191,33 @@ export async function applyEscalationTransfer(
         existing !== null &&
         existing.briefDigest === digest &&
         existing.sourceAgentName === sourceAgentName;
+
+      // #1918 review: completion is recorded PER REPORT, not only on the
+      // current row. A report whose transfer went APPLIED left its receipt on
+      // the row, and the receipt survives a newer escalation's replacement.
+      // Without it, a completed report's retry would be indistinguishable
+      // from a report whose durable write never landed — and once the issue
+      // returned to the original worker, the retry would re-run the transfer
+      // with its stale brief and spend the newer claim on the old escalation.
+      const carriedReceipts = appendEscalationReportReceipt(
+        existing?.completedReportReceipts,
+        null,
+      );
+      if (reportReceipt !== null && carriedReceipts.includes(reportReceipt)) {
+        return {
+          complete: true,
+          value: {
+            applied: true,
+            // The row may since have been replaced: the replay names the
+            // CURRENT escalation state, and the caller only needs the applied
+            // verdict — this report's work is already durably done.
+            lane: existing!.lane,
+            identity: existing!.identity,
+            outgoingAgent: sourceAgentName,
+            resumed: true,
+          } as EscalationTransferResult,
+        };
+      }
 
       // #1918 review: replay is scoped to the REPORT epoch, not to the brief
       // text. The same brief re-escalated under a fresh key (the operator
@@ -314,6 +345,7 @@ export async function applyEscalationTransfer(
         brief,
         briefDigest: digest,
         reportKey,
+        completedReportReceipts: carriedReceipts,
         pendingRemovals: removals,
         incomingApplied,
       });
@@ -424,8 +456,15 @@ export async function applyEscalationTransfer(
         });
         // The hand-off is spent only once the item is on the destination's
         // lane: the mark commits with the mirror and the evidence row, so a
-        // committed hand-off always has its brief.
-        await markEscalationHandoffApplied(tx, row.id, now);
+        // committed hand-off always has its brief. The report's receipt is
+        // recorded in the same transaction, so a completed transfer is
+        // replayable forever after, even once the row is superseded.
+        await markEscalationHandoffApplied(
+          tx,
+          row.id,
+          now,
+          appendEscalationReportReceipt(carriedReceipts, reportReceipt),
+        );
       });
 
       return {

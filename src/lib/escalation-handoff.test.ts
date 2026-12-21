@@ -2,7 +2,11 @@ import { describe, expect, it, vi } from "vitest";
 import {
   ESCALATION_HANDOFF_APPLIED,
   ESCALATION_HANDOFF_PENDING,
+  MAX_COMPLETED_ESCALATION_REPORT_RECEIPTS,
+  appendEscalationReportReceipt,
   escalationBriefDigest,
+  escalationReportReceipt,
+  markEscalationHandoffApplied,
   markEscalationHandoffConsumed,
   readEscalationHandoff,
   recordEscalationHandoffProgress,
@@ -80,6 +84,7 @@ describe("the escalation hand-off store (#1917)", () => {
         brief: BRIEF,
         briefDigest: escalationBriefDigest(BRIEF, "alpha"),
         reportKey: "key-1",
+        completedReportReceipts: [],
         pendingRemovals: ["agent/alpha"],
         incomingApplied: false,
       });
@@ -87,6 +92,7 @@ describe("the escalation hand-off store (#1917)", () => {
       const create = upsert.mock.calls[0][0].create;
       expect(create.state).toBe(ESCALATION_HANDOFF_PENDING);
       expect(create.reportKey).toBe("key-1");
+      expect(create.completedReportReceipts).toEqual([]);
       expect(create.pendingRemovals).toEqual(["agent/alpha"]);
       expect(create.incomingApplied).toBe(false);
       expect(create.appliedAt).toBeNull();
@@ -110,6 +116,67 @@ describe("the escalation hand-off store (#1917)", () => {
       expect(client.escalationHandoff.update).toHaveBeenCalledWith({
         where: { id: "handoff-1" },
         data: { pendingRemovals: [], incomingApplied: true },
+      });
+    });
+  });
+
+  describe("the per-report completion receipts (#1918 review)", () => {
+    it("binds each receipt to the reporting agent AND the report key", () => {
+      expect(escalationReportReceipt("alpha", "key-1")).toBe(escalationReportReceipt("alpha", "key-1"));
+      // Idempotency keys are unique only per agent: the same key string under
+      // another agent must not inherit the earlier completion.
+      expect(escalationReportReceipt("alpha", "key-1")).not.toBe(escalationReportReceipt("gamma", "key-1"));
+      expect(escalationReportReceipt("alpha", "key-1")).not.toBe(escalationReportReceipt("alpha", "key-2"));
+    });
+
+    it("appends once, drops junk, and trims the oldest to the cap", () => {
+      const receipts = appendEscalationReportReceipt(["a", 7, "b"], "c");
+      expect(receipts).toEqual(["a", "b", "c"]);
+      expect(appendEscalationReportReceipt(receipts, "c")).toEqual(receipts);
+      expect(appendEscalationReportReceipt(receipts, null)).toEqual(receipts);
+
+      const many = Array.from({ length: MAX_COMPLETED_ESCALATION_REPORT_RECEIPTS }, (_, i) => `r${i}`);
+      const trimmed = appendEscalationReportReceipt(many, "fresh");
+      expect(trimmed).toHaveLength(MAX_COMPLETED_ESCALATION_REPORT_RECEIPTS);
+      expect(trimmed.at(-1)).toBe("fresh");
+      expect(trimmed).not.toContain("r0");
+    });
+
+    it("carries the receipts across a replacement and writes them on apply", async () => {
+      const { client } = fakeClient();
+      const upsert = vi.fn().mockResolvedValue({ id: "handoff-1" });
+      (client.escalationHandoff as any).upsert = upsert;
+
+      await writeEscalationHandoff(client, {
+        issueId: "issue-1",
+        repoFullName: "org/repo",
+        issueNumber: 42,
+        sourceAgentName: "alpha",
+        target: "design-review-lane",
+        identity: "beta",
+        lane: "frontier",
+        brief: BRIEF,
+        briefDigest: escalationBriefDigest(BRIEF, "alpha"),
+        reportKey: "key-2",
+        completedReportReceipts: ["r-old"],
+        pendingRemovals: [],
+        incomingApplied: true,
+      });
+
+      // A replacement supersedes this escalation, not the earlier reports'
+      // completions: both branches carry the receipts.
+      expect(upsert.mock.calls[0][0].create.completedReportReceipts).toEqual(["r-old"]);
+      expect(upsert.mock.calls[0][0].update.completedReportReceipts).toEqual(["r-old"]);
+
+      await markEscalationHandoffApplied(client, "handoff-1", new Date(), ["r-old", "r-new"]);
+      expect(client.escalationHandoff.update).toHaveBeenCalledWith({
+        where: { id: "handoff-1" },
+        data: {
+          state: ESCALATION_HANDOFF_APPLIED,
+          appliedAt: expect.any(Date),
+          pendingRemovals: [],
+          completedReportReceipts: ["r-old", "r-new"],
+        },
       });
     });
   });
