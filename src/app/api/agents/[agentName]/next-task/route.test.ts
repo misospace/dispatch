@@ -5508,6 +5508,26 @@ describe("GET next-task escalation-brief delivery (#1917 review)", () => {
     expect(body.pullRequest.number).toBe(13);
   });
 
+  it("defers a PR-fix hand-out whose CONFIRMED issue was relinked onto a deferred issue (#1918 review)", async () => {
+    // The queue-read snapshot named an unrelated issue (43, not deferred), so the
+    // loop check passed — but confirmation rereads the live row and finds it
+    // relinked onto issue 42 (deferred) at the same generation. The hand-out must
+    // not ship brief-less: the confirmed-parent deferral holds it, the candidate
+    // stays QUEUED, and the poll ends idle. Without the confirmed-parent gate this
+    // exact candidate hands out as a follow-up (see the UNRELATED-issue test above).
+    liveHandoff();
+    mocks.lifecycleEventFindMany.mockRejectedValueOnce(new Error("claim table unavailable"));
+    mocks.issueFindMany.mockResolvedValue([]);
+    prFixStore([queueRow(12, "QUEUED", { issue: 43 })]);
+    mocks.prFixFindUnique.mockResolvedValue(queueRow(12, "QUEUED", { issue: 42 }));
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.prFixItem).toBeUndefined();
+    expect(body.escalationDeferral).toMatchObject({ scope: "issues" });
+  });
+
   it("dispatches no PR-fix work when the hand-off read fails (#1918 review)", async () => {
     // The affected set is unknown, so the poll fails closed for PR-fix
     // issuance too: no candidate is handed out without its brief.

@@ -1010,6 +1010,22 @@ export async function GET(
            await clearRefusedDispatchStamp(client, candidate.id, confirmed.generation, confirmed.newlyDispatched);
            return null;
          }
+         // #1918 review: gate the CONFIRMED parent, not only the queue-read
+         // snapshot — confirmation rereads the linked issue and can confirm a
+         // different one at the same generation (the relink #1676 guards for the
+         // model-phase gate), so a candidate relinked onto a deferred issue must
+         // not ship brief-less. Post-stamp deferral rolls back the dispatch stamp.
+         if (!rebaseOnly && isEscalationDeferred(candidate.repo, confirmed.issue)) {
+           console.info("[next-task-pr-fix] deferring a PR-fix hand-out whose CONFIRMED issue is escalation-deferred (relinked onto a deferred issue after the queue-read check)", {
+             repoFullName: candidate.repo,
+             pullRequestNumber: candidate.pr,
+             generation: confirmed.generation,
+             phase: "QUEUED",
+             reason: "escalation-brief-deferral",
+           });
+           await clearRefusedDispatchStamp(client, candidate.id, confirmed.generation, confirmed.newlyDispatched);
+           return null;
+         }
          // #1569: the OWNERSHIP arm of the hand-out gate, decided against the
          // CONFIRMED live row (not the queue-read snapshot) inside the same
          // issuance boundary the fence/admission transaction provides — a
