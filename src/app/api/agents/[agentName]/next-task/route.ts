@@ -1732,6 +1732,9 @@ export async function GET(
           url: first.url,
         },
         intake: intakeAck,
+        // #1917: the escalation brief travels with the hand-out, so the
+        // escalation identity receives the question and not just the card.
+        escalation: first.escalation,
       });
       return respond(task);
     }

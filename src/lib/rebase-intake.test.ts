@@ -13,6 +13,10 @@ import {
   REBASE_MODEL_EXECUTOR_CAPABILITY_VERSION,
   REBASE_ONLY_SCOPE,
 } from "./rebase-intake";
+import {
+  ESCALATION_OUTCOME_CAPABILITY,
+  ESCALATION_OUTCOME_CAPABILITY_VERSION,
+} from "./escalation-outcome";
 
 function parse(query: string) {
   return parseIntakeRequest(new URLSearchParams(query));
@@ -348,5 +352,76 @@ describe("mixed-version negotiation contract (#1674)", () => {
 
     expect(negotiation.rebaseModelExecutorGranted).toBe(false);
     expect(negotiation.optedIn).toBe(true);
+  });
+});
+
+describe("parseIntakeRequest — the escalation-outcome capability (#1917)", () => {
+  const ESCALATION_DECLARATION = `${ESCALATION_OUTCOME_CAPABILITY}:${ESCALATION_OUTCOME_CAPABILITY_VERSION}`;
+
+  it("grants the exact escalation-outcome capability", () => {
+    const negotiation = negotiationOf(`capabilities=${ESCALATION_DECLARATION}`);
+
+    expect(negotiation.optedIn).toBe(true);
+    expect(negotiation.escalationOutcomeGranted).toBe(true);
+    expect(negotiation.capabilities).toEqual([
+      { name: ESCALATION_OUTCOME_CAPABILITY, requested: 1, granted: true },
+    ]);
+  });
+
+  it("grants it alongside the other capabilities without disturbing them", () => {
+    const negotiation = negotiationOf(
+      `capabilities=${REBASE_EXECUTOR_CAPABILITY}:${REBASE_EXECUTOR_CAPABILITY_VERSION},${PR_OWNERSHIP_EVIDENCE_CAPABILITY}:${PR_OWNERSHIP_EVIDENCE_CAPABILITY_VERSION},${ESCALATION_DECLARATION}`,
+    );
+
+    expect(negotiation.rebaseExecutorGranted).toBe(true);
+    expect(negotiation.prOwnershipEvidenceGranted).toBe(true);
+    expect(negotiation.escalationOutcomeGranted).toBe(true);
+    expect(negotiation.capabilities).toHaveLength(3);
+  });
+
+  it("refuses an unsupported version (fail closed)", () => {
+    const negotiation = negotiationOf(`capabilities=${ESCALATION_OUTCOME_CAPABILITY}:2`);
+
+    expect(negotiation.escalationOutcomeGranted).toBe(false);
+    expect(negotiation.capabilities).toEqual([
+      { name: ESCALATION_OUTCOME_CAPABILITY, requested: 2, granted: false, reason: "unsupported-version" },
+    ]);
+  });
+
+  it("reports the escalation-outcome verdict in the acknowledgment", () => {
+    const ack = buildIntakeAck(negotiationOf(`capabilities=${ESCALATION_DECLARATION}`));
+
+    expect(ack.version).toBe(REBASE_INTAKE_CONTRACT_VERSION);
+    expect(ack.capabilities).toEqual([
+      { name: ESCALATION_OUTCOME_CAPABILITY, requested: 1, granted: true },
+    ]);
+  });
+
+  it("NEW DISPATCH / OLD COURIER: a peer that never declared it is unaffected", () => {
+    const negotiation = negotiationOf(
+      `capabilities=${REBASE_EXECUTOR_CAPABILITY}:${REBASE_EXECUTOR_CAPABILITY_VERSION},${PR_OWNERSHIP_EVIDENCE_CAPABILITY}:${PR_OWNERSHIP_EVIDENCE_CAPABILITY_VERSION}`,
+    );
+
+    expect(negotiation.escalationOutcomeGranted).toBe(false);
+    expect(negotiation.rebaseExecutorGranted).toBe(true);
+    expect(negotiation.prOwnershipEvidenceGranted).toBe(true);
+  });
+
+  it("NEW COURIER / OLD DISPATCH: the previous release's knowledge set grants nothing for it", () => {
+    // The legacy knowledge set pins the PREVIOUS release: an older Dispatch
+    // answers the new declaration with unknown-capability and grants nothing.
+    const verdict = negotiateCapabilityAgainst(
+      LEGACY_KNOWN_CAPABILITIES,
+      ESCALATION_OUTCOME_CAPABILITY,
+      ESCALATION_OUTCOME_CAPABILITY_VERSION,
+    );
+
+    expect(verdict).toEqual({
+      name: ESCALATION_OUTCOME_CAPABILITY,
+      requested: 1,
+      granted: false,
+      reason: "unknown-capability",
+    });
+    expect(LEGACY_KNOWN_CAPABILITIES[ESCALATION_OUTCOME_CAPABILITY]).toBeUndefined();
   });
 });

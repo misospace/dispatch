@@ -98,6 +98,25 @@ export interface IdleTask {
   intake?: IntakeAck;
 }
 
+/**
+ * #1917: the escalation hand-off carried on an implement task.
+ *
+ * The escalated item IS the transferred issue, so the question the reporting
+ * worker could not answer has to travel with the hand-out — otherwise the
+ * escalation identity receives a card with no brief. The block is present
+ * only for an issue that carries an unconsumed escalation; every other issue
+ * keeps its byte-identical task.
+ */
+export interface EscalationHandoff {
+  target: string;
+  decisionNeeded: string;
+  alternativesConsidered: string[];
+  evidence?: string;
+  workCompleted?: string;
+  lane: string;
+  identity: string;
+}
+
 export interface ImplementTask {
   type: "implement";
   shouldRun: true;
@@ -109,6 +128,8 @@ export interface ImplementTask {
   forbiddenActions: string[];
   /** #1532: the versioned intake acknowledgment (see `IdleTask.intake`). */
   intake?: IntakeAck;
+  /** #1917: the escalation brief (see `EscalationHandoff`). */
+  escalation?: EscalationHandoff;
 }
 
 export interface FollowupPrTask {
@@ -211,6 +232,8 @@ export interface ImplementTaskInput {
   forbiddenActions?: string[];
   /** #1532: the versioned intake acknowledgment (see `IdleTask.intake`). */
   intake?: IntakeAck;
+  /** #1917: the escalation brief (see `EscalationHandoff`). */
+  escalation?: EscalationHandoff;
 }
 
 export function createImplementTask(input: ImplementTaskInput): ImplementTask {
@@ -224,6 +247,7 @@ export function createImplementTask(input: ImplementTaskInput): ImplementTask {
     stopAfter: input.stopAfter ?? IMPLEMENT_STOP_AFTER,
     forbiddenActions: input.forbiddenActions ? [...input.forbiddenActions] : [...IMPLEMENT_FORBIDDEN],
     ...(input.intake ? { intake: input.intake } : {}),
+    ...(input.escalation ? { escalation: input.escalation } : {}),
   };
 }
 

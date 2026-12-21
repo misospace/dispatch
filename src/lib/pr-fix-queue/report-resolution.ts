@@ -31,7 +31,9 @@ export type AgentReportOutcome =
   // #1143: an issue close, not a PR-fix settlement; never touches the queue.
   | "already_done"
   | "handed-off"
-  | "capacity-exhausted";
+  | "capacity-exhausted"
+  // #1917: a lane transfer, not a PR-fix settlement; never touches the queue.
+  | "escalated";
 
 /**
  * The (id, generation) attempt token `next-task` issues on a followup-pr
@@ -151,6 +153,19 @@ export async function resolvePrFixFromAgentReport(
       matched: false,
       action: "none",
       reason: "already_done is an issue close, not a pr-fix settlement",
+    };
+  }
+
+  // #1917: an `escalated` report transfers the ISSUE to the escalation
+  // identity. It is not an implementation of this fix round, so the row is
+  // never looked up and never touched: no generation bump, no `fixAttempts`
+  // increment, no status change.
+  if (input.outcome === "escalated") {
+    return {
+      matched: false,
+      action: "none",
+      itemId: null,
+      reason: "escalated outcome: the lane transfer does not settle the queue item",
     };
   }
 

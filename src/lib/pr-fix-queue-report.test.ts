@@ -114,6 +114,30 @@ describe("resolvePrFixFromAgentReport", () => {
     expect(fetchPullRequestMergeStateMock).not.toHaveBeenCalled();
   });
 
+  it("does not touch the queue for an escalated report (#1917)", async () => {
+    // An escalation transfers the ISSUE to the escalation identity; it is not
+    // an implementation of this fix round. The row is never looked up, never
+    // advanced, and never spends a fix attempt.
+    (prisma.prFixQueueItem.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue(FIXTURE_ITEM);
+
+    const result = await resolvePrFixFromAgentReport(baseInput({
+      outcome: "escalated",
+      attempt: ATTEMPT,
+    }));
+
+    expect(result).toEqual({
+      matched: false,
+      action: "none",
+      itemId: null,
+      reason: "escalated outcome: the lane transfer does not settle the queue item",
+    });
+    expect(prisma.prFixQueueItem.findUnique).not.toHaveBeenCalled();
+    expect(prisma.prFixQueueItem.updateMany).not.toHaveBeenCalled();
+    expect(prisma.prFixQueueItem.update).not.toHaveBeenCalled();
+    expect(prisma.prFixHistory.create).not.toHaveBeenCalled();
+    expect(fetchPullRequestMergeStateMock).not.toHaveBeenCalled();
+  });
+
   it("does nothing when the report carries no PR coordinates", async () => {
     const result = await resolvePrFixFromAgentReport(baseInput({
       repoFullName: null,

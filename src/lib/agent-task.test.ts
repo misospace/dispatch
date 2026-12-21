@@ -58,6 +58,27 @@ describe("createImplementTask", () => {
     expect(task.lane).toBe("frontier");
   });
 
+  it("carries the escalation brief when the item was escalated (#1917)", () => {
+    const escalation = {
+      target: "design-review-lane",
+      decisionNeeded: "Which schema owns the retry budget?",
+      alternativesConsidered: ["Retry per call"],
+      lane: "frontier",
+      identity: "beta",
+    };
+
+    const task = createImplementTask({ agentName: "alpha", issue: baseIssue, escalation });
+
+    expect(task.escalation).toEqual(escalation);
+  });
+
+  it("omits the escalation block for an item that was never escalated (#1917)", () => {
+    const task = createImplementTask({ agentName: "alpha", issue: baseIssue });
+
+    expect(task.escalation).toBeUndefined();
+    expect("escalation" in task).toBe(false);
+  });
+
   it("omits lane when not provided", () => {
     const task = createImplementTask({ agentName: "alpha", issue: baseIssue });
     expect(task.lane).toBeUndefined();

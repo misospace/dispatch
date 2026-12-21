@@ -1,11 +1,11 @@
-import { describe, expect, it, vi, beforeEach } from "vitest";
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { TEST_AGENT_TOKEN as mockToken, makeDispatchEnvMock, authedRequest } from "@/test/route-helpers";
 
 process.env.DISPATCH_AGENT_TOKEN = mockToken;
 
 vi.mock("@/lib/dispatch-env", () => makeDispatchEnvMock(mockToken, { "test-worker-token": "worker" }, { "bound-token": "alpha", "bound-report-agent": "test-agent" }));
 
-const { mocks, mockAgentRun, mockDedupe, prFixResolveMock, closeResolveMock, prismaMock, getLiveIssueLabelsMock } = vi.hoisted(() => {
+const { mocks, mockAgentRun, mockDedupe, prFixResolveMock, closeResolveMock, prismaMock, getLiveIssueLabelsMock, addIssueLabelMock, removeIssueLabelMock, releaseLeaseMock, releaseAgentWorkMock } = vi.hoisted(() => {
   const mockAgentRun = {
     create: vi.fn().mockResolvedValue({
       id: "run-1",
@@ -38,6 +38,11 @@ const { mocks, mockAgentRun, mockDedupe, prFixResolveMock, closeResolveMock, pri
     },
     issue: {
       findUnique: vi.fn().mockResolvedValue(null),
+      update: vi.fn().mockResolvedValue({}),
+    },
+    // #1917: the escalation lane transfer writes the lane history row.
+    issueLane: {
+      create: vi.fn().mockResolvedValue({}),
     },
     // #1506: the terminal no-PR conclusion park ledger. The report route records
     // a park (upsert) for a terminal no-PR outcome on an implement task; the
@@ -100,6 +105,12 @@ const { mocks, mockAgentRun, mockDedupe, prFixResolveMock, closeResolveMock, pri
     },
     prismaMock,
     getLiveIssueLabelsMock: vi.fn(),
+    // #1917: the escalation transfer's GitHub label writes and the release of
+    // the outgoing claimant's local claim records.
+    addIssueLabelMock: vi.fn().mockResolvedValue(undefined),
+    removeIssueLabelMock: vi.fn().mockResolvedValue(undefined),
+    releaseLeaseMock: vi.fn().mockResolvedValue(1),
+    releaseAgentWorkMock: vi.fn().mockResolvedValue(1),
   };
 });
 
@@ -134,6 +145,22 @@ vi.mock("@/lib/report-close", () => ({
 
 vi.mock("@/lib/claim-gate", () => ({
   getLiveIssueLabels: getLiveIssueLabelsMock,
+}));
+
+// #1917: the escalation transfer's only GitHub surface is the two label
+// calls; the rest of the barrel stays real.
+vi.mock("@/lib/github", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/github")>()),
+  addIssueLabel: addIssueLabelMock,
+  removeIssueLabel: removeIssueLabelMock,
+}));
+
+// #1917: the transfer releases the outgoing claimant's lease and AgentWork
+// rows through the shared lease helpers.
+vi.mock("@/lib/lease", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/lease")>()),
+  releaseLeaseByAgentAndIssue: releaseLeaseMock,
+  releaseAgentWorkByAgentAndIssue: releaseAgentWorkMock,
 }));
 
 import { POST } from "./route";
@@ -3884,5 +3911,197 @@ describe("POST /api/agents/[agentName]/tasks/report — repeated blocked-settlem
     expect(mocks.blockedParkDelete).toHaveBeenCalledWith({ where: { issueId: "issue-42" } });
     const body = await res.json();
     expect(body.blockedExternalPark).toEqual({ cleared: true, reason: "fresh-outcome" });
+  });
+});
+
+describe("POST /api/agents/[agentName]/tasks/report — the escalated outcome (#1917)", () => {
+  const originalTargets = process.env.DISPATCH_ESCALATION_TARGETS;
+
+  const issueRow = (over: Record<string, unknown> = {}) => ({
+    id: "issue-42",
+    title: "Fix login redirect",
+    body: "Steps to reproduce: log in, then click settings",
+    state: "open",
+    ...over,
+  });
+
+  const escalatedBody = (over: Record<string, unknown> = {}) => ({
+    taskType: "implement",
+    outcome: "escalated",
+    repoFullName: "org/repo",
+    issueNumber: 42,
+    summary: "hit an unresolved design question",
+    escalation: {
+      target: "design-review-lane",
+      decisionNeeded: "Which schema owns the retry budget?",
+      alternativesConsidered: ["Retry per call", "Retry per batch"],
+    },
+    ...over,
+  });
+
+  beforeEach(() => {
+    delete process.env.DISPATCH_AUTH_MODE;
+    resetAuthCaches();
+    vi.clearAllMocks();
+    resetRateLimits();
+
+    mocks.repoFindUnique.mockReset().mockResolvedValue({ id: "repo-1" });
+    mocks.issueFindUnique.mockReset().mockResolvedValue(issueRow());
+    mockAgentRun.create
+      .mockReset()
+      .mockResolvedValue({
+        id: "run-1",
+        agentName: "test-agent",
+        runType: "implement",
+        status: "escalated",
+        startedAt: new Date(),
+        finishedAt: new Date(),
+        summary: null,
+        errorMessage: null,
+        touchedIssueUrls: [],
+      });
+    prismaMock.issue.update.mockReset().mockResolvedValue({});
+    prismaMock.issueLane.create.mockReset().mockResolvedValue({});
+    prismaMock.issueLifecycleEvent.create.mockReset().mockResolvedValue({ id: "evt-1" });
+    getLiveIssueLabelsMock.mockReset().mockResolvedValue(["agent/test-agent", "status/in-progress"]);
+    addIssueLabelMock.mockReset().mockResolvedValue(undefined);
+    removeIssueLabelMock.mockReset().mockResolvedValue(undefined);
+    releaseLeaseMock.mockReset().mockResolvedValue(1);
+    releaseAgentWorkMock.mockReset().mockResolvedValue(1);
+    prFixResolveMock.mockReset().mockResolvedValue({
+      matched: false,
+      action: "none",
+      itemId: null,
+      reason: "escalated outcome: the lane transfer does not settle the queue item",
+    });
+
+    process.env.DISPATCH_ESCALATION_TARGETS = JSON.stringify([
+      { target: "design-review-lane", lane: "frontier", identity: "beta" },
+    ]);
+  });
+
+  afterEach(() => {
+    if (originalTargets === undefined) delete process.env.DISPATCH_ESCALATION_TARGETS;
+    else process.env.DISPATCH_ESCALATION_TARGETS = originalTargets;
+  });
+
+  it("applies the escalation transfer and reports it", async () => {
+    const res = await postRequest(escalatedBody());
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.ok).toBe(true);
+    expect(body.report.outcome).toBe("escalated");
+    expect(body.escalationTransfer).toEqual({
+      applied: true,
+      lane: "frontier",
+      identity: "beta",
+      outgoingAgent: "test-agent",
+    });
+
+    // The claimant moves to the escalation identity.
+    expect(removeIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/test-agent");
+    expect(addIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/beta");
+    expect(prismaMock.issue.update).toHaveBeenCalledWith({
+      where: { id: "issue-42" },
+      data: {
+        labels: ["status/in-progress", "agent/beta"],
+        currentLane: "frontier",
+        lastSyncedAt: expect.any(Date),
+      },
+    });
+    expect(prismaMock.issueLane.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ issueId: "issue-42", lane: "frontier" }),
+    });
+    // The outgoing claimant's local claim records are released.
+    expect(releaseLeaseMock).toHaveBeenCalledWith("test-agent", "issue-42");
+    expect(releaseAgentWorkMock).toHaveBeenCalledWith("test-agent", "issue-42");
+
+    // The durable record of the escalation.
+    const escalationEvent = prismaMock.issueLifecycleEvent.create.mock.calls
+      .map((c: any[]) => c[0].data)
+      .find((d: any) => d.kind === "escalated");
+    expect(escalationEvent).toBeDefined();
+    expect(escalationEvent.metadata).toEqual({
+      target: "design-review-lane",
+      decisionNeeded: "Which schema owns the retry budget?",
+      alternativesConsidered: ["Retry per call", "Retry per batch"],
+      lane: "frontier",
+      identity: "beta",
+      outgoingAgent: "test-agent",
+    });
+  });
+
+  it("refuses an unconfigured target before any write", async () => {
+    const res = await postRequest(
+      escalatedBody({
+        escalation: { target: "no-such-target", decisionNeeded: "Which schema owns the retry budget?" },
+      }),
+    );
+
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    expect(body.error).toContain("no-such-target");
+    expect(mockAgentRun.create).not.toHaveBeenCalled();
+    expect(prismaMock.issue.update).not.toHaveBeenCalled();
+    expect(addIssueLabelMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses a malformed brief before any write", async () => {
+    const res = await postRequest(escalatedBody({ escalation: { target: "design-review-lane" } }));
+
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    expect(body.error).toContain("decisionNeeded");
+    expect(mockAgentRun.create).not.toHaveBeenCalled();
+    expect(addIssueLabelMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses an escalated report without issue coordinates", async () => {
+    const res = await postRequest({
+      taskType: "implement",
+      outcome: "escalated",
+      escalation: { target: "design-review-lane", decisionNeeded: "Which schema owns the retry budget?" },
+    });
+
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    expect(body.error).toBe("an escalated report requires repoFullName and issueNumber");
+    expect(mockAgentRun.create).not.toHaveBeenCalled();
+  });
+
+  it("does not park the issue and does not settle a PR-fix row", async () => {
+    const res = await postRequest(escalatedBody());
+
+    expect(res.status).toBe(200);
+    // No park of either kind.
+    expect(mocks.noPrConclusionUpsert).not.toHaveBeenCalled();
+    expect(mocks.blockedParkUpsert).not.toHaveBeenCalled();
+    const parkEvents = prismaMock.issueLifecycleEvent.create.mock.calls
+      .map((c: any[]) => c[0].data)
+      .filter((d: any) => d.kind === "conclusion_parked" || d.kind === "blocked_external_parked");
+    expect(parkEvents).toHaveLength(0);
+
+    // The PR-fix round is neither consumed nor settled.
+    expect(prismaMock.prFixQueueItem.findUnique).not.toHaveBeenCalled();
+    expect(prFixResolveMock).toHaveBeenCalledWith(expect.objectContaining({ outcome: "escalated" }));
+    const body = await res.json();
+    expect(body.prFixResolution.action).toBe("none");
+  });
+
+  it("ignores an escalation block on a report that is not escalated", async () => {
+    const res = await postRequest({
+      taskType: "implement",
+      outcome: "pr_opened",
+      repoFullName: "org/repo",
+      issueNumber: 42,
+      escalation: { target: "not-a-brief" },
+    });
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.report.escalation).toBeUndefined();
+    expect(body.escalationTransfer).toBeUndefined();
+    expect(addIssueLabelMock).not.toHaveBeenCalled();
   });
 });

@@ -17,6 +17,8 @@ const { mocks } = vi.hoisted(() => ({
     // #1562: the repeated-blocked-settlement park ledger read/cleanup.
     blockedFindMany: vi.fn().mockResolvedValue([]),
     blockedDeleteMany: vi.fn().mockResolvedValue({ count: 0 }),
+    // #1917: the escalation hand-off lifecycle read.
+    escalationFindMany: vi.fn().mockResolvedValue([]),
   },
 }));
 
@@ -25,6 +27,7 @@ vi.mock("@/lib/prisma", () => ({
     issue: { findMany: mocks.findMany },
     noPrConclusion: { findMany: mocks.noPrFindMany, deleteMany: mocks.noPrDeleteMany },
     blockedExternalPark: { findMany: mocks.blockedFindMany, deleteMany: mocks.blockedDeleteMany },
+    issueLifecycleEvent: { findMany: mocks.escalationFindMany },
   },
   asPrFixQueueClient: (c: unknown) => c,
 }));
@@ -63,6 +66,7 @@ beforeEach(() => {
   mocks.noPrDeleteMany.mockResolvedValue({ count: 0 });
   mocks.blockedFindMany.mockResolvedValue([]);
   mocks.blockedDeleteMany.mockResolvedValue({ count: 0 });
+  mocks.escalationFindMany.mockResolvedValue([]);
 });
 
 describe("fetchAgentQueueData", () => {
@@ -449,5 +453,120 @@ describe("fetchAgentQueueData — repeated blocked-external settlement park (#15
     expect(listed[0].claimable).toBe(false);
     expect(listed[0].noPrConclusion).toBeDefined();
     expect(listed[0].blockedExternalPark).toBeDefined();
+  });
+});
+
+describe("fetchAgentQueueData — the escalation hand-off (#1917)", () => {
+  const brief = {
+    target: "design-review-lane",
+    decisionNeeded: "Which schema owns the retry budget?",
+    alternativesConsidered: ["Retry per call"],
+    lane: "frontier",
+    identity: "beta",
+  };
+
+  const ESCALATED_AT = new Date("2026-12-01T00:00:00.000Z");
+  const CLAIMED_AT = new Date("2026-12-02T00:00:00.000Z");
+
+  function escalatedEvent(over: Record<string, unknown> = {}) {
+    return {
+      issueId: "escalated-issue",
+      kind: "escalated",
+      occurredAt: ESCALATED_AT,
+      metadata: brief,
+      ...over,
+    };
+  }
+
+  /**
+   * The read is two bounded queries: the escalations, then only the claims
+   * that could have consumed one of them.
+   */
+  function mockLifecycle(escalations: unknown[], claims: unknown[] = []) {
+    mocks.escalationFindMany.mockImplementation((args: { where?: { kind?: unknown } }) => {
+      if (args?.where?.kind === "escalated") return Promise.resolve(escalations);
+      return Promise.resolve(claims);
+    });
+  }
+
+  it("attaches the brief of the latest escalation to the ranked item", async () => {
+    mocks.findMany.mockResolvedValue([issue("escalated-issue")]);
+    mocks.buildAgentQueue.mockReturnValue([{ issueId: "escalated-issue", title: "#x", labels: [] }]);
+    mockLifecycle([escalatedEvent()]);
+
+    const r = await fetchAgentQueueData(params());
+
+    expect(r.rankedQueue[0].escalation).toEqual(brief);
+    // ONE query for the whole queue, not one per item.
+    expect(mocks.escalationFindMany.mock.calls[0][0].where).toEqual({
+      issueId: { in: ["escalated-issue"] },
+      kind: "escalated",
+    });
+  });
+
+  it("reads only the escalations when the queue holds none", async () => {
+    mocks.findMany.mockResolvedValue([issue("escalated-issue")]);
+    mocks.buildAgentQueue.mockReturnValue([{ issueId: "escalated-issue", title: "#x", labels: [] }]);
+    mockLifecycle([]);
+
+    const r = await fetchAgentQueueData(params());
+
+    expect(r.rankedQueue[0].escalation).toBeUndefined();
+    // The second (claim) read is skipped when there is nothing to consume.
+    expect(mocks.escalationFindMany).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops the brief once a later claim consumed the escalation", async () => {
+    mocks.findMany.mockResolvedValue([issue("escalated-issue")]);
+    mocks.buildAgentQueue.mockReturnValue([{ issueId: "escalated-issue", title: "#x", labels: [] }]);
+    mockLifecycle([escalatedEvent()], [{ issueId: "escalated-issue", occurredAt: CLAIMED_AT }]);
+
+    const r = await fetchAgentQueueData(params());
+
+    expect(r.rankedQueue[0].escalation).toBeUndefined();
+    // The claim read is scoped to the claims that could consume the hand-off.
+    expect(mocks.escalationFindMany.mock.calls[1][0].where.OR).toEqual([
+      { issueId: "escalated-issue", kind: "claim", occurredAt: { gt: ESCALATED_AT } },
+    ]);
+  });
+
+  it("keeps the brief when the claim is older than the escalation", async () => {
+    mocks.findMany.mockResolvedValue([issue("escalated-issue")]);
+    mocks.buildAgentQueue.mockReturnValue([{ issueId: "escalated-issue", title: "#x", labels: [] }]);
+    mockLifecycle([escalatedEvent()], []);
+
+    const r = await fetchAgentQueueData(params());
+
+    expect(r.rankedQueue[0].escalation).toEqual(brief);
+  });
+
+  it("attaches nothing when the event metadata is malformed", async () => {
+    mocks.findMany.mockResolvedValue([issue("escalated-issue")]);
+    mocks.buildAgentQueue.mockReturnValue([{ issueId: "escalated-issue", title: "#x", labels: [] }]);
+    mockLifecycle([escalatedEvent({ metadata: { target: "design-review-lane" } })]);
+
+    const r = await fetchAgentQueueData(params());
+
+    expect(r.rankedQueue[0].escalation).toBeUndefined();
+  });
+
+  it("degrades to no brief when the lifecycle read fails", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mocks.findMany.mockResolvedValue([issue("escalated-issue")]);
+    mocks.buildAgentQueue.mockReturnValue([{ issueId: "escalated-issue", title: "#x", labels: [] }]);
+    mocks.escalationFindMany.mockRejectedValue(new Error("table missing"));
+
+    const r = await fetchAgentQueueData(params());
+
+    expect(r.rankedQueue.map((i) => i.issueId)).toEqual(["escalated-issue"]);
+    expect(r.rankedQueue[0].escalation).toBeUndefined();
+    expect(warnSpy).toHaveBeenCalled();
+    warnSpy.mockRestore();
+  });
+
+  it("does not read the lifecycle at all when the queue is empty", async () => {
+    await fetchAgentQueueData(params());
+
+    expect(mocks.escalationFindMany).not.toHaveBeenCalled();
   });
 });

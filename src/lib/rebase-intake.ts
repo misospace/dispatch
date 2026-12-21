@@ -72,6 +72,10 @@ import {
   PR_OWNERSHIP_EVIDENCE_CAPABILITY,
   PR_OWNERSHIP_EVIDENCE_CAPABILITY_VERSION,
 } from "@/lib/pr-fix-ownership";
+import {
+  ESCALATION_OUTCOME_CAPABILITY,
+  ESCALATION_OUTCOME_CAPABILITY_VERSION,
+} from "@/lib/escalation-outcome";
 
 /**
  * The only work-scope version defined in contract version 1. The scope
@@ -154,6 +158,12 @@ export interface IntakeNegotiation {
    * The negotiation alone never authorizes model execution.
    */
   rebaseModelExecutorGranted: boolean;
+  /**
+   * #1917: whether the `escalation-outcome` v1 capability was declared AND
+   * granted. A granted poll may report the `escalated` outcome; the grant is
+   * the peer's half of the contract, never a grant of a lane or an identity.
+   */
+  escalationOutcomeGranted: boolean;
 }
 
 /**
@@ -167,6 +177,7 @@ const KNOWN_CAPABILITIES: Record<string, number> = {
   [REBASE_EXECUTOR_CAPABILITY]: REBASE_EXECUTOR_CAPABILITY_VERSION,
   [PR_OWNERSHIP_EVIDENCE_CAPABILITY]: PR_OWNERSHIP_EVIDENCE_CAPABILITY_VERSION,
   [REBASE_MODEL_EXECUTOR_CAPABILITY]: REBASE_MODEL_EXECUTOR_CAPABILITY_VERSION,
+  [ESCALATION_OUTCOME_CAPABILITY]: ESCALATION_OUTCOME_CAPABILITY_VERSION,
 };
 
 /**
@@ -340,6 +351,8 @@ export function parseIntakeRequest(
         capabilities.find((capability) => capability.name === PR_OWNERSHIP_EVIDENCE_CAPABILITY)?.granted === true,
       rebaseModelExecutorGranted:
         capabilities.find((capability) => capability.name === REBASE_MODEL_EXECUTOR_CAPABILITY)?.granted === true,
+      escalationOutcomeGranted:
+        capabilities.find((capability) => capability.name === ESCALATION_OUTCOME_CAPABILITY)?.granted === true,
     },
   };
 }

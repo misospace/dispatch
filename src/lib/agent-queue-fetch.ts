@@ -28,6 +28,15 @@ import {
   type BlockedExternalParkRow,
 } from "@/lib/blocked-external-park";
 import type { RankedIssue } from "@/lib/agent-queue";
+import type { EscalationHandoff } from "@/lib/agent-task";
+import {
+  MAX_ESCALATION_ALTERNATIVES,
+  MAX_ESCALATION_ALTERNATIVE_LENGTH,
+  MAX_ESCALATION_DECISION_LENGTH,
+  MAX_ESCALATION_EVIDENCE_LENGTH,
+  MAX_ESCALATION_TARGET_LENGTH,
+  MAX_ESCALATION_WORK_COMPLETED_LENGTH,
+} from "@/lib/escalation-outcome";
 
 /**
  * Parameters for fetching the agent queue.
@@ -84,6 +93,123 @@ export interface AgentQueueFetchResult {
   prFixItems: ReturnType<typeof toAgentQueuePrFixItem>[];
   /** Available lane ids for error messages */
   availableLanes: string[];
+}
+
+/**
+ * Build the escalation hand-off from an `escalated` lifecycle event's
+ * metadata.
+ *
+ * The metadata is untrusted JSON: a row written by an older or by hand can
+ * carry anything, so a missing or non-string field — or a field past the
+ * bound the writer enforced — means NO hand-off at all rather than a
+ * half-built one.
+ */
+function escalationHandoffFrom(metadata: unknown): EscalationHandoff | null {
+  if (metadata === null || typeof metadata !== "object" || Array.isArray(metadata)) return null;
+  const record = metadata as Record<string, unknown>;
+  const { target, decisionNeeded, lane, identity } = record;
+  if (
+    typeof target !== "string" ||
+    typeof decisionNeeded !== "string" ||
+    typeof lane !== "string" ||
+    typeof identity !== "string"
+  ) {
+    return null;
+  }
+  if (
+    target.length > MAX_ESCALATION_TARGET_LENGTH ||
+    decisionNeeded.length > MAX_ESCALATION_DECISION_LENGTH ||
+    lane.length > MAX_ESCALATION_TARGET_LENGTH ||
+    identity.length > MAX_ESCALATION_TARGET_LENGTH
+  ) {
+    return null;
+  }
+  const alternativesConsidered = Array.isArray(record.alternativesConsidered)
+    ? record.alternativesConsidered
+        .filter((entry): entry is string => typeof entry === "string")
+        .slice(0, MAX_ESCALATION_ALTERNATIVES)
+        .filter((entry) => entry.length <= MAX_ESCALATION_ALTERNATIVE_LENGTH)
+    : [];
+  const handoff: EscalationHandoff = {
+    target,
+    decisionNeeded,
+    alternativesConsidered,
+    lane,
+    identity,
+  };
+  if (typeof record.evidence === "string" && record.evidence.length <= MAX_ESCALATION_EVIDENCE_LENGTH) {
+    handoff.evidence = record.evidence;
+  }
+  if (
+    typeof record.workCompleted === "string" &&
+    record.workCompleted.length <= MAX_ESCALATION_WORK_COMPLETED_LENGTH
+  ) {
+    handoff.workCompleted = record.workCompleted;
+  }
+  return handoff;
+}
+
+/**
+ * Attach the live escalation hand-off to the ranked items (#1917).
+ *
+ * The hand-out is consumed by the claim that follows the escalation, so an
+ * issue whose latest claim is NEWER than its latest escalation carries no
+ * brief.
+ *
+ * The read is bounded by the number of ESCALATIONS, not by the length of the
+ * queue's claim history: escalations are rare, and a claim table read over
+ * every fetched issue would pull a row per past claim on every worker poll.
+ *
+ * A failed read must not break the poll: the queue degrades to today's
+ * behavior (no brief) and the worker receives the item without one.
+ */
+async function attachEscalationHandoffs(items: RankedIssue[]): Promise<void> {
+  const issueIds = items
+    .map((item) => item.issueId)
+    .filter((issueId): issueId is string => typeof issueId === "string" && issueId.length > 0);
+  if (issueIds.length === 0) return;
+
+  try {
+    const escalations = await prisma.issueLifecycleEvent.findMany({
+      where: { issueId: { in: issueIds }, kind: "escalated" },
+      orderBy: [{ occurredAt: "desc" }, { createdAt: "desc" }],
+      select: { issueId: true, occurredAt: true, metadata: true },
+    });
+    if (escalations.length === 0) return;
+
+    // The list is newest-first, so the FIRST row of an issue is its latest
+    // escalation.
+    const latest = new Map<string, { occurredAt: Date; metadata: unknown }>();
+    for (const event of escalations) {
+      if (!latest.has(event.issueId)) {
+        latest.set(event.issueId, { occurredAt: event.occurredAt, metadata: event.metadata });
+      }
+    }
+
+    const consumed = await prisma.issueLifecycleEvent.findMany({
+      where: {
+        OR: [...latest].map(([issueId, entry]) => ({
+          issueId,
+          kind: "claim",
+          occurredAt: { gt: entry.occurredAt },
+        })),
+      },
+      select: { issueId: true },
+    });
+    const consumedIssueIds = new Set(consumed.map((row) => row.issueId));
+
+    for (const item of items) {
+      if (!item.issueId) continue;
+      const entry = latest.get(item.issueId);
+      if (!entry || consumedIssueIds.has(item.issueId)) continue;
+      const handoff = escalationHandoffFrom(entry.metadata);
+      if (handoff) item.escalation = handoff;
+    }
+  } catch (error) {
+    console.warn(
+      `[escalation-outcome] escalation hand-off read failed; this poll carries no brief: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
 }
 
 /**
@@ -284,6 +410,10 @@ export async function fetchAgentQueueData(
       openIssueKeys,
     },
   );
+
+  // #1917: the escalation brief rides the implement task, so it is attached
+  // before the admission annotation copies the items.
+  await attachEscalationHandoffs(rankedQueue);
 
   // Attach park marks before admission annotation so they survive onto the
   // withheld entries (#1506, #1562). The marks are carried in every mode

@@ -35,6 +35,16 @@ import {
 } from "@/lib/blocked-external-park";
 import { AGENT_PREFIX, getAgentFromLabels } from "@/types";
 import { enforceRateLimit } from "@/lib/rate-limit";
+import {
+  parseEscalationBrief,
+  type EscalationBrief,
+} from "@/lib/escalation-outcome";
+import { resolveEscalationTarget, type EscalationTargetConfig } from "@/lib/escalation-target";
+import {
+  applyEscalationTransfer,
+  type EscalationTransferClient,
+  type EscalationTransferResult,
+} from "@/lib/escalation-transfer";
 
 // The worker contract records exactly one report per task cycle and cycles are
 // model-driven (minutes apart); a burst is a broken client, and report
@@ -57,6 +67,9 @@ const VALID_OUTCOMES = [
   "handed-off",
   "waiting-external",
   "capacity-exhausted",
+  // #1917: the worker hit an unresolved design question and hands the item to
+  // the configured escalation identity. It is a transfer, not a failure.
+  "escalated",
 ] as const;
 type ValidOutcome = (typeof VALID_OUTCOMES)[number];
 
@@ -111,6 +124,11 @@ export interface TaskReportBody {
   // label). Validated fail-closed by parseExecutionMetadata; the parsed bag
   // participates in the idempotency payload hash like the other fields.
   executionMetadata?: Record<string, string>;
+  // #1917: the bounded brief of an `escalated` report: the design question
+  // the worker could not answer, and the operator-configured target that has
+  // to answer it. Ignored (never parsed, never hashed) for every other
+  // outcome, like `evidence`.
+  escalation?: EscalationBrief;
 }
 
 function deriveStatus(outcome: ValidOutcome): string {
@@ -121,6 +139,9 @@ function deriveStatus(outcome: ValidOutcome): string {
   // #1256: neutral terminal status — the worker's capacity gave the attempt
   // back; nothing succeeded or failed.
   if (outcome === "capacity-exhausted") return "capacity-exhausted";
+  // #1917: the attempt ended in a hand-off to the escalation identity, which
+  // is neither a completion nor a failure.
+  if (outcome === "escalated") return "escalated";
   return "completed";
 }
 
@@ -527,6 +548,42 @@ export async function POST(
     return errorResponse(`evidence must be at most ${MAX_EVIDENCE_LENGTH} characters`, 400);
   }
 
+  // #1917: the `escalated` outcome carries the design question the worker
+  // could not answer. The brief is bounded and validated here, and the target
+  // is resolved against the operator configuration BEFORE anything is
+  // written: an unconfigured target is refused with no run, no item and no
+  // claimant change (fail closed). On every other outcome an `escalation`
+  // block is ignored, exactly like `evidence`.
+  const isEscalated = (outcome as ValidOutcome) === "escalated";
+  let escalation: EscalationBrief | undefined;
+  let escalationTarget: EscalationTargetConfig | undefined;
+  if (isEscalated) {
+    if (raw.escalation === undefined || raw.escalation === null) {
+      return errorResponse("an escalated report requires an escalation block", 400);
+    }
+    const parsedEscalation = parseEscalationBrief(raw.escalation);
+    if (!parsedEscalation.ok) {
+      return errorResponse(parsedEscalation.reason, 400);
+    }
+    escalation = parsedEscalation.brief;
+    if (
+      typeof raw.repoFullName !== "string" ||
+      raw.repoFullName.trim().length === 0 ||
+      typeof raw.issueNumber !== "number" ||
+      !Number.isInteger(raw.issueNumber)
+    ) {
+      return errorResponse("an escalated report requires repoFullName and issueNumber", 400);
+    }
+    const resolvedTarget = resolveEscalationTarget(escalation.target);
+    if (!resolvedTarget) {
+      return errorResponse(
+        `escalation target "${escalation.target}" is not a configured escalation target`,
+        400,
+      );
+    }
+    escalationTarget = resolvedTarget;
+  }
+
   // #1143: the already_done close proposal. The worker supplies per-criterion
   // pinned excerpts; the server re-derives the catalog and applies the shared
   // close policy. Only parsed for already_done; ignored otherwise (like
@@ -689,6 +746,10 @@ export async function POST(
     // #1183: validated execution metadata; undefined (absent/empty) leaves
     // the AgentRun column untouched, so existing workers change nothing.
     executionMetadata,
+    // #1917: the validated brief; present only for an `escalated` report, so
+    // it participates in the idempotency payload hash exactly when it means
+    // something.
+    ...(escalation ? { escalation } : {}),
   };
 
   try {
@@ -704,11 +765,14 @@ export async function POST(
     // Hand-offs and capacity exhaustion are NOT an implementation of the
     // round: the first returns the task to independent sync, the second
     // releases the same generation for a fresh worker with no progress. An
-    // `implement` report never stamps even when it echoes a token.
+    // `implement` report never stamps even when it echoes a token. An
+    // `escalated` report is not an implementation either (#1917): it hands the
+    // item to the escalation identity, so the round stays where it is.
     const prFixAttemptIdentity =
       report.taskType === "followup-pr" &&
       report.outcome !== "handed-off" &&
-      report.outcome !== "capacity-exhausted"
+      report.outcome !== "capacity-exhausted" &&
+      report.outcome !== "escalated"
         ? await verifyPrFixAttemptIdentity(prFixItem, report.repoFullName, report.pullRequestNumber)
         : null;
 
@@ -904,6 +968,47 @@ export async function POST(
             data: { closeResolution: closeResolution as unknown as Prisma.InputJsonValue },
           });
         }
+      }
+    }
+
+    // #1917: the escalation lane transfer. The item moves to the configured
+    // escalation identity on the configured lane, carrying the brief; no PR-fix
+    // generation advances and no attempt is spent, because a transfer is not a
+    // failed attempt. The transfer never fails the report: a refused transfer
+    // is a warning, so the run stays recorded and the worker is not retried
+    // into a loop. A duplicate (idempotent replay) never re-transfers — the
+    // original report owns the side effect.
+    let escalationTransfer: EscalationTransferResult | undefined;
+    if (isEscalated) {
+      if (duplicate) {
+        escalationTransfer = {
+          applied: false,
+          reason: "duplicate report; the escalation transfer was not re-run",
+        };
+      } else if (!issueId) {
+        escalationTransfer = { applied: false, reason: "issue-not-tracked" };
+      } else {
+        try {
+          escalationTransfer = await applyEscalationTransfer({
+            prisma: prisma as unknown as EscalationTransferClient,
+            issueId,
+            repoFullName: report.repoFullName!,
+            issueNumber: report.issueNumber!,
+            sourceAgentName: agentName,
+            target: escalationTarget!,
+            brief: escalation!,
+          });
+        } catch (error) {
+          console.warn(
+            `[escalation-transfer] the transfer for ${report.repoFullName}#${report.issueNumber} did not complete: ${error instanceof Error ? error.message : String(error)}`,
+          );
+          escalationTransfer = { applied: false, reason: "transfer-failed" };
+        }
+      }
+      if (!escalationTransfer.applied) {
+        console.warn(
+          `[escalation-transfer] ${agentName} reported escalated for ${report.repoFullName}#${report.issueNumber}; the transfer did not apply (${escalationTransfer.reason})`,
+        );
       }
     }
 
@@ -1223,6 +1328,7 @@ export async function POST(
       ...(closeResolution ? { closeResolution } : {}),
       ...(conclusionPark ? { conclusionPark } : {}),
       ...(blockedExternalPark ? { blockedExternalPark } : {}),
+      ...(escalationTransfer ? { escalationTransfer } : {}),
       ...(duplicate ? { duplicate: true } : {}),
     });
   } catch (error) {
