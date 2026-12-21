@@ -295,7 +295,12 @@ export async function applyEscalationTransfer(
         existing !== null &&
         existing.state === ESCALATION_HANDOFF_REVOKED &&
         reportKey !== null &&
-        existing.reportKey === reportKey
+        existing.reportKey === reportKey &&
+        // #1918 review: a report epoch is (agent, key) — keys are unique only
+        // PER AGENT. Another agent that later owns the issue and escalates
+        // with the same key text must run its own ownership proof, not replay
+        // this agent's revocation.
+        existing.sourceAgentName === sourceAgentName
       ) {
         return {
           complete: true,

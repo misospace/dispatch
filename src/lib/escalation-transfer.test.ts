@@ -1691,6 +1691,39 @@ describe("applyEscalationTransfer (#1917)", () => {
       expect(client.agentReportDedupe.updateMany).not.toHaveBeenCalled();
     });
 
+    it("does not replay another agent's revocation for the same key text (#1918 review)", async () => {
+      // Report keys are unique only PER AGENT. A revoked row recorded by
+      // "alpha" must not refuse "gamma"'s valid escalation that happens to
+      // reuse the key text: gamma runs its own ownership proof and transfers.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/gamma"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            state: "revoked",
+            pendingRemovals: [],
+            incomingApplied: false,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, { sourceAgentName: "gamma", reportKey: "key-1" });
+
+      expect(result.applied).toBe(true);
+      expect(client.escalationHandoff.upsert).toHaveBeenCalledTimes(1);
+      expect(addIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/beta");
+      expect(removeIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/gamma");
+    });
+
     it("starts a new transfer for a fresh report key over a revoked row (#1918 review)", async () => {
       // The revocation is terminal for ITS report key only: a fresh report
       // (another key) with the issue back on the source is a new escalation
