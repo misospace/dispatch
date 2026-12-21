@@ -1647,6 +1647,107 @@ describe("applyEscalationTransfer (#1917)", () => {
       expect(addIssueLabelMock).not.toHaveBeenCalled();
     });
 
+    it("finishes a same-identity lane move on retry instead of revoking it (#1918 review)", async () => {
+      // An operator may map a target onto the REPORTING identity: the item
+      // changes lanes but keeps its owner, so the transfer planned no
+      // source-label removal. When the local completion transaction died, the
+      // shared label is still live — the expected state, not a re-grant. The
+      // retry must finish the lane move, not terminally revoke an unchanged
+      // assignment.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/alpha"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "alpha",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            state: "pending",
+            pendingRemovals: [],
+            incomingApplied: true,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, {
+        resumeOnly: true,
+        reportKey: "key-1",
+        target: { target: "design-review-lane", lane: "frontier", identity: "alpha" },
+      });
+
+      expect(result).toEqual({
+        applied: true,
+        lane: "frontier",
+        identity: "alpha",
+        outgoingAgent: "alpha",
+        resumed: true,
+      });
+      // No forge write is owed: the shared label already carries both sides.
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+      expect(removeIssueLabelMock).not.toHaveBeenCalled();
+      expect(client.issue.update).toHaveBeenCalledWith({
+        where: { id: "issue-1" },
+        data: {
+          labels: ["status/in-progress", "agent/alpha"],
+          currentLane: "frontier",
+          lastSyncedAt: expect.any(Date),
+        },
+      });
+      // The completion lands on the hand-off row and the report's dedupe row.
+      const appliedMark = client.escalationHandoff.update.mock.calls.some(
+        ([args]) => args.data?.state === "applied",
+      );
+      expect(appliedMark).toBe(true);
+      expect(client.agentReportDedupe.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            escalationTransfer: expect.objectContaining({ applied: true }),
+          }),
+        }),
+      );
+    });
+
+    it("revokes a same-identity resume once the shared label was removed (#1918 review)", async () => {
+      // With the destination and source labels identical, the destination
+      // label arm of the fence is what catches the operator's unassign.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "alpha",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            state: "pending",
+            pendingRemovals: [],
+            incomingApplied: true,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, {
+        resumeOnly: true,
+        reportKey: "key-1",
+        target: { target: "design-review-lane", lane: "frontier", identity: "alpha" },
+      });
+
+      expect(result).toEqual({ applied: false, reason: "assignment-revoked" });
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+      expect(client.issue.update).not.toHaveBeenCalled();
+    });
+
     it("replays the terminal revocation on a second retry of the same key (#1918 review)", async () => {
       // The first retry recorded the revocation and marked the row revoked.
       // The second retry must replay that TERMINAL result: a revoked row is

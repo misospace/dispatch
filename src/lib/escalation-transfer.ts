@@ -419,13 +419,22 @@ export async function applyEscalationTransfer(
         const attemptedRemovals = existing?.removalsAttempted ?? [];
         const sourceLive = liveLabels.includes(sourceLabel);
         const incomingLive = liveLabels.includes(incomingLabel);
+        // #1918 review: an operator may map a target onto the REPORTING
+        // identity — the item moves lanes but keeps its owner. Then the
+        // source label IS the destination label, its removal was never owed,
+        // and its liveness is the expected state, not a re-grant: the second
+        // arm below would terminally revoke an unchanged assignment instead
+        // of letting the retry finish the lane move. The first arm still
+        // catches an operator removing the shared label, and a third agent's
+        // label still reads as an ownership conflict.
+        const sharedLabel = incomingLabel === sourceLabel;
         const revoked =
           // The destination label the transfer installed is gone: somebody
           // revoked the assignment after our write landed.
           (existing?.incomingApplied === true && !incomingLive) ||
           // The source label is live again while the row does not owe its
           // removal: somebody re-granted it after our removal landed.
-          (sourceLive && !pendingRemovals.includes(sourceLabel)) ||
+          (!sharedLabel && sourceLive && !pendingRemovals.includes(sourceLabel)) ||
           // The source label is gone while the row STILL owes its removal and
           // NO removal was ever attempted: somebody ELSE removed it — an
           // operator revoked the assignment, and re-homing the item would
