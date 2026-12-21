@@ -169,11 +169,12 @@ vi.mock("@/lib/github", async (importOriginal) => ({
 }));
 
 // #1917: the transfer releases the outgoing claimant's lease and AgentWork
-// rows through the shared lease helpers.
+// rows through the shared lease helpers — fenced to the claim the hand-off row
+// recorded (#1918 review).
 vi.mock("@/lib/lease", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/lease")>()),
-  releaseLeaseByAgentAndIssue: releaseLeaseMock,
-  releaseAgentWorkByAgentAndIssue: releaseAgentWorkMock,
+  releaseLeaseByRecordedClaim: releaseLeaseMock,
+  releaseAgentWorkByRecordedIds: releaseAgentWorkMock,
 }));
 
 // #1917: the transfer runs under the per-issue mutation guard, the anchor
@@ -4042,9 +4043,11 @@ describe("POST /api/agents/[agentName]/tasks/report — the escalated outcome (#
     expect(prismaMock.issueLane.create).toHaveBeenCalledWith({
       data: expect.objectContaining({ issueId: "issue-42", lane: "frontier" }),
     });
-    // The outgoing claimant's local claim records are released.
-    expect(releaseLeaseMock).toHaveBeenCalledWith("test-agent", "issue-42");
-    expect(releaseAgentWorkMock).toHaveBeenCalledWith("test-agent", "issue-42");
+    // The outgoing claimant's local claim records are released — fenced to the
+    // claim the row recorded. This fixture carries no live claim, so the fence
+    // is empty and the release names nothing.
+    expect(releaseLeaseMock).toHaveBeenCalledWith("test-agent", "issue-42", null, null);
+    expect(releaseAgentWorkMock).toHaveBeenCalledWith("test-agent", "issue-42", []);
 
     // The durable record of the escalation.
     const escalationEvent = prismaMock.issueLifecycleEvent.create.mock.calls

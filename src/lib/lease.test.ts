@@ -16,6 +16,10 @@ const { mocks } = vi.hoisted(() => ({
     // authority. If the mint stopped recording it, every retry would answer
     // `stale-generation` while the rest of the suite stayed green.
     attemptIssuanceCreate: vi.fn(),
+    // #1918 review: the recorded-claim AgentWork release surfaces.
+    agentWorkFindMany: vi.fn(),
+    agentWorkUpdate: vi.fn(),
+    agentWorkHistoryCreate: vi.fn(),
   },
 }));
 
@@ -40,6 +44,14 @@ vi.mock("@/lib/prisma", () => ({
     attemptIssuance: {
       create: mocks.attemptIssuanceCreate,
     },
+    agentWork: {
+      findMany: mocks.agentWorkFindMany,
+      update: mocks.agentWorkUpdate,
+    },
+    agentWorkHistory: {
+      create: mocks.agentWorkHistoryCreate,
+    },
+    $transaction: async (arg: any) => (Array.isArray(arg) ? Promise.all(arg) : arg()),
   },
 }));
 
@@ -56,7 +68,7 @@ vi.mock("@/lib/next-action", () => ({
 }));
 
 import { Prisma } from "@prisma/client";
-import { upsertLease, findActiveLeasesForIssue, releaseLease, releaseLeaseIfUnchanged, releaseExpiredLeases, resolveActiveWork, findLeasedIssueIds, calculateLeaseExpiry, DEFAULT_LEASE_TTL_MS } from "./lease";
+import { upsertLease, findActiveLeasesForIssue, releaseLease, releaseLeaseIfUnchanged, releaseExpiredLeases, resolveActiveWork, findLeasedIssueIds, calculateLeaseExpiry, releaseLeaseByRecordedClaim, releaseAgentWorkByRecordedIds, DEFAULT_LEASE_TTL_MS } from "./lease";
 
 function makeNow() { return new Date(); }
 function makeLease(overrides: Partial<any> = {}) {
@@ -909,5 +921,81 @@ describe("claim token fencing (#1256)", () => {
     const result = await resolveActiveWork("saffron");
 
     expect(result!.claimToken).toBeUndefined();
+  });
+});
+
+describe("releaseLeaseByRecordedClaim (#1918 review)", () => {
+  beforeEach(() => {
+    mocks.leaseDeleteMany.mockResolvedValue({ count: 1 });
+  });
+
+  it("releases nothing when no lease was recorded", async () => {
+    const count = await releaseLeaseByRecordedClaim("alpha", "i-1", null, null);
+
+    expect(count).toBe(0);
+    expect(mocks.leaseDeleteMany).not.toHaveBeenCalled();
+  });
+
+  it("deletes ONLY the recorded row, CAS'd on id and claim token", async () => {
+    const count = await releaseLeaseByRecordedClaim("alpha", "i-1", "lease-1", "tok-1");
+
+    expect(count).toBe(1);
+    expect(mocks.leaseDeleteMany).toHaveBeenCalledTimes(1);
+    const where = mocks.leaseDeleteMany.mock.calls[0][0].where;
+    expect(where.id).toBe("lease-1");
+    expect(where.agentName).toBe("alpha");
+    expect(where.issueId).toBe("i-1");
+    expect(where.claimToken).toBe("tok-1");
+    expect(where.expiredAt).toEqual({ gt: expect.any(Date) });
+  });
+
+  it("matches a token-less recorded claim by a null token", async () => {
+    await releaseLeaseByRecordedClaim("alpha", "i-1", "lease-1", null);
+
+    const where = mocks.leaseDeleteMany.mock.calls[0][0].where;
+    expect(where.claimToken).toBeNull();
+  });
+});
+
+describe("releaseAgentWorkByRecordedIds (#1918 review)", () => {
+  beforeEach(() => {
+    mocks.agentWorkFindMany.mockResolvedValue([]);
+    mocks.agentWorkUpdate.mockResolvedValue({});
+    mocks.agentWorkHistoryCreate.mockResolvedValue({});
+  });
+
+  it("releases nothing when no AgentWork was recorded", async () => {
+    const count = await releaseAgentWorkByRecordedIds("alpha", "i-1", []);
+
+    expect(count).toBe(0);
+    expect(mocks.agentWorkFindMany).not.toHaveBeenCalled();
+    expect(mocks.agentWorkUpdate).not.toHaveBeenCalled();
+  });
+
+  it("releases ONLY the recorded ids that are still active", async () => {
+    mocks.agentWorkFindMany.mockResolvedValue([{ id: "work-1" }]);
+
+    const count = await releaseAgentWorkByRecordedIds("alpha", "i-1", ["work-1", "work-2"]);
+
+    expect(count).toBe(1);
+    const where = mocks.agentWorkFindMany.mock.calls[0][0].where;
+    expect(where.id).toEqual({ in: ["work-1", "work-2"] });
+    expect(where.agentName).toBe("alpha");
+    expect(where.issueId).toBe("i-1");
+    expect(where.state).toEqual({ in: ["CLAIMED", "IN_PROGRESS", "BLOCKED"] });
+    expect(mocks.agentWorkUpdate).toHaveBeenCalledTimes(1);
+    expect(mocks.agentWorkUpdate.mock.calls[0][0].where).toEqual({ id: "work-1" });
+    expect(mocks.agentWorkUpdate.mock.calls[0][0].data.state).toBe("RELEASED");
+    expect(mocks.agentWorkHistoryCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases nothing when the recorded rows are no longer active", async () => {
+    mocks.agentWorkFindMany.mockResolvedValue([]);
+
+    const count = await releaseAgentWorkByRecordedIds("alpha", "i-1", ["work-1"]);
+
+    expect(count).toBe(0);
+    expect(mocks.agentWorkUpdate).not.toHaveBeenCalled();
+    expect(mocks.agentWorkHistoryCreate).not.toHaveBeenCalled();
   });
 });

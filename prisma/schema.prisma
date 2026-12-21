@@ -285,6 +285,15 @@ model EscalationHandoff {
   incomingAddAttempted   Boolean  @default(false)
   // Whether the destination's agent/* label already landed on the forge.
   incomingApplied        Boolean  @default(false)
+  // Cleanup fence (#1918 review): the source claim this transfer is
+  // authorized to release, recorded when the row is written. The cleanup
+  // deletes ONLY this lease row (id + claim token) and ONLY these AgentWork
+  // rows, so a same-identity retry whose first attempt already released the
+  // claim can never delete a claim the destination acquired in between. A
+  // replacement row records the new transfer's own fence.
+  cleanupLeaseId         String?
+  cleanupClaimToken      String?
+  cleanupAgentWorkIds    String[]  @default([])
   // When the transfer completed.
   appliedAt              DateTime?
   // When the destination identity acquired the claim (the brief is spent).

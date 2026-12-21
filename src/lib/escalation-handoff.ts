@@ -95,9 +95,19 @@ export interface EscalationHandoffRow {
   /**
    * Whether the destination's `agent/*` label landed on the forge. The brief
    * is DELIVERABLE from that moment on — not only once the transfer's final
-   * local transaction commits (#1918 review).
+   * local transaction committed (#1918 review).
    */
   incomingApplied: boolean;
+  /**
+   * The cleanup fence (#1918 review): the source claim this transfer is
+   * authorized to release, recorded when the row was written. The cleanup
+   * fences to these identities — never to whatever claim the agent holds when
+   * a retry runs — so a same-identity retry after the original release can
+   * never delete a claim the destination acquired in between.
+   */
+  cleanupLeaseId?: string | null;
+  cleanupClaimToken?: string | null;
+  cleanupAgentWorkIds?: string[];
   appliedAt: Date | null;
   consumedAt: Date | null;
   decisionNeeded?: string;
@@ -306,6 +316,15 @@ export async function writeEscalationHandoff(
      * hand-off's consumption must not ride along.
      */
     preserveConsumedAt?: boolean;
+    /**
+     * The cleanup fence (#1918 review): the source claim this transfer may
+     * release. A NEW transfer records the live claim it read at write time; a
+     * resume passes the ROW's recorded fence, so the cleanup can never fence
+     * to a claim acquired after the transfer started.
+     */
+    cleanupLeaseId?: string | null;
+    cleanupClaimToken?: string | null;
+    cleanupAgentWorkIds?: string[];
   },
 ): Promise<EscalationHandoffRow> {
   const row = await client.escalationHandoff.upsert({
@@ -332,6 +351,9 @@ export async function writeEscalationHandoff(
       removalsAttempted: [],
       incomingAddAttempted: false,
       incomingApplied: input.incomingApplied,
+      cleanupLeaseId: input.cleanupLeaseId ?? null,
+      cleanupClaimToken: input.cleanupClaimToken ?? null,
+      cleanupAgentWorkIds: input.cleanupAgentWorkIds ?? [],
       appliedAt: null,
       consumedAt: null,
     },
@@ -356,6 +378,11 @@ export async function writeEscalationHandoff(
       removalsAttempted: [],
       incomingAddAttempted: false,
       incomingApplied: input.incomingApplied,
+      // The cleanup fence is written whole: a resume passes the row's own
+      // recorded fence (no change), a replacement the new transfer's fence.
+      cleanupLeaseId: input.cleanupLeaseId ?? null,
+      cleanupClaimToken: input.cleanupClaimToken ?? null,
+      cleanupAgentWorkIds: input.cleanupAgentWorkIds ?? [],
       appliedAt: null,
       // A resume keeps the destination's consumption mark (the brief was
       // already spent); a new escalation owes a fresh brief, so it resets.

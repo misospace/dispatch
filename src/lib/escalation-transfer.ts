@@ -1,7 +1,7 @@
 import { AGENT_PREFIX } from "@/types";
 import { getLiveIssueLabels } from "@/lib/claim-gate";
 import { addIssueLabel, removeIssueLabel } from "@/lib/github";
-import { releaseAgentWorkByAgentAndIssue, releaseLeaseByAgentAndIssue } from "@/lib/lease";
+import { releaseAgentWorkByRecordedIds, releaseLeaseByRecordedClaim } from "@/lib/lease";
 import { recordLifecycleEvent } from "@/lib/issue-lifecycle";
 import { assertValidLaneForWrite } from "@/lib/lane-config";
 import { fencedWriteTimeoutForCalls, withIssueMutationGuard } from "@/lib/issue-mutation-guard";
@@ -518,6 +518,37 @@ export async function applyEscalationTransfer(
       const removals = agentLabels.filter((label) => label !== incomingLabel);
       const incomingApplied = liveLabels.includes(incomingLabel);
 
+      // #1918 review: the cleanup fence. A NEW transfer records the source
+      // claim it is authorized to release — the live lease row (id + claim
+      // token) and the active AgentWork ids — on the hand-off row, and the
+      // cleanup at the end fences to THAT claim. A RESUME keeps the row's own
+      // recorded fence: it must never fence to whatever claim the agent holds
+      // now, or a same-identity retry whose first attempt already released the
+      // claim would delete the destination's fresh claim by agent+issue.
+      let cleanupLeaseId: string | null = null;
+      let cleanupClaimToken: string | null = null;
+      let cleanupAgentWorkIds: string[] = [];
+      if (resumingIncomplete && existing !== null) {
+        cleanupLeaseId = existing.cleanupLeaseId ?? null;
+        cleanupClaimToken = existing.cleanupClaimToken ?? null;
+        cleanupAgentWorkIds = existing.cleanupAgentWorkIds ?? [];
+      } else {
+        const now = new Date();
+        const [leases, work] = await Promise.all([
+          prisma.lease.findMany({
+            where: { agentName: sourceAgentName, issueId, expiredAt: { gt: now } },
+            select: { id: true, claimToken: true },
+          }),
+          prisma.agentWork.findMany({
+            where: { agentName: sourceAgentName, issueId, state: { in: LIVE_AGENT_WORK_STATES } },
+            select: { id: true },
+          }),
+        ]);
+        cleanupLeaseId = leases[0]?.id ?? null;
+        cleanupClaimToken = leases[0]?.claimToken ?? null;
+        cleanupAgentWorkIds = work.map((w: any) => w.id as string);
+      }
+
       // The durable hand-off row is written BEFORE the forge writes: a
       // transfer that dies half-way leaves a record a retry can finish.
       const row = await writeEscalationHandoff(prisma, {
@@ -537,6 +568,10 @@ export async function applyEscalationTransfer(
         // #1918 review: a resume of THIS report's own incomplete hand-off must
         // not spend the destination's already-recorded consumption mark again.
         preserveConsumedAt: resumingIncomplete,
+        // #1918 review: the cleanup fence the row records (see above).
+        cleanupLeaseId,
+        cleanupClaimToken,
+        cleanupAgentWorkIds,
       });
 
       // The label writes run inside ONE fenced region: the guard check and
@@ -635,11 +670,22 @@ export async function applyEscalationTransfer(
 
       // The outgoing claimant's local claim records are released so the new
       // owner can take the issue: a live lease keeps the item out of the
-      // queue for every other agent. Only the reporting worker's records are
-      // released — the ownership proof above established that it is the
-      // claimant, and no foreign claim survives it.
-      await releaseLeaseByAgentAndIssue(sourceAgentName, issueId);
-      await releaseAgentWorkByAgentAndIssue(sourceAgentName, issueId);
+      // queue for every other agent. #1918 review: the cleanup is fenced to
+      // the claim the ROW recorded when the transfer started — never to
+      // whatever claim the agent holds now. A same-identity retry whose first
+      // attempt already released the claim would otherwise delete the
+      // destination's fresh claim by agent+issue.
+      await releaseLeaseByRecordedClaim(
+        sourceAgentName,
+        issueId,
+        row.cleanupLeaseId ?? null,
+        row.cleanupClaimToken ?? null,
+      );
+      await releaseAgentWorkByRecordedIds(
+        sourceAgentName,
+        issueId,
+        row.cleanupAgentWorkIds ?? [],
+      );
 
       const newLabels = [
         ...liveLabels.filter((label) => !label.startsWith(AGENT_PREFIX)),

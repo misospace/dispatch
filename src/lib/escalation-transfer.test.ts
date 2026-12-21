@@ -5,15 +5,15 @@ const {
   getLiveIssueLabelsMock,
   addIssueLabelMock,
   removeIssueLabelMock,
-  releaseLeaseMock,
-  releaseAgentWorkMock,
+  releaseLeaseRecordedMock,
+  releaseAgentWorkRecordedMock,
   guardState,
 } = vi.hoisted(() => ({
   getLiveIssueLabelsMock: vi.fn(),
   addIssueLabelMock: vi.fn(),
   removeIssueLabelMock: vi.fn(),
-  releaseLeaseMock: vi.fn(),
-  releaseAgentWorkMock: vi.fn(),
+  releaseLeaseRecordedMock: vi.fn(),
+  releaseAgentWorkRecordedMock: vi.fn(),
   guardState: { busy: false, guardLost: false, inCallback: false, inFencedWrite: false },
 }));
 
@@ -23,8 +23,8 @@ vi.mock("@/lib/github", () => ({
   removeIssueLabel: removeIssueLabelMock,
 }));
 vi.mock("@/lib/lease", () => ({
-  releaseLeaseByAgentAndIssue: releaseLeaseMock,
-  releaseAgentWorkByAgentAndIssue: releaseAgentWorkMock,
+  releaseLeaseByRecordedClaim: releaseLeaseRecordedMock,
+  releaseAgentWorkByRecordedIds: releaseAgentWorkRecordedMock,
 }));
 // The transfer runs under the per-issue mutation guard: the guard is the
 // anchor that keeps a claim from interleaving with the hand-off.
@@ -112,16 +112,20 @@ interface FakePrismaClient {
 }
 
 /**
- * The live-claim rows a query returns: the fake honors the agent
- * exclusion, so a query that ignores an identity really ignores it.
+ * The live-claim rows a query returns. A query that names ONE agent as an
+ * inclusion filter (`agentName: "alpha"`) gets that agent's rows; a query that
+ * EXCLUDES agents (`agentName: { notIn: [...] }`) gets everyone else's, so a
+ * query that ignores an identity really ignores it.
  */
 function liveClaimRows(
   rows: Array<{ agentName: string }>,
   where: any,
 ): Array<{ agentName: string }> {
-  const excluded = new Set<string>();
   const agentName = where?.agentName;
-  if (typeof agentName === "string") excluded.add(agentName);
+  if (typeof agentName === "string") {
+    return rows.filter((row) => row.agentName === agentName);
+  }
+  const excluded = new Set<string>();
   if (typeof agentName?.not === "string") excluded.add(agentName.not);
   for (const name of agentName?.notIn ?? []) excluded.add(name);
   return rows.filter((row) => !excluded.has(row.agentName));
@@ -132,8 +136,8 @@ function fakePrisma(
   issue: Record<string, unknown> | null,
   options: {
     handoff?: Record<string, unknown> | null;
-    leases?: Array<{ agentName: string }>;
-    agentWork?: Array<{ agentName: string }>;
+    leases?: Array<{ agentName: string; id?: string; claimToken?: string | null }>;
+    agentWork?: Array<{ agentName: string; id?: string }>;
   } = {},
 ): FakePrismaClient {
   const handoff = { id: "handoff-1", ...(options.handoff ?? {}) };
@@ -222,8 +226,8 @@ beforeEach(() => {
   getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/alpha"]);
   addIssueLabelMock.mockResolvedValue(undefined);
   removeIssueLabelMock.mockResolvedValue(undefined);
-  releaseLeaseMock.mockResolvedValue(1);
-  releaseAgentWorkMock.mockResolvedValue(1);
+  releaseLeaseRecordedMock.mockResolvedValue(1);
+  releaseAgentWorkRecordedMock.mockResolvedValue(1);
 });
 
 describe("applyEscalationTransfer (#1917)", () => {
@@ -262,9 +266,11 @@ describe("applyEscalationTransfer (#1917)", () => {
       },
     });
 
-    // The outgoing claimant's local claim records are released.
-    expect(releaseLeaseMock).toHaveBeenCalledWith("alpha", "issue-1");
-    expect(releaseAgentWorkMock).toHaveBeenCalledWith("alpha", "issue-1");
+    // The outgoing claimant's local claim records are released — fenced to
+    // the claim the row recorded. This fixture carries no live claim, so the
+    // fence is empty and the release names nothing.
+    expect(releaseLeaseRecordedMock).toHaveBeenCalledWith("alpha", "issue-1", null, null);
+    expect(releaseAgentWorkRecordedMock).toHaveBeenCalledWith("alpha", "issue-1", []);
   });
 
   it("records the escalated lifecycle event with the agreed metadata", async () => {
@@ -368,8 +374,8 @@ describe("applyEscalationTransfer (#1917)", () => {
       expect(result).toEqual({ applied: false, reason: "not-assigned" });
       expect(removeIssueLabelMock).not.toHaveBeenCalled();
       expect(addIssueLabelMock).not.toHaveBeenCalled();
-      expect(releaseLeaseMock).not.toHaveBeenCalled();
-      expect(releaseAgentWorkMock).not.toHaveBeenCalled();
+      expect(releaseLeaseRecordedMock).not.toHaveBeenCalled();
+      expect(releaseAgentWorkRecordedMock).not.toHaveBeenCalled();
       expect(client.issue.update).not.toHaveBeenCalled();
       expect(client.escalationHandoff.upsert).not.toHaveBeenCalled();
     });
@@ -383,7 +389,7 @@ describe("applyEscalationTransfer (#1917)", () => {
       expect(result).toEqual({ applied: false, reason: "ownership-conflict" });
       expect(removeIssueLabelMock).not.toHaveBeenCalled();
       expect(addIssueLabelMock).not.toHaveBeenCalled();
-      expect(releaseLeaseMock).not.toHaveBeenCalled();
+      expect(releaseLeaseRecordedMock).not.toHaveBeenCalled();
       expect(client.issue.update).not.toHaveBeenCalled();
     });
 
@@ -397,7 +403,7 @@ describe("applyEscalationTransfer (#1917)", () => {
 
       expect(result).toEqual({ applied: false, reason: "foreign-claim" });
       expect(removeIssueLabelMock).not.toHaveBeenCalled();
-      expect(releaseLeaseMock).not.toHaveBeenCalled();
+      expect(releaseLeaseRecordedMock).not.toHaveBeenCalled();
       expect(client.issue.update).not.toHaveBeenCalled();
     });
 
@@ -411,7 +417,7 @@ describe("applyEscalationTransfer (#1917)", () => {
 
       expect(result).toEqual({ applied: false, reason: "foreign-claim" });
       expect(removeIssueLabelMock).not.toHaveBeenCalled();
-      expect(releaseAgentWorkMock).not.toHaveBeenCalled();
+      expect(releaseAgentWorkRecordedMock).not.toHaveBeenCalled();
     });
 
     it("releases only the reporting worker's claim records", async () => {
@@ -419,10 +425,111 @@ describe("applyEscalationTransfer (#1917)", () => {
 
       await transfer(client);
 
-      expect(releaseLeaseMock).toHaveBeenCalledTimes(1);
-      expect(releaseLeaseMock).toHaveBeenCalledWith("alpha", "issue-1");
-      expect(releaseAgentWorkMock).toHaveBeenCalledTimes(1);
-      expect(releaseAgentWorkMock).toHaveBeenCalledWith("alpha", "issue-1");
+      expect(releaseLeaseRecordedMock).toHaveBeenCalledTimes(1);
+      expect(releaseLeaseRecordedMock).toHaveBeenCalledWith("alpha", "issue-1", null, null);
+      expect(releaseAgentWorkRecordedMock).toHaveBeenCalledTimes(1);
+      expect(releaseAgentWorkRecordedMock).toHaveBeenCalledWith("alpha", "issue-1", []);
+    });
+  });
+
+  describe("the cleanup fence (#1918 review)", () => {
+    it("records the source's live claim as the cleanup fence when the transfer starts", async () => {
+      // A NEW transfer records the source claim it is authorized to release —
+      // the live lease row (id + claim token) and the active AgentWork ids —
+      // on the hand-off row, and the cleanup fences to that recorded claim.
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          leases: [{ agentName: "alpha", id: "lease-1", claimToken: "tok-1" }],
+          agentWork: [{ agentName: "alpha", id: "work-1" }],
+        },
+      );
+
+      await transfer(client);
+
+      const plan = client.escalationHandoff.upsert.mock.calls[0][0].create;
+      expect(plan.cleanupLeaseId).toBe("lease-1");
+      expect(plan.cleanupClaimToken).toBe("tok-1");
+      expect(plan.cleanupAgentWorkIds).toEqual(["work-1"]);
+      expect(releaseLeaseRecordedMock).toHaveBeenCalledWith("alpha", "issue-1", "lease-1", "tok-1");
+      expect(releaseAgentWorkRecordedMock).toHaveBeenCalledWith("alpha", "issue-1", ["work-1"]);
+    });
+
+    it("fences a same-identity retry to the recorded claim, never a fresh one (#1918 review)", async () => {
+      // The finding's scenario: a same-identity transfer whose first attempt
+      // released the original claim (lease-1/tok-1) and then died before the
+      // final local transaction. The agent re-claimed (lease-2/tok-2) before
+      // the retry. The retry keeps the ROW's recorded fence — it must never
+      // re-read the live claim and delete the destination's fresh one.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/alpha"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "alpha",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            state: "pending",
+            pendingRemovals: [],
+            incomingApplied: true,
+            cleanupLeaseId: "lease-1",
+            cleanupClaimToken: "tok-1",
+            cleanupAgentWorkIds: ["work-1"],
+            appliedAt: null,
+            consumedAt: null,
+          },
+          leases: [{ agentName: "alpha", id: "lease-2", claimToken: "tok-2" }],
+          agentWork: [{ agentName: "alpha", id: "work-2" }],
+        },
+      );
+
+      const result = await transfer(client, { resumeOnly: true, reportKey: "key-1" });
+
+      expect(result.applied).toBe(true);
+      // The cleanup fences to the RECORDED claim; the fresh claim is not named.
+      expect(releaseLeaseRecordedMock).toHaveBeenCalledWith("alpha", "issue-1", "lease-1", "tok-1");
+      expect(releaseAgentWorkRecordedMock).toHaveBeenCalledWith("alpha", "issue-1", ["work-1"]);
+    });
+
+    it("records the new transfer's own fence when a replacement supersedes the row", async () => {
+      // An existing row carries an OLD transfer's fence. A fresh escalation
+      // (another brief, another report key) replaces it and must record ITS
+      // OWN live claim as the fence, not inherit the old one.
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: "a-different-escalation-digest",
+            reportKey: "key-old",
+            state: "pending",
+            pendingRemovals: ["agent/alpha"],
+            cleanupLeaseId: "lease-old",
+            cleanupClaimToken: "tok-old",
+            cleanupAgentWorkIds: ["work-old"],
+            appliedAt: null,
+            consumedAt: null,
+          },
+          leases: [{ agentName: "alpha", id: "lease-new", claimToken: "tok-new" }],
+          agentWork: [{ agentName: "alpha", id: "work-new" }],
+        },
+      );
+
+      await transfer(client, { reportKey: "key-new" });
+
+      const plan = client.escalationHandoff.upsert.mock.calls[0][0].create;
+      expect(plan.cleanupLeaseId).toBe("lease-new");
+      expect(plan.cleanupClaimToken).toBe("tok-new");
+      expect(plan.cleanupAgentWorkIds).toEqual(["work-new"]);
+      expect(releaseLeaseRecordedMock).toHaveBeenCalledWith("alpha", "issue-1", "lease-new", "tok-new");
     });
   });
 
@@ -541,7 +648,7 @@ describe("applyEscalationTransfer (#1917)", () => {
       expect(result).toEqual({ applied: false, reason: "assignment-revoked" });
       expect(removeIssueLabelMock).not.toHaveBeenCalled();
       expect(addIssueLabelMock).not.toHaveBeenCalled();
-      expect(releaseLeaseMock).not.toHaveBeenCalled();
+      expect(releaseLeaseRecordedMock).not.toHaveBeenCalled();
       expect(client.issue.update).not.toHaveBeenCalled();
       // #1918 review: the revoked hand-off is marked non-deliverable so the
       // former destination stops receiving an actionable brief for an issue
@@ -813,7 +920,7 @@ describe("applyEscalationTransfer (#1917)", () => {
       expect(result).toEqual({ applied: false, reason: "assignment-revoked" });
       expect(addIssueLabelMock).not.toHaveBeenCalled();
       expect(removeIssueLabelMock).not.toHaveBeenCalled();
-      expect(releaseLeaseMock).not.toHaveBeenCalled();
+      expect(releaseLeaseRecordedMock).not.toHaveBeenCalled();
       expect(client.issue.update).not.toHaveBeenCalled();
     });
 
@@ -1607,7 +1714,7 @@ describe("applyEscalationTransfer (#1917)", () => {
       expect(result).toEqual({ applied: false, reason: "assignment-revoked" });
       expect(addIssueLabelMock).not.toHaveBeenCalled();
       expect(removeIssueLabelMock).not.toHaveBeenCalled();
-      expect(releaseLeaseMock).not.toHaveBeenCalled();
+      expect(releaseLeaseRecordedMock).not.toHaveBeenCalled();
       expect(client.issue.update).not.toHaveBeenCalled();
     });
 
@@ -1784,7 +1891,7 @@ describe("applyEscalationTransfer (#1917)", () => {
       });
       expect(addIssueLabelMock).not.toHaveBeenCalled();
       expect(removeIssueLabelMock).not.toHaveBeenCalled();
-      expect(releaseLeaseMock).not.toHaveBeenCalled();
+      expect(releaseLeaseRecordedMock).not.toHaveBeenCalled();
       expect(client.issue.update).not.toHaveBeenCalled();
       // The revoked row is terminal: it is not replaced, and the completion
       // is not recorded — the revocation already is the result.
@@ -2275,7 +2382,7 @@ describe("applyEscalationTransfer (#1917)", () => {
       expect(client.issue.update).not.toHaveBeenCalled();
       expect(client.issueLane.create).not.toHaveBeenCalled();
       expect(client.issueLifecycleEvent.create).not.toHaveBeenCalled();
-      expect(releaseLeaseMock).not.toHaveBeenCalled();
+      expect(releaseLeaseRecordedMock).not.toHaveBeenCalled();
     });
 
     it("refuses a target whose lane is not configured", async () => {
