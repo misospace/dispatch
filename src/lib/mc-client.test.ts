@@ -630,8 +630,9 @@ describe("claimWork", () => {
     expect(error).toBeInstanceOf(ClaimWorkClientError);
     const message = (error as Error).message;
     expect(message).toContain("takeover decision");
-    expect(message).toContain("strips the current owner");
-    // The parked-issue stranding must point at the operator clear, not a blind retry.
+    expect(message).toContain("removes the previous owner");
+    expect(message).toContain("lease");
+    // The shared tail must separate retry blockers from release blockers.
     expect(message).toContain("park");
     expect(message).toContain("operator");
     // The unclaim caveat must not present unclaim_issue as unconditionally available.

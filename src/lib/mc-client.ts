@@ -660,12 +660,13 @@ export async function claimWork(
       throw error;
     }
     const reason = error instanceof Error ? error.message : String(error);
-    // #1881 review: a forced retry strips the current owner, so retry guidance branches on force.
+    // #1881 review: a forced retry strips the current owner's label, not their
+    // lease, so retry guidance branches on force.
     const retryGuidance = options?.force
-      ? `Verify who holds the claim, then retry claim_work without force: the retry is an idempotent refresh when this attempt committed, and fails closed with 409 when another agent holds the claim or a live park blocks the retry. Re-running with force is a new takeover decision, not a safe replay: it strips the current owner's lease and ownership label. If a park blocks the retry, an operator must clear it first; until then the claim can be neither renewed nor released.`
-      : `Retry claim_work without force: the retry is an idempotent refresh when this attempt committed, and fails closed with 409 when another agent holds the claim.`;
+      ? `Verify who holds the claim, then retry claim_work without force: when this attempt committed, the retry is an idempotent refresh for the same agent. Re-running with force is a new takeover decision, not a safe replay. It removes the previous owner's ownership label but can leave their lease active, and that active lease refuses a later non-force retry with 409. If that happens, the server's refusal names the blocker. Weigh it before any further forced attempt.`
+      : `Retry claim_work without force: the retry is an idempotent refresh for the same agent when this attempt committed. If that retry is refused, the server's response names the blocker and the remedy.`;
     throw new DispatchClientError(
-      `Claim attempt for issue #${issueNumber} in ${repoFullName} failed: ${reason}. The client cannot prove the claim request did not commit server-side, so the issue may remain claimed by ${resolvedAgent}. ${retryGuidance} To release the claim, call unclaim_issue; after a failure that followed the ownership write, it may answer 409 (retained claim guard) or 400 (stale local mirror) until a claim_work retry for the same agent finishes.`,
+      `Claim attempt for issue #${issueNumber} in ${repoFullName} failed: ${reason}. The client cannot prove the claim request did not commit server-side, so the issue may remain claimed by ${resolvedAgent}. ${retryGuidance} To release the claim, call unclaim_issue. After a failure that followed the ownership write, it may answer 409 (retained claim guard) or 400 (stale local mirror) until a claim_work retry for the same agent finishes. A live park refuses that retry, not the release: unclaim does not consult the park, and the park refusal names the operator clear endpoint.`,
       error instanceof DispatchClientError ? error.statusCode : null,
     );
   }
