@@ -98,6 +98,28 @@ export interface AgentQueueFetchResult {
    * idle response). Empty in rebase-only intake, which serves no issue work.
    */
   escalations: PendingEscalation[];
+  /**
+   * The escalation briefs this poll could NOT load (#1918 review). The
+   * affected issues are deferred: they are dispatched neither as implement
+   * pickup nor as linked-PR follow-up, because the destination would claim
+   * an issue whose decision it never received and the claim would consume
+   * the hand-off for good. Null when every brief loaded.
+   */
+  escalationDeferral: EscalationDeferral | null;
+}
+
+/**
+ * #1918 review: the escalation briefs a poll could not load.
+ *
+ * `scope: "issues"` names the affected issues — exactly the loaded hand-offs
+ * whose consumption evidence could not be read. `scope: "all"` means the
+ * affected set is UNKNOWN (the hand-off read itself failed), so the poll
+ * dispatched no issue work at all.
+ */
+export interface EscalationDeferral {
+  scope: "issues" | "all";
+  /** The affected issues with their coordinates; empty when the set is unknown. */
+  issues: { issueId: string; repoFullName: string; issueNumber: number }[];
 }
 
 /**
@@ -150,15 +172,28 @@ export interface PendingEscalation {
  * whose repository was disabled) are excluded: the issue closed, so the
  * question is answered or moot, and delivery must not outlive it.
  *
- * A failed read must not break the poll: the queue degrades to today's
- * behavior (no brief) and the worker receives the item without one.
+ * #1918 review: the two reads are handled differently, because they fail
+ * differently. A brief that is not delivered is lost FOR GOOD the moment the
+ * destination claims the issue without it — the claim consumes the hand-off.
+ * So a failed read must not leave the affected issue dispatchable:
+ *
+ * - The consumption read fails: the affected set is known (the loaded
+ *   hand-offs), so exactly those issues are deferred for this poll — no
+ *   brief is delivered for them, and the next healthy poll delivers it.
+ * - The hand-off read fails: the affected set is UNKNOWN, so the poll fails
+ *   CLOSED for this identity and dispatches no issue work at all. The
+ *   exception is a MISSING TABLE (Prisma P2021): no hand-off row can exist
+ *   then, so no brief can be lost and the poll degrades to today's behavior.
+ *   A missing COLUMN (P2022) is NOT such an exception — the table and its
+ *   rows exist, so their briefs do too, and the poll still fails closed.
  */
 async function loadPendingEscalations(
   items: RankedIssue[],
   requestingAgentName: string,
-): Promise<PendingEscalation[]> {
+): Promise<{ escalations: PendingEscalation[]; deferral: EscalationDeferral | null }> {
+  let handoffs;
   try {
-    const handoffs = await prisma.escalationHandoff.findMany({
+    handoffs = await prisma.escalationHandoff.findMany({
       where: {
         identity: requestingAgentName,
         state: ESCALATION_HANDOFF_APPLIED,
@@ -181,20 +216,36 @@ async function loadPendingEscalations(
         appliedAt: true,
       },
     });
-
-    // Only the escalation identity's own hand-offs are delivered, and the
-    // transport needs the applied timestamp.
-    const addressed = handoffs.filter(
-      (row): row is typeof row & { appliedAt: Date } =>
-        row.identity === requestingAgentName && row.appliedAt !== null,
+  } catch (error) {
+    // #1918 review: the affected set is UNKNOWN — a brief may be owed for an
+    // issue this poll would dispatch — so the poll fails closed.
+    if (isPrismaSchemaError(error)) {
+      console.warn(
+        `[escalation-outcome] the escalation hand-off table does not exist; this poll carries no brief: ${errorMessage(error)}`,
+      );
+      return { escalations: [], deferral: null };
+    }
+    console.warn(
+      `[escalation-outcome] escalation hand-off read failed; this poll dispatches no issue work: ${errorMessage(error)}`,
     );
-    if (addressed.length === 0) return [];
+    return { escalations: [], deferral: { scope: "all", issues: [] } };
+  }
 
-    // #1918 review: only the DESTINATION's claim consumes — a later claim by
-    // another agent (an operator force-claim for someone else) must not
-    // suppress this identity's brief, the same agentName match the
-    // consumption mark's updateMany applies.
-    const consumed = await prisma.issueLifecycleEvent.findMany({
+  // Only the escalation identity's own hand-offs are delivered, and the
+  // transport needs the applied timestamp.
+  const addressed = handoffs.filter(
+    (row): row is typeof row & { appliedAt: Date } =>
+      row.identity === requestingAgentName && row.appliedAt !== null,
+  );
+  if (addressed.length === 0) return { escalations: [], deferral: null };
+
+  // #1918 review: only the DESTINATION's claim consumes — a later claim by
+  // another agent (an operator force-claim for someone else) must not
+  // suppress this identity's brief, the same agentName match the
+  // consumption mark's updateMany applies.
+  let consumed: { issueId: string }[];
+  try {
+    consumed = await prisma.issueLifecycleEvent.findMany({
       where: {
         OR: addressed.map((row) => ({
           issueId: row.issueId,
@@ -205,43 +256,72 @@ async function loadPendingEscalations(
       },
       select: { issueId: true },
     });
-    const consumedIssueIds = new Set(consumed.map((row) => row.issueId));
-
-    const pending: PendingEscalation[] = [];
-    for (const row of addressed) {
-      if (consumedIssueIds.has(row.issueId)) continue;
-      const handoff = toEscalationHandoffTransport(row);
-      if (!handoff) continue;
-      // #1918 review: the brief travels WITH its issue coordinates. A queued
-      // item already names the issue, but the idle response has no item —
-      // without them the destination could not tell which issue to open.
-      const located: EscalationHandoff = {
-        ...handoff,
-        repo: row.repoFullName,
-        issueNumber: row.issueNumber,
-      };
-      pending.push({
-        issueId: row.issueId,
-        repoFullName: row.repoFullName,
-        issueNumber: row.issueNumber,
-        escalation: located,
-      });
-    }
-
-    // The implement hand-out reads the brief off the queue item itself.
-    const byIssueId = new Map(pending.map((entry) => [entry.issueId, entry.escalation]));
-    for (const item of items) {
-      if (!item.issueId) continue;
-      const brief = byIssueId.get(item.issueId);
-      if (brief) item.escalation = brief;
-    }
-    return pending;
   } catch (error) {
+    // #1918 review: the consumption evidence could not be read, so a
+    // hand-off may already be consumed — and a claim on a brief-less issue
+    // consumes it for good. Defer exactly the loaded hand-offs' issues and
+    // deliver no brief this poll; the next healthy poll delivers it.
     console.warn(
-      `[escalation-outcome] escalation hand-off read failed; this poll carries no brief: ${error instanceof Error ? error.message : String(error)}`,
+      `[escalation-outcome] escalation consumption read failed; ${addressed.length} escalation(s) deferred: ${errorMessage(error)}`,
     );
-    return [];
+    return {
+      escalations: [],
+      deferral: {
+        scope: "issues",
+        issues: addressed.map((row) => ({
+          issueId: row.issueId,
+          repoFullName: row.repoFullName,
+          issueNumber: row.issueNumber,
+        })),
+      },
+    };
   }
+  const consumedIssueIds = new Set(consumed.map((row) => row.issueId));
+
+  const pending: PendingEscalation[] = [];
+  for (const row of addressed) {
+    if (consumedIssueIds.has(row.issueId)) continue;
+    const handoff = toEscalationHandoffTransport(row);
+    if (!handoff) continue;
+    // #1918 review: the brief travels WITH its issue coordinates. A queued
+    // item already names the issue, but the idle response has no item —
+    // without them the destination could not tell which issue to open.
+    const located: EscalationHandoff = {
+      ...handoff,
+      repo: row.repoFullName,
+      issueNumber: row.issueNumber,
+    };
+    pending.push({
+      issueId: row.issueId,
+      repoFullName: row.repoFullName,
+      issueNumber: row.issueNumber,
+      escalation: located,
+    });
+  }
+
+  // The implement hand-out reads the brief off the queue item itself.
+  const byIssueId = new Map(pending.map((entry) => [entry.issueId, entry.escalation]));
+  for (const item of items) {
+    if (!item.issueId) continue;
+    const brief = byIssueId.get(item.issueId);
+    if (brief) item.escalation = brief;
+  }
+  return { escalations: pending, deferral: null };
+}
+
+/**
+ * Whether the failure is a MISSING TABLE (Prisma P2021): the hand-off table
+ * does not exist, so no hand-off row — and therefore no brief — can exist.
+ * Detected defensively: the error may be any shape.
+ */
+function isPrismaSchemaError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null | undefined)?.code;
+  return code === "P2021";
+}
+
+/** The message of a failure, whatever shape it carries. */
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 /**
@@ -291,6 +371,7 @@ export async function fetchAgentQueueData(
       prFixItems: [],
       availableLanes,
       escalations: [],
+      escalationDeferral: null,
     };
   }
   const prFixLane = prFixLaneForRequest(resolvedLane);
@@ -324,6 +405,7 @@ export async function fetchAgentQueueData(
       // escalation brief: the destination identity receives it on its
       // ordinary poll (#1917 delivery scope).
       escalations: [],
+      escalationDeferral: null,
     };
   }
 
@@ -452,19 +534,34 @@ export async function fetchAgentQueueData(
   // before the admission annotation copies the items. #1918 review: the read
   // is by destination identity, so the returned list also covers escalated
   // issues the queue filters out — their brief is delivered by the caller.
-  const escalations = await loadPendingEscalations(rankedQueue, agentName);
+  const escalationLoad = await loadPendingEscalations(rankedQueue, agentName);
+  const escalations = escalationLoad.escalations;
+  const escalationDeferral = escalationLoad.deferral;
+  // #1918 review: an issue whose brief could not be loaded must not be
+  // dispatched — the destination would claim it without the decision, and
+  // that claim consumes the hand-off for good. The deferral covers the
+  // ranked queue (implement pickup) AND the full queue (the linked-PR
+  // follow-up hand-out, one of the paths the brief rides on). An unknown
+  // affected set dispatches no issue work at all.
+  const deferredIssueIds = new Set(escalationDeferral?.issues.map((entry) => entry.issueId) ?? []);
+  const dispatchQueue: RankedIssue[] =
+    escalationDeferral === null
+      ? rankedQueue
+      : escalationDeferral.scope === "all"
+        ? []
+        : rankedQueue.filter((item) => !item.issueId || !deferredIssueIds.has(item.issueId));
 
   // Attach park marks before admission annotation so they survive onto the
   // withheld entries (#1506, #1562). The marks are carried in every mode
   // except off.
   if (noPrMode !== "off") {
-    for (const item of rankedQueue) {
+    for (const item of dispatchQueue) {
       const park = item.issueId ? liveParks.get(item.issueId) : undefined;
       if (park) item.noPrConclusion = toNoPrConclusionMark(park);
     }
   }
   if (blockedMode !== "off") {
-    for (const item of rankedQueue) {
+    for (const item of dispatchQueue) {
       const park = item.issueId ? liveBlockedParks.get(item.issueId) : undefined;
       if (park) item.blockedExternalPark = toBlockedExternalParkMark(park, blockedThreshold);
     }
@@ -478,24 +575,25 @@ export async function fetchAgentQueueData(
   const prFixItems = prFixItemsRaw.map(toAgentQueuePrFixItem);
 
   if (admissionMode === "off") {
-    const conclusionWithheld = rankedQueue
+    const conclusionWithheld = dispatchQueue
       .filter(isWithheldByAnyPark)
       .map((item) => ({ ...item, claimable: false }));
     return {
       resolvedLane,
       laneValid: true,
       rankedQueue: conclusionWithheld.length
-        ? rankedQueue.filter((item) => !isWithheldByAnyPark(item))
-        : rankedQueue,
+        ? dispatchQueue.filter((item) => !isWithheldByAnyPark(item))
+        : dispatchQueue,
       // fullQueue feeds linked-PR follow-up routing, which is PR work and
       // was never gated by issue-side holds — parked issues stay visible to
       // it (#1506, mirroring the PR-fix precedent from admission).
-      fullQueue: rankedQueue,
+      fullQueue: dispatchQueue,
       withheldQueue: conclusionWithheld,
       admissionMode,
       prFixItems,
       availableLanes,
       escalations,
+      escalationDeferral,
     };
   }
 
@@ -505,12 +603,12 @@ export async function fetchAgentQueueData(
   const issueById = new Map<string, AdmissionIssueState>(
     filteredIssues.map((issue) => [issue.id, issue as unknown as AdmissionIssueState]),
   );
-  const rankedStates = rankedQueue
+  const rankedStates = dispatchQueue
     .map((item) => (item.issueId ? issueById.get(item.issueId) : undefined))
     .filter((state): state is AdmissionIssueState => state !== undefined);
   const runs = await loadAdmissionRuns(rankedStates);
 
-  const fullQueue: RankedIssue[] = rankedQueue.map((item) => {
+  const fullQueue: RankedIssue[] = dispatchQueue.map((item) => {
     const state = item.issueId ? issueById.get(item.issueId) : undefined;
     const admission = evaluateQueueAdmission(state ?? { labels: item.labels, title: item.title, body: null }, {
       mode: admissionMode,
@@ -539,6 +637,7 @@ export async function fetchAgentQueueData(
       prFixItems,
       availableLanes,
       escalations,
+      escalationDeferral,
     };
   }
 
@@ -562,5 +661,6 @@ export async function fetchAgentQueueData(
     prFixItems,
     availableLanes,
     escalations,
+    escalationDeferral,
   };
 }

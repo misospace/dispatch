@@ -166,6 +166,8 @@ vi.mock("@/lib/prisma", () => {
   return {
     prisma: {
       issue: { findMany: mocks.issueFindMany, findFirst: mocks.issueFindFirst },
+      // #1918: the escalation hand-off read; no hand-off row exists in these cases.
+      escalationHandoff: { findMany: async () => [] },
       noPrConclusion: {
         findMany: mocks.noPrConclusionFindMany,
         deleteMany: mocks.noPrConclusionDeleteMany,

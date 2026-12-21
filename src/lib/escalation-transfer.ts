@@ -59,6 +59,14 @@ export interface EscalationTransferClient {
   agentWork: {
     findMany: (args: any) => Promise<any[]>;
   };
+  /**
+   * #1918 review: the report's dedupe row. OPTIONAL — a client that does not
+   * carry the model keeps working, and the report route persists the
+   * completion on its own afterwards.
+   */
+  agentReportDedupe?: {
+    updateMany: (args: any) => Promise<any>;
+  };
   $transaction: <T>(fn: (tx: any) => Promise<T>) => Promise<T>;
 }
 
@@ -311,10 +319,20 @@ export async function applyEscalationTransfer(
       // re-assignment ends the hand-off — reinstalling the destination label
       // over the operator's decision would overwrite it.
       if (resumingIncomplete) {
+        const pendingRemovals = existing?.pendingRemovals ?? [];
+        const sourceLive = liveLabels.includes(sourceLabel);
+        const incomingLive = liveLabels.includes(incomingLabel);
         const revoked =
-          (existing?.incomingApplied === true && !liveLabels.includes(incomingLabel)) ||
-          (liveLabels.includes(sourceLabel) &&
-            !(existing?.pendingRemovals ?? []).includes(sourceLabel));
+          // The destination label the transfer installed is gone: somebody
+          // revoked the assignment after our write landed.
+          (existing?.incomingApplied === true && !incomingLive) ||
+          // The source label is live again while the row does not owe its
+          // removal: somebody re-granted it after our removal landed.
+          (sourceLive && !pendingRemovals.includes(sourceLabel)) ||
+          // The source label is gone while the row STILL owes its removal:
+          // our removal never ran, so somebody ELSE removed it — an operator
+          // revoked the assignment, and re-homing the item would overwrite it.
+          (!sourceLive && pendingRemovals.includes(sourceLabel) && !incomingLive);
         if (revoked) {
           return {
             complete: true,
@@ -384,6 +402,16 @@ export async function applyEscalationTransfer(
           try {
             for (const label of removals) {
               await removeIssueLabel(repoFullName, issueNumber, label);
+            }
+            // #1918 review: the removals landed. The progress is written on
+            // the caller's client, NOT the region's transaction handle: it
+            // must survive a later failure in the region, so a crash here
+            // never reads as an operator's revoke on the resume.
+            if (removals.length > 0) {
+              await recordEscalationHandoffProgress(prisma, row.id, {
+                pendingRemovals: [],
+                incomingApplied,
+              });
             }
             if (!incomingApplied) {
               await addIssueLabel(repoFullName, issueNumber, incomingLabel);
@@ -497,6 +525,24 @@ export async function applyEscalationTransfer(
           now,
           appendEscalationReportReceipt(carriedReceipts, reportReceipt),
         );
+        // #1918 review: the completion commits ATOMICALLY with the applied
+        // mark, on the report's own dedupe row: the hand-off row's receipts
+        // are capped and can be evicted, while the dedupe row lives as long
+        // as the duplicate detection that trusts it.
+        if (reportKey !== null && prisma.agentReportDedupe?.updateMany) {
+          await tx.agentReportDedupe.updateMany({
+            where: { agentName: sourceAgentName, idempotencyKey: reportKey },
+            data: {
+              escalationTransfer: {
+                applied: true,
+                lane,
+                identity: target.identity,
+                outgoingAgent: sourceAgentName,
+                resumed: resumingIncomplete,
+              },
+            },
+          });
+        }
       });
 
       return {

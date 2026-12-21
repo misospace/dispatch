@@ -614,15 +614,85 @@ describe("fetchAgentQueueData — the escalation hand-off (#1917)", () => {
     expect(r.rankedQueue[0].escalation).toBeUndefined();
   });
 
-  it("degrades to no brief when the hand-off read fails", async () => {
+  it("fails closed when the hand-off read fails", async () => {
+    // #1918 review: the affected set is UNKNOWN when the hand-off read
+    // fails — a brief may be owed for an issue this poll would dispatch —
+    // so the poll fails CLOSED: it dispatches no issue work at all. A claim
+    // on a brief-less issue would consume the hand-off for good.
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     escalationQueue();
-    mocks.escalationHandoffFindMany.mockRejectedValue(new Error("table missing"));
+    mocks.listQueuedPrFixItems.mockResolvedValue([{ id: "pf1" }]);
+    mocks.escalationHandoffFindMany.mockRejectedValue(new Error("connection reset"));
+
+    const r = await fetchAgentQueueData(params({ agentName: "beta" }));
+
+    expect(r.rankedQueue).toEqual([]);
+    expect(r.fullQueue).toEqual([]);
+    expect(r.escalations).toEqual([]);
+    expect(r.escalationDeferral).toEqual({ scope: "all", issues: [] });
+    // The PR-fix lane is a separate lane: the brief does not ride it, so it
+    // keeps serving.
+    expect(r.prFixItems).toEqual([{ id: "pf1" }]);
+    expect(warnSpy).toHaveBeenCalled();
+    warnSpy.mockRestore();
+  });
+
+  it("defers the hand-off's issue when the consumption read fails", async () => {
+    // #1918 review: the hand-off rows loaded, so the affected set is known:
+    // exactly those issues are deferred for this poll. The destination must
+    // not claim the issue without the brief — the claim would consume the
+    // hand-off for good — and the next healthy poll delivers the brief.
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    escalationQueue();
+    mocks.escalationHandoffFindMany.mockResolvedValue([handoffRow()]);
+    mocks.escalationFindMany.mockRejectedValue(new Error("claim table unavailable"));
+
+    const r = await fetchAgentQueueData(params({ agentName: "beta" }));
+
+    expect(r.rankedQueue.map((i) => i.issueId)).toEqual([]);
+    expect(r.fullQueue.map((i) => i.issueId)).toEqual([]);
+    expect(r.escalations).toEqual([]);
+    expect(r.escalationDeferral).toEqual({
+      scope: "issues",
+      issues: [{ issueId: "escalated-issue", repoFullName: "org/repo", issueNumber: 42 }],
+    });
+    expect(warnSpy).toHaveBeenCalled();
+    warnSpy.mockRestore();
+  });
+
+  it("defers only the affected issue when the consumption read fails", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mocks.findMany.mockResolvedValue([issue("escalated-issue"), issue("other")]);
+    mocks.buildAgentQueue.mockReturnValue([
+      { issueId: "escalated-issue", title: "#x", labels: [] },
+      { issueId: "other", title: "#y", labels: [] },
+    ]);
+    mocks.escalationHandoffFindMany.mockResolvedValue([handoffRow()]);
+    mocks.escalationFindMany.mockRejectedValue(new Error("claim table unavailable"));
+
+    const r = await fetchAgentQueueData(params({ agentName: "beta" }));
+
+    // The unrelated issue still dispatches; only the affected one waits.
+    expect(r.rankedQueue.map((i) => i.issueId)).toEqual(["other"]);
+    expect(r.fullQueue.map((i) => i.issueId)).toEqual(["other"]);
+    warnSpy.mockRestore();
+  });
+
+  it("degrades to today's behavior when the hand-off table does not exist", async () => {
+    // A schema error means no hand-off row can exist, so no brief can be
+    // lost: the queue keeps serving.
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    escalationQueue();
+    mocks.escalationHandoffFindMany.mockRejectedValue(
+      Object.assign(new Error("table does not exist"), { code: "P2021" }),
+    );
 
     const r = await fetchAgentQueueData(params({ agentName: "beta" }));
 
     expect(r.rankedQueue.map((i) => i.issueId)).toEqual(["escalated-issue"]);
-    expect(r.rankedQueue[0].escalation).toBeUndefined();
+    expect(r.fullQueue.map((i) => i.issueId)).toEqual(["escalated-issue"]);
+    expect(r.escalations).toEqual([]);
+    expect(r.escalationDeferral).toBeNull();
     expect(warnSpy).toHaveBeenCalled();
     warnSpy.mockRestore();
   });

@@ -12,7 +12,7 @@ import {
   type PrFixMergeConflictFlag,
 } from "@/lib/agent-task";
 import { isBacklogLane, prFixLaneForRequest } from "@/lib/lane-config";
-import { fetchAgentQueueData } from "@/lib/agent-queue-fetch";
+import { fetchAgentQueueData, type EscalationDeferral } from "@/lib/agent-queue-fetch";
 import { agentAlreadyHanded, agentHandoutToken, approvedAdvisoryMode, approvedAdvisoryRowHold, backfillPrFixClaimant, createLinkedPrFixItem, enforcePrFixHandoutLaneExclusivity, evaluatePrFixHandoutOwnership, handoutReceipt, hasInFlightRebaseHandout, isHeadRepoOfBaseRepo, isRebaseLaneAgent, isRebaseModelLaneAgent, linkedIssueEscalationClassified, linkedIssueEscalationClassifiedForModelPhase, linkedIssueEscalationClassifiedLocked, linkedIssueRowAbsent, newHandoutToken, normalizeQueueRepo, prFixOwnershipMode, readMergeConflictFlag, rebaseModelWorkerReachable, stampPrFixDispatch, storedEscalatedParentClass, withHandoutLaneExclusivityFence, withRebaseLaneAdmission, type LinkedIssueEscalationClassification, type PrFixQueueClient } from "@/lib/pr-fix-queue";
 import { prFixOwnershipEvidence } from "@/lib/pr-fix-ownership";
 import { fetchPullRequestLabels, fetchPullRequestHeadSha, fetchPullRequestHeadRepo } from "@/lib/github";
@@ -625,14 +625,23 @@ export async function GET(
   // brief for an issue this poll cannot hand out must not hide behind an
   // unrelated implement or follow-up task on every single poll.
   let pendingEscalationRefs: PendingEscalationRef[] = [];
+  // #1918 review: the escalation briefs this poll could not load, and the
+  // note that tells the worker why the affected issues were not dispatched.
+  let escalationDeferral: EscalationDeferral | null = null;
+  let escalationDeferralNote: string | null = null;
   const respond = (task: ReturnType<typeof createIdleTask> | ReturnType<typeof createImplementTask> | ReturnType<typeof createFollowupPrTask>) => {
     const withBriefs =
       task.type !== "idle" && pendingEscalationRefs.length > 0
         ? { ...task, pendingEscalations: pendingEscalationRefs }
         : task;
+    // The deferral rides EVERY response: a destination kept busy with other
+    // work must still learn that an escalated issue was withheld from it.
+    const withDeferral = escalationDeferral
+      ? { ...withBriefs, escalationDeferral: { ...escalationDeferral, note: escalationDeferralNote } }
+      : withBriefs;
     return NextResponse.json(exclusionVersion === "1"
-      ? { ...withBriefs, prFixExclusions: { version: 1, skipped: [...skipped.values()] } }
-      : withBriefs);
+      ? { ...withDeferral, prFixExclusions: { version: 1, skipped: [...skipped.values()] } }
+      : withDeferral);
   };
 
   // External grooming is retired. Reject before any candidate or queue reads.
@@ -660,7 +669,7 @@ export async function GET(
     } catch (error) {
       console.error("next-task capacity-handoff read failed; dispatching without capacity suppression:", error);
     }
-    const { laneValid, resolvedLane, rankedQueue, fullQueue, withheldQueue, admissionMode, prFixItems, availableLanes, escalations } =
+    const { laneValid, resolvedLane, rankedQueue, fullQueue, withheldQueue, admissionMode, prFixItems, availableLanes, escalations, escalationDeferral: deferral } =
       await fetchAgentQueueData({
         agentName,
         lane,
@@ -720,6 +729,19 @@ export async function GET(
     // answer is deterministic.
     const undeliveredEscalation = (): EscalationHandoff | undefined =>
       pendingEscalations.values().next().value;
+
+    // #1918 review: the escalation briefs this poll could not load. The
+    // affected issues were withheld from dispatch (the destination must not
+    // claim an issue whose decision it never received), so the worker is told
+    // how many and which — an unknown affected set is named as such.
+    escalationDeferral = deferral;
+    escalationDeferralNote = deferral === null
+      ? null
+      : deferral.scope === "all"
+        ? "escalation brief could not be loaded for an unknown number of issues: this poll dispatched no issue work"
+        : `escalation brief could not be loaded for ${deferral.issues.length} issue${deferral.issues.length === 1 ? "" : "s"} (${deferral.issues
+            .map((entry) => `${entry.repoFullName}#${entry.issueNumber}`)
+            .join(", ")}): they are deferred until the brief loads`;
 
     // #1532: how many REBASE candidates this poll could not hand out, and how
     // many of them were withheld because this client never declared the
@@ -1871,12 +1893,12 @@ export async function GET(
         .filter(Boolean)
         .join(" and ");
       return respond(
-        createIdleTask(`No work available (${[withheldNote, deferredNote, excludedNote, capacityNote, rebaseNote, rebaseModelNote, escalationNote].filter(Boolean).join("; ")})`, idleOptions),
+        createIdleTask(`No work available (${[withheldNote, deferredNote, excludedNote, capacityNote, rebaseNote, rebaseModelNote, escalationNote, escalationDeferralNote].filter(Boolean).join("; ")})`, idleOptions),
       );
     }
 
-    if (deferredNote || excludedNote || capacityNote || rebaseNote || rebaseModelNote || escalationNote) {
-      return respond(createIdleTask(`No work available (${[deferredNote, excludedNote, capacityNote, rebaseNote, rebaseModelNote, escalationNote].filter(Boolean).join("; ")})`, idleOptions));
+    if (deferredNote || excludedNote || capacityNote || rebaseNote || rebaseModelNote || escalationNote || escalationDeferralNote) {
+      return respond(createIdleTask(`No work available (${[deferredNote, excludedNote, capacityNote, rebaseNote, rebaseModelNote, escalationNote, escalationDeferralNote].filter(Boolean).join("; ")})`, idleOptions));
     }
 
     return respond(createIdleTask("No work available", idleOptions));

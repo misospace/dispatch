@@ -21,6 +21,8 @@ vi.mock("@/lib/prisma", () => ({
   prisma: {
     issue: { findMany: mocks.issueFindMany },
     prFixQueueItem: { findMany: mocks.prFixFindMany },
+    // #1918: the escalation hand-off read; no hand-off row exists in these cases.
+    escalationHandoff: { findMany: async () => [] },
     noPrConclusion: {
       findMany: mocks.noPrConclusionFindMany,
       deleteMany: mocks.noPrConclusionDeleteMany,

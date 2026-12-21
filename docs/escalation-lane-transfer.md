@@ -263,7 +263,9 @@ the original worker its live label would justify re-running the stale brief
  resolutions: the duplicate branch replays that stored result before it ever
  consults a hand-off row, so "this report's transfer completed" lives exactly
  as long as the duplicate detection that trusts it. A completion reached by a
- resume is persisted the same way.
+ resume is persisted the same way. The transfer writes that stored completion
+ in the same transaction as the applied mark, so the completion and the mark
+ appear together or not at all.
 
 Replay is scoped to the epoch, NOT to the brief text: the same question
 re-escalated under a FRESH key (the operator gave the item back to the
@@ -282,6 +284,20 @@ original worker and the worker escalated again) is a NEW transfer, with a new
  completion transaction died before the applied mark), replaying the original
  report refuses with `assignment-revoked` instead of reinstalling the
  destination label over the operator's decision.
+
+ The row records each step of the write, so the resume can tell its own work
+ from somebody else's. The transfer writes the progress "the removals landed"
+ right after the label removals succeed and before it adds the destination
+ label. That write stays outside the fenced transaction on purpose: the
+ progress must survive a later failure inside the write region.
+
+ With that progress in place, the resume refuses in three cases. The
+ destination label the transfer installed is gone. The source label is live
+ again while the row does not owe its removal. The source label is gone while
+ the row still owes its removal, which means somebody else removed it. In the
+ third case the assignment was revoked before the transfer wrote anything, so
+ the replay refuses with `assignment-revoked` instead of moving the item to
+ the escalation identity over the operator's decision.
 
 A hand-off is CONSUMED when the escalation identity acquires the claim. The
 transfer installs the destination's `agent/<identity>` label, so that claim
@@ -325,9 +341,21 @@ full brief (the same bounded block: decision, alternatives, evidence,
 work-completed, lane, identity) with REQUIRED coordinates. The destination
 may not be able to claim the oldest issue at all, so a later escalation listed
 without its decision text would stay unreadable while the oldest one holds;
-every entry must therefore be self-contained. The listing is scope-identical
-to the brief itself: the destination identity's own, unconsumed, open-issue
-hand-offs only.
+ every entry must therefore be self-contained. The listing is scope-identical
+ to the brief itself: the destination identity's own, unconsumed, open-issue
+ hand-offs only.
+
+ A brief that is never delivered is lost for good as soon as the destination
+ claims the issue, because that claim consumes the hand-off. So a poll that
+ cannot load a brief does not dispatch the affected issue. If the consumption
+ evidence cannot be read, the affected issues are exactly the loaded hand-offs,
+ and the poll defers them. If the hand-off read itself fails, the affected set
+ is unknown, so the poll dispatches no issue work at all for that identity. A
+ missing hand-off table is the one exception: no hand-off row can exist then,
+ so no brief can be lost and the poll keeps today's behavior. The response
+ names the deferral in `escalationDeferral`, with the affected issues when they
+ are known.
+
 
 ## What is deliberately NOT touched
 
@@ -358,6 +386,9 @@ The transfer refuses rather than half-applies:
 | The target's lane is not configured | `applied: false`, reason `lane-not-configured` |
  | A retried report faces another report's PENDING hand-off | `applied: false`, reason `no-pending-transfer` |
 | An operator revoked or re-granted the assignment after the transfer's forge writes | `applied: false`, reason `assignment-revoked` — the resume is fenced to the epoch its row records, so a replay cannot reinstall the destination label |
+| An operator revoked the assignment before the transfer wrote anything | `applied: false`, reason `assignment-revoked` — the source label is gone while the row still owes its removal, so the resume does not move the item over that decision |
+| The escalation brief cannot be loaded for an issue | the issue is deferred for that poll (`escalationDeferral`), and no brief is delivered for it |
+| The hand-off read fails, so the affected set is unknown | the poll dispatches no issue work at all for that identity (`escalationDeferral`) |
 
 A refused transfer never fails the report: the run stays recorded and the
 response carries the refusal in `escalationTransfer`. A report that names an
@@ -379,4 +410,4 @@ outcome" — never a wait for a particular release.
 | Endpoint | Method | Purpose |
 |---|---|---|
 | `/api/agents/{agentName}/tasks/report` | POST | Report the `escalated` outcome with the bounded brief. |
-| `/api/agents/{agentName}/next-task` | GET | Pick up the transferred item; the `implement` hand-out, a `followup-pr` hand-out for the same issue, and an otherwise-`idle` poll all carry the `escalation` block (with its issue coordinates) for the destination identity. Every response — idle or not — also lists every unconsumed hand-off in `pendingEscalations`, each entry carrying its own full brief. |
+| `/api/agents/{agentName}/next-task` | GET | Pick up the transferred item; the `implement` hand-out, a `followup-pr` hand-out for the same issue, and an otherwise-`idle` poll all carry the `escalation` block (with its issue coordinates) for the destination identity. Every response — idle or not — also lists every unconsumed hand-off in `pendingEscalations`, each entry carrying its own full brief. When a brief cannot be loaded, the response names the deferral in `escalationDeferral`. |

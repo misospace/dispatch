@@ -5449,4 +5449,43 @@ describe("GET next-task escalation-brief delivery (#1917 review)", () => {
     expect(body.reason).toContain("org/repo#42");
     expect(body.reason).toContain("org/repo#43");
   });
+
+  it("defers the escalated issue and says so when the consumption read fails (#1918 review)", async () => {
+    // The hand-off loaded, so the affected issue is known — but its
+    // consumption evidence could not be read. The issue must not be handed
+    // out without the brief: the claim would consume the hand-off for good.
+    liveHandoff();
+    mocks.lifecycleEventFindMany.mockRejectedValueOnce(new Error("claim table unavailable"));
+    mocks.issueFindMany.mockResolvedValue([independentIssue(42)]);
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.escalation).toBeUndefined();
+    expect(body.reason).toContain("escalation brief could not be loaded");
+    expect(body.reason).toContain("org/repo#42");
+    expect(body.escalationDeferral).toEqual({
+      scope: "issues",
+      issues: [{ issueId: "issue-42", repoFullName: "org/repo", issueNumber: 42 }],
+      note: expect.stringContaining("escalation brief could not be loaded"),
+    });
+  });
+
+  it("dispatches no issue work and says so when the hand-off read fails (#1918 review)", async () => {
+    // The affected set is unknown, so the poll fails closed: no issue work
+    // is dispatched and the worker is told why.
+    mocks.escalationHandoffFindMany.mockRejectedValueOnce(new Error("connection reset"));
+    mocks.issueFindMany.mockResolvedValue([independentIssue(42)]);
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.reason).toContain("escalation brief could not be loaded");
+    expect(body.reason).toContain("no issue work");
+    expect(body.escalationDeferral).toEqual({
+      scope: "all",
+      issues: [],
+      note: expect.stringContaining("escalation brief could not be loaded"),
+    });
+  });
 });

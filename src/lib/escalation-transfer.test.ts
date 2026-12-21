@@ -87,9 +87,16 @@ interface FakePrismaClient {
     update: Mock;
     updateMany: Mock;
   };
+  agentReportDedupe: { updateMany: Mock };
   lease: { findMany: Mock };
   agentWork: { findMany: Mock };
   $transaction: Mock;
+  /**
+   * How many transactions were open when each dedupe write ran. The
+   * completion must commit ATOMICALLY with the applied mark, so this must
+   * be greater than zero.
+   */
+  dedupeWriteDepths: number[];
 }
 
 /** The hand-off row the fake store keeps, so a retry can resume it. */
@@ -102,6 +109,8 @@ function fakePrisma(
   } = {},
 ): FakePrismaClient {
   const handoff = { id: "handoff-1", ...(options.handoff ?? {}) };
+  const dedupeWriteDepths: number[] = [];
+  let openTransactions = 0;
   const client: FakePrismaClient = {
     issue: {
       findUnique: vi.fn().mockResolvedValue(issue),
@@ -122,6 +131,13 @@ function fakePrisma(
       }),
       updateMany: vi.fn().mockResolvedValue({ count: 0 }),
     },
+    // #1918 review: the completion is stored on the report's dedupe row.
+    agentReportDedupe: {
+      updateMany: vi.fn().mockImplementation(async () => {
+        dedupeWriteDepths.push(openTransactions);
+        return { count: 1 };
+      }),
+    },
     lease: {
       findMany: vi.fn().mockResolvedValue(options.leases ?? []),
     },
@@ -129,8 +145,16 @@ function fakePrisma(
       findMany: vi.fn().mockResolvedValue(options.agentWork ?? []),
     },
     $transaction: vi.fn(),
+    dedupeWriteDepths,
   };
-  client.$transaction.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) => fn(client));
+  client.$transaction.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) => {
+    openTransactions += 1;
+    try {
+      return await fn(client);
+    } finally {
+      openTransactions -= 1;
+    }
+  });
   return client;
 }
 
@@ -407,6 +431,9 @@ describe("applyEscalationTransfer (#1917)", () => {
 
     it("finishes a half-applied hand-off on the retry", async () => {
       // The outgoing label is already gone and the incoming one never landed.
+      // The row records the removals as LANDED (the staged progress write
+      // inside the write region), so their absence is this transfer's own
+      // removal and not an operator's revoke.
       getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress"]);
       const client = fakePrisma(
         { id: "issue-1", state: "open" },
@@ -419,7 +446,7 @@ describe("applyEscalationTransfer (#1917)", () => {
             lane: "frontier",
             briefDigest: digestOf(BRIEF),
             state: "pending",
-            pendingRemovals: ["agent/alpha"],
+            pendingRemovals: [],
             incomingApplied: false,
             appliedAt: null,
             consumedAt: null,
@@ -434,6 +461,76 @@ describe("applyEscalationTransfer (#1917)", () => {
       // The removal already landed, so only the incoming label is written.
       expect(removeIssueLabelMock).not.toHaveBeenCalled();
       expect(addIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/beta");
+      expect(client.issueLifecycleEvent.create).toHaveBeenCalledTimes(1);
+    });
+
+    it("refuses a resume whose row still owes the source label's removal (#1918 review)", async () => {
+      // The row still owes the source label's removal, so the label's
+      // absence is NOT this transfer's removal: somebody else removed it.
+      // The assignment was revoked before the transfer wrote, and the resume
+      // must not re-home the item on the escalation identity over that
+      // decision.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            state: "pending",
+            pendingRemovals: ["agent/alpha"],
+            incomingApplied: false,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, { resumeOnly: true, reportKey: "key-1" });
+
+      expect(result).toEqual({ applied: false, reason: "assignment-revoked" });
+      expect(removeIssueLabelMock).not.toHaveBeenCalled();
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+      expect(releaseLeaseMock).not.toHaveBeenCalled();
+      expect(client.issue.update).not.toHaveBeenCalled();
+    });
+
+    it("completes a resume whose destination label is live but unrecorded (#1918 review)", async () => {
+      // The destination label landed even though the row does not record it
+      // as applied: the resume completes the transfer WITHOUT re-adding the
+      // label.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/beta"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            state: "pending",
+            pendingRemovals: ["agent/alpha"],
+            incomingApplied: false,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, { resumeOnly: true, reportKey: "key-1" });
+
+      expect(result.applied).toBe(true);
+      expect(result.resumed).toBe(true);
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+      expect(removeIssueLabelMock).not.toHaveBeenCalled();
       expect(client.issueLifecycleEvent.create).toHaveBeenCalledTimes(1);
     });
 
@@ -523,7 +620,9 @@ describe("applyEscalationTransfer (#1917)", () => {
 
     it("finishes its own pending hand-off when the retry carries the matching key", async () => {
       // The epoch-matched resume stays available: the report that wrote the
-      // row may still finish the transfer it started.
+      // row may still finish the transfer it started. The row records the
+      // removals as landed, so the missing source label is this transfer's
+      // own removal.
       getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress"]);
       const client = fakePrisma(
         { id: "issue-1", state: "open" },
@@ -537,7 +636,7 @@ describe("applyEscalationTransfer (#1917)", () => {
             briefDigest: digestOf(BRIEF),
             reportKey: "key-1",
             state: "pending",
-            pendingRemovals: ["agent/alpha"],
+            pendingRemovals: [],
             incomingApplied: false,
             appliedAt: null,
             consumedAt: null,
@@ -904,6 +1003,9 @@ describe("applyEscalationTransfer (#1917)", () => {
     });
 
     it("refuses a resumed hand-off when a third agent took the issue", async () => {
+      // #1918 review: the row still owes the source label's removal and the
+      // source label is gone, so the assignment was revoked before the
+      // transfer wrote — the resume refuses before it can re-home the item.
       getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/delta"]);
       const client = fakePrisma(
         { id: "issue-1", state: "open" },
@@ -917,6 +1019,37 @@ describe("applyEscalationTransfer (#1917)", () => {
             briefDigest: digestOf(BRIEF),
             state: "pending",
             pendingRemovals: ["agent/alpha"],
+            incomingApplied: false,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, { resumeOnly: true });
+
+      expect(result).toEqual({ applied: false, reason: "assignment-revoked" });
+      expect(removeIssueLabelMock).not.toHaveBeenCalled();
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+    });
+
+    it("refuses a resumed hand-off when a third agent took the item after the removals landed", async () => {
+      // The removals landed, so the missing source label is this transfer's
+      // own removal and the revoke fence does not fire: the third agent's
+      // assignment is what refuses the resume.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/delta"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            state: "pending",
+            pendingRemovals: [],
             incomingApplied: false,
             appliedAt: null,
             consumedAt: null,
@@ -1012,8 +1145,63 @@ describe("applyEscalationTransfer (#1917)", () => {
       expect(result.applied).toBe(true);
       const progress = client.escalationHandoff.update.mock.calls
         .map((call: any) => call[0].data)
-        .find((data: any) => data.state === undefined && data.pendingRemovals !== undefined);
+        .filter((data: any) => data.state === undefined && data.pendingRemovals !== undefined)
+        .at(-1);
       expect(progress).toEqual({ pendingRemovals: [], incomingApplied: true });
+    });
+
+    it("records that the removals landed before the destination label was added (#1918 review)", async () => {
+      // The staged progress write: the removals landed, the destination label
+      // has not. A crash between the two must not leave the row claiming the
+      // removal is still owed — the resume would read the missing source
+      // label as an operator's revoke.
+      const client = fakePrisma({ id: "issue-1", state: "open" });
+
+      await transfer(client, { reportKey: "key-1" });
+
+      const staged = client.escalationHandoff.update.mock.calls
+        .map((call: any) => call[0].data)
+        .find((data: any) => data.state === undefined && data.pendingRemovals !== undefined);
+      expect(staged).toEqual({ pendingRemovals: [], incomingApplied: false });
+      // The progress landed before the destination label was written.
+      const stagedOrder = client.escalationHandoff.update.mock.invocationCallOrder[0];
+      expect(stagedOrder).toBeLessThan(addIssueLabelMock.mock.invocationCallOrder[0]);
+    });
+
+    it("writes the completion onto the report's dedupe row with the applied mark (#1918 review)", async () => {
+      // The completion commits ATOMICALLY with the applied mark: the
+      // hand-off row's receipts are capped and can be evicted, while the
+      // dedupe row lives exactly as long as the duplicate detection.
+      const client = fakePrisma({ id: "issue-1", state: "open" });
+
+      const result = await transfer(client, { reportKey: "key-1" });
+
+      expect(result.applied).toBe(true);
+      expect(client.agentReportDedupe.updateMany).toHaveBeenCalledTimes(1);
+      expect(client.agentReportDedupe.updateMany).toHaveBeenCalledWith({
+        where: { agentName: "alpha", idempotencyKey: "key-1" },
+        data: {
+          escalationTransfer: {
+            applied: true,
+            lane: "frontier",
+            identity: "beta",
+            outgoingAgent: "alpha",
+            resumed: false,
+          },
+        },
+      });
+      // The write joined the completion transaction, so it commits with the
+      // applied mark.
+      expect(client.dedupeWriteDepths).toEqual([1]);
+    });
+
+    it("does not write a dedupe completion for a report without a key", async () => {
+      const client = fakePrisma({ id: "issue-1", state: "open" });
+
+      const result = await transfer(client);
+
+      expect(result.applied).toBe(true);
+      expect(client.agentReportDedupe.updateMany).not.toHaveBeenCalled();
     });
   });
 

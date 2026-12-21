@@ -65,6 +65,8 @@ vi.mock("@/lib/prisma", () => {
         deleteMany: mocks.noPrConclusionDeleteMany,
       },
       groomingRun: { findMany: mocks.groomingRunFindMany },
+      // #1918: the escalation hand-off read; no hand-off row exists in these cases.
+      escalationHandoff: { findMany: async () => [] },
       prFixQueueItem,
       prFixHistory: { create: mocks.prFixHistoryCreate },
       // #1503: the non-rebase hand-out now runs inside the issuance fence's
