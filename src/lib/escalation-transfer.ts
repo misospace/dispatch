@@ -14,6 +14,7 @@ import {
   markEscalationHandoffApplied,
   readEscalationHandoff,
   recordEscalationHandoffProgress,
+  recordEscalationIncomingAddAttempt,
   recordEscalationRemovalAttempt,
   writeEscalationHandoff,
   type EscalationHandoffClient,
@@ -331,6 +332,7 @@ export async function applyEscalationTransfer(
       if (resumingIncomplete) {
         const pendingRemovals = existing?.pendingRemovals ?? [];
         const attemptedRemovals = existing?.removalsAttempted ?? [];
+        const attemptedIncomingAdd = existing?.incomingAddAttempted === true;
         const sourceLive = liveLabels.includes(sourceLabel);
         const incomingLive = liveLabels.includes(incomingLabel);
         const revoked =
@@ -349,7 +351,18 @@ export async function applyEscalationTransfer(
           (!sourceLive &&
             pendingRemovals.includes(sourceLabel) &&
             !incomingLive &&
-            !attemptedRemovals.includes(sourceLabel));
+            !attemptedRemovals.includes(sourceLabel)) ||
+          // #1918 review: the destination add was ATTEMPTED but never
+          // CONFIRMED landed, and the label is absent now. The confirmation
+          // write runs after the forge call, so a crash between the add
+          // landing and that write leaves this exact shape — and the first
+          // clause, keyed on the confirmation, cannot see the operator's
+          // revoke. The attempt marker is the durable fact that survives the
+          // crash: an attempted-but-unconfirmed add whose label is now gone
+          // is an operator's revoke, so the resume must NOT reinstall it.
+          (attemptedIncomingAdd &&
+            existing?.incomingApplied !== true &&
+            !incomingLive);
         if (revoked) {
           return {
             complete: true,
@@ -419,6 +432,9 @@ export async function applyEscalationTransfer(
         completedReportReceipts: carriedReceipts,
         pendingRemovals: removals,
         incomingApplied,
+        // #1918 review: a resume of THIS report's own incomplete hand-off must
+        // not spend the destination's already-recorded consumption mark again.
+        preserveConsumedAt: resumingIncomplete,
       });
 
       // The label writes run inside ONE fenced region: the guard check and
@@ -453,6 +469,12 @@ export async function applyEscalationTransfer(
               });
             }
             if (!incomingApplied) {
+              // #1918 review: the attempt is durable BEFORE the add, exactly
+              // like the removal marker. If the add lands and a crash loses the
+              // confirmation write below, the resume's revoke fence still knows
+              // this transfer reached the add and must not reinstall the
+              // destination label over an operator's revoke.
+              await recordEscalationIncomingAddAttempt(prisma, row.id);
               await addIssueLabel(repoFullName, issueNumber, incomingLabel);
               // #1918 review: the destination's label landed, so the row is
               // DELIVERABLE from here on: the brief must reach the
@@ -635,6 +657,11 @@ async function recordRemainingProgress(
     await recordEscalationHandoffProgress(prisma, id, {
       pendingRemovals,
       incomingApplied: liveLabels.includes(incomingLabel),
+      // #1918 review: the add either landed or it did not. When it did not,
+      // the attempt marker must be cleared so the retry re-adds the
+      // destination label instead of the revoke fence mistaking a failed add
+      // for an operator's revoke; when it landed, both markers agree.
+      incomingAddAttempted: liveLabels.includes(incomingLabel),
     });
   } catch (error) {
     console.warn(

@@ -70,6 +70,15 @@ export interface EscalationHandoffRow {
   /** The labels whose removal the transfer ATTEMPTED before the forge call (#1918). */
   removalsAttempted?: string[];
   /**
+   * Whether the transfer ATTEMPTED to add the destination's `agent/*` label,
+   * recorded BEFORE the add (#1918 review). Distinct from `incomingApplied`
+   * (the add is CONFIRMED landed): the confirmation write runs after the forge
+   * call, so a crash between the two leaves the label on the forge while the
+   * row still says it never landed. The attempt marker closes the window the
+   * revoke fence cannot otherwise see — see the resume's revoke clause.
+   */
+  incomingAddAttempted: boolean;
+  /**
    * Whether the destination's `agent/*` label landed on the forge. The brief
    * is DELIVERABLE from that moment on — not only once the transfer's final
    * local transaction commits (#1918 review).
@@ -172,6 +181,15 @@ export async function writeEscalationHandoff(
     pendingRemovals: string[];
     /** Whether the destination's agent/* label already landed on the forge. */
     incomingApplied: boolean;
+    /**
+     * Whether this write RESUMES the row's own incomplete hand-off rather
+     * than starting a new escalation (#1918 review). A resume PRESERVES the
+     * `consumedAt` mark — the destination already acquired the claim, so the
+     * brief must not become deliverable again on a retry. A new escalation
+     * (or a replacement) resets it: a fresh brief is owed, and the earlier
+     * hand-off's consumption must not ride along.
+     */
+    preserveConsumedAt?: boolean;
   },
 ): Promise<EscalationHandoffRow> {
   const row = await client.escalationHandoff.upsert({
@@ -196,6 +214,7 @@ export async function writeEscalationHandoff(
       // A (re)written row has attempted nothing yet: the attempt marker is
       // written inside the write region, before each forge call.
       removalsAttempted: [],
+      incomingAddAttempted: false,
       incomingApplied: input.incomingApplied,
       appliedAt: null,
       consumedAt: null,
@@ -219,9 +238,12 @@ export async function writeEscalationHandoff(
       // A replacement has attempted nothing: the marker describes the
       // CURRENT transfer generation's attempts only.
       removalsAttempted: [],
+      incomingAddAttempted: false,
       incomingApplied: input.incomingApplied,
       appliedAt: null,
-      consumedAt: null,
+      // A resume keeps the destination's consumption mark (the brief was
+      // already spent); a new escalation owes a fresh brief, so it resets.
+      consumedAt: input.preserveConsumedAt ? undefined : null,
     },
   });
   return row as EscalationHandoffRow;
@@ -257,22 +279,59 @@ export async function recordEscalationRemovalAttempt(
 }
 
 /**
+ * Record that the transfer ATTEMPTED the destination label's add, BEFORE the
+ * forge call (#1918 review).
+ *
+ * The mirror image of the removal-attempt marker. `incomingApplied` is the
+ * CONFIRMATION that the label landed, written after the forge call; a crash
+ * between the add landing and that confirmation left the destination's label
+ * on the forge while the row still claimed it never landed. The resume's
+ * revoke fence keys its "the label we installed is gone" arm on
+ * `incomingApplied`, so with the confirmation lost it could not see an
+ * operator's revoke and re-installed the destination label over it.
+ *
+ * The attempt marker is the durable fact that survives that crash: a resume
+ * that sees the add ATTEMPTED but unconfirmed and the label now absent reads
+ * it as an operator's revoke, not its own unfinished work.
+ */
+export async function recordEscalationIncomingAddAttempt(
+  client: EscalationHandoffClient,
+  id: string,
+): Promise<void> {
+  await client.escalationHandoff.update({
+    where: { id },
+    data: { incomingAddAttempted: true },
+  });
+}
+
+/**
  * Record what landed on the forge, so a retry knows exactly what is left.
  *
  * The progress is written IMMEDIATELY after each forge call: it is a fact
  * about the forge, not about a database transaction, so it must survive a
- * crash between two label writes.
+ * crash between two label writes. `incomingAddAttempted` is reconciled here
+ * only when the caller passes it: the failure path re-derives it from the
+ * live labels (a failed add means the add did not land, so a retry may re-add
+ * without the revoke fence mistaking it for an operator's revoke), while the
+ * success writes leave it untouched.
  */
 export async function recordEscalationHandoffProgress(
   client: EscalationHandoffClient,
   id: string,
-  progress: { pendingRemovals: string[]; incomingApplied: boolean },
+  progress: {
+    pendingRemovals: string[];
+    incomingApplied: boolean;
+    incomingAddAttempted?: boolean;
+  },
 ): Promise<void> {
   await client.escalationHandoff.update({
     where: { id },
     data: {
       pendingRemovals: progress.pendingRemovals,
       incomingApplied: progress.incomingApplied,
+      ...(progress.incomingAddAttempted === undefined
+        ? {}
+        : { incomingAddAttempted: progress.incomingAddAttempted }),
     },
   });
 }

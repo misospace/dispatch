@@ -10,6 +10,7 @@ import {
   markEscalationHandoffConsumed,
   readEscalationHandoff,
   recordEscalationHandoffProgress,
+  recordEscalationIncomingAddAttempt,
   recordEscalationRemovalAttempt,
   toEscalationHandoffTransport,
   writeEscalationHandoff,
@@ -164,6 +165,72 @@ describe("the escalation hand-off store (#1917)", () => {
       // Both branches: the marker describes the CURRENT generation only.
       expect(upsert.mock.calls[0][0].create.removalsAttempted).toEqual([]);
       expect(upsert.mock.calls[0][0].update.removalsAttempted).toEqual([]);
+    });
+
+    it("starts a written or replaced row with the add attempt cleared (#1918 review)", async () => {
+      const { client } = fakeClient();
+      const upsert = vi.fn().mockResolvedValue({ id: "handoff-1" });
+      (client.escalationHandoff as any).upsert = upsert;
+
+      await writeEscalationHandoff(client, {
+        issueId: "issue-1",
+        repoFullName: "org/repo",
+        issueNumber: 42,
+        sourceAgentName: "alpha",
+        target: "design-review-lane",
+        identity: "beta",
+        lane: "frontier",
+        brief: BRIEF,
+        briefDigest: escalationBriefDigest(BRIEF, "alpha"),
+        reportKey: "key-1",
+        completedReportReceipts: [],
+        pendingRemovals: ["agent/alpha"],
+        incomingApplied: false,
+      });
+
+      // Both branches: like the removal marker, the add-attempt describes the
+      // CURRENT generation only, so a fresh hand-off owes a fresh add.
+      expect(upsert.mock.calls[0][0].create.incomingAddAttempted).toBe(false);
+      expect(upsert.mock.calls[0][0].update.incomingAddAttempted).toBe(false);
+    });
+
+    it("keeps the consumption mark on a resume and resets it for a new escalation (#1918 review)", async () => {
+      const { client } = fakeClient();
+      const upsert = vi.fn().mockResolvedValue({ id: "handoff-1" });
+      (client.escalationHandoff as any).upsert = upsert;
+
+      const base = {
+        issueId: "issue-1",
+        repoFullName: "org/repo",
+        issueNumber: 42,
+        sourceAgentName: "alpha",
+        target: "design-review-lane",
+        identity: "beta",
+        lane: "frontier",
+        brief: BRIEF,
+        briefDigest: escalationBriefDigest(BRIEF, "alpha"),
+        completedReportReceipts: [],
+        pendingRemovals: [] as string[],
+        incomingApplied: true,
+      };
+
+      // A resume leaves consumedAt untouched (undefined => Prisma keeps it),
+      // so a destination that already claimed cannot be handed the brief twice.
+      await writeEscalationHandoff(client, { ...base, reportKey: "key-1", preserveConsumedAt: true });
+      expect(upsert.mock.calls[0][0].update.consumedAt).toBeUndefined();
+
+      // A new escalation (or replacement) resets it: the fresh brief is owed.
+      await writeEscalationHandoff(client, { ...base, reportKey: "key-2" });
+      expect(upsert.mock.calls[1][0].update.consumedAt).toBeNull();
+    });
+
+    it("records the destination add attempt on the row (#1918 review)", async () => {
+      const { client } = fakeClient();
+      await recordEscalationIncomingAddAttempt(client, "handoff-1");
+      expect(client.escalationHandoff.update).toHaveBeenCalledWith({
+        where: { id: "handoff-1" },
+        data: { incomingAddAttempted: true },
+      });
     });
   });
 
@@ -337,6 +404,7 @@ describe("the escalation hand-off store (#1917)", () => {
       briefDigest: "digest",
       state: ESCALATION_HANDOFF_APPLIED,
       pendingRemovals: [],
+      incomingAddAttempted: false,
       incomingApplied: true,
       appliedAt: new Date(),
       consumedAt: null,

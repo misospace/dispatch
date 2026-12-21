@@ -614,6 +614,119 @@ describe("applyEscalationTransfer (#1917)", () => {
       expect(addIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/beta");
     });
 
+    it("refuses a resume whose attempted destination add no longer landed (#1918 review)", async () => {
+      // The transfer reached the destination add (the attempt marker landed)
+      // but crashed before the confirmation write, so the row still claims the
+      // label never applied. An operator then removed the label that HAD
+      // landed. The confirmation-keyed revoke arm cannot see it, but the
+      // attempt marker can: an attempted-but-unconfirmed add whose label is
+      // gone now is an operator's revoke, so the resume must NOT reinstall it.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            state: "pending",
+            pendingRemovals: [],
+            removalsAttempted: ["agent/alpha"],
+            incomingAddAttempted: true,
+            incomingApplied: false,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, { resumeOnly: true, reportKey: "key-1" });
+
+      expect(result).toEqual({ applied: false, reason: "assignment-revoked" });
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+      expect(releaseLeaseMock).not.toHaveBeenCalled();
+      expect(client.issue.update).not.toHaveBeenCalled();
+    });
+
+    it("re-adds the destination label when a failed add cleared the attempt marker (#1918 review)", async () => {
+      // The add call itself failed, so recordRemainingProgress cleared the
+      // attempt marker: the destination label never landed and no operator was
+      // involved. The resume must still finish the transfer, not read the
+      // absence as a revoke.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            state: "pending",
+            pendingRemovals: [],
+            removalsAttempted: ["agent/alpha"],
+            incomingAddAttempted: false,
+            incomingApplied: false,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, { resumeOnly: true, reportKey: "key-1" });
+
+      expect(result.applied).toBe(true);
+      expect(result.resumed).toBe(true);
+      expect(addIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/beta");
+    });
+
+    it("does not re-spend a consumed hand-off when the same report resumes (#1918 review)", async () => {
+      // The forge writes landed and the destination claimed the item (the
+      // consumption mark is set), but the transfer's final local transaction
+      // failed. The same report's retry resumes the transfer; it must NOT
+      // clear the consumption mark, or the brief becomes deliverable again to
+      // an identity that already acquired the claim.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/beta"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            state: "pending",
+            pendingRemovals: [],
+            removalsAttempted: ["agent/alpha"],
+            incomingAddAttempted: true,
+            incomingApplied: true,
+            appliedAt: null,
+            consumedAt: new Date(),
+          },
+        },
+      );
+
+      const result = await transfer(client, { resumeOnly: true, reportKey: "key-1" });
+
+      expect(result.applied).toBe(true);
+      expect(result.resumed).toBe(true);
+      // The destination label already landed, so no forge add runs again.
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+      // The resume's write PRESERVES consumedAt (undefined => Prisma keeps it).
+      const update = client.escalationHandoff.upsert.mock.calls[0][0].update;
+      expect(update.consumedAt).toBeUndefined();
+    });
+
     it("keeps the attempt marker inert once the removal is no longer owed, and the retry still finishes (#1918 review)", async () => {
       // The removal landed and the marker is durable, but the add failed:
       // recordRemainingProgress re-derives the plan (the removal is no longer

@@ -276,6 +276,13 @@ model EscalationHandoff {
   // lost by a crash" from "an operator removed the label", so a resume never
   // reads the transfer's own removal as a revoke. A replacement row resets it.
   removalsAttempted      String[] @default([])
+  // The destination agent/* label ADD the transfer ATTEMPTED before the forge
+  // call (#1918 review): the mirror of removalsAttempted. incomingApplied
+  // confirms the add LANDED and is written AFTER the forge call, so a crash
+  // between the add landing and that confirmation left the label live while
+  // the row claimed it never landed, and a resume re-installed it over an
+  // operator's revoke. This marker survives the crash so the resume refuses.
+  incomingAddAttempted   Boolean  @default(false)
   // Whether the destination's agent/* label already landed on the forge.
   incomingApplied        Boolean  @default(false)
   // When the transfer completed.

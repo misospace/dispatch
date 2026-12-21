@@ -1,0 +1,17 @@
+-- #1918 review: destination-add attempt marker for the escalation transfer.
+--
+-- incomingApplied CONFIRMS the destination's agent/* label landed, and is
+-- written AFTER the forge add call. A process that died between the add
+-- landing and that confirmation left the destination label live on the forge
+-- while the row still claimed it never landed. The resume's revoke fence keys
+-- its "the label we installed is gone" arm on incomingApplied, so with the
+-- confirmation lost it could not see an operator's unassign that followed and
+-- re-installed the destination label over the operator's decision.
+--
+-- This column records that the transfer ATTEMPTED the destination add, before
+-- the forge call -- the mirror of removalsAttempted for the removals. On a
+-- resume, an attempted-but-unconfirmed add whose label is now absent reads as
+-- an operator's revoke, so the resume refuses instead of restoring it.
+--
+-- Additive only: new column, existing rows default no attempt recorded.
+ALTER TABLE "EscalationHandoff" ADD COLUMN "incomingAddAttempted" BOOLEAN NOT NULL DEFAULT false;
