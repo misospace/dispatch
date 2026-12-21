@@ -433,6 +433,57 @@ describe("the escalation hand-off store (#1917)", () => {
       });
     });
 
+    it("records the terminal revocation on the owning report's dedupe row (#1918 review)", async () => {
+      // The hand-off row is replaceable: a newer escalation supersedes it, and
+      // a revocation that lives only there disappears — the original key's
+      // later retry would then re-transfer the issue on its stale brief once
+      // the item returns to the original reporter.
+      const { client } = fakeClient({ ...pendingRow(), reportKey: "key-1" });
+      const dedupeUpdateMany = vi.fn().mockResolvedValue({ count: 1 });
+      (client as any).agentReportDedupe = { updateMany: dedupeUpdateMany };
+
+      const invalidated = await invalidateEscalationHandoffOnAssignmentChange(client, {
+        issueId: "issue-1",
+        grantedAgentName: "gamma",
+      });
+
+      expect(invalidated).toBe(true);
+      expect(dedupeUpdateMany).toHaveBeenCalledWith({
+        where: { agentName: "alpha", idempotencyKey: "key-1" },
+        data: { escalationTransfer: { applied: false, reason: "assignment-revoked" } },
+      });
+    });
+
+    it("writes no dedupe revocation for a row that carries no report key", async () => {
+      const { client } = fakeClient(pendingRow());
+      const dedupeUpdateMany = vi.fn().mockResolvedValue({ count: 0 });
+      (client as any).agentReportDedupe = { updateMany: dedupeUpdateMany };
+
+      const invalidated = await invalidateEscalationHandoffOnAssignmentChange(client, {
+        issueId: "issue-1",
+        grantedAgentName: "gamma",
+      });
+
+      expect(invalidated).toBe(true);
+      expect(dedupeUpdateMany).not.toHaveBeenCalled();
+    });
+
+    it("writes no dedupe revocation for an applied row: its own completion stays terminal", async () => {
+      // The applied report genuinely transferred the item; the unassignment
+      // ends DELIVERABILITY, not the report's durable `applied` answer.
+      const { client } = fakeClient({ ...appliedRow(), reportKey: "key-1" });
+      const dedupeUpdateMany = vi.fn().mockResolvedValue({ count: 1 });
+      (client as any).agentReportDedupe = { updateMany: dedupeUpdateMany };
+
+      const invalidated = await invalidateEscalationHandoffOnAssignmentChange(client, {
+        issueId: "issue-1",
+        removedAgentNames: ["beta"],
+      });
+
+      expect(invalidated).toBe(true);
+      expect(dedupeUpdateMany).not.toHaveBeenCalled();
+    });
+
     it("leaves the hand-off alone when the destination's own agent claims", async () => {
       const { client } = fakeClient(pendingRow());
 

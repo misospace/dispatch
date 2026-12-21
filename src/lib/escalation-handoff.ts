@@ -54,6 +54,15 @@ export interface EscalationHandoffClient {
     update: (args: any) => Promise<any>;
     updateMany: (args: any) => Promise<any>;
   };
+  /**
+   * The report's dedupe row (#1918 review): where a revocation records its
+   * terminal answer for the report that owns the hand-off. The hand-off row
+   * is replaceable — a newer escalation replaces it — so the revocation of
+   * the replaced row's report only survives on the dedupe record.
+   */
+  agentReportDedupe?: {
+    updateMany: (args: any) => Promise<any>;
+  };
 }
 
 /** The row shape the store reads and writes. */
@@ -175,12 +184,14 @@ export async function markEscalationHandoffRevoked(
  * the removal of the destination's own `agent/*` label takes the issue away
  * from the identity the brief is owed to. The label snapshot the resume fence
  * reads cannot tell either change from the transfer's own writes — a
- * force-claim during an unconfirmed add looks exactly like the add's own
- * unfinished state — so the change is recorded HERE instead: a PENDING row is
- * marked REVOKED, which fences the report retry's resume into a terminal
- * `assignment-revoked` replay, and an APPLIED row keeps its completed record
- * but loses deliverability, so the queue and the consumption mark both stop
- * at it.
+   * force-claim during an unconfirmed add looks exactly like the add's own
+   * unfinished state — so the change is recorded HERE instead: a PENDING row is
+   * marked REVOKED, which fences the report retry's resume into a terminal
+   * `assignment-revoked` replay, and the same terminal result is persisted on
+   * the owning report's dedupe row so the revocation survives a newer
+   * escalation replacing the row. An APPLIED row keeps its completed record
+   * but loses deliverability, so the queue and the consumption mark both stop
+   * at it.
  *
  * The source agent's own label is not a revocation: the item still sits with
  * the destination, the brief is still owed, and the resume finishes the
@@ -214,6 +225,24 @@ export async function invalidateEscalationHandoffOnAssignmentChange(
     if (!tookAway) return false;
     if (row.state === ESCALATION_HANDOFF_PENDING) {
       await markEscalationHandoffRevoked(client, row.id);
+      // #1918 review: the revocation is TERMINAL for the report epoch that owns
+      // this row, and the row itself is replaceable — a newer escalation
+      // supersedes it. If the original report's own dedupe row does not carry
+      // the answer, the revocation disappears with the replaced row: the old
+      // key's later retry then passes a fresh ownership proof once the item
+      // returns to the original reporter and transfers it again on the stale
+      // brief. The report route replays this stored terminal result before it
+      // ever consults the hand-off row, so the revocation outlives the row.
+      const reportKey =
+        typeof row.reportKey === "string" && row.reportKey.length > 0
+          ? row.reportKey
+          : null;
+      if (reportKey !== null && client.agentReportDedupe?.updateMany) {
+        await client.agentReportDedupe.updateMany({
+          where: { agentName: row.sourceAgentName, idempotencyKey: reportKey },
+          data: { escalationTransfer: { applied: false, reason: "assignment-revoked" } },
+        });
+      }
     } else {
       // An APPLIED row keeps its completed record — the report retry must
       // still replay `applied` — and only loses deliverability.
