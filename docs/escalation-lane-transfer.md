@@ -285,15 +285,26 @@ the original worker its live label would justify re-running the stale brief
  in the same transaction as the applied mark, so the completion and the mark
  appear together or not at all.
 
- The TERMINAL revocation (`assignment-revoked`) is stored and replayed the
- same way (#1918 review): a revocation is a decided result, not a retryable
- refusal, so the route persists it on the dedupe row and a duplicate replays
- it — before any hand-off row is consulted. The transfer backs that up: a
- REVOKED row is terminal for its own report key, so a retry that replays the
- revocation directly (the persist having failed, say) also never falls
- through to a fresh ownership proof and transfers the issue again. A FRESH
- report — another key — still starts a new transfer over a revoked row: the
- revocation is terminal for its key only.
+  The TERMINAL revocation (`assignment-revoked`) is stored and replayed the
+  same way (#1918 review): a revocation is a decided result, not a retryable
+  refusal, so the route persists it on the dedupe row and a duplicate replays
+  it — before any hand-off row is consulted. The transfer backs that up: a
+  REVOKED row is terminal for its own report key, so a retry that replays the
+  revocation directly (the persist having failed, say) also never falls
+  through to a fresh ownership proof and transfers the issue again. A FRESH
+  report — another key — still starts a new transfer over a revoked row: the
+  revocation is terminal for its key only.
+
+ The TERMINAL supersession (`superseded`) closes the same window from the
+ replacement side (#1918 review): a NEW transfer that replaces ANOTHER report's
+ PENDING hand-off retires that report's key ATOMICALLY with the swap — the
+ terminal `superseded` result is written to the replaced report's dedupe row in
+ the same transaction as the row replacement. Without it the replaced report's
+ retry would find a consumed row of a newer epoch — neither its own pending row
+ to resume nor its own applied row to replay — and once the issue returned to
+ its reporter it would re-transfer on the stale brief. A resume rewrites its OWN
+ epoch and retires nothing, and an APPLIED row's owner already carries its
+ terminal completion, so a replacement over an applied row retires nothing.
 
 Replay is scoped to the epoch, NOT to the brief text: the same question
 re-escalated under a FRESH key (the operator gave the item back to the
@@ -542,7 +553,8 @@ The transfer refuses rather than half-applies:
  | An authoritative assignment change takes the issue away from an unconsumed hand-off (claim, assign, unclaim, unassign, or operator reassign by/away from another identity) | the hand-off ends where the change happens: a pending row is marked REVOKED, an applied row loses deliverability (its completed record stays), so the brief stops and the report retry refuses with `assignment-revoked` instead of reinstalling the destination's labels over the operator's decision |
  | A resume faces a target remapped since its row was written | the resume finishes the transfer the ROW authorized — the persisted destination identity and lane — never the current mapping's identity |
 | An operator revoked the assignment before the transfer attempted the removal | `applied: false`, reason `assignment-revoked` — the source label is gone while the row still owes its removal and never attempted it, so the resume does not move the item over that decision; a removal the transfer ATTEMPTED is its own, and the resume finishes it |
-| A retry of a report whose transfer was revoked | the revocation replays as a TERMINAL result for that report key — stored on the dedupe row, and a REVOKED row is terminal for its own key — so a second retry never falls through to a fresh ownership proof and transfers the issue again; a fresh report (another key) still starts a new transfer |
+ | A retry of a report whose transfer was revoked | the revocation replays as a TERMINAL result for that report key — stored on the dedupe row, and a REVOKED row is terminal for its own key — so a second retry never falls through to a fresh ownership proof and transfers the issue again; a fresh report (another key) still starts a new transfer |
+ | A NEW transfer replaces ANOTHER report's PENDING hand-off | the replaced report's key is retired with the TERMINAL `superseded` result, stored on its dedupe row in the same transaction as the row swap — so the replaced report's retry replays `superseded` instead of finding a consumed row of a newer epoch and re-transferring on its stale brief once the issue returns to it; a resume rewrites its own epoch and an applied row's owner already carries its completion, so neither retires |
 | The process died after the add was ATTEMPTED but before it landed | the retry re-adds the destination label, then performs the removal it still owes — the add runs before any removal, so the source label is still live and the unfinished add is this transfer's own work, never a strand |
 | The escalation brief cannot be loaded for an issue | the issue is deferred for that poll (`escalationDeferral`), and no brief is delivered for it |
 | The hand-off read fails, so the affected set is unknown | the poll dispatches no issue work at all for that identity (`escalationDeferral`) |

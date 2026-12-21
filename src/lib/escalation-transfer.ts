@@ -123,17 +123,20 @@ export interface EscalationTransferResult {
 
 /**
  * A result that must never re-execute for the same report key: an applied
- * transfer, or the TERMINAL revocation an operator's assignment change
- * produced. Every other non-applied reason is retryable — the next attempt
- * re-derives it — so only these two are stored with the dedupe claim as the
- * report's durable answer (#1918 review).
+ * transfer, the TERMINAL revocation an operator's assignment change produced,
+ * or the TERMINAL supersession a newer report's replacement produced. Every
+ * other non-applied reason is retryable — the next attempt re-derives it — so
+ * only these are stored with the dedupe claim as the report's durable answer
+ * (#1918 review).
  */
 export function isTerminalEscalationTransferResult(
   result: EscalationTransferResult | undefined,
 ): result is EscalationTransferResult {
   return (
     result !== undefined &&
-    (result.applied === true || result.reason === "assignment-revoked")
+    (result.applied === true ||
+      result.reason === "assignment-revoked" ||
+      result.reason === "superseded")
   );
 }
 
@@ -549,29 +552,60 @@ export async function applyEscalationTransfer(
         cleanupAgentWorkIds = work.map((w: any) => w.id as string);
       }
 
+      // #1918 review: a NEW transfer that replaces ANOTHER report's PENDING
+      // hand-off retires that report's key ATOMICALLY with the replacement.
+      // Without the retirement, the replaced report's retry finds a consumed
+      // row of a newer epoch — neither pending (resume refused) nor its own
+      // applied row (replay missed) — and once the issue returns to its
+      // reporter it re-transfers on the stale brief. The terminal answer lives
+      // on the replaced report's dedupe row, so the report route replays it
+      // before it ever consults the hand-off row. A resume rewrites its OWN
+      // epoch (nothing retired), and an APPLIED row's owner already carries
+      // its terminal completion, so neither retires.
+      const supersededEpoch =
+        existing !== null &&
+        existing.state === ESCALATION_HANDOFF_PENDING &&
+        typeof existing.reportKey === "string" &&
+        existing.reportKey.length > 0 &&
+        existing.reportKey !== reportKey
+          ? { agentName: existing.sourceAgentName, reportKey: existing.reportKey }
+          : null;
+
       // The durable hand-off row is written BEFORE the forge writes: a
       // transfer that dies half-way leaves a record a retry can finish.
-      const row = await writeEscalationHandoff(prisma, {
-        issueId,
-        repoFullName,
-        issueNumber,
-        sourceAgentName,
-        target: effectiveTarget.target,
-        identity: effectiveTarget.identity,
-        lane,
-        brief,
-        briefDigest: digest,
-        reportKey,
-        completedReportReceipts: carriedReceipts,
-        pendingRemovals: removals,
-        incomingApplied,
-        // #1918 review: a resume of THIS report's own incomplete hand-off must
-        // not spend the destination's already-recorded consumption mark again.
-        preserveConsumedAt: resumingIncomplete,
-        // #1918 review: the cleanup fence the row records (see above).
-        cleanupLeaseId,
-        cleanupClaimToken,
-        cleanupAgentWorkIds,
+      const row = await prisma.$transaction(async (tx) => {
+        const writtenRow = await writeEscalationHandoff(tx, {
+          issueId,
+          repoFullName,
+          issueNumber,
+          sourceAgentName,
+          target: effectiveTarget.target,
+          identity: effectiveTarget.identity,
+          lane,
+          brief,
+          briefDigest: digest,
+          reportKey,
+          completedReportReceipts: carriedReceipts,
+          pendingRemovals: removals,
+          incomingApplied,
+          // #1918 review: a resume of THIS report's own incomplete hand-off must
+          // not spend the destination's already-recorded consumption mark again.
+          preserveConsumedAt: resumingIncomplete,
+          // #1918 review: the cleanup fence the row records (see above).
+          cleanupLeaseId,
+          cleanupClaimToken,
+          cleanupAgentWorkIds,
+        });
+        if (supersededEpoch !== null && tx.agentReportDedupe?.updateMany) {
+          await tx.agentReportDedupe.updateMany({
+            where: {
+              agentName: supersededEpoch.agentName,
+              idempotencyKey: supersededEpoch.reportKey,
+            },
+            data: { escalationTransfer: { applied: false, reason: "superseded" } },
+          });
+        }
+        return writtenRow;
       });
 
       // The label writes run inside ONE fenced region: the guard check and

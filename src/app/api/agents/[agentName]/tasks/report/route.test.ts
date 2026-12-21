@@ -4594,4 +4594,49 @@ describe("POST /api/agents/[agentName]/tasks/report — the escalated outcome (#
     expect(prismaMock.escalationHandoff.upsert).not.toHaveBeenCalled();
     expect(getLiveIssueLabelsMock).not.toHaveBeenCalled();
   });
+
+  it("replays a stored supersession on a duplicate without re-running the transfer (#1918 review)", async () => {
+    // A newer report replaced this report's pending hand-off and retired its
+    // key with the TERMINAL supersession, stored on this report's dedupe row.
+    // This report's retry must replay that stored answer — not fall through to
+    // a fresh ownership proof against a consumed row of a newer epoch and
+    // transfer the issue again on its stale brief once it returns to this
+    // reporter.
+    const first = await postRequest(escalatedBody({ idempotencyKey: "esc-sup-1" }));
+    expect(first.status).toBe(200);
+    const payloadHash = mockDedupe.create.mock.calls[0][0].data.payloadHash;
+
+    // The retirement stored the TERMINAL supersession with the dedupe claim;
+    // the hand-off row may since have been replaced. The stored result is the
+    // durable answer for this key.
+    mockDedupe.create.mockRejectedValueOnce(
+      new Prisma.PrismaClientKnownRequestError("unique", { code: "P2002", clientVersion: "test" }),
+    );
+    mockDedupe.findUnique.mockResolvedValueOnce({
+      id: "claim-sup",
+      agentName: "test-agent",
+      idempotencyKey: "esc-sup-1",
+      payloadHash,
+      agentRunId: "run-1",
+      prFixResolution: null,
+      escalationTransfer: { applied: false, reason: "superseded" },
+    } as never);
+    prismaMock.escalationHandoff.findUnique.mockClear();
+    prismaMock.escalationHandoff.upsert.mockClear();
+    getLiveIssueLabelsMock.mockClear();
+
+    const res = await postRequest(escalatedBody({ idempotencyKey: "esc-sup-1" }));
+    const body = await res.json();
+
+    expect(body.duplicate).toBe(true);
+    expect(body.escalationTransfer).toEqual({
+      applied: false,
+      reason: "superseded",
+      resumed: true,
+    });
+    // The transfer never re-executes: no row read, no row write, no label read.
+    expect(prismaMock.escalationHandoff.findUnique).not.toHaveBeenCalled();
+    expect(prismaMock.escalationHandoff.upsert).not.toHaveBeenCalled();
+    expect(getLiveIssueLabelsMock).not.toHaveBeenCalled();
+  });
 });

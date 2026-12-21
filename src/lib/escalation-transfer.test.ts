@@ -105,6 +105,14 @@ interface FakePrismaClient {
    */
   dedupeWriteDepths: number[];
   /**
+   * The transaction each hand-off-row upsert and each dedupe write ran in
+   * (null outside one). The replacement and the superseded report's key
+   * retirement must share ONE transaction, so both writes name the same
+   * non-null id.
+   */
+  handoffUpsertTxs: Array<number | null>;
+  dedupeWriteTxs: Array<number | null>;
+  /**
    * Whether each hand-off write ran INSIDE the fenced write region. The
    * region is the atomic block around the forge calls.
    */
@@ -142,8 +150,15 @@ function fakePrisma(
 ): FakePrismaClient {
   const handoff = { id: "handoff-1", ...(options.handoff ?? {}) };
   const dedupeWriteDepths: number[] = [];
+  const handoffUpsertTxs: Array<number | null> = [];
+  const dedupeWriteTxs: Array<number | null> = [];
   const fencedWrites: boolean[] = [];
   let openTransactions = 0;
+  // The identity of the transaction each write runs in (null outside one):
+  // the atomicity proofs compare these, so the retirement and the row
+  // replacement must name the SAME id.
+  let openTransactionId: number | null = null;
+  let transactionSeq = 0;
   const client: FakePrismaClient = {
     issue: {
       findUnique: vi.fn().mockResolvedValue(issue),
@@ -155,6 +170,7 @@ function fakePrisma(
       findUnique: vi.fn().mockResolvedValue(options.handoff === undefined ? null : options.handoff),
       findMany: vi.fn().mockResolvedValue([]),
       upsert: vi.fn().mockImplementation(async (args: any) => {
+        handoffUpsertTxs.push(openTransactionId);
         Object.assign(handoff, args.create, { id: handoff.id });
         return handoff;
       }),
@@ -169,6 +185,7 @@ function fakePrisma(
     agentReportDedupe: {
       updateMany: vi.fn().mockImplementation(async () => {
         dedupeWriteDepths.push(openTransactions);
+        dedupeWriteTxs.push(openTransactionId);
         return { count: 1 };
       }),
     },
@@ -184,13 +201,18 @@ function fakePrisma(
     },
     $transaction: vi.fn(),
     dedupeWriteDepths,
+    handoffUpsertTxs,
+    dedupeWriteTxs,
     fencedWrites,
   };
   client.$transaction.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) => {
     openTransactions += 1;
+    const previousTransactionId = openTransactionId;
+    openTransactionId = (transactionSeq += 1);
     try {
       return await fn(client);
     } finally {
+      openTransactionId = previousTransactionId;
       openTransactions -= 1;
     }
   });
@@ -530,6 +552,128 @@ describe("applyEscalationTransfer (#1917)", () => {
       expect(plan.cleanupClaimToken).toBe("tok-new");
       expect(plan.cleanupAgentWorkIds).toEqual(["work-new"]);
       expect(releaseLeaseRecordedMock).toHaveBeenCalledWith("alpha", "issue-1", "lease-new", "tok-new");
+    });
+
+    it("retires the replaced report's key in the replacement transaction (#1918 review)", async () => {
+      // The finding's scenario: the first report's transfer stopped after its
+      // pending-row write, and a FRESH report replaced that row and completed.
+      // The replacement must retire the replaced report's key ATOMICALLY with
+      // the row swap — otherwise the replaced report's retry finds a consumed
+      // row of a newer epoch and, once the issue returns to its reporter,
+      // re-transfers on the stale brief. The terminal answer lives on the
+      // replaced report's dedupe row, which the report route replays.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/alpha"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-old",
+            state: "pending",
+            pendingRemovals: [],
+            incomingApplied: false,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, { reportKey: "key-new" });
+
+      expect(result.applied).toBe(true);
+      // The replaced report's key gets its TERMINAL answer...
+      expect(client.agentReportDedupe.updateMany).toHaveBeenCalledWith({
+        where: { agentName: "alpha", idempotencyKey: "key-old" },
+        data: { escalationTransfer: { applied: false, reason: "superseded" } },
+      });
+      // ...in the SAME transaction as the row replacement, so neither can
+      // commit without the other; the completion keeps its own transaction.
+      const retirementIndex = client.agentReportDedupe.updateMany.mock.calls.findIndex(
+        ([args]: any) => args.data?.escalationTransfer?.reason === "superseded",
+      );
+      expect(retirementIndex).toBe(0);
+      expect(client.dedupeWriteTxs[retirementIndex]).not.toBeNull();
+      expect(client.dedupeWriteTxs[retirementIndex]).toBe(client.handoffUpsertTxs[0]);
+      expect(client.agentReportDedupe.updateMany).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          where: { agentName: "alpha", idempotencyKey: "key-new" },
+        }),
+      );
+    });
+
+    it("retires nothing when a resume rewrites its own epoch (#1918 review)", async () => {
+      // The epoch-matched resume rewrites the SAME row: its report's key is
+      // not superseded by anything, so no retirement fires — the only dedupe
+      // write stays the completion.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            state: "pending",
+            pendingRemovals: [],
+            incomingApplied: false,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, { resumeOnly: true, reportKey: "key-1" });
+
+      expect(result.applied).toBe(true);
+      expect(result.resumed).toBe(true);
+      const superseded = client.agentReportDedupe.updateMany.mock.calls.some(
+        ([args]: any) => args.data?.escalationTransfer?.reason === "superseded",
+      );
+      expect(superseded).toBe(false);
+    });
+
+    it("retires nothing when a replacement supersedes an APPLIED row (#1918 review)", async () => {
+      // The applied row's owner already carries its terminal completion on
+      // its own dedupe row: the replacement must not overwrite that answer.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/alpha"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            completedReportReceipts: [escalationReportReceipt("alpha", "key-1")],
+            state: "applied",
+            pendingRemovals: [],
+            incomingApplied: true,
+            appliedAt: new Date(),
+            consumedAt: new Date(),
+          },
+        },
+      );
+
+      const result = await transfer(client, { reportKey: "key-2" });
+
+      expect(result.applied).toBe(true);
+      const superseded = client.agentReportDedupe.updateMany.mock.calls.some(
+        ([args]: any) => args.data?.escalationTransfer?.reason === "superseded",
+      );
+      expect(superseded).toBe(false);
+      expect(client.agentReportDedupe.updateMany).toHaveBeenCalledTimes(1);
     });
   });
 
