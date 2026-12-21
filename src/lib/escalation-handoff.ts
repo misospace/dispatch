@@ -76,7 +76,8 @@ export interface EscalationHandoffRow {
    * call, so a crash between the two leaves the label on the forge while the
    * row still says it never landed — the add is re-run from the LIVE labels,
    * which is safe because the destination's label lands BEFORE the source's is
-   * removed, so an unfinished add never leaves the item unowned.
+   * removed, so an unfinished add never leaves the item unowned. It is durable
+   * evidence of what this generation attempted; no fence arm reads it.
    */
   incomingAddAttempted: boolean;
   /**

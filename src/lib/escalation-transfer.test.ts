@@ -663,6 +663,115 @@ describe("applyEscalationTransfer (#1917)", () => {
       expect(client.issueLifecycleEvent.create).toHaveBeenCalledTimes(1);
     });
 
+    it("finishes a resume whose crash left the add confirmed and the removal unattempted (#1918 review)", async () => {
+      // The crash window between the staged progress write (the add landed)
+      // and the removal-attempt marker: the row still owes the removal and
+      // attempted nothing, and BOTH labels are live. The live source label is
+      // what the row owes, so this is the transfer's own work, not a revoke,
+      // and the retry performs the single removal left.
+      getLiveIssueLabelsMock.mockResolvedValue([
+        "status/in-progress",
+        "agent/alpha",
+        "agent/beta",
+      ]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            state: "pending",
+            pendingRemovals: ["agent/alpha"],
+            removalsAttempted: [],
+            incomingAddAttempted: true,
+            incomingApplied: true,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, { resumeOnly: true, reportKey: "key-1" });
+
+      expect(result.applied).toBe(true);
+      expect(result.resumed).toBe(true);
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+      expect(removeIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/alpha");
+      expect(client.issueLifecycleEvent.create).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps the landed add and the owed removal when the removal itself fails (#1918 review)", async () => {
+      // The add landed and the removal did not: the reconciled progress records
+      // the add as delivered and the removal as still owed, so the item is
+      // owned on both sides and the retry only re-attempts the removal.
+      getLiveIssueLabelsMock
+        .mockResolvedValueOnce(["status/in-progress", "agent/alpha"])
+        .mockResolvedValueOnce(["status/in-progress", "agent/alpha", "agent/beta"]);
+      removeIssueLabelMock.mockRejectedValueOnce(new Error("github is down"));
+      const firstClient = fakePrisma({ id: "issue-1", state: "open" });
+
+      const first = await transfer(firstClient, { reportKey: "key-1" });
+
+      expect(first).toEqual({ applied: false, reason: "github-label-write-failed" });
+      expect(addIssueLabelMock).toHaveBeenCalledTimes(1);
+      expect(firstClient.issue.update).not.toHaveBeenCalled();
+      const updates = firstClient.escalationHandoff.update.mock.calls.map(
+        (call: any) => call[0].data,
+      );
+      // The staged write after the add, then the reconciled failure record.
+      expect(updates).toContainEqual({
+        pendingRemovals: ["agent/alpha"],
+        incomingApplied: true,
+      });
+      expect(updates.at(-1)).toEqual({
+        pendingRemovals: ["agent/alpha"],
+        incomingApplied: true,
+        incomingAddAttempted: true,
+      });
+
+      getLiveIssueLabelsMock.mockResolvedValue([
+        "status/in-progress",
+        "agent/alpha",
+        "agent/beta",
+      ]);
+      const retryClient = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            state: "pending",
+            pendingRemovals: ["agent/alpha"],
+            removalsAttempted: ["agent/alpha"],
+            incomingAddAttempted: true,
+            incomingApplied: true,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const retry = await transfer(retryClient, { resumeOnly: true, reportKey: "key-1" });
+
+      expect(retry.applied).toBe(true);
+      expect(retry.resumed).toBe(true);
+      // The add already landed, so it is never written twice; the removal runs
+      // once more and completes the transfer.
+      expect(addIssueLabelMock).toHaveBeenCalledTimes(1);
+      expect(removeIssueLabelMock).toHaveBeenCalledTimes(2);
+      expect(removeIssueLabelMock).toHaveBeenLastCalledWith("org/repo", 42, "agent/alpha");
+    });
+
     it("refuses a resume whose unconfirmed add coincides with a missing source label (#1918 review)", async () => {
       // The same unconfirmed add, but the source label is gone too while the
       // row still owes its removal and never attempted one. The transfer never
