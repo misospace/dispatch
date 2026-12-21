@@ -95,7 +95,8 @@ export interface AgentQueueFetchResult {
    * the queue's surviving items: a transfer preserves the issue's status
    * labels, so the escalated issue can be absent from every queue list and
    * the decision must still reach the destination (follow-up PR hand-out or
-   * idle response). Empty in rebase-only intake, which serves no issue work.
+   * idle response). Loaded in the rebase-only intake too — the brief rides
+   * the destination's poll whatever task types that poll may receive.
    */
   escalations: PendingEscalation[];
   /**
@@ -114,7 +115,9 @@ export interface AgentQueueFetchResult {
  * `scope: "issues"` names the affected issues — exactly the loaded hand-offs
  * whose consumption evidence could not be read. `scope: "all"` means the
  * affected set is UNKNOWN (the hand-off read itself failed), so the poll
- * dispatched no issue work at all.
+ * dispatched no issue work at all. In the rebase-only intake nothing is
+ * withheld (that mode dispatches no issue work anyway), so the deferral is
+ * reported for the operator alone.
  */
 export interface EscalationDeferral {
   scope: "issues" | "all";
@@ -392,6 +395,13 @@ export async function fetchAgentQueueData(
     const rebaseItems = rebaseItemsRaw.filter(
       (item) => normalizePrFixType(item.attemptType ?? item.type) === "REBASE",
     );
+    // #1918 review: the brief is loaded by DESTINATION IDENTITY, independently
+    // of which task types this poll may receive. A destination that polls ONLY
+    // in this supported mode would otherwise never see its decision — not even
+    // on an idle poll — and the escalation would strand. The item list is
+    // empty (rebase-only serves no issue work), so nothing is attached to a
+    // queue item: the list is returned for delivery on the response.
+    const escalationLoad = await loadPendingEscalations([], agentName);
     return {
       resolvedLane,
       laneValid: true,
@@ -401,11 +411,11 @@ export async function fetchAgentQueueData(
       admissionMode,
       prFixItems: rebaseItems.map(toAgentQueuePrFixItem),
       availableLanes,
-      // Rebase-only intake serves no issue work, so it never surfaces an
-      // escalation brief: the destination identity receives it on its
-      // ordinary poll (#1917 delivery scope).
-      escalations: [],
-      escalationDeferral: null,
+      escalations: escalationLoad.escalations,
+      // The deferral rides the response for observability. It gates nothing
+      // here: rebase-only intake dispatches no issue work, so no issue can be
+      // claimed without its brief.
+      escalationDeferral: escalationLoad.deferral,
     };
   }
 

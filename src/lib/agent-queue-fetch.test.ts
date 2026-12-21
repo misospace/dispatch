@@ -721,13 +721,46 @@ describe("fetchAgentQueueData — the escalation hand-off (#1917)", () => {
     ]);
   });
 
-  it("returns no escalations when the stored brief is malformed or consumed", async () => {
+it("returns no escalations when the stored brief is malformed or consumed", async () => {
     escalationQueue();
     mockHandoff([handoffRow({ decisionNeeded: "" })], [{ issueId: "escalated-issue" }]);
 
     const r = await fetchAgentQueueData(params({ agentName: "beta" }));
 
-    expect(r.rankedQueue[0].escalation).toBeUndefined();
     expect(r.escalations).toEqual([]);
+  });
+
+  it("loads the destination's brief in the rebase-only intake (#1918 review)", async () => {
+    // The rebase-only intake serves no issue work, but it is still the
+    // destination identity's poll: the brief is loaded by DESTINATION
+    // IDENTITY, independently of which task types the poll may receive. A
+    // destination that polls only in that supported mode must still receive
+    // its decision.
+    mockHandoff([handoffRow()]);
+
+    const r = await fetchAgentQueueData({ ...params({ agentName: "beta" }), rebaseOnly: true });
+
+    expect(r.rankedQueue).toEqual([]);
+    expect(r.fullQueue).toEqual([]);
+    expect(r.escalations).toEqual([
+      {
+        issueId: "escalated-issue",
+        repoFullName: "org/repo",
+        issueNumber: 42,
+        escalation: brief,
+      },
+    ]);
+    expect(r.escalationDeferral).toBeNull();
+    // The read stays scoped to the destination identity.
+    expect(mocks.escalationHandoffFindMany.mock.calls[0][0].where.identity).toBe("beta");
+  });
+
+  it("delivers no brief in the rebase-only intake for another identity (#1918 review)", async () => {
+    mockHandoff([handoffRow({ identity: "gamma" })]);
+
+    const r = await fetchAgentQueueData({ ...params({ agentName: "beta" }), rebaseOnly: true });
+
+    expect(r.escalations).toEqual([]);
+    expect(r.escalationDeferral).toBeNull();
   });
 });

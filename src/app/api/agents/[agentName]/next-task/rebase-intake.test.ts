@@ -119,6 +119,11 @@ const { mocks, matchRow, applyData } = vi.hoisted(() => {
       capacityHandoffDeleteMany: vi.fn(),
       noPrConclusionFindMany: vi.fn(),
       noPrConclusionDeleteMany: vi.fn(),
+      // #1918: the durable escalation hand-off read, and the claim read that
+      // can consume it. A rebase-only poll is still the destination
+      // identity's poll, so it loads the brief too.
+      escalationHandoffFindMany: vi.fn(),
+      lifecycleEventFindMany: vi.fn(),
       // Queue-client surfaces touched THROUGH a transaction (the REBASE
       // admission transaction and the #1503 issuance fence).
       prFixTxSurfaces: [] as string[],
@@ -166,8 +171,11 @@ vi.mock("@/lib/prisma", () => {
   return {
     prisma: {
       issue: { findMany: mocks.issueFindMany, findFirst: mocks.issueFindFirst },
-      // #1918: the escalation hand-off read; no hand-off row exists in these cases.
-      escalationHandoff: { findMany: async () => [] },
+      // #1918: the escalation hand-off read and the claim read that can
+      // consume it. No hand-off row exists in these cases unless a test says
+      // otherwise.
+      escalationHandoff: { findMany: mocks.escalationHandoffFindMany },
+      issueLifecycleEvent: { findMany: mocks.lifecycleEventFindMany },
       noPrConclusion: {
         findMany: mocks.noPrConclusionFindMany,
         deleteMany: mocks.noPrConclusionDeleteMany,
@@ -324,6 +332,8 @@ beforeEach(() => {
   mocks.capacityHandoffDeleteMany.mockResolvedValue({ count: 0 });
   mocks.noPrConclusionFindMany.mockResolvedValue([]);
   mocks.noPrConclusionDeleteMany.mockResolvedValue({ count: 0 });
+  mocks.escalationHandoffFindMany.mockResolvedValue([]);
+  mocks.lifecycleEventFindMany.mockResolvedValue([]);
   mocks.fetchPullRequestLabels.mockResolvedValue([]);
   mocks.fetchPullRequestHeadSha.mockResolvedValue(null);
   mocks.fetchPullRequestHeadRepo.mockImplementation(async (repo: string) => repo);
@@ -423,6 +433,91 @@ describe("rebase-only intake — eligible work only (#1532)", () => {
     expect(mocks.prFixHistoryCreate).not.toHaveBeenCalled();
     expect(mocks.fetchPullRequestLabels).not.toHaveBeenCalled();
     expect(mocks.fetchPullRequestHeadSha).not.toHaveBeenCalled();
+  });
+});
+
+describe("rebase-only intake — the escalation brief still reaches the destination (#1918 review)", () => {
+  /** An applied, unconsumed hand-off addressed to the polling identity. */
+  function handoffRow(over: Record<string, unknown> = {}) {
+    return {
+      issueId: "issue-7",
+      repoFullName: "org/repo",
+      issueNumber: 7,
+      identity: AGENT,
+      lane: "frontier",
+      target: "design-review-lane",
+      decisionNeeded: "Which schema owns the retry budget?",
+      alternativesConsidered: ["Retry per call"],
+      evidence: null,
+      workCompleted: null,
+      appliedAt: new Date("2026-12-01T00:00:00.000Z"),
+      ...over,
+    };
+  }
+
+  it("delivers the brief on a rebase-only idle poll", async () => {
+    // The rebase-only intake serves no issue work, but it is still the
+    // destination identity's poll: a destination that polls only in this
+    // supported mode must still receive its decision — not even an idle
+    // poll may hide it, or the escalation strands with no way to deliver it.
+    mocks.escalationHandoffFindMany.mockResolvedValue([handoffRow()]);
+
+    const body = await (await poll(REBASE_ONLY)).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.escalation).toMatchObject({
+      target: "design-review-lane",
+      decisionNeeded: "Which schema owns the retry budget?",
+      alternativesConsidered: ["Retry per call"],
+      lane: "frontier",
+      identity: AGENT,
+      repo: "org/repo",
+      issueNumber: 7,
+    });
+    expect(body.pendingEscalations).toHaveLength(1);
+  });
+
+  it("carries the brief on a rebase-only hand-out", async () => {
+    mocks.prFixRows.push(rebaseRow());
+    mocks.escalationHandoffFindMany.mockResolvedValue([handoffRow()]);
+
+    const body = await (await poll(REBASE_ONLY)).json();
+
+    expect(body.type).toBe("followup-pr");
+    expect(body.pendingEscalations).toHaveLength(1);
+    expect(body.pendingEscalations[0]).toMatchObject({
+      target: "design-review-lane",
+      repo: "org/repo",
+      issueNumber: 7,
+    });
+  });
+
+  it("never delivers another identity's brief", async () => {
+    mocks.escalationHandoffFindMany.mockResolvedValue([handoffRow({ identity: "someone-else" })]);
+
+    const body = await (await poll(REBASE_ONLY)).json();
+
+    expect(body.escalation).toBeUndefined();
+    expect(body.pendingEscalations).toBeUndefined();
+  });
+
+  it("still serves the rebase lane when the brief cannot be loaded", async () => {
+    // The brief's loss must not take the mechanical lane down with it: the
+    // rebase-only poll dispatches no issue work, so no issue can be claimed
+    // without its brief.
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mocks.prFixRows.push(rebaseRow());
+    mocks.escalationHandoffFindMany.mockRejectedValue(new Error("connection reset"));
+
+    const body = await (await poll(REBASE_ONLY)).json();
+
+    expect(body.type).toBe("followup-pr");
+    expect(body.escalationDeferral).toEqual({
+      scope: "all",
+      issues: [],
+      note: expect.stringContaining("escalation brief could not be loaded"),
+    });
+    warnSpy.mockRestore();
   });
 });
 

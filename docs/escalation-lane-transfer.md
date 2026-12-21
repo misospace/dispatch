@@ -343,6 +343,15 @@ dispatch. Delivery does not consume the
 hand-off; only the destination's claim does, so a brief that was not acted on
 is offered again on the next poll.
 
+The brief is loaded by DESTINATION IDENTITY, independently of which task types
+the poll may receive. That includes the rebase-only intake: the mode serves no
+issue work, but it is still this identity's poll, so a destination that polls
+only in that supported mode must still receive its decision. Its `idle`
+response carries the brief and the pending list like any other idle response.
+A brief that could not be loaded never takes the mechanical lane down with it:
+the rebase-only poll dispatches no issue work, so no issue can be claimed
+without its brief, and the deferral rides the response for the operator.
+
 Every delivered `escalation` block carries its issue coordinates (`repo`,
 `issueNumber`): the idle response names no item, so without them the
 destination could not tell which issue the decision belongs to. And because a

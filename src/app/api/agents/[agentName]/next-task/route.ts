@@ -729,6 +729,15 @@ export async function GET(
     // answer is deterministic.
     const undeliveredEscalation = (): EscalationHandoff | undefined =>
       pendingEscalations.values().next().value;
+    // #1918 review: the idle response carries the brief — the oldest one, plus
+    // every remaining hand-off. It is built here, before the rebase-only
+    // intake returns, because that poll is ALSO this identity's poll: a
+    // destination that polls only in the rebase-only mode must still receive
+    // its decision, or the escalation strands with no way to deliver it.
+    const escalationIdleOptions = () => ({
+      escalation: undeliveredEscalation(),
+      pendingEscalations: pendingEscalationRefs,
+    });
 
     // #1918 review: the escalation briefs this poll could not load. The
     // affected issues were withheld from dispatch (the destination must not
@@ -738,7 +747,7 @@ export async function GET(
     escalationDeferralNote = deferral === null
       ? null
       : deferral.scope === "all"
-        ? "escalation brief could not be loaded for an unknown number of issues: this poll dispatched no issue work"
+        ? "escalation brief could not be loaded for an unknown number of issues: this poll dispatches no issue work for this identity"
         : `escalation brief could not be loaded for ${deferral.issues.length} issue${deferral.issues.length === 1 ? "" : "s"} (${deferral.issues
             .map((entry) => `${entry.repoFullName}#${entry.issueNumber}`)
             .join(", ")}): they are deferred until the brief loads`;
@@ -1584,10 +1593,14 @@ export async function GET(
     // implementation work — so the poll ends here, before the linked-PR
     // follow-up loop and before the ordinary issue pickup.
     if (rebaseOnly) {
+      // #1918 review: the brief rides THIS poll too. The rebase-only intake
+      // serves no issue work, but it is still the destination identity's
+      // poll, and a destination that polls only in this supported mode would
+      // otherwise never receive its decision — not even on an idle poll.
       if (!isRebaseLaneAgent(agentName)) {
         return respond(createIdleTask(
           `Rebase-only intake refused: agent ${agentName} is not in the rebase worker pool (DISPATCH_REBASE_AGENTS or DISPATCH_REBASE_DUAL_ROLE_AGENTS)`,
-          { intake: intakeAck },
+          { intake: intakeAck, ...escalationIdleOptions() },
         ));
       }
       // A deferred candidate is not "no work": the lane held an eligible item
@@ -1602,7 +1615,7 @@ export async function GET(
       const notes = [deferredNote, modelNote].filter(Boolean).join("; ");
       return respond(createIdleTask(
         `No rebase work available (rebase-only intake${notes ? `; ${notes}` : ""})`,
-        { intake: intakeAck },
+        { intake: intakeAck, ...escalationIdleOptions() },
       ));
     }
 
@@ -1856,7 +1869,6 @@ export async function GET(
     // disappear behind PR-fix settlement or an issue-side hold.
     // #1918 review: the delivered brief carries its issue coordinates, and
     // every remaining hand-off is listed so none hides behind the oldest.
-    const escalationHandoff = undeliveredEscalation();
     const escalationNote =
       pendingEscalationRefs.length === 1
         ? `escalation "${pendingEscalationRefs[0].target}" awaits this agent on ${pendingEscalationRefs[0].repo}#${pendingEscalationRefs[0].issueNumber}, an issue this poll could not hand out`
@@ -1867,8 +1879,7 @@ export async function GET(
           : null;
     const idleOptions = {
       intake: intakeAck,
-      escalation: escalationHandoff,
-      pendingEscalations: pendingEscalationRefs,
+      ...escalationIdleOptions(),
     };
 
     if (withheldQueue.length > 0) {
