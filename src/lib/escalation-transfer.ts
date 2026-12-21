@@ -4,6 +4,16 @@ import { addIssueLabel, removeIssueLabel } from "@/lib/github";
 import { releaseAgentWorkByAgentAndIssue, releaseLeaseByAgentAndIssue } from "@/lib/lease";
 import { recordLifecycleEvent } from "@/lib/issue-lifecycle";
 import { assertValidLaneForWrite } from "@/lib/lane-config";
+import { fencedWriteTimeoutForCalls, withIssueMutationGuard } from "@/lib/issue-mutation-guard";
+import {
+  ESCALATION_HANDOFF_APPLIED,
+  escalationBriefDigest,
+  markEscalationHandoffApplied,
+  readEscalationHandoff,
+  recordEscalationHandoffProgress,
+  writeEscalationHandoff,
+  type EscalationHandoffClient,
+} from "@/lib/escalation-handoff";
 import type { EscalationBrief } from "@/lib/escalation-outcome";
 import type { EscalationTargetConfig } from "@/lib/escalation-target";
 
@@ -39,6 +49,13 @@ export interface EscalationTransferClient {
     create: (args: any) => Promise<unknown>;
     upsert: (args: any) => Promise<unknown>;
   };
+  escalationHandoff: EscalationHandoffClient["escalationHandoff"];
+  lease: {
+    findMany: (args: any) => Promise<any[]>;
+  };
+  agentWork: {
+    findMany: (args: any) => Promise<any[]>;
+  };
   $transaction: <T>(fn: (tx: any) => Promise<T>) => Promise<T>;
 }
 
@@ -51,6 +68,14 @@ export interface EscalationTransferInput {
   sourceAgentName: string;
   target: EscalationTargetConfig;
   brief: EscalationBrief;
+  /**
+   * #1917 review: finish an INCOMPLETE transfer instead of starting a new
+   * one. A retried report (the same idempotency key) carries this flag: the
+   * original report owns the side effect, but a transfer that died half-way
+   * must be completable — otherwise the idempotency key strands the item
+   * with the outgoing label already gone.
+   */
+  resumeOnly?: boolean;
 }
 
 export interface EscalationTransferResult {
@@ -61,20 +86,63 @@ export interface EscalationTransferResult {
   identity?: string;
   /** The outgoing claimant, or null when the issue carried no `agent/*` label. */
   outgoingAgent?: string | null;
+  /** True when this call continued an existing hand-off instead of starting one. */
+  resumed?: boolean;
+}
+
+/** The AgentWork states that count as a live claim. */
+const LIVE_AGENT_WORK_STATES = ["CLAIMED", "IN_PROGRESS", "BLOCKED"];
+
+/**
+ * The agent that holds a LIVE claim on the issue besides the reporting one.
+ *
+ * A transfer releases the outgoing claimant's claim so the new owner can take
+ * the item. It must never release ANOTHER agent's claim: that agent's
+ * assignment is not the reporting worker's to give up, and a live lease keeps
+ * the item out of every other agent's queue, so releasing it would strand the
+ * item for everybody.
+ */
+async function findForeignLiveClaim(
+  prisma: EscalationTransferClient,
+  issueId: string,
+  sourceAgentName: string,
+): Promise<string | null> {
+  const leases = await prisma.lease.findMany({
+    where: { issueId, agentName: { not: sourceAgentName }, expiredAt: { gt: new Date() } },
+    select: { agentName: true },
+  });
+  if (leases.length > 0) return leases[0].agentName as string;
+  const work = await prisma.agentWork.findMany({
+    where: {
+      issueId,
+      agentName: { not: sourceAgentName },
+      state: { in: LIVE_AGENT_WORK_STATES },
+    },
+    select: { agentName: true },
+  });
+  if (work.length > 0) return work[0].agentName as string;
+  return null;
 }
 
 /**
  * Apply one escalation transfer.
  *
  * The order matters: the live labels are read BEFORE any write (the cache can
- * lag GitHub), the GitHub writes come before the local mirror (the mirror must
- * never claim a label the forge does not carry), and the local mirror and its
- * evidence row commit together.
+ * lag GitHub), the durable hand-off row is written BEFORE the forge writes (a
+ * transfer that dies half-way must leave a record a retry can finish), the
+ * GitHub writes come before the local mirror (the mirror must never claim a
+ * label the forge does not carry), and the local mirror and its evidence row
+ * commit together.
+ *
+ * The whole thing runs under the per-issue mutation guard, so a claim
+ * cannot interleave with the hand-off: the claim route's guard is the same
+ * anchor, and the two writers exclude each other while either is in flight.
  */
 export async function applyEscalationTransfer(
   input: EscalationTransferInput,
 ): Promise<EscalationTransferResult> {
   const { prisma, issueId, repoFullName, issueNumber, sourceAgentName, target, brief } = input;
+  const resumeOnly = input.resumeOnly === true;
 
   const issue = await prisma.issue.findUnique({ where: { id: issueId } });
   if (!issue) {
@@ -83,22 +151,6 @@ export async function applyEscalationTransfer(
   if (issue.state !== "open") {
     return { applied: false, reason: "issue-not-open" };
   }
-
-  let liveLabels: string[];
-  try {
-    liveLabels = await getLiveIssueLabels(repoFullName, issueNumber);
-  } catch {
-    return { applied: false, reason: "live-labels-unavailable" };
-  }
-
-  const incomingLabel = `${AGENT_PREFIX}${target.identity}`;
-  const outgoingAgentLabels = liveLabels.filter((label) => label.startsWith(AGENT_PREFIX));
-  // The labels this transfer takes off the issue. The incoming label stays
-  // when the escalation identity already holds the claim (a retry, or a
-  // half-applied transfer).
-  const removedAgentLabels = outgoingAgentLabels.filter((label) => label !== incomingLabel);
-  const removedAgentNames = removedAgentLabels.map((label) => label.slice(AGENT_PREFIX.length));
-  const outgoingAgent = removedAgentNames.length > 0 ? removedAgentNames[0] : null;
 
   let lane: string;
   try {
@@ -109,80 +161,263 @@ export async function applyEscalationTransfer(
     return { applied: false, reason: "lane-not-configured" };
   }
 
-  // Additive GitHub writes only: a whole-label-set write would revert every
-  // label change made on GitHub since the last sync.
-  try {
-    for (const label of removedAgentLabels) {
-      await removeIssueLabel(repoFullName, issueNumber, label);
-    }
-    if (!liveLabels.includes(incomingLabel)) {
-      await addIssueLabel(repoFullName, issueNumber, incomingLabel);
-    }
-  } catch {
-    return { applied: false, reason: "github-label-write-failed" };
+  const digest = escalationBriefDigest(brief, sourceAgentName);
+  const existing = await readEscalationHandoff(prisma, issueId);
+  const sameEscalation =
+    existing !== null &&
+    existing.briefDigest === digest &&
+    existing.sourceAgentName === sourceAgentName;
+
+  if (sameEscalation && existing.state === ESCALATION_HANDOFF_APPLIED) {
+    // This escalation already transferred the item. Nothing to write — and
+    // nothing to write AGAIN, which is what an idempotent replay of the
+    // report must not do.
+    return {
+      applied: true,
+      lane: existing.lane,
+      identity: existing.identity,
+      outgoingAgent: existing.sourceAgentName,
+      resumed: true,
+    };
   }
 
-  // The outgoing claimants' local claim records are released so the new owner
-  // can take the issue: a live lease keeps the item out of the queue for every
-  // other agent. The reporting agent is released too — it holds the lease even
-  // when another agent's label was the one on the issue.
-  const releasedAgents = new Set([sourceAgentName, ...removedAgentNames]);
-  for (const released of releasedAgents) {
-    await releaseLeaseByAgentAndIssue(released, issueId);
-    await releaseAgentWorkByAgentAndIssue(released, issueId);
+  if (resumeOnly && !sameEscalation) {
+    // A retried report resumes an INCOMPLETE transfer; it never starts a
+    // new one. The original report owns the side effect.
+    return { applied: false, reason: "no-pending-transfer" };
   }
 
-  const newLabels = [
-    ...liveLabels.filter((label) => !label.startsWith(AGENT_PREFIX)),
-    incomingLabel,
-  ];
-  const now = new Date();
+  const guarded = await withIssueMutationGuard(
+    { issueId, operation: "escalation-transfer", agentName: sourceAgentName },
+    async (_tx, context) => {
+      let liveLabels: string[];
+      try {
+        liveLabels = await getLiveIssueLabels(repoFullName, issueNumber);
+      } catch {
+        return {
+          complete: true,
+          value: { applied: false, reason: "live-labels-unavailable" } as EscalationTransferResult,
+        };
+      }
 
-  await prisma.$transaction(async (tx) => {
-    await tx.issue.update({
-      where: { id: issueId },
-      data: { labels: newLabels, currentLane: lane, lastSyncedAt: now },
-    });
-    await tx.issueLane.create({
-      data: {
+      const incomingLabel = `${AGENT_PREFIX}${target.identity}`;
+      const sourceLabel = `${AGENT_PREFIX}${sourceAgentName}`;
+      const agentLabels = liveLabels.filter((label) => label.startsWith(AGENT_PREFIX));
+
+      // The reporting worker must OWN the issue: the live `agent/<name>`
+      // label is the forge's own record of the claim, and the local cache can
+      // lag it. Without this proof a worker could replace ANOTHER worker's
+      // assignment and release that worker's claim records.
+      if (!sameEscalation && !liveLabels.includes(sourceLabel)) {
+        return {
+          complete: true,
+          value: { applied: false, reason: "not-assigned" } as EscalationTransferResult,
+        };
+      }
+
+      // The transfer may only ever touch the reporting worker's own label
+      // and the destination's. A third agent's label means the item changed
+      // hands after this escalation was authorized: taking it would steal a
+      // live assignment.
+      const foreignLabels = agentLabels.filter(
+        (label) => label !== sourceLabel && label !== incomingLabel,
+      );
+      if (foreignLabels.length > 0) {
+        return {
+          complete: true,
+          value: { applied: false, reason: "ownership-conflict" } as EscalationTransferResult,
+        };
+      }
+
+      // No other agent may hold a live claim on the item: the transfer
+      // releases the outgoing claimant's claim so the destination can take
+      // the item, and it must never release somebody else's.
+      const foreignClaim = await findForeignLiveClaim(prisma, issueId, sourceAgentName);
+      if (foreignClaim) {
+        return {
+          complete: true,
+          value: { applied: false, reason: "foreign-claim" } as EscalationTransferResult,
+        };
+      }
+
+      // The plan, derived from the LIVE labels: they are the truth about what
+      // the forge carries, so a resumed transfer finishes exactly the writes
+      // that are still missing.
+      const removals = agentLabels.filter((label) => label !== incomingLabel);
+      const incomingApplied = liveLabels.includes(incomingLabel);
+
+      // The durable hand-off row is written BEFORE the forge writes: a
+      // transfer that dies half-way leaves a record a retry can finish.
+      const row = await writeEscalationHandoff(prisma, {
         issueId,
-        lane,
-        confidence: "high",
-        reason: `escalation transfer to ${target.identity}`,
-        model: "escalation-transfer",
-      },
-    });
-    await recordLifecycleEvent(tx, {
-      issueId,
-      repoFullName,
-      issueNumber,
-      kind: "escalated",
-      source: "agent-report",
-      actor: sourceAgentName,
-      agentName: sourceAgentName,
-      fromStatus: null,
-      toStatus: null,
-      sourceEventId: null,
-      dedupeKey: null,
-      occurredAt: now,
-      observedAt: now,
-      metadata: {
-        target: brief.target,
-        decisionNeeded: brief.decisionNeeded,
-        alternativesConsidered: brief.alternativesConsidered,
-        ...(brief.evidence !== undefined ? { evidence: brief.evidence } : {}),
-        ...(brief.workCompleted !== undefined ? { workCompleted: brief.workCompleted } : {}),
-        lane,
+        repoFullName,
+        issueNumber,
+        sourceAgentName,
+        target: target.target,
         identity: target.identity,
-        outgoingAgent,
-      },
-    });
-  });
+        lane,
+        brief,
+        briefDigest: digest,
+        pendingRemovals: removals,
+        incomingApplied,
+      });
 
-  return {
-    applied: true,
-    lane,
-    identity: target.identity,
-    outgoingAgent,
-  };
+      // The label writes run inside ONE fenced region: the guard check and
+      // the forge calls are atomic, so an operator override cannot take the
+      // anchor between the ownership proof and the write, and it cannot
+      // land between the removals and the add either. The region's budget
+      // dominates the calls it holds.
+      const writes = removals.length + (incomingApplied ? 0 : 1);
+      let writeFailure: string | null = null;
+      const written = await context.runFencedRemoteWrite(
+        async () => {
+          try {
+            for (const label of removals) {
+              await removeIssueLabel(repoFullName, issueNumber, label);
+            }
+            if (!incomingApplied) {
+              await addIssueLabel(repoFullName, issueNumber, incomingLabel);
+            }
+            return true;
+          } catch (error) {
+            writeFailure = error instanceof Error ? error.message : String(error);
+            return false;
+          }
+        },
+        { timeoutMs: fencedWriteTimeoutForCalls(writes) },
+      );
+      if (written.status === "guard-lost") {
+        // The anchor moved on: the forge function was never called, so no
+        // label was written. The hand-off stays pending and a retry redoes
+        // the whole proof.
+        return {
+          complete: true,
+          value: { applied: false, reason: "guard-lost" } as EscalationTransferResult,
+        };
+      }
+      if (writeFailure !== null) {
+        // A half-applied hand-off: the outgoing label may already be gone
+        // while the destination's never landed. The hand-off row records what
+        // is left, so the retry finishes the transfer instead of stranding
+        // the item.
+        await recordRemainingProgress(
+          prisma,
+          row.id,
+          repoFullName,
+          issueNumber,
+          incomingLabel,
+        );
+        return {
+          complete: true,
+          value: { applied: false, reason: "github-label-write-failed" } as EscalationTransferResult,
+        };
+      }
+
+      // The outgoing claimant's local claim records are released so the new
+      // owner can take the issue: a live lease keeps the item out of the
+      // queue for every other agent. Only the reporting worker's records are
+      // released — the ownership proof above established that it is the
+      // claimant, and no foreign claim survives it.
+      await releaseLeaseByAgentAndIssue(sourceAgentName, issueId);
+      await releaseAgentWorkByAgentAndIssue(sourceAgentName, issueId);
+
+      const newLabels = [
+        ...liveLabels.filter((label) => !label.startsWith(AGENT_PREFIX)),
+        incomingLabel,
+      ];
+      const now = new Date();
+
+      await prisma.$transaction(async (tx) => {
+        await tx.issue.update({
+          where: { id: issueId },
+          data: { labels: newLabels, currentLane: lane, lastSyncedAt: now },
+        });
+        await tx.issueLane.create({
+          data: {
+            issueId,
+            lane,
+            confidence: "high",
+            reason: `escalation transfer to ${target.identity}`,
+            model: "escalation-transfer",
+          },
+        });
+        await recordLifecycleEvent(tx, {
+          issueId,
+          repoFullName,
+          issueNumber,
+          kind: "escalated",
+          source: "agent-report",
+          actor: sourceAgentName,
+          agentName: sourceAgentName,
+          fromStatus: null,
+          toStatus: null,
+          sourceEventId: null,
+          dedupeKey: null,
+          occurredAt: now,
+          observedAt: now,
+          metadata: {
+            target: brief.target,
+            decisionNeeded: brief.decisionNeeded,
+            alternativesConsidered: brief.alternativesConsidered,
+            ...(brief.evidence !== undefined ? { evidence: brief.evidence } : {}),
+            ...(brief.workCompleted !== undefined ? { workCompleted: brief.workCompleted } : {}),
+            lane,
+            identity: target.identity,
+            outgoingAgent: sourceAgentName,
+          },
+        });
+        // The hand-off is spent only once the item is on the destination's
+        // lane: the mark commits with the mirror and the evidence row, so a
+        // committed hand-off always has its brief.
+        await markEscalationHandoffApplied(tx, row.id, now);
+      });
+
+      return {
+        complete: true,
+        value: {
+          applied: true,
+          lane,
+          identity: target.identity,
+          outgoingAgent: sourceAgentName,
+          resumed: sameEscalation,
+        } as EscalationTransferResult,
+      };
+    },
+  );
+
+  if (guarded.status === "busy") {
+    return { applied: false, reason: "issue-busy" };
+  }
+  return guarded.value;
+}
+
+/**
+ * Record what a half-applied hand-off still owes.
+ *
+ * The live labels are the truth about the forge, so the remaining work is
+ * read back from them rather than guessed from the failed call. The read is
+ * best-effort: a failure here costs an audit detail, not the recovery — the
+ * retry re-derives the same plan from the live labels anyway.
+ */
+async function recordRemainingProgress(
+  prisma: EscalationTransferClient,
+  id: string,
+  repoFullName: string,
+  issueNumber: number,
+  incomingLabel: string,
+): Promise<void> {
+  try {
+    const liveLabels = await getLiveIssueLabels(repoFullName, issueNumber);
+    const pendingRemovals = liveLabels.filter(
+      (label) => label.startsWith(AGENT_PREFIX) && label !== incomingLabel,
+    );
+    await recordEscalationHandoffProgress(prisma, id, {
+      pendingRemovals,
+      incomingApplied: liveLabels.includes(incomingLabel),
+    });
+  } catch (error) {
+    console.warn(
+      `[escalation-transfer] could not record the remaining hand-off work for ${id}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
 }

@@ -976,16 +976,16 @@ export async function POST(
     // generation advances and no attempt is spent, because a transfer is not a
     // failed attempt. The transfer never fails the report: a refused transfer
     // is a warning, so the run stays recorded and the worker is not retried
-    // into a loop. A duplicate (idempotent replay) never re-transfers — the
-    // original report owns the side effect.
+    // into a loop.
+    //
+    // #1917 review: a duplicate (idempotent replay) does not re-transfer —
+    // the original report owns the side effect — but it DOES finish an
+    // INCOMPLETE one. The durable hand-off row records what landed on the
+    // forge, so a retry completes the hand-off instead of stranding the item
+    // with the outgoing label already gone and no escalation event.
     let escalationTransfer: EscalationTransferResult | undefined;
     if (isEscalated) {
-      if (duplicate) {
-        escalationTransfer = {
-          applied: false,
-          reason: "duplicate report; the escalation transfer was not re-run",
-        };
-      } else if (!issueId) {
+      if (!issueId) {
         escalationTransfer = { applied: false, reason: "issue-not-tracked" };
       } else {
         try {
@@ -997,6 +997,7 @@ export async function POST(
             sourceAgentName: agentName,
             target: escalationTarget!,
             brief: escalation!,
+            resumeOnly: duplicate,
           });
         } catch (error) {
           console.warn(

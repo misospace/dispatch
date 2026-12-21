@@ -1,14 +1,21 @@
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { resetLaneConfig, setLaneConfig } from "./lane-config";
 
-const { getLiveIssueLabelsMock, addIssueLabelMock, removeIssueLabelMock, releaseLeaseMock, releaseAgentWorkMock } =
-  vi.hoisted(() => ({
-    getLiveIssueLabelsMock: vi.fn(),
-    addIssueLabelMock: vi.fn(),
-    removeIssueLabelMock: vi.fn(),
-    releaseLeaseMock: vi.fn(),
-    releaseAgentWorkMock: vi.fn(),
-  }));
+const {
+  getLiveIssueLabelsMock,
+  addIssueLabelMock,
+  removeIssueLabelMock,
+  releaseLeaseMock,
+  releaseAgentWorkMock,
+  guardState,
+} = vi.hoisted(() => ({
+  getLiveIssueLabelsMock: vi.fn(),
+  addIssueLabelMock: vi.fn(),
+  removeIssueLabelMock: vi.fn(),
+  releaseLeaseMock: vi.fn(),
+  releaseAgentWorkMock: vi.fn(),
+  guardState: { busy: false, guardLost: false },
+}));
 
 vi.mock("@/lib/claim-gate", () => ({ getLiveIssueLabels: getLiveIssueLabelsMock }));
 vi.mock("@/lib/github", () => ({
@@ -19,10 +26,33 @@ vi.mock("@/lib/lease", () => ({
   releaseLeaseByAgentAndIssue: releaseLeaseMock,
   releaseAgentWorkByAgentAndIssue: releaseAgentWorkMock,
 }));
+// The transfer runs under the per-issue mutation guard: the guard is the
+// anchor that keeps a claim from interleaving with the hand-off.
+vi.mock("@/lib/issue-mutation-guard", () => ({
+  withIssueMutationGuard: async (_request: unknown, callback: any) => {
+    if (guardState.busy) {
+      return { status: "busy", ownerToken: "other", operation: "claim" };
+    }
+    const result = await callback(undefined, {
+      resuming: false,
+      stillHoldsGuard: async () => true,
+      runFencedRemoteWrite: async (fn: any) => {
+        if (guardState.guardLost) return { status: "guard-lost" };
+        return { status: "written", value: await fn(undefined) };
+      },
+    });
+    return { status: result.complete ? "completed" : "retained", value: result.value };
+  },
+  fencedWriteTimeoutForCalls: (calls: number) => calls * 1000,
+}));
 
 import { applyEscalationTransfer, type EscalationTransferClient } from "./escalation-transfer";
+import { escalationBriefDigest } from "./escalation-handoff";
 import type { EscalationBrief } from "./escalation-outcome";
 import type { EscalationTargetConfig } from "./escalation-target";
+
+/** The identity of the brief in the fixtures below. */
+const digestOf = (brief: EscalationBrief) => escalationBriefDigest(brief, "alpha");
 
 const TARGET: EscalationTargetConfig = {
   target: "design-review-lane",
@@ -43,10 +73,28 @@ interface FakePrismaClient {
   issue: { findUnique: Mock; update: Mock };
   issueLane: { create: Mock };
   issueLifecycleEvent: { create: Mock; upsert: Mock };
+  escalationHandoff: {
+    findUnique: Mock;
+    findMany: Mock;
+    upsert: Mock;
+    update: Mock;
+    updateMany: Mock;
+  };
+  lease: { findMany: Mock };
+  agentWork: { findMany: Mock };
   $transaction: Mock;
 }
 
-function fakePrisma(issue: Record<string, unknown> | null): FakePrismaClient {
+/** The hand-off row the fake store keeps, so a retry can resume it. */
+function fakePrisma(
+  issue: Record<string, unknown> | null,
+  options: {
+    handoff?: Record<string, unknown> | null;
+    leases?: Array<{ agentName: string }>;
+    agentWork?: Array<{ agentName: string }>;
+  } = {},
+): FakePrismaClient {
+  const handoff = { id: "handoff-1", ...(options.handoff ?? {}) };
   const client: FakePrismaClient = {
     issue: {
       findUnique: vi.fn().mockResolvedValue(issue),
@@ -54,13 +102,32 @@ function fakePrisma(issue: Record<string, unknown> | null): FakePrismaClient {
     },
     issueLane: { create: vi.fn().mockResolvedValue({}) },
     issueLifecycleEvent: { create: vi.fn().mockResolvedValue({}), upsert: vi.fn().mockResolvedValue({}) },
+    escalationHandoff: {
+      findUnique: vi.fn().mockResolvedValue(options.handoff === undefined ? null : options.handoff),
+      findMany: vi.fn().mockResolvedValue([]),
+      upsert: vi.fn().mockImplementation(async (args: any) => {
+        Object.assign(handoff, args.create, { id: handoff.id });
+        return handoff;
+      }),
+      update: vi.fn().mockImplementation(async (args: any) => {
+        Object.assign(handoff, args.data);
+        return handoff;
+      }),
+      updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+    },
+    lease: {
+      findMany: vi.fn().mockResolvedValue(options.leases ?? []),
+    },
+    agentWork: {
+      findMany: vi.fn().mockResolvedValue(options.agentWork ?? []),
+    },
     $transaction: vi.fn(),
   };
   client.$transaction.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) => fn(client));
   return client;
 }
 
-function transfer(client: FakePrismaClient) {
+function transfer(client: FakePrismaClient, overrides: Record<string, unknown> = {}) {
   return applyEscalationTransfer({
     prisma: client as unknown as EscalationTransferClient,
     issueId: "issue-1",
@@ -69,11 +136,14 @@ function transfer(client: FakePrismaClient) {
     sourceAgentName: "alpha",
     target: TARGET,
     brief: BRIEF,
+    ...overrides,
   });
 }
 
 beforeEach(() => {
   vi.clearAllMocks();
+  guardState.busy = false;
+  guardState.guardLost = false;
   resetLaneConfig();
   setLaneConfig({
     lanes: [
@@ -129,24 +199,6 @@ describe("applyEscalationTransfer (#1917)", () => {
     expect(releaseAgentWorkMock).toHaveBeenCalledWith("alpha", "issue-1");
   });
 
-  it("takes every claimant's label off and releases each claimant's claim records", async () => {
-    getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/alpha", "agent/gamma"]);
-    const client = fakePrisma({ id: "issue-1", state: "open" });
-
-    const result = await transfer(client);
-
-    expect(result.applied).toBe(true);
-    expect(result.outgoingAgent).toBe("alpha");
-    expect(removeIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/alpha");
-    expect(removeIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/gamma");
-    expect(addIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/beta");
-    // A live lease keeps the item out of the queue for every other agent, so
-    // each claimant's lease goes.
-    expect(releaseLeaseMock).toHaveBeenCalledWith("alpha", "issue-1");
-    expect(releaseLeaseMock).toHaveBeenCalledWith("gamma", "issue-1");
-    expect(releaseAgentWorkMock).toHaveBeenCalledWith("gamma", "issue-1");
-  });
-
   it("records the escalated lifecycle event with the agreed metadata", async () => {
     const client = fakePrisma({ id: "issue-1", state: "open" });
 
@@ -173,93 +225,339 @@ describe("applyEscalationTransfer (#1917)", () => {
     });
   });
 
+  it("writes the durable hand-off BEFORE the forge writes", async () => {
+    const client = fakePrisma({ id: "issue-1", state: "open" });
+
+    await transfer(client);
+
+    expect(client.escalationHandoff.upsert).toHaveBeenCalledTimes(1);
+    const plan = client.escalationHandoff.upsert.mock.calls[0][0].create;
+    expect(plan.issueId).toBe("issue-1");
+    expect(plan.sourceAgentName).toBe("alpha");
+    expect(plan.identity).toBe("beta");
+    expect(plan.lane).toBe("frontier");
+    expect(plan.state).toBe("pending");
+    expect(plan.pendingRemovals).toEqual(["agent/alpha"]);
+    expect(plan.incomingApplied).toBe(false);
+    expect(plan.decisionNeeded).toBe(BRIEF.decisionNeeded);
+
+    const upsertOrder = client.escalationHandoff.upsert.mock.invocationCallOrder[0];
+    const removalOrder = removeIssueLabelMock.mock.invocationCallOrder[0];
+    const addOrder = addIssueLabelMock.mock.invocationCallOrder[0];
+    expect(upsertOrder).toBeLessThan(removalOrder);
+    expect(upsertOrder).toBeLessThan(addOrder);
+  });
+
+  it("marks the hand-off applied together with the mirror and the event", async () => {
+    const client = fakePrisma({ id: "issue-1", state: "open" });
+
+    await transfer(client);
+
+    const applied = client.escalationHandoff.update.mock.calls.at(-1)?.[0].data;
+    expect(applied.state).toBe("applied");
+    expect(applied.appliedAt).toEqual(expect.any(Date));
+    expect(applied.pendingRemovals).toEqual([]);
+  });
+
   it("does not re-add the incoming label when the live labels already carry it", async () => {
-    getLiveIssueLabelsMock.mockResolvedValue(["agent/beta"]);
+    getLiveIssueLabelsMock.mockResolvedValue(["agent/alpha", "agent/beta"]);
     const client = fakePrisma({ id: "issue-1", state: "open" });
 
     const result = await transfer(client);
 
     expect(result.applied).toBe(true);
     expect(addIssueLabelMock).not.toHaveBeenCalled();
-    expect(removeIssueLabelMock).not.toHaveBeenCalled();
+    expect(removeIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/alpha");
     expect(client.issue.update.mock.calls[0][0].data.labels).toEqual(["agent/beta"]);
   });
 
-  it("reports no outgoing claimant when the issue carried no agent label", async () => {
-    getLiveIssueLabelsMock.mockResolvedValue(["status/ready"]);
-    const client = fakePrisma({ id: "issue-1", state: "open" });
+  describe("the ownership proof", () => {
+    it("refuses a report from a worker that does not own the issue", async () => {
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/gamma"]);
+      const client = fakePrisma({ id: "issue-1", state: "open" });
 
-    const result = await transfer(client);
+      const result = await transfer(client);
 
-    expect(result.outgoingAgent).toBeNull();
-    expect(client.issueLifecycleEvent.create.mock.calls[0][0].data.metadata.outgoingAgent).toBeNull();
-  });
-
-  it("refuses an untracked issue and writes nothing", async () => {
-    const client = fakePrisma(null);
-
-    const result = await transfer(client);
-
-    expect(result).toEqual({ applied: false, reason: "issue-not-tracked" });
-    expect(client.issue.update).not.toHaveBeenCalled();
-    expect(client.issueLane.create).not.toHaveBeenCalled();
-    expect(client.issueLifecycleEvent.create).not.toHaveBeenCalled();
-    expect(addIssueLabelMock).not.toHaveBeenCalled();
-  });
-
-  it("refuses a closed issue and writes nothing", async () => {
-    const client = fakePrisma({ id: "issue-1", state: "closed" });
-
-    const result = await transfer(client);
-
-    expect(result).toEqual({ applied: false, reason: "issue-not-open" });
-    expect(client.issue.update).not.toHaveBeenCalled();
-    expect(client.issueLane.create).not.toHaveBeenCalled();
-    expect(client.issueLifecycleEvent.create).not.toHaveBeenCalled();
-    expect(addIssueLabelMock).not.toHaveBeenCalled();
-  });
-
-  it("refuses when the live labels cannot be read, and writes nothing", async () => {
-    getLiveIssueLabelsMock.mockRejectedValue(new Error("github is down"));
-    const client = fakePrisma({ id: "issue-1", state: "open" });
-
-    const result = await transfer(client);
-
-    expect(result).toEqual({ applied: false, reason: "live-labels-unavailable" });
-    expect(client.issue.update).not.toHaveBeenCalled();
-    expect(client.issueLane.create).not.toHaveBeenCalled();
-    expect(client.issueLifecycleEvent.create).not.toHaveBeenCalled();
-    expect(addIssueLabelMock).not.toHaveBeenCalled();
-  });
-
-  it("aborts on a failed GitHub label write without committing the local mirror", async () => {
-    removeIssueLabelMock.mockRejectedValue(new Error("github is down"));
-    const client = fakePrisma({ id: "issue-1", state: "open" });
-
-    const result = await transfer(client);
-
-    expect(result).toEqual({ applied: false, reason: "github-label-write-failed" });
-    expect(client.issue.update).not.toHaveBeenCalled();
-    expect(client.issueLane.create).not.toHaveBeenCalled();
-    expect(client.issueLifecycleEvent.create).not.toHaveBeenCalled();
-    expect(releaseLeaseMock).not.toHaveBeenCalled();
-  });
-
-  it("refuses a target whose lane is not configured", async () => {
-    const client = fakePrisma({ id: "issue-1", state: "open" });
-
-    const result = await applyEscalationTransfer({
-      prisma: client,
-      issueId: "issue-1",
-      repoFullName: "org/repo",
-      issueNumber: 42,
-      sourceAgentName: "alpha",
-      target: { ...TARGET, lane: "nowhere" },
-      brief: BRIEF,
+      expect(result).toEqual({ applied: false, reason: "not-assigned" });
+      expect(removeIssueLabelMock).not.toHaveBeenCalled();
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+      expect(releaseLeaseMock).not.toHaveBeenCalled();
+      expect(releaseAgentWorkMock).not.toHaveBeenCalled();
+      expect(client.issue.update).not.toHaveBeenCalled();
+      expect(client.escalationHandoff.upsert).not.toHaveBeenCalled();
     });
 
-    expect(result).toEqual({ applied: false, reason: "lane-not-configured" });
-    expect(client.issue.update).not.toHaveBeenCalled();
-    expect(addIssueLabelMock).not.toHaveBeenCalled();
+    it("refuses when a third agent holds the assignment", async () => {
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/alpha", "agent/gamma"]);
+      const client = fakePrisma({ id: "issue-1", state: "open" });
+
+      const result = await transfer(client);
+
+      expect(result).toEqual({ applied: false, reason: "ownership-conflict" });
+      expect(removeIssueLabelMock).not.toHaveBeenCalled();
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+      expect(releaseLeaseMock).not.toHaveBeenCalled();
+      expect(client.issue.update).not.toHaveBeenCalled();
+    });
+
+    it("refuses when another agent holds a live lease on the issue", async () => {
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        { leases: [{ agentName: "gamma" }] },
+      );
+
+      const result = await transfer(client);
+
+      expect(result).toEqual({ applied: false, reason: "foreign-claim" });
+      expect(removeIssueLabelMock).not.toHaveBeenCalled();
+      expect(releaseLeaseMock).not.toHaveBeenCalled();
+      expect(client.issue.update).not.toHaveBeenCalled();
+    });
+
+    it("refuses when another agent holds an active work record", async () => {
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        { agentWork: [{ agentName: "gamma" }] },
+      );
+
+      const result = await transfer(client);
+
+      expect(result).toEqual({ applied: false, reason: "foreign-claim" });
+      expect(removeIssueLabelMock).not.toHaveBeenCalled();
+      expect(releaseAgentWorkMock).not.toHaveBeenCalled();
+    });
+
+    it("releases only the reporting worker's claim records", async () => {
+      const client = fakePrisma({ id: "issue-1", state: "open" });
+
+      await transfer(client);
+
+      expect(releaseLeaseMock).toHaveBeenCalledTimes(1);
+      expect(releaseLeaseMock).toHaveBeenCalledWith("alpha", "issue-1");
+      expect(releaseAgentWorkMock).toHaveBeenCalledTimes(1);
+      expect(releaseAgentWorkMock).toHaveBeenCalledWith("alpha", "issue-1");
+    });
+  });
+
+  describe("the recoverable hand-off", () => {
+    it("leaves a pending hand-off when the destination label cannot be added", async () => {
+      // The removal lands, the add does not: the forge carries neither the
+      // outgoing nor the incoming label.
+      getLiveIssueLabelsMock
+        .mockResolvedValueOnce(["status/in-progress", "agent/alpha"])
+        .mockResolvedValueOnce(["status/in-progress"]);
+      addIssueLabelMock.mockRejectedValue(new Error("github is down"));
+      const client = fakePrisma({ id: "issue-1", state: "open" });
+
+      const result = await transfer(client);
+
+      expect(result).toEqual({ applied: false, reason: "github-label-write-failed" });
+      // The local mirror is NOT committed.
+      expect(client.issue.update).not.toHaveBeenCalled();
+      expect(client.issueLane.create).not.toHaveBeenCalled();
+      expect(client.issueLifecycleEvent.create).not.toHaveBeenCalled();
+      // The outgoing label is already gone, so the hand-off must stay
+      // recoverable: the row records the plan and the progress.
+      const plan = client.escalationHandoff.upsert.mock.calls[0][0].create;
+      expect(plan.pendingRemovals).toEqual(["agent/alpha"]);
+      expect(plan.incomingApplied).toBe(false);
+      const progress = client.escalationHandoff.update.mock.calls[0][0].data;
+      expect(progress.pendingRemovals).toEqual([]);
+      expect(progress.incomingApplied).toBe(false);
+    });
+
+    it("writes nothing to the forge when the anchor was lost", async () => {
+      guardState.guardLost = true;
+      const client = fakePrisma({ id: "issue-1", state: "open" });
+
+      const result = await transfer(client);
+
+      expect(result).toEqual({ applied: false, reason: "guard-lost" });
+      expect(removeIssueLabelMock).not.toHaveBeenCalled();
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+      expect(client.issue.update).not.toHaveBeenCalled();
+    });
+
+    it("finishes a half-applied hand-off on the retry", async () => {
+      // The outgoing label is already gone and the incoming one never landed.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            state: "pending",
+            pendingRemovals: ["agent/alpha"],
+            incomingApplied: false,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, { resumeOnly: true });
+
+      expect(result.applied).toBe(true);
+      expect(result.resumed).toBe(true);
+      // The removal already landed, so only the incoming label is written.
+      expect(removeIssueLabelMock).not.toHaveBeenCalled();
+      expect(addIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/beta");
+      expect(client.issueLifecycleEvent.create).toHaveBeenCalledTimes(1);
+    });
+
+    it("refuses a retry that has no hand-off to resume", async () => {
+      const client = fakePrisma({ id: "issue-1", state: "open" });
+
+      const result = await transfer(client, { resumeOnly: true });
+
+      expect(result).toEqual({ applied: false, reason: "no-pending-transfer" });
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+      expect(client.issue.update).not.toHaveBeenCalled();
+    });
+
+    it("does not touch the forge again once the hand-off is applied", async () => {
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            state: "applied",
+            pendingRemovals: [],
+            incomingApplied: true,
+            appliedAt: new Date(),
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, { resumeOnly: true });
+
+      expect(result.applied).toBe(true);
+      expect(result.resumed).toBe(true);
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+      expect(removeIssueLabelMock).not.toHaveBeenCalled();
+      expect(client.issue.update).not.toHaveBeenCalled();
+      expect(client.escalationHandoff.upsert).not.toHaveBeenCalled();
+    });
+
+    it("refuses a resumed hand-off when a third agent took the issue", async () => {
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/delta"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            state: "pending",
+            pendingRemovals: ["agent/alpha"],
+            incomingApplied: false,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, { resumeOnly: true });
+
+      expect(result).toEqual({ applied: false, reason: "ownership-conflict" });
+      expect(removeIssueLabelMock).not.toHaveBeenCalled();
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("the fail-closed rules", () => {
+    it("refuses an untracked issue and writes nothing", async () => {
+      const client = fakePrisma(null);
+
+      const result = await transfer(client);
+
+      expect(result).toEqual({ applied: false, reason: "issue-not-tracked" });
+      expect(client.issue.update).not.toHaveBeenCalled();
+      expect(client.issueLane.create).not.toHaveBeenCalled();
+      expect(client.issueLifecycleEvent.create).not.toHaveBeenCalled();
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+    });
+
+    it("refuses a closed issue and writes nothing", async () => {
+      const client = fakePrisma({ id: "issue-1", state: "closed" });
+
+      const result = await transfer(client);
+
+      expect(result).toEqual({ applied: false, reason: "issue-not-open" });
+      expect(client.issue.update).not.toHaveBeenCalled();
+      expect(client.issueLane.create).not.toHaveBeenCalled();
+      expect(client.issueLifecycleEvent.create).not.toHaveBeenCalled();
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+    });
+
+    it("refuses when the live labels cannot be read, and writes nothing", async () => {
+      getLiveIssueLabelsMock.mockRejectedValue(new Error("github is down"));
+      const client = fakePrisma({ id: "issue-1", state: "open" });
+
+      const result = await transfer(client);
+
+      expect(result).toEqual({ applied: false, reason: "live-labels-unavailable" });
+      expect(client.issue.update).not.toHaveBeenCalled();
+      expect(client.issueLane.create).not.toHaveBeenCalled();
+      expect(client.issueLifecycleEvent.create).not.toHaveBeenCalled();
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+    });
+
+    it("aborts on a failed GitHub label write without committing the local mirror", async () => {
+      removeIssueLabelMock.mockRejectedValue(new Error("github is down"));
+      const client = fakePrisma({ id: "issue-1", state: "open" });
+
+      const result = await transfer(client);
+
+      expect(result).toEqual({ applied: false, reason: "github-label-write-failed" });
+      expect(client.issue.update).not.toHaveBeenCalled();
+      expect(client.issueLane.create).not.toHaveBeenCalled();
+      expect(client.issueLifecycleEvent.create).not.toHaveBeenCalled();
+      expect(releaseLeaseMock).not.toHaveBeenCalled();
+    });
+
+    it("refuses a target whose lane is not configured", async () => {
+      const client = fakePrisma({ id: "issue-1", state: "open" });
+
+      const result = await applyEscalationTransfer({
+        prisma: client as unknown as EscalationTransferClient,
+        issueId: "issue-1",
+        repoFullName: "org/repo",
+        issueNumber: 42,
+        sourceAgentName: "alpha",
+        target: { ...TARGET, lane: "nowhere" },
+        brief: BRIEF,
+      });
+
+      expect(result).toEqual({ applied: false, reason: "lane-not-configured" });
+      expect(client.issue.update).not.toHaveBeenCalled();
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+    });
+
+    it("refuses while another writer holds the issue", async () => {
+      guardState.busy = true;
+      const client = fakePrisma({ id: "issue-1", state: "open" });
+
+      const result = await transfer(client);
+
+      expect(result).toEqual({ applied: false, reason: "issue-busy" });
+      expect(removeIssueLabelMock).not.toHaveBeenCalled();
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+      expect(client.issue.update).not.toHaveBeenCalled();
+    });
   });
 });

@@ -44,6 +44,19 @@ const { mocks, mockAgentRun, mockDedupe, prFixResolveMock, closeResolveMock, pri
     issueLane: {
       create: vi.fn().mockResolvedValue({}),
     },
+    // #1917: the durable escalation hand-off. The default read finds no row,
+    // so an escalation starts a fresh transfer.
+    escalationHandoff: {
+      findUnique: vi.fn().mockResolvedValue(null),
+      findMany: vi.fn().mockResolvedValue([]),
+      upsert: vi.fn().mockResolvedValue({ id: "handoff-1" }),
+      update: vi.fn().mockResolvedValue({ id: "handoff-1" }),
+      updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+    },
+    // #1917: the transfer proves that no OTHER agent holds a live claim on
+    // the issue before it releases the outgoing claimant's records.
+    lease: { findMany: vi.fn().mockResolvedValue([]) },
+    agentWork: { findMany: vi.fn().mockResolvedValue([]) },
     // #1506: the terminal no-PR conclusion park ledger. The report route records
     // a park (upsert) for a terminal no-PR outcome on an implement task; the
     // default read finds none so an unrelated report stays a no-op.
@@ -163,10 +176,25 @@ vi.mock("@/lib/lease", async (importOriginal) => ({
   releaseAgentWorkByAgentAndIssue: releaseAgentWorkMock,
 }));
 
+// #1917: the transfer runs under the per-issue mutation guard, the anchor
+// that keeps a claim from interleaving with the hand-off.
+vi.mock("@/lib/issue-mutation-guard", () => ({
+  withIssueMutationGuard: async (_request: unknown, callback: any) => {
+    const result = await callback(undefined, {
+      resuming: false,
+      stillHoldsGuard: async () => true,
+      runFencedRemoteWrite: async (fn: any) => ({ status: "written", value: await fn(undefined) }),
+    });
+    return { status: result.complete ? "completed" : "retained", value: result.value };
+  },
+  fencedWriteTimeoutForCalls: (calls: number) => calls * 1000,
+}));
+
 import { POST } from "./route";
 import { resetAuthCaches } from "@/lib/auth";
 import { Prisma } from "@prisma/client";
 import { resetRateLimits } from "@/lib/rate-limit";
+import { escalationBriefDigest } from "@/lib/escalation-handoff";
 
 // The rate limiter keeps module-global state — reset it so the per-credential
 // window never leaks between tests.
@@ -3997,6 +4025,7 @@ describe("POST /api/agents/[agentName]/tasks/report — the escalated outcome (#
       lane: "frontier",
       identity: "beta",
       outgoingAgent: "test-agent",
+      resumed: false,
     });
 
     // The claimant moves to the escalation identity.
@@ -4103,5 +4132,103 @@ describe("POST /api/agents/[agentName]/tasks/report — the escalated outcome (#
     expect(body.report.escalation).toBeUndefined();
     expect(body.escalationTransfer).toBeUndefined();
     expect(addIssueLabelMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses the transfer when the reporting worker does not own the issue", async () => {
+    // The live `agent/*` label is the forge's own record of the claim. A
+    // worker that does not hold it must not be able to replace another
+    // worker's assignment or release that worker's claim records.
+    getLiveIssueLabelsMock.mockResolvedValue(["agent/gamma", "status/in-progress"]);
+
+    const res = await postRequest(escalatedBody());
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.escalationTransfer).toEqual({ applied: false, reason: "not-assigned" });
+    expect(removeIssueLabelMock).not.toHaveBeenCalled();
+    expect(addIssueLabelMock).not.toHaveBeenCalled();
+    expect(releaseLeaseMock).not.toHaveBeenCalled();
+    expect(prismaMock.issue.update).not.toHaveBeenCalled();
+  });
+
+  it("refuses the transfer when another agent holds a live claim on the issue", async () => {
+    prismaMock.lease.findMany.mockResolvedValueOnce([{ agentName: "gamma" }]);
+
+    const res = await postRequest(escalatedBody());
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.escalationTransfer).toEqual({ applied: false, reason: "foreign-claim" });
+    expect(removeIssueLabelMock).not.toHaveBeenCalled();
+    expect(releaseLeaseMock).not.toHaveBeenCalled();
+  });
+
+  it("finishes an incomplete transfer when the report is retried", async () => {
+    // The first attempt removed the outgoing label and then died before the
+    // destination's label could land. The retried report carries the same
+    // idempotency key, so it must finish the hand-off instead of skipping it.
+    addIssueLabelMock.mockRejectedValueOnce(new Error("github is down"));
+
+    const first = await postRequest(escalatedBody({ idempotencyKey: "key-1" }));
+    expect(first.status).toBe(200);
+    const firstBody = await first.json();
+    expect(firstBody.escalationTransfer).toEqual({
+      applied: false,
+      reason: "github-label-write-failed",
+    });
+    // The outgoing label is gone on the forge; the destination's is not.
+    expect(removeIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/test-agent");
+    expect(prismaMock.escalationHandoff.upsert).toHaveBeenCalledTimes(1);
+
+    // The retry: the same body lands in the duplicate branch, and the
+    // durable hand-off row says the transfer is still pending.
+    const payloadHash = mockDedupe.create.mock.calls[0][0].data.payloadHash;
+    mockDedupe.create.mockRejectedValueOnce(
+      new Prisma.PrismaClientKnownRequestError("unique", { code: "P2002", clientVersion: "test" }),
+    );
+    mockDedupe.findUnique.mockResolvedValueOnce({
+      id: "claim-1",
+      agentName: "test-agent",
+      idempotencyKey: "key-1",
+      payloadHash,
+      agentRunId: "run-1",
+      prFixResolution: null,
+    } as never);
+    prismaMock.escalationHandoff.findUnique.mockResolvedValueOnce({
+      id: "handoff-1",
+      issueId: "issue-42",
+      sourceAgentName: "test-agent",
+      identity: "beta",
+      lane: "frontier",
+      briefDigest: escalationBriefDigest(
+        {
+          target: "design-review-lane",
+          decisionNeeded: "Which schema owns the retry budget?",
+          alternativesConsidered: ["Retry per call", "Retry per batch"],
+        },
+        "test-agent",
+      ),
+      state: "pending",
+      pendingRemovals: [],
+      incomingApplied: false,
+      appliedAt: null,
+      consumedAt: null,
+    } as never);
+    getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress"]);
+
+    const res = await postRequest(escalatedBody({ idempotencyKey: "key-1" }));
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.duplicate).toBe(true);
+    expect(body.escalationTransfer.applied).toBe(true);
+    expect(body.escalationTransfer.resumed).toBe(true);
+    // Only the missing write is issued.
+    expect(removeIssueLabelMock).toHaveBeenCalledTimes(1);
+    expect(addIssueLabelMock).toHaveBeenLastCalledWith("org/repo", 42, "agent/beta");
+    const escalationEvent = prismaMock.issueLifecycleEvent.create.mock.calls
+      .map((c: any[]) => c[0].data)
+      .find((d: any) => d.kind === "escalated");
+    expect(escalationEvent).toBeDefined();
   });
 });

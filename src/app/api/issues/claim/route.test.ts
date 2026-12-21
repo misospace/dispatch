@@ -42,6 +42,7 @@ const { mocks } = vi.hoisted(() => ({
     noPrConclusionDelete: vi.fn().mockResolvedValue({ id: "park-1" }),
     blockedExternalParkFindUnique: vi.fn().mockResolvedValue(null),
     blockedExternalParkDelete: vi.fn().mockResolvedValue({ id: "park-1" }),
+    escalationHandoffUpdateMany: vi.fn().mockResolvedValue({ count: 0 }),
     transaction: vi.fn((arg: any) => {
       if (typeof arg === "function") {
         return Promise.resolve(
@@ -104,6 +105,11 @@ vi.mock("@/lib/prisma", () => ({
     blockedExternalPark: {
       findUnique: mocks.blockedExternalParkFindUnique,
       delete: mocks.blockedExternalParkDelete,
+    },
+    // #1917: the claim route marks an escalation hand-off consumed when the
+    // escalation identity acquires the claim.
+    escalationHandoff: {
+      updateMany: mocks.escalationHandoffUpdateMany,
     },
     $transaction: mocks.transaction,
   },
@@ -1685,5 +1691,58 @@ describe("POST /api/issues/claim — repeated blocked-settlement park (#1562)", 
         }),
       }),
     });
+  });
+});
+
+describe("POST /api/issues/claim — the escalation hand-off (#1917)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    guardState.resuming = false;
+    guardState.stillHolds = true;
+    guardState.fencedGuardLost = false;
+    resetRateLimits();
+    mocks.findUnique.mockResolvedValue({ id: "issue-1", state: "open", number: 42, repository: { fullName: "org/repo" }, labels: [] as string[] });
+    mocks.updateIssue.mockResolvedValue(undefined);
+    mocks.createAuditLog.mockResolvedValue({ id: "log-1" });
+    mocks.addIssueLabel.mockResolvedValue(undefined);
+    mocks.removeIssueLabel.mockResolvedValue(undefined);
+    mocks.leaseFindMany.mockResolvedValue([]);
+    mocks.leaseDeleteMany.mockResolvedValue({ count: 0 });
+    mocks.getLiveIssueLabels.mockResolvedValue(["agent/test-agent", "status/ready"]);
+    mocks.escalationHandoffUpdateMany.mockResolvedValue({ count: 1 });
+    mocks.findUnique.mockResolvedValue({ id: "issue-1", state: "open", number: 42, title: "Fix login redirect", body: "Steps to reproduce", repository: { fullName: "org/repo" }, labels: [] as string[] });
+    mocks.transaction.mockImplementation((arg: any) => {
+      if (typeof arg === "function") return Promise.resolve(arg({
+        issue: { update: mocks.updateIssue },
+        issueLifecycleEvent: { create: mocks.createLifecycleEvent, upsert: mocks.upsertLifecycleEvent },
+        agentWork: { update: mocks.agentWorkUpdate },
+        agentWorkHistory: { create: vi.fn().mockResolvedValue({}) },
+      }));
+      return Promise.all(arg.map((op: any) => op));
+    });
+  });
+
+  it("marks the hand-off consumed when the escalation identity claims the item", async () => {
+    const res = await POST(makeRequest());
+
+    expect(res.status).toBe(200);
+    // The transfer already installed the destination's `agent/*` label, so
+    // the claim moves neither the label nor the status and the claim
+    // recorder emits no event: the durable mark is the consumption point.
+    expect(mocks.escalationHandoffUpdateMany).toHaveBeenCalledWith({
+      where: { issueId: "issue-1", identity: "test-agent", consumedAt: null },
+      data: { consumedAt: expect.any(Date) },
+    });
+  });
+
+  it("never fails the claim when the mark cannot be written", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mocks.escalationHandoffUpdateMany.mockRejectedValue(new Error("database is down"));
+
+    const res = await POST(makeRequest());
+
+    expect(res.status).toBe(200);
+    expect(warnSpy).toHaveBeenCalled();
+    warnSpy.mockRestore();
   });
 });

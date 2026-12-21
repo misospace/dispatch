@@ -761,6 +761,10 @@ export function makePrismaIssueStore(): IssueStore {
             // blocked-external park.
             tx.noPrConclusion.count({ where: { issueId: id } }),
             tx.blockedExternalPark.count({ where: { issueId: id } }),
+            // The escalation hand-off: a pending transfer is recoverable
+            // work, and an unconsumed one is a question the escalation
+            // identity still owns. A spent hand-off goes with the row.
+            tx.escalationHandoff.count({ where: { issueId: id, consumedAt: null } }),
           ]);
           if (dependents.some((count) => count > 0)) return false;
 

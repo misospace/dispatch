@@ -152,15 +152,25 @@ The rules:
 
 When the report is accepted, Dispatch:
 
-1. reads the LIVE GitHub labels of the issue (the local cache can lag the
-   forge);
-2. removes every outgoing `agent/*` label and adds `agent/<identity>` — additive
-   label writes only, never a whole-label-set write;
-3. releases the outgoing claimants' lease and AgentWork records, so the new
+1. checks that the reporting worker owns the issue. The live `agent/<name>`
+   label is the proof, because the local cache can lag the forge. A worker
+   that does not hold the label cannot move another worker's item;
+2. checks that no other agent holds a live claim on the issue (a live lease
+   or an active work record), and that the issue carries no third `agent/*`
+   label. A foreign claim or a foreign label means the item changed hands
+   after the escalation was authorized, so the transfer refuses;
+3. writes the durable hand-off row (see below) BEFORE any GitHub write;
+4. removes the outgoing `agent/<name>` label and adds `agent/<identity>` —
+   additive label writes only, never a whole-label-set write. The writes run
+   inside the per-issue mutation guard, so a claim cannot run at the same
+   time and an operator override cannot slip between the check and the
+   write;
+5. releases the reporting worker's lease and AgentWork records, so the new
    owner can take the issue (a live lease keeps the item out of the queue for
-   every other agent);
-4. commits the local mirror (`labels`, `currentLane`), the lane-history row,
-   and the durable `escalated` lifecycle event in ONE transaction.
+   every other agent). No other agent's records are touched;
+6. commits the local mirror (`labels`, `currentLane`), the lane-history row,
+   the durable `escalated` lifecycle event, and the applied mark of the
+   hand-off row in ONE transaction.
 
 The lifecycle event carries the brief, so the escalation identity receives the
 question when it picks the item up:
@@ -182,9 +192,34 @@ question when it picks the item up:
 }
 ```
 
-The implement task carries the same brief in its `escalation` block, and only
-for an issue that carries an unconsumed escalation: a claim newer than the
-escalation consumes the hand-off, so a claimed issue carries none.
+## The durable hand-off
+
+One `EscalationHandoff` row per issue holds three things: the brief, the
+recoverable state of the transfer, and the consumption mark.
+
+The row is written before the GitHub writes. It records the plan (the
+`agent/*` labels the transfer still has to remove), the progress (what already
+landed on the forge), the brief, and the identity of the escalation.
+
+A transfer that dies half-way therefore leaves a record. A report that is
+retried finishes the hand-off instead of skipping it: the retry reads the
+live labels, writes only the missing labels, and commits the mirror and the
+`escalated` event. The idempotency key does not change this. A report that
+carries an idempotency key and lands in the duplicate branch still finishes
+an INCOMPLETE transfer. It never starts a NEW one.
+
+A hand-off is CONSUMED when the escalation identity acquires the claim. The
+transfer installs the destination's `agent/<identity>` label, so that claim
+changes neither a label nor (usually) a status, and the claim recorder emits
+no event. The claim writes the consumption mark instead, and a later poll of
+the escalation identity carries no brief. A claim recorded after the
+hand-off was applied consumes it as well.
+
+The brief is delivered to the escalation identity alone. The shared queue
+serves the items of other agents too (`includeClaimed=true` returns them
+directly), so the brief never rides along with an item the requesting agent
+cannot act on. It carries the decision, the evidence, and what the reporting
+worker completed.
 
 ## What is deliberately NOT touched
 
@@ -206,8 +241,14 @@ The transfer refuses rather than half-applies:
 | The issue is not tracked | `applied: false`, reason `issue-not-tracked` |
 | The issue is not open | `applied: false`, reason `issue-not-open` |
 | The live labels cannot be read | `applied: false`, reason `live-labels-unavailable` |
-| A GitHub label write fails | `applied: false`, reason `github-label-write-failed` — the local mirror is NOT committed |
+| The reporting worker does not own the issue | `applied: false`, reason `not-assigned` |
+| The issue carries another agent's `agent/*` label | `applied: false`, reason `ownership-conflict` |
+| Another agent holds a live claim on the issue | `applied: false`, reason `foreign-claim` |
+| Another writer holds the issue (the mutation guard) | `applied: false`, reason `issue-busy` |
+| The anchor was lost before the GitHub write | `applied: false`, reason `guard-lost` |
+| A GitHub label write fails | `applied: false`, reason `github-label-write-failed` — the local mirror is NOT committed, and the hand-off row stays pending so a retry can finish the transfer |
 | The target's lane is not configured | `applied: false`, reason `lane-not-configured` |
+| A retried report finds no pending hand-off | `applied: false`, reason `no-pending-transfer` |
 
 A refused transfer never fails the report: the run stays recorded and the
 response carries the refusal in `escalationTransfer`. A report that names an

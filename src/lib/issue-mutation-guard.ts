@@ -512,7 +512,13 @@ export async function withIssueMutationGuard<T>(
     // writes are self-contained), so a leaked throw (a GitHub read failing
     // mid-undo, a store outage) deletes its row instead of leaving a demoted
     // anchor that would wedge every writer on the issue, force-claim included.
-    if ((request.operation === "lease" || request.operation === "ownership" || request.operation === "unassign" || request.operation === "unclaim" || request.operation === "reassign" || request.operation === "attempt-requeue" || request.operation === "groom-undo") && !resuming) {
+    //
+    // #1917 review: same posture for "escalation-transfer" — the transfer
+    // returns a refusal/completed result and its own writes are
+    // self-contained (the durable hand-off row carries the recovery state),
+    // so a leaked throw deletes its row instead of leaving a demoted anchor
+    // that would wedge every writer on the issue, force-claim included.
+    if ((request.operation === "lease" || request.operation === "ownership" || request.operation === "unassign" || request.operation === "unclaim" || request.operation === "reassign" || request.operation === "attempt-requeue" || request.operation === "groom-undo" || request.operation === "escalation-transfer") && !resuming) {
       await prisma.issueMutationGuard.deleteMany({ where: { issueId: request.issueId, ownerToken: guard.ownerToken, executing: true } });
     } else {
       await prisma.issueMutationGuard.updateMany({ where: { issueId: request.issueId, ownerToken: guard.ownerToken, executing: true }, data: { executing: false } });

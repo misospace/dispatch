@@ -16,6 +16,7 @@ import { withIssueMutationGuard } from "@/lib/issue-mutation-guard";
 import { supersedeOwnershipReleaseIntent } from "@/lib/ownership-reconciliation";
 import { clearNoPrConclusionPark, getLiveNoPrConclusion, getNoPrConclusionMode } from "@/lib/no-pr-conclusion";
 import { clearBlockedExternalPark, getBlockedExternalParkMode, getLiveBlockedExternalPark } from "@/lib/blocked-external-park";
+import { markEscalationHandoffConsumed, type EscalationHandoffClient } from "@/lib/escalation-handoff";
 import { isIssueExcludedByLabels } from "@/lib/issue-filters";
 import { parseExcludedLabels } from "@/lib/config";
 
@@ -493,6 +494,18 @@ export async function POST(request: Request) {
           mirroredBefore: issue.labels,
           metadata: force === true ? { force: true } : null,
         });
+      });
+
+      // #1917: the escalation hand-off is consumed by the DESTINATION's
+      // claim. The transfer already installed the destination's `agent/*`
+      // label, so this claim moves neither the label nor (usually) the
+      // status and the claim recorder emits no event — the brief would
+      // otherwise keep riding on every later poll of the destination. The
+      // mark is written after the claim commits and is a hint, not a gate: a
+      // failing mark never fails the claim.
+      await markEscalationHandoffConsumed(prisma as unknown as EscalationHandoffClient, {
+        issueId: issueId as string,
+        agentName,
       });
 
       // #1506: a force-claim is the operator's deliberate override of a
