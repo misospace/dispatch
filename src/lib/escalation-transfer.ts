@@ -238,13 +238,10 @@ export async function applyEscalationTransfer(
           value: { applied: false, reason: "no-pending-transfer" } as EscalationTransferResult,
         };
       }
-      // #1918 review: a retried report whose row never existed, or whose row
-      // was superseded and already APPLIED under another report's epoch,
-      // never got as far as its OWN durable write (e.g. the issue was busy
-      // before the row was replaced). Refusing it would strand the fresh
-      // escalation forever, so the retry runs the full transfer — including
-      // the live-ownership proof, which no resume skips — and replaces the
-      // spent row only when the reporting worker provably owns the item.
+      // #1918 review: a retry that never reached its OWN durable write (the
+      // issue was busy, possibly behind an earlier report's applied row) runs
+      // the full transfer instead of being refused forever; the live-ownership
+      // proof — which no resume skips — gates the spent row's replacement.
 
       let liveLabels: string[];
       try {

@@ -754,6 +754,39 @@ describe("applyEscalationTransfer (#1917)", () => {
       expect(client.issue.update).not.toHaveBeenCalled();
     });
 
+    it("refuses an applied-row retry while another agent holds a live claim", async () => {
+      // The recovery's proof chain is the full one: a live foreign lease
+      // refuses the retry and leaves the earlier report's applied row intact.
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          leases: [{ agentName: "delta" }],
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-2",
+            state: "applied",
+            pendingRemovals: [],
+            incomingApplied: true,
+            appliedAt: new Date(),
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, { resumeOnly: true, reportKey: "key-1" });
+
+      expect(result).toEqual({ applied: false, reason: "foreign-claim" });
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+      expect(removeIssueLabelMock).not.toHaveBeenCalled();
+      expect(client.escalationHandoff.upsert).not.toHaveBeenCalled();
+      expect(client.issue.update).not.toHaveBeenCalled();
+    });
+
     it("refuses a resumed hand-off when a third agent took the issue", async () => {
       getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/delta"]);
       const client = fakePrisma(
