@@ -472,11 +472,15 @@ export async function applyEscalationTransfer(
       // that finalizes this transfer. The destination is the agent the item
       // is handed TO, so it may already hold the claim when the forge writes
       // landed and the transfer's final local transaction did not. Only THIS
-      // report's own incomplete hand-off, whose row records the destination
-      // label as landed, may ignore that claim: a third agent's claim still
-      // refuses the transfer.
+      // report's own incomplete hand-off may ignore that claim, and the LIVE
+      // label — not the row's confirmation flag — decides: the add landing
+      // BEFORE its progress write is exactly the crash window this resume
+      // exists to finish, and gating on the stale flag would strand the
+      // hand-off behind the destination's own lease. A third agent's claim
+      // still refuses the transfer.
       const destinationClaimIsOwn =
-        resumingIncomplete && existing?.incomingApplied === true;
+        resumingIncomplete &&
+        (existing?.incomingApplied === true || liveLabels.includes(incomingLabel));
       const foreignClaim = await findForeignLiveClaim(
         prisma,
         issueId,

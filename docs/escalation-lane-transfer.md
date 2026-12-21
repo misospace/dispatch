@@ -389,7 +389,14 @@ landed and whose local completion transaction failed therefore still delivers
 its decision. The consumption mark spends only a deliverable hand-off, so a
 claim never consumes a hand-off whose brief was never owed, and the
 destination's own live claim does not block the retry that finalizes the
-transfer: a third agent's claim still refuses it with `foreign-claim`.
+transfer: a third agent's claim still refuses it with `foreign-claim`. The
+retry proves the destination from the LIVE label, not from the row's
+confirmation flag: in the window where the add landed but its progress write
+did not, the row still claims the label never landed, and gating the exemption
+on that flag would strand the hand-off behind the destination's own force-claim
+— every retry refusing while the row's flag keeps the brief undeliverable. A
+destination lease whose label the forge does not carry is not addressed to the
+escalation, and stays foreign.
 
 The brief is delivered to the escalation identity alone. The shared queue
 serves the items of other agents too (`includeClaimed=true` returns them

@@ -1964,6 +1964,98 @@ describe("applyEscalationTransfer (#1917)", () => {
       });
     });
 
+    it("finishes a resume whose add landed before its confirmation, under a destination claim (#1918 review)", async () => {
+      // The crash window: the destination's label LANDED on the forge but the
+      // progress write confirming it did not, so the row still says the add
+      // never landed. A maintainer then force-claims the issue FOR that
+      // destination. Gating the exemption on the row's stale flag would read
+      // the destination's own lease as a foreign claim and strand the
+      // hand-off: every retry refused, the brief undeliverable forever. The
+      // live label decides instead — the retry re-adds nothing (the label is
+      // live), performs the one removal it owes, and finalizes.
+      getLiveIssueLabelsMock.mockResolvedValue([
+        "status/in-progress",
+        "agent/alpha",
+        "agent/beta",
+      ]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          leases: [{ agentName: "beta" }],
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            state: "pending",
+            pendingRemovals: ["agent/alpha"],
+            removalsAttempted: [],
+            incomingAddAttempted: true,
+            incomingApplied: false,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, { resumeOnly: true, reportKey: "key-1" });
+
+      expect(result.applied).toBe(true);
+      expect(result.resumed).toBe(true);
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+      expect(removeIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/alpha");
+      const applied = client.escalationHandoff.update.mock.calls.at(-1)?.[0].data;
+      expect(applied.state).toBe("applied");
+      expect(client.issue.update).toHaveBeenCalledWith({
+        where: { id: "issue-1" },
+        data: {
+          labels: ["status/in-progress", "agent/beta"],
+          currentLane: "frontier",
+          lastSyncedAt: expect.any(Date),
+        },
+      });
+    });
+
+    it("still refuses a destination claim whose label the forge does not carry (#1918 review)", async () => {
+      // The exemption proves the forge ADDRESSES the destination — the live
+      // label — a lease alone is not that proof. With the add unconfirmed and
+      // the destination's label absent, the destination's claim stays foreign
+      // and the retry refuses rather than building on an unproven state.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/alpha"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          leases: [{ agentName: "beta" }],
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            state: "pending",
+            pendingRemovals: ["agent/alpha"],
+            removalsAttempted: [],
+            incomingAddAttempted: true,
+            incomingApplied: false,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, { resumeOnly: true, reportKey: "key-1" });
+
+      expect(result).toEqual({ applied: false, reason: "foreign-claim" });
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+      expect(removeIssueLabelMock).not.toHaveBeenCalled();
+      expect(client.issue.update).not.toHaveBeenCalled();
+    });
+
     it("still refuses the retry when a third agent holds a live claim (#1918 review)", async () => {
       // Only the DESTINATION's own claim is ignored: a third agent's claim
       // still refuses the transfer.
