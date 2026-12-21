@@ -91,6 +91,12 @@ vi.mock("@/lib/prisma", () => ({
       // #1395: reassign moves the cached agent/* label mirror.
       update: vi.fn(),
     },
+    // #1918 review: the reassign path records an assignment change against
+    // an unconsumed escalation hand-off whose destination the handover took.
+    escalationHandoff: {
+      findUnique: vi.fn(),
+      update: vi.fn(),
+    },
     $transaction: vi.fn(async (arg: any) => {
       // Handle array of promises (parallel execution used in release by agentName+issueId)
       if (Array.isArray(arg)) {
@@ -209,6 +215,7 @@ const auditLog = prisma.auditLog as any;
 const agentWorkHistory = prisma.agentWorkHistory as any;
 const transaction = prisma.$transaction as any;
 const issueFindUnique = prisma.issue.findUnique as any;
+const escalationHandoff = prisma.escalationHandoff as any;
 
 // Access the mocked lease module functions (they are vi.fn() mocks)
 const releaseLeaseByAgentAndIssueMock = leaseModule.releaseLeaseByAgentAndIssue as any;
@@ -820,6 +827,79 @@ describe("POST /api/agent-work", () => {
       });
       lease.deleteMany.mockResolvedValue({ count: 1 });
       auditLog.create.mockResolvedValue({ id: "audit-1" });
+      // #1918 review: no hand-off by default; the invalidation tests below
+      // install one.
+      escalationHandoff.findUnique.mockResolvedValue(null);
+      escalationHandoff.update.mockResolvedValue({});
+    });
+
+    describe("the escalation hand-off (#1918 review)", () => {
+      it("records a reassign to a foreign agent against an unconsumed hand-off", async () => {
+        // The handover moves the claim to an agent other than the hand-off's
+        // destination identity: the item left the escalation it was authorized
+        // for, and the change is recorded against the hand-off so the brief
+        // stops and the report retry refuses instead of reinstalling the
+        // destination's labels over the operator's reassignment.
+        agentWork.findUnique.mockResolvedValueOnce(reassignWorkRow());
+        escalationHandoff.findUnique.mockResolvedValue({
+          id: "handoff-1",
+          issueId: "issue-1",
+          identity: "esc-identity",
+          state: "pending",
+          consumedAt: null,
+        });
+
+        const res = await makePostRequest({
+          action: "reassign",
+          workId: "work-1",
+          newAgentName: "new-agent",
+        });
+
+        expect(res.status).toBe(200);
+        expect(escalationHandoff.update).toHaveBeenCalledWith({
+          where: { id: "handoff-1" },
+          data: { state: "revoked", incomingApplied: false, pendingRemovals: [] },
+        });
+      });
+
+      it("does not record a reassign to the destination identity", async () => {
+        // The handover moves the claim TO the escalation identity: the item
+        // is where the hand-off was authorized to send it, and the hand-off
+        // is not ended.
+        agentWork.findUnique.mockResolvedValueOnce(reassignWorkRow());
+        escalationHandoff.findUnique.mockResolvedValue({
+          id: "handoff-1",
+          issueId: "issue-1",
+          identity: "new-agent",
+          state: "pending",
+          consumedAt: null,
+        });
+
+        const res = await makePostRequest({
+          action: "reassign",
+          workId: "work-1",
+          newAgentName: "new-agent",
+        });
+
+        expect(res.status).toBe(200);
+        expect(escalationHandoff.update).not.toHaveBeenCalled();
+      });
+
+      it("never fails the reassign when the invalidation cannot be written", async () => {
+        const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+        agentWork.findUnique.mockResolvedValueOnce(reassignWorkRow());
+        escalationHandoff.findUnique.mockRejectedValue(new Error("database is down"));
+
+        const res = await makePostRequest({
+          action: "reassign",
+          workId: "work-1",
+          newAgentName: "new-agent",
+        });
+
+        expect(res.status).toBe(200);
+        expect(warnSpy).toHaveBeenCalled();
+        warnSpy.mockRestore();
+      });
     });
 
     // #1406: operator-supplied reassign identifiers are canonicalized before

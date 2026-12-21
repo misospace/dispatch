@@ -297,6 +297,17 @@ original worker and the worker escalated again) is a NEW transfer, with a new
  report refuses with `assignment-revoked` instead of reinstalling the
  destination label over the operator's decision.
 
+ The resume also derives its destination from the ROW, not the current mapping
+ (#1918 review): the row is the durable record of the decision the forge
+ already carries. If the operator remaps the target's identity or lane between
+ the row's write and the retry, the resume finishes the transfer the row
+ authorized — the persisted identity's label is the one it checks and re-adds,
+ the persisted lane is the one the item lands on, and the row keeps its own
+ identity across the rewrite — instead of reading the remapped identity's
+ missing label as a revoke, clearing the original destination's brief while it
+ still owns the issue, and re-homing the item to an identity the escalation
+ never named.
+
  The row records each step of the write, so the resume can tell its own work
  from somebody else's. The transfer writes the progress "the destination's
  label landed" right after the add succeeds — with the removals STILL owed —
@@ -347,9 +358,29 @@ changes neither a label nor (usually) a status, and the claim recorder emits
 no event. The claim writes the consumption mark instead, and a later poll of
 the escalation identity carries no brief. A claim recorded after the
 hand-off was applied consumes it as well — but only ever a claim BY THE
-DESTINATION IDENTITY: a later claim by another agent (an operator
-force-claim for someone else) leaves the brief undelivered-but-owed, not
-consumed.
+DESTINATION IDENTITY.
+
+An assignment change by ANYONE ELSE ends the hand-off instead of consuming it
+(#1918 review). Every authoritative assignment path through Dispatch — claim,
+unclaim, unassign, the assign action, and the operator work reassign — records
+the change against an unconsumed hand-off: a claim or assign by an agent other
+than the destination identity, or the removal of the destination's own
+`agent/*` label, marks a PENDING row REVOKED and strips deliverability from an
+APPLIED row (its completed record stays, so the report retry still replays
+`applied`). The label snapshot the resume fence reads cannot tell a
+force-claim landing inside the unconfirmed-add window from the transfer's own
+crash — both read "source label live, add unconfirmed" — so the change is
+recorded where it happens: the brief stops, and the report retry replays the
+terminal `assignment-revoked` instead of reinstalling the destination's labels
+over the operator's decision. The source agent's own label coming off is NOT a
+revocation: the item still sits with the destination, the brief is still owed,
+and the resume finishes the removal the row already owes. The invalidation is
+best-effort, like the consumption mark — a failing write never fails the
+assignment change — and the resume's live-label fence still refuses every
+change the label state can prove. Release-only paths (capacity handoff, the
+ownership reconciler, stale-work recovery) release a claim; they grant no
+assignment, and an unconsumed hand-off's issue carries no destination claim
+for them to release — the resume fence reads their label-state divergence.
 
 The brief is DELIVERABLE once the destination's `agent/<identity>` label is on
 the forge, which the row records as `incomingApplied` — not only after the
@@ -445,7 +476,9 @@ The transfer refuses rather than half-applies:
 | A GitHub label write fails | `applied: false`, reason `github-label-write-failed` — the local mirror is NOT committed, and the hand-off row stays pending so a retry can finish the transfer |
 | The target's lane is not configured | `applied: false`, reason `lane-not-configured` |
  | A retried report faces another report's PENDING hand-off | `applied: false`, reason `no-pending-transfer` |
-| An operator revoked or re-granted the assignment after the transfer recorded the landing | `applied: false`, reason `assignment-revoked` — the resume is fenced to the epoch its row records, so a replay cannot reinstall the destination label. An operator edit that lands INSIDE the unconfirmed-add window is indistinguishable from the transfer's own crash, and the retry converges on the forge there |
+ | An operator revoked or re-granted the assignment after the transfer recorded the landing | `applied: false`, reason `assignment-revoked` — the resume is fenced to the epoch its row records, so a replay cannot reinstall the destination label. An assignment change through Dispatch that lands inside the unconfirmed-add window is recorded against the hand-off itself (the label snapshot cannot tell it from the transfer's own crash), so the retry replays the terminal revocation there too |
+ | An authoritative assignment change takes the issue away from an unconsumed hand-off (claim, assign, unclaim, unassign, or operator reassign by/away from another identity) | the hand-off ends where the change happens: a pending row is marked REVOKED, an applied row loses deliverability (its completed record stays), so the brief stops and the report retry refuses with `assignment-revoked` instead of reinstalling the destination's labels over the operator's decision |
+ | A resume faces a target remapped since its row was written | the resume finishes the transfer the ROW authorized — the persisted destination identity and lane — never the current mapping's identity |
 | An operator revoked the assignment before the transfer attempted the removal | `applied: false`, reason `assignment-revoked` — the source label is gone while the row still owes its removal and never attempted it, so the resume does not move the item over that decision; a removal the transfer ATTEMPTED is its own, and the resume finishes it |
 | A retry of a report whose transfer was revoked | the revocation replays as a TERMINAL result for that report key — stored on the dedupe row, and a REVOKED row is terminal for its own key — so a second retry never falls through to a fresh ownership proof and transfers the issue again; a fresh report (another key) still starts a new transfer |
 | The process died after the add was ATTEMPTED but before it landed | the retry re-adds the destination label, then performs the removal it still owes — the add runs before any removal, so the source label is still live and the unfinished add is this transfer's own work, never a strand |

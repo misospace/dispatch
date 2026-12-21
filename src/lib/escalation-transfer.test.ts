@@ -1757,6 +1757,102 @@ describe("applyEscalationTransfer (#1917)", () => {
       expect(removeIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/alpha");
     });
 
+    it("finishes the resume against the destination the row persisted, not the remapped one (#1918 review)", async () => {
+      // The operator remapped the target between the row's write and the
+      // retry. The row is the durable record of the decision the forge
+      // already carries, so the resume finishes against the PERSISTED
+      // identity and lane — resuming against the current mapping would read
+      // the remapped identity's missing label as a revoke, clear the
+      // original destination's brief while it still owns the issue, and
+      // re-home the item to an identity the escalation never named.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/alpha", "agent/beta"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            target: "design-review-lane",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            state: "pending",
+            pendingRemovals: ["agent/alpha"],
+            incomingApplied: true,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, {
+        resumeOnly: true,
+        reportKey: "key-1",
+        target: { target: "design-review-lane", lane: "local", identity: "gamma" },
+      });
+
+      expect(result.applied).toBe(true);
+      expect(result.resumed).toBe(true);
+      expect(result.identity).toBe("beta");
+      expect(result.lane).toBe("frontier");
+      // The persisted destination's label is already live: no re-add, and
+      // the remapped identity's label is never touched.
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+      expect(removeIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/alpha");
+      // The row keeps its own identity and lane across the resume.
+      const plan = client.escalationHandoff.upsert.mock.calls[0][0].create;
+      expect(plan.identity).toBe("beta");
+      expect(plan.lane).toBe("frontier");
+      // The mirror and the evidence carry the persisted decision.
+      expect(client.issue.update).toHaveBeenCalledWith(
+        expect.objectContaining({ data: expect.objectContaining({ currentLane: "frontier" }) }),
+      );
+      const event = client.issueLifecycleEvent.create.mock.calls[0][0].data;
+      expect(event.metadata.identity).toBe("beta");
+      expect(event.metadata.lane).toBe("frontier");
+    });
+
+    it("re-adds the PERSISTED destination when the remapped target's add never landed (#1918 review)", async () => {
+      // The crash window with a remap: the add never landed and the operator
+      // remapped the target since. The resume finishes the transfer the row
+      // authorized — adding the PERSISTED identity's label — instead of
+      // re-homing the item to the remapped identity.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/alpha"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            target: "design-review-lane",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            state: "pending",
+            pendingRemovals: ["agent/alpha"],
+            incomingApplied: false,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, {
+        resumeOnly: true,
+        reportKey: "key-1",
+        target: { target: "design-review-lane", lane: "local", identity: "gamma" },
+      });
+
+      expect(result.applied).toBe(true);
+      expect(result.identity).toBe("beta");
+      expect(addIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/beta");
+      expect(removeIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/alpha");
+    });
+
     it("records that both forge sides landed before the local completion (#1918 review)", async () => {
       // The epoch fence reads this progress: a row must never claim it still
       // owes a removal whose label the transfer already wrote.

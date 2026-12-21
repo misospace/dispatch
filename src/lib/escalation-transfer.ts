@@ -203,15 +203,6 @@ export async function applyEscalationTransfer(
     return { applied: false, reason: "issue-not-open" };
   }
 
-  let lane: string;
-  try {
-    const resolved = assertValidLaneForWrite(target.lane);
-    if (typeof resolved !== "string") throw new Error(`lane "${target.lane}" did not resolve`);
-    lane = resolved;
-  } catch {
-    return { applied: false, reason: "lane-not-configured" };
-  }
-
   const reportKey =
     typeof input.reportKey === "string" && input.reportKey.length > 0 ? input.reportKey : null;
   const digest = escalationBriefDigest(brief, sourceAgentName);
@@ -341,6 +332,43 @@ export async function applyEscalationTransfer(
       // the full transfer instead of being refused forever; the live-ownership
       // proof — which no resume skips — gates the spent row's replacement.
 
+      // #1918 review: the lane a transfer writes is the decision it carries.
+      // A RESUME finishes the transfer the ROW authorized, and the row's lane
+      // was validated when it was written — the CURRENT mapping's lane must
+      // not gate it, or an operator remap between the write and the retry
+      // would strand a half-applied transfer. Every other path validates the
+      // configured lane here.
+      let lane: string;
+      if (resumingIncomplete && existing !== null) {
+        lane = existing.lane;
+      } else {
+        try {
+          const resolved = assertValidLaneForWrite(target.lane);
+          if (typeof resolved !== "string") {
+            throw new Error(`lane "${target.lane}" did not resolve`);
+          }
+          lane = resolved;
+        } catch {
+          return {
+            complete: true,
+            value: { applied: false, reason: "lane-not-configured" } as EscalationTransferResult,
+          };
+        }
+      }
+
+      // #1918 review: the resume derives its forge writes and its mirror from
+      // the destination the ROW persisted, never from the CURRENT mapping: the
+      // operator may have remapped the target since the row was written, and
+      // the row is the durable record of the decision the forge already
+      // carries. Resuming against a remapped identity would read the new
+      // identity's missing label as a revoke, clear the original destination's
+      // brief while it still owns the issue, and re-home the item to an
+      // identity the escalation never named.
+      const effectiveTarget =
+        resumingIncomplete && existing !== null
+          ? { target: existing.target, identity: existing.identity }
+          : { target: target.target, identity: target.identity };
+
       let liveLabels: string[];
       try {
         liveLabels = await getLiveIssueLabels(repoFullName, issueNumber);
@@ -351,7 +379,7 @@ export async function applyEscalationTransfer(
         };
       }
 
-      const incomingLabel = `${AGENT_PREFIX}${target.identity}`;
+      const incomingLabel = `${AGENT_PREFIX}${effectiveTarget.identity}`;
       const sourceLabel = `${AGENT_PREFIX}${sourceAgentName}`;
       const agentLabels = liveLabels.filter((label) => label.startsWith(AGENT_PREFIX));
 
@@ -453,7 +481,7 @@ export async function applyEscalationTransfer(
         prisma,
         issueId,
         sourceAgentName,
-        destinationClaimIsOwn ? target.identity : null,
+        destinationClaimIsOwn ? effectiveTarget.identity : null,
       );
       if (foreignClaim) {
         return {
@@ -475,8 +503,8 @@ export async function applyEscalationTransfer(
         repoFullName,
         issueNumber,
         sourceAgentName,
-        target: target.target,
-        identity: target.identity,
+        target: effectiveTarget.target,
+        identity: effectiveTarget.identity,
         lane,
         brief,
         briefDigest: digest,
@@ -607,7 +635,7 @@ export async function applyEscalationTransfer(
             issueId,
             lane,
             confidence: "high",
-            reason: `escalation transfer to ${target.identity}`,
+            reason: `escalation transfer to ${effectiveTarget.identity}`,
             model: "escalation-transfer",
           },
         });
@@ -632,7 +660,7 @@ export async function applyEscalationTransfer(
             ...(brief.evidence !== undefined ? { evidence: brief.evidence } : {}),
             ...(brief.workCompleted !== undefined ? { workCompleted: brief.workCompleted } : {}),
             lane,
-            identity: target.identity,
+            identity: effectiveTarget.identity,
             outgoingAgent: sourceAgentName,
           },
         });
@@ -658,7 +686,7 @@ export async function applyEscalationTransfer(
               escalationTransfer: {
                 applied: true,
                 lane,
-                identity: target.identity,
+                identity: effectiveTarget.identity,
                 outgoingAgent: sourceAgentName,
                 resumed: resumingIncomplete,
               },
@@ -672,7 +700,7 @@ export async function applyEscalationTransfer(
         value: {
           applied: true,
           lane,
-          identity: target.identity,
+          identity: effectiveTarget.identity,
           outgoingAgent: sourceAgentName,
           resumed: resumingIncomplete,
         } as EscalationTransferResult,

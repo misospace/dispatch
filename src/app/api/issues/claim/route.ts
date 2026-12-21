@@ -16,7 +16,11 @@ import { withIssueMutationGuard } from "@/lib/issue-mutation-guard";
 import { supersedeOwnershipReleaseIntent } from "@/lib/ownership-reconciliation";
 import { clearNoPrConclusionPark, getLiveNoPrConclusion, getNoPrConclusionMode } from "@/lib/no-pr-conclusion";
 import { clearBlockedExternalPark, getBlockedExternalParkMode, getLiveBlockedExternalPark } from "@/lib/blocked-external-park";
-import { markEscalationHandoffConsumed, type EscalationHandoffClient } from "@/lib/escalation-handoff";
+import {
+  invalidateEscalationHandoffOnAssignmentChange,
+  markEscalationHandoffConsumed,
+  type EscalationHandoffClient,
+} from "@/lib/escalation-handoff";
 import { isIssueExcludedByLabels } from "@/lib/issue-filters";
 import { parseExcludedLabels } from "@/lib/config";
 
@@ -507,6 +511,19 @@ export async function POST(request: Request) {
         issueId: issueId as string,
         agentName,
       });
+
+      // #1918 review: a claim by an agent other than the hand-off's
+      // destination identity takes the item away from the escalation it was
+      // authorized for, and the label snapshot the resume fence reads cannot
+      // tell that override from the transfer's own unfinished add. Record the
+      // change against the hand-off so the brief stops and the report retry
+      // refuses instead of reinstalling the destination's labels over it.
+      // The destination's own claim consumed the hand-off above, so it skips
+      // this mark; best-effort, like the consumption mark.
+      await invalidateEscalationHandoffOnAssignmentChange(
+        prisma as unknown as EscalationHandoffClient,
+        { issueId: issueId as string, grantedAgentName: agentName },
+      );
 
       // #1506: a force-claim is the operator's deliberate override of a
       // terminal no-PR park, so it discharges the park — but only after the

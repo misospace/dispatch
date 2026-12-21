@@ -6,6 +6,7 @@ import {
   appendEscalationReportReceipt,
   escalationBriefDigest,
   escalationReportReceipt,
+  invalidateEscalationHandoffOnAssignmentChange,
   markEscalationHandoffApplied,
   markEscalationHandoffConsumed,
   readEscalationHandoff,
@@ -388,6 +389,140 @@ describe("the escalation hand-off store (#1917)", () => {
       });
 
       expect(marked).toBe(false);
+      expect(warnSpy).toHaveBeenCalled();
+      warnSpy.mockRestore();
+    });
+  });
+
+  describe("the assignment-change invalidation (#1918 review)", () => {
+    const pendingRow = (): Partial<EscalationHandoffRow> => ({
+      id: "handoff-1",
+      issueId: "issue-1",
+      sourceAgentName: "alpha",
+      identity: "beta",
+      state: ESCALATION_HANDOFF_PENDING,
+      pendingRemovals: ["agent/alpha"],
+      incomingApplied: true,
+      appliedAt: null,
+      consumedAt: null,
+    });
+    const appliedRow = (): Partial<EscalationHandoffRow> => ({
+      id: "handoff-1",
+      issueId: "issue-1",
+      sourceAgentName: "alpha",
+      identity: "beta",
+      state: ESCALATION_HANDOFF_APPLIED,
+      pendingRemovals: [],
+      incomingApplied: true,
+      appliedAt: new Date(),
+      consumedAt: null,
+    });
+
+    it("revokes a pending hand-off when a foreign agent claims the issue", async () => {
+      const { client } = fakeClient(pendingRow());
+
+      const invalidated = await invalidateEscalationHandoffOnAssignmentChange(client, {
+        issueId: "issue-1",
+        grantedAgentName: "gamma",
+      });
+
+      expect(invalidated).toBe(true);
+      expect(client.escalationHandoff.update).toHaveBeenCalledWith({
+        where: { id: "handoff-1" },
+        data: { state: "revoked", incomingApplied: false, pendingRemovals: [] },
+      });
+    });
+
+    it("leaves the hand-off alone when the destination's own agent claims", async () => {
+      const { client } = fakeClient(pendingRow());
+
+      const invalidated = await invalidateEscalationHandoffOnAssignmentChange(client, {
+        issueId: "issue-1",
+        grantedAgentName: "beta",
+      });
+
+      expect(invalidated).toBe(false);
+      expect(client.escalationHandoff.update).not.toHaveBeenCalled();
+    });
+
+    it("strips deliverability from an applied hand-off when the destination is unassigned", async () => {
+      const { client } = fakeClient(appliedRow());
+
+      const invalidated = await invalidateEscalationHandoffOnAssignmentChange(client, {
+        issueId: "issue-1",
+        removedAgentNames: ["beta"],
+      });
+
+      expect(invalidated).toBe(true);
+      // The completed record stays — the report retry must still replay
+      // `applied` — and only the deliverability flag is cleared.
+      expect(client.escalationHandoff.update).toHaveBeenCalledWith({
+        where: { id: "handoff-1" },
+        data: { incomingApplied: false },
+      });
+    });
+
+    it("leaves an applied hand-off alone when another agent's label is removed", async () => {
+      const { client } = fakeClient(appliedRow());
+
+      const invalidated = await invalidateEscalationHandoffOnAssignmentChange(client, {
+        issueId: "issue-1",
+        removedAgentNames: ["alpha"],
+      });
+
+      expect(invalidated).toBe(false);
+      expect(client.escalationHandoff.update).not.toHaveBeenCalled();
+    });
+
+    it("never touches a consumed hand-off", async () => {
+      const { client } = fakeClient({ ...pendingRow(), consumedAt: new Date() });
+
+      const invalidated = await invalidateEscalationHandoffOnAssignmentChange(client, {
+        issueId: "issue-1",
+        grantedAgentName: "gamma",
+      });
+
+      expect(invalidated).toBe(false);
+      expect(client.escalationHandoff.update).not.toHaveBeenCalled();
+    });
+
+    it("is a no-op on a revoked row", async () => {
+      const { client } = fakeClient({ ...pendingRow(), state: "revoked" });
+
+      const invalidated = await invalidateEscalationHandoffOnAssignmentChange(client, {
+        issueId: "issue-1",
+        grantedAgentName: "gamma",
+      });
+
+      expect(invalidated).toBe(false);
+      expect(client.escalationHandoff.update).not.toHaveBeenCalled();
+    });
+
+    it("does nothing when the change grants and removes nobody", async () => {
+      const { client } = fakeClient(pendingRow());
+
+      const invalidated = await invalidateEscalationHandoffOnAssignmentChange(client, {
+        issueId: "issue-1",
+      });
+
+      expect(invalidated).toBe(false);
+      expect(client.escalationHandoff.findUnique).not.toHaveBeenCalled();
+      expect(client.escalationHandoff.update).not.toHaveBeenCalled();
+    });
+
+    it("never breaks the caller when the write fails", async () => {
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const { client } = fakeClient(pendingRow());
+      (client.escalationHandoff as any).findUnique = vi
+        .fn()
+        .mockRejectedValue(new Error("database is down"));
+
+      const invalidated = await invalidateEscalationHandoffOnAssignmentChange(client, {
+        issueId: "issue-1",
+        grantedAgentName: "gamma",
+      });
+
+      expect(invalidated).toBe(false);
       expect(warnSpy).toHaveBeenCalled();
       warnSpy.mockRestore();
     });

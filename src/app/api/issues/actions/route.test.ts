@@ -10,6 +10,10 @@ const { mocks, guardState } = vi.hoisted(() => ({
     createAuditLog: vi.fn().mockResolvedValue({ id: "log-1" }),
     updateIssueLabels: vi.fn().mockResolvedValue(undefined),
     getLiveIssueLabels: vi.fn().mockResolvedValue([] as string[]),
+    // #1918 review: the assign path records an assignment change against an
+    // unconsumed escalation hand-off whose destination the assignment took.
+    escalationHandoffFindUnique: vi.fn().mockResolvedValue(null),
+    escalationHandoffUpdate: vi.fn().mockResolvedValue({}),
   },
 }));
 
@@ -24,6 +28,10 @@ vi.mock("@/lib/prisma", () => {
     },
     auditLog: {
       create: mocks.createAuditLog,
+    },
+    escalationHandoff: {
+      findUnique: mocks.escalationHandoffFindUnique,
+      update: mocks.escalationHandoffUpdate,
     },
     $transaction: (fn: (tx: unknown) => Promise<unknown>) => fn(prisma),
   };
@@ -720,5 +728,81 @@ describe("POST /api/issues/actions — rate limit", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("POST /api/issues/actions — the escalation hand-off (#1918 review)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.findIssue.mockResolvedValue({
+      id: "issue-1",
+      state: "open",
+      labels: ["status/backlog", "type/feature"],
+    });
+    mocks.updateIssue.mockResolvedValue(undefined);
+    mocks.createAuditLog.mockResolvedValue({ id: "log-1" });
+    mocks.updateIssueLabels.mockResolvedValue(undefined);
+    mocks.getLiveIssueLabels.mockResolvedValue(["status/backlog", "type/feature"]);
+    mocks.escalationHandoffFindUnique.mockResolvedValue(null);
+    mocks.escalationHandoffUpdate.mockResolvedValue({});
+  });
+
+  it("records a foreign assignment against an unconsumed hand-off", async () => {
+    // assign_agent by an agent other than the hand-off's destination identity
+    // takes the item away from the escalation it was authorized for: the
+    // change is recorded against the hand-off, so the brief stops and the
+    // report retry refuses instead of reinstalling the destination's labels.
+    mocks.escalationHandoffFindUnique.mockResolvedValue({
+      id: "handoff-1",
+      issueId: "issue-1",
+      identity: "esc-identity",
+      state: "pending",
+      consumedAt: null,
+    });
+
+    const res = await postRequest(makePayload({ value: "agent/worker" }));
+
+    expect(res.status).toBe(200);
+    expect(mocks.escalationHandoffUpdate).toHaveBeenCalledWith({
+      where: { id: "handoff-1" },
+      data: { state: "revoked", incomingApplied: false, pendingRemovals: [] },
+    });
+  });
+
+  it("does not record an assignment to the destination identity", async () => {
+    mocks.escalationHandoffFindUnique.mockResolvedValue({
+      id: "handoff-1",
+      issueId: "issue-1",
+      identity: "esc-identity",
+      state: "pending",
+      consumedAt: null,
+    });
+
+    const res = await postRequest(makePayload({ value: "agent/esc-identity" }));
+
+    expect(res.status).toBe(200);
+    expect(mocks.escalationHandoffUpdate).not.toHaveBeenCalled();
+  });
+
+  it("does not record an owner assignment", async () => {
+    // assign_owner never touches an agent label, so it cannot end a hand-off.
+    const res = await postRequest(
+      makePayload({ action: "assign_owner" as const, value: "owner/alice" }),
+    );
+
+    expect(res.status).toBe(200);
+    expect(mocks.escalationHandoffFindUnique).not.toHaveBeenCalled();
+    expect(mocks.escalationHandoffUpdate).not.toHaveBeenCalled();
+  });
+
+  it("never fails the assignment when the invalidation cannot be written", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mocks.escalationHandoffFindUnique.mockRejectedValue(new Error("database is down"));
+
+    const res = await postRequest(makePayload({ value: "agent/worker" }));
+
+    expect(res.status).toBe(200);
+    expect(warnSpy).toHaveBeenCalled();
+    warnSpy.mockRestore();
   });
 });

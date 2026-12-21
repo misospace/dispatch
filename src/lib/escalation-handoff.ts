@@ -168,6 +168,69 @@ export async function markEscalationHandoffRevoked(
   });
 }
 
+/**
+ * #1918 review: an authoritative assignment change through Dispatch ends the
+ * hand-off it was not authorized for. A claim or assign by an agent other
+ * than the destination identity takes the item away from the escalation, and
+ * the removal of the destination's own `agent/*` label takes the issue away
+ * from the identity the brief is owed to. The label snapshot the resume fence
+ * reads cannot tell either change from the transfer's own writes — a
+ * force-claim during an unconfirmed add looks exactly like the add's own
+ * unfinished state — so the change is recorded HERE instead: a PENDING row is
+ * marked REVOKED, which fences the report retry's resume into a terminal
+ * `assignment-revoked` replay, and an APPLIED row keeps its completed record
+ * but loses deliverability, so the queue and the consumption mark both stop
+ * at it.
+ *
+ * The source agent's own label is not a revocation: the item still sits with
+ * the destination, the brief is still owed, and the resume finishes the
+ * removal the row already owes. A consumed row is already spent, and a
+ * revoked one already ended. Best-effort like the consumption mark: a failing
+ * invalidation never fails the assignment change, and the resume's live-label
+ * fence still refuses every change the label state can prove.
+ */
+export async function invalidateEscalationHandoffOnAssignmentChange(
+  client: EscalationHandoffClient | null | undefined,
+  input: {
+    issueId: string;
+    /** The agent that ACQUIRED the assignment, when the change granted one. */
+    grantedAgentName?: string | null;
+    /** The agents whose assignment the change REMOVED, when it removed any. */
+    removedAgentNames?: string[] | null;
+  },
+): Promise<boolean> {
+  if (!client || !client.escalationHandoff) return false;
+  const { issueId, grantedAgentName, removedAgentNames } = input;
+  if (grantedAgentName == null && (removedAgentNames == null || removedAgentNames.length === 0)) {
+    return false;
+  }
+  try {
+    const row = await client.escalationHandoff.findUnique({ where: { issueId } });
+    if (row == null || row.consumedAt != null) return false;
+    if (row.state === ESCALATION_HANDOFF_REVOKED) return false;
+    const tookAway =
+      (grantedAgentName != null && row.identity !== grantedAgentName) ||
+      (removedAgentNames?.includes(row.identity) ?? false);
+    if (!tookAway) return false;
+    if (row.state === ESCALATION_HANDOFF_PENDING) {
+      await markEscalationHandoffRevoked(client, row.id);
+    } else {
+      // An APPLIED row keeps its completed record — the report retry must
+      // still replay `applied` — and only loses deliverability.
+      await client.escalationHandoff.update({
+        where: { id: row.id },
+        data: { incomingApplied: false },
+      });
+    }
+    return true;
+  } catch (error) {
+    console.warn(
+      `[escalation-outcome] could not invalidate the escalation hand-off for ${issueId} after the assignment change: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return false;
+  }
+}
+
 /** Read the hand-off row of an issue, or null when it carries none. */
 export async function readEscalationHandoff(
   client: EscalationHandoffClient,

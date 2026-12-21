@@ -22,6 +22,10 @@ const { mocks, guardState } = vi.hoisted(() => ({
     // #1366: the label set the unassign PUTs is derived from the LIVE GitHub
     // labels (via the shared claim-gate read), not the cached row.
     getLiveIssueLabels: vi.fn().mockResolvedValue([] as string[]),
+    // #1918 review: the unassign path records an assignment change against
+    // an unconsumed escalation hand-off whose destination the removal took.
+    escalationHandoffFindUnique: vi.fn().mockResolvedValue(null),
+    escalationHandoffUpdate: vi.fn().mockResolvedValue({}),
   },
 }));
 
@@ -33,6 +37,10 @@ vi.mock("@/lib/prisma", () => ({
     },
     auditLog: {
       create: mocks.createAuditLog,
+    },
+    escalationHandoff: {
+      findUnique: mocks.escalationHandoffFindUnique,
+      update: mocks.escalationHandoffUpdate,
     },
   },
 }));
@@ -677,5 +685,114 @@ describe("POST /api/issues/unassign — #1366 live label set", () => {
     const res = await postRequest();
     expect(res.status).toBe(200);
     expect(guardState.events).toEqual(["anchor-entered", "issue-read", "live-labels-read"]);
+  });
+});
+
+describe("POST /api/issues/unassign — the escalation hand-off (#1918 review)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.findIssue.mockResolvedValue({
+      id: "issue-1",
+      number: 42,
+      repository: { fullName: "org/repo" },
+      labels: ["status/backlog", "agent/esc-identity"],
+    });
+    mocks.updateIssue.mockResolvedValue(undefined);
+    mocks.createAuditLog.mockResolvedValue({ id: "log-1" });
+    mocks.updateIssueLabels.mockResolvedValue(undefined);
+    mocks.getLiveIssueLabels.mockResolvedValue(["status/backlog", "agent/esc-identity"]);
+    mocks.escalationHandoffFindUnique.mockResolvedValue(null);
+    mocks.escalationHandoffUpdate.mockResolvedValue({});
+  });
+
+  it("revokes a pending hand-off when the removal takes the destination away", async () => {
+    mocks.escalationHandoffFindUnique.mockResolvedValue({
+      id: "handoff-1",
+      issueId: "issue-1",
+      identity: "esc-identity",
+      state: "pending",
+      consumedAt: null,
+    });
+
+    const res = await postRequest();
+
+    expect(res.status).toBe(200);
+    expect(mocks.escalationHandoffUpdate).toHaveBeenCalledWith({
+      where: { id: "handoff-1" },
+      data: { state: "revoked", incomingApplied: false, pendingRemovals: [] },
+    });
+  });
+
+  it("strips deliverability from an applied hand-off the removal takes away", async () => {
+    mocks.escalationHandoffFindUnique.mockResolvedValue({
+      id: "handoff-1",
+      issueId: "issue-1",
+      identity: "esc-identity",
+      state: "applied",
+      consumedAt: null,
+    });
+
+    const res = await postRequest();
+
+    expect(res.status).toBe(200);
+    // The completed record stays — the report retry must still replay
+    // `applied` — and only the deliverability flag is cleared.
+    expect(mocks.escalationHandoffUpdate).toHaveBeenCalledWith({
+      where: { id: "handoff-1" },
+      data: { incomingApplied: false },
+    });
+  });
+
+  it("does not record a removal that did not take the destination away", async () => {
+    // The removed label belongs to another agent: the item still sits with
+    // the destination, and the brief is still owed.
+    mocks.findIssue.mockResolvedValue({
+      id: "issue-1",
+      number: 42,
+      repository: { fullName: "org/repo" },
+      labels: ["status/backlog", "agent/worker"],
+    });
+    mocks.getLiveIssueLabels.mockResolvedValue(["status/backlog", "agent/worker"]);
+    mocks.escalationHandoffFindUnique.mockResolvedValue({
+      id: "handoff-1",
+      issueId: "issue-1",
+      identity: "esc-identity",
+      state: "pending",
+      consumedAt: null,
+    });
+
+    const res = await postRequest();
+
+    expect(res.status).toBe(200);
+    expect(mocks.escalationHandoffUpdate).not.toHaveBeenCalled();
+  });
+
+  it("does not record an owner unassignment", async () => {
+    // unassign_owner never touches an agent label, so it cannot end a
+    // hand-off.
+    mocks.findIssue.mockResolvedValue({
+      id: "issue-1",
+      number: 42,
+      repository: { fullName: "org/repo" },
+      labels: ["status/backlog", "agent/esc-identity", "owner/alice"],
+    });
+    mocks.getLiveIssueLabels.mockResolvedValue(["status/backlog", "agent/esc-identity", "owner/alice"]);
+
+    const res = await postRequest(makePayload({ action: "unassign_owner" }));
+
+    expect(res.status).toBe(200);
+    expect(mocks.escalationHandoffFindUnique).not.toHaveBeenCalled();
+    expect(mocks.escalationHandoffUpdate).not.toHaveBeenCalled();
+  });
+
+  it("never fails the unassign when the invalidation cannot be written", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mocks.escalationHandoffFindUnique.mockRejectedValue(new Error("database is down"));
+
+    const res = await postRequest();
+
+    expect(res.status).toBe(200);
+    expect(warnSpy).toHaveBeenCalled();
+    warnSpy.mockRestore();
   });
 });

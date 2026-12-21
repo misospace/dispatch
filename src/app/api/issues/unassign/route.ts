@@ -8,6 +8,11 @@ import { buildUnassignedLabels, getAgentLabels, getOwnerLabels } from "@/lib/ass
 import { authorizeRequest, getAuthorizedActor, authErrorResponse } from "@/lib/auth";
 import { enforceRateLimit } from "@/lib/rate-limit";
 import { withIssueMutationGuard } from "@/lib/issue-mutation-guard";
+import { AGENT_PREFIX } from "@/types";
+import {
+  invalidateEscalationHandoffOnAssignmentChange,
+  type EscalationHandoffClient,
+} from "@/lib/escalation-handoff";
 
 const RATE_LIMIT = { limit: 30, windowMs: 10_000 } as const;
 
@@ -217,6 +222,21 @@ export async function POST(request: Request) {
             where: { id: payload.issueId },
             data: { labels: newLabels, lastSyncedAt: new Date() },
           });
+
+          // #1918 review: the removed agent labels are the assignment the
+          // issue loses. When one of them was the hand-off's destination
+          // identity, the brief is no longer owed and the transfer must not
+          // reinstall the label over this removal: record the change against
+          // the hand-off (best-effort, like the consumption mark).
+          if (payload.action === "unassign_agent") {
+            await invalidateEscalationHandoffOnAssignmentChange(
+              prisma as unknown as EscalationHandoffClient,
+              {
+                issueId: payload.issueId,
+                removedAgentNames: labelsToRemove.map((label) => label.slice(AGENT_PREFIX.length)),
+              },
+            );
+          }
 
           // Write audit log
           await prisma.auditLog.create({

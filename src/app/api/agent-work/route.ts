@@ -17,6 +17,10 @@ import { withIssueMutationGuard, fencedWriteTimeoutForCalls } from "@/lib/issue-
 import { isIssueExcludedByLabels } from "@/lib/issue-filters";
 import { parseExcludedLabels } from "@/lib/config";
 import { AGENT_PREFIX } from "@/types";
+import {
+  invalidateEscalationHandoffOnAssignmentChange,
+  type EscalationHandoffClient,
+} from "@/lib/escalation-handoff";
 
 export const dynamic = "force-dynamic";
 
@@ -963,6 +967,17 @@ async function reassignAgentWork(body: Record<string, unknown>) {
               notes: `Reassigned work from ${oldAgentName} to ${newAgentName}: ${reason} | claim moved (lease + agent label)`,
             },
           });
+
+          // #1918 review: the handover moves the claim to a new owner. When
+          // that owner is not the hand-off's destination identity, the item
+          // left the escalation it was authorized for: record the change
+          // against the hand-off so the brief stops and the report retry
+          // refuses instead of reinstalling the destination's labels over the
+          // operator's reassignment (best-effort, like the consumption mark).
+          await invalidateEscalationHandoffOnAssignmentChange(
+            prisma as unknown as EscalationHandoffClient,
+            { issueId, grantedAgentName: newAgentName, removedAgentNames: [oldAgentName] },
+          );
 
           return { complete: true, value: NextResponse.json({ success: true, work, claimMoved: true }) };
         } catch (error) {

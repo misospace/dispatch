@@ -9,6 +9,10 @@ import { withIssueMutationGuard } from "@/lib/issue-mutation-guard";
 import { AGENT_PREFIX, OWNER_PREFIX } from "@/types";
 import { authorizeRequest, getAuthorizedActor, authErrorResponse } from "@/lib/auth";
 import { enforceRateLimit } from "@/lib/rate-limit";
+import {
+  invalidateEscalationHandoffOnAssignmentChange,
+  type EscalationHandoffClient,
+} from "@/lib/escalation-handoff";
 
 // 30 requests / 10s: this route writes live GitHub labels, so bursts stay tight
 // — the same ceiling the other agent-facing mutation routes use (status, claim).
@@ -188,6 +192,22 @@ export async function POST(request: Request) {
         where: { id: issueId },
         data: { labels: newLabels, lastSyncedAt: new Date() },
       });
+
+      // #1918 review: an assign_agent by an agent other than the hand-off's
+      // destination identity takes the item away from the escalation it was
+      // authorized for: record the change against the hand-off so the brief
+      // stops and the report retry refuses instead of reinstalling the
+      // destination's labels over the new assignment (best-effort, like the
+      // consumption mark).
+      if (payload.action === "assign_agent") {
+        await invalidateEscalationHandoffOnAssignmentChange(
+          prisma as unknown as EscalationHandoffClient,
+          {
+            issueId,
+            grantedAgentName: payload.value.slice(AGENT_PREFIX.length),
+          },
+        );
+      }
 
       // Build audit log notes with conflict analysis and force_claim acknowledgment
       const auditNotesParts: string[] = [];
