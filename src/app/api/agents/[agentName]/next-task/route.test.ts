@@ -5831,3 +5831,251 @@ describe("next-task lane availability routing (#1955)", () => {
     expect(body.laneRouting.reason).toContain("live writer preserved");
   });
 });
+
+// ─── #1922: successor evidence reconciliation at hand-out ─────────────────────
+//
+// A successor attempt must not be granted on the row's RECORDED evidence alone.
+// The reconciliation reads the PR's live head and live reviews through the
+// configured forge capability before the hand-out, and either issues the
+// attempt on the VERIFIED head (carrying the findings the recorded evidence
+// never held), defers the candidate when freshness cannot be established, or
+// records an explicit disposition when nothing remains to fix.
+//
+// The #1922 timeline: the previous attempt's PR had already been pushed
+// (head 46c3e2764) and a reviewer had requested changes against that head,
+// yet the successor attempt was issued with the OLD commit as its baseline and
+// without that review — so the new worker repeated the previous worker's work
+// and could claim credit for the earlier push (the FIXED publication guard
+// compares the live head against the attempt baseline).
+
+describe("GET next-task — successor evidence reconciliation (#1922)", () => {
+  const LIVE_HEAD = "46c3e2764d9b3f1a2c4e5f60718293a4b5c6d7e8";
+  const OLD_HEAD = "e4593829b1c2d3e4f5061728394a5b6c7d8e9f01";
+  const CHANGES_REQUESTED_REVIEW = {
+    id: 6447585454,
+    user: "reviewer",
+    state: "CHANGES_REQUESTED",
+    commitId: LIVE_HEAD,
+    submittedAt: "2026-12-21T19:59:08Z",
+    body: "Please fix the flaky test",
+  };
+
+  beforeEach(() => {
+    delete process.env.DISPATCH_AUTH_MODE;
+    resetAuthCaches();
+    mocks.prFixUpdateMany.mockResolvedValue({ count: 1 });
+    mocks.prFixHistoryCreate.mockResolvedValue({});
+    mocks.issueFindMany.mockResolvedValue([]);
+    mocks.issueFindFirst.mockResolvedValue(null);
+    mocks.issueFindFirstLocked.mockResolvedValue(null);
+    mocks.leaseFindFirst.mockResolvedValue(null);
+    mocks.findLeasedIssueIds.mockResolvedValue([]);
+    mocks.fetchPullRequestLabels.mockResolvedValue([]);
+    mocks.fetchPullRequestHeadSha.mockResolvedValue(null);
+    mocks.noPrConclusionFindMany.mockResolvedValue([]);
+    mocks.noPrConclusionDeleteMany.mockResolvedValue({ count: 0 });
+    // The reconciliation reads the live head and the live reviews; both must
+    // be readable for the attempt to be issued.
+    mocks.gprsHeadSha.mockResolvedValue(LIVE_HEAD);
+    mocks.gprsReviews.mockResolvedValue([]);
+    mocks.prFixEvidenceFindMany.mockResolvedValue([]);
+    // The settlement writer reads the row by (repo, pr); serve the queued row.
+    mocks.prFixFindUniqueByRepo.mockImplementation(async ({ where }: any) => {
+      const rows = [...mocks.linkedRows, ...((await mocks.prFixFindMany()) ?? [])];
+      return rows.find((row: any) => row.repo === where.repo_pr.repo && row.pr === where.repo_pr.pr) ?? null;
+    });
+  });
+
+  /** A successor attempt: a review-fix row whose baseline is the OLD head. */
+  function successorRow(overrides: Record<string, unknown> = {}) {
+    return {
+      id: "prfix-1922",
+      repo: "org/repo",
+      pr: 1918,
+      issue: null,
+      url: "https://github.com/org/repo/pull/1918",
+      lane: "NORMAL",
+      status: "QUEUED",
+      type: "REVIEW_FEEDBACK",
+      attemptType: "REVIEW_FEEDBACK",
+      reason: "PR review: CHANGES_REQUESTED",
+      feedback: ["recorded finding"],
+      evidenceKeys: [],
+      author: "bot",
+      generation: 2,
+      agentHandouts: [],
+      headSha: OLD_HEAD,
+      attemptHeadSha: OLD_HEAD,
+      queuedAt: new Date("2026-01-01T00:00:00Z"),
+      updatedAt: new Date("2026-01-01T00:00:00Z"),
+      ...overrides,
+    };
+  }
+
+  function scriptRow(row: Record<string, unknown>) {
+    mocks.prFixFindMany.mockResolvedValue([row]);
+    mocks.prFixFindUnique.mockImplementation(async ({ where }: any) =>
+      where.id === row.id ? { ...row } : null,
+    );
+  }
+
+  /** The writes that pushed a hand-out record. */
+  function handoutWrites() {
+    return mocks.prFixUpdateMany.mock.calls
+      .map(([args]: any) => args)
+      .filter((args) => Array.isArray(args.data?.agentHandouts?.push));
+  }
+
+  it("issues the successor attempt on the verified head and ships the live review finding", async () => {
+    const row = successorRow();
+    scriptRow(row);
+    // The review the recorded evidence never held: it landed after the row
+    // was enqueued and the sync had not picked it up.
+    mocks.gprsReviews.mockResolvedValue([CHANGES_REQUESTED_REVIEW]);
+
+    const body = await (
+      await GET(request("/api/agents/example-agent/next-task"), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })
+    ).json();
+
+    expect(body.type).toBe("followup-pr");
+    expect(body.reasons).toContain(
+      `Review 6447585454 requested changes on ${LIVE_HEAD} by reviewer: Please fix the flaky test`,
+    );
+    // The recorded finding is still shipped — the reconciliation adds to the
+    // recorded evidence, it never replaces it.
+    expect(body.reasons).toContain("recorded finding");
+    // The attempt's baseline is anchored to the VERIFIED head, so the FIXED
+    // publication guard can only be satisfied by a push that lands after this
+    // attempt started.
+    const append = handoutWrites()[0];
+    expect(append.data.attemptHeadSha).toBe(LIVE_HEAD);
+    expect(append.data.headSha).toBe(LIVE_HEAD);
+    // The write is pinned on the head values the reconciliation read, so a
+    // head change between the reconciliation and the write defers the
+    // hand-out instead of issuing it on a stale baseline.
+    expect(append.where.headSha).toBe(OLD_HEAD);
+    expect(append.where.attemptHeadSha).toBe(OLD_HEAD);
+    expect(append.where.agentHandouts).toEqual({ equals: [] });
+  });
+
+  it("defers the candidate when the forge head cannot be read (no stranded hand-out)", async () => {
+    const row = successorRow();
+    scriptRow(row);
+    mocks.gprsHeadSha.mockResolvedValue(null);
+
+    const body = await (
+      await GET(request("/api/agents/example-agent/next-task"), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })
+    ).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.shouldRun).toBe(false);
+    // No hand-out, no dispatch stamp, no settlement: the row stays QUEUED
+    // and the next poll retries.
+    expect(handoutWrites()).toHaveLength(0);
+    expect(
+      mocks.prFixUpdateMany.mock.calls.filter(([args]: any) => args.data?.status === "FIXED"),
+    ).toHaveLength(0);
+  });
+
+  it("defers the candidate when the forge's review evidence cannot be read", async () => {
+    const row = successorRow();
+    scriptRow(row);
+    mocks.gprsReviews.mockResolvedValue(null);
+
+    const body = await (
+      await GET(request("/api/agents/example-agent/next-task"), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })
+    ).json();
+
+    expect(body.type).toBe("idle");
+    expect(handoutWrites()).toHaveLength(0);
+  });
+
+  it("never rewrites the baseline of an ACTIVE attempt", async () => {
+    // Another agent already holds this generation: the attempt is active, so
+    // its baseline is immutable and only the findings are reconciled.
+    const row = successorRow({ agentHandouts: ["other-agent@2"] });
+    scriptRow(row);
+    mocks.gprsReviews.mockResolvedValue([CHANGES_REQUESTED_REVIEW]);
+
+    const body = await (
+      await GET(request("/api/agents/example-agent/next-task"), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })
+    ).json();
+
+    expect(body.type).toBe("followup-pr");
+    const append = handoutWrites()[0];
+    expect(append.data.attemptHeadSha, "an active attempt's baseline is untouched").toBeUndefined();
+    expect(append.data.headSha).toBeUndefined();
+    // The reconciled finding still reaches the second worker.
+    expect(body.reasons).toContain(
+      `Review 6447585454 requested changes on ${LIVE_HEAD} by reviewer: Please fix the flaky test`,
+    );
+  });
+
+  it("records an explicit disposition when nothing remains at the verified head", async () => {    const row = successorRow();
+    scriptRow(row);
+    // The durable ledger proves review evidence exists, and its recorded
+    // version is no longer actionable: the finding was resolved. No live
+    // review is outstanding, so nothing remains to fix.
+    mocks.prFixEvidenceFindMany.mockResolvedValue([
+      {
+        itemId: row.id,
+        identity: "review:org/repo#1918:6447585454",
+        kind: "review",
+        actionable: false,
+      },
+    ]);
+
+    const body = await (
+      await GET(request("/api/agents/example-agent/next-task"), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })
+    ).json();
+
+    expect(body.type, "nothing remains, so no worker run is spent").toBe("idle");
+    expect(handoutWrites()).toHaveLength(0);
+    // The row is settled through the canonical settlement writer as an
+    // already-addressed fix.
+    const settled = mocks.prFixUpdateMany.mock.calls.filter(
+      ([args]: any) => args.data?.status === "FIXED",
+    );
+    expect(settled).toHaveLength(1);
+    expect(mocks.prFixHistoryCreate).toHaveBeenCalled();
+  });
+
+  it("does not gate the mechanical REBASE lane", async () => {
+    // The REBASE work item is re-derived live by its executor and its
+    // model-phase marker is head-scoped, so the reconciliation does not apply
+    // to that lane: the hand-out is granted without the successor reads.
+    process.env.DISPATCH_REBASE_AGENTS = "example-agent";
+    try {
+      const row = successorRow({
+        type: "REBASE",
+        attemptType: "REBASE",
+        reason: "Mechanical rebase: PR dirty against base (#1327)",
+      });
+      scriptRow(row);
+
+      const body = await (
+        await GET(
+          request("/api/agents/example-agent/next-task?lane=local&capabilities=rebase-executor:1"),
+          { params: Promise.resolve({ agentName: "example-agent" }) },
+        )
+      ).json();
+
+      expect(body.type).toBe("followup-pr");
+      expect(body.prFixItem.fixType).toBe("REBASE");
+      expect(mocks.gprsHeadSha, "the REBASE lane reads no live head").not.toHaveBeenCalled();
+      expect(mocks.gprsReviews, "the REBASE lane reads no live reviews").not.toHaveBeenCalled();
+    } finally {
+      delete process.env.DISPATCH_REBASE_AGENTS;
+    }
+  });
+});
