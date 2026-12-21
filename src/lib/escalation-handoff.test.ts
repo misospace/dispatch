@@ -27,7 +27,18 @@ const BRIEF: EscalationBrief = {
 };
 
 function fakeClient(row: Partial<EscalationHandoffRow> | null = null) {
-  const updateMany = vi.fn().mockResolvedValue({ count: 1 });
+  const updateMany = vi.fn().mockImplementation(async ({ where }: any) => {
+    // The consumption mark is conditional: it spends a row only when the
+    // where clause matches it.
+    if (!row) return { count: 0 };
+    if (where.issueId !== undefined && row.issueId !== where.issueId) return { count: 0 };
+    if (where.identity !== undefined && row.identity !== where.identity) return { count: 0 };
+    if (where.consumedAt === null && row.consumedAt !== null) return { count: 0 };
+    if (where.incomingApplied !== undefined && row.incomingApplied !== where.incomingApplied) {
+      return { count: 0 };
+    }
+    return { count: 1 };
+  });
   const client = {
     escalationHandoff: {
       findUnique: vi.fn().mockResolvedValue(row),
@@ -219,7 +230,12 @@ describe("the escalation hand-off store (#1917)", () => {
 
   describe("the consumption mark", () => {
     it("is written for the destination identity only", async () => {
-      const { client, updateMany } = fakeClient();
+      const { client, updateMany } = fakeClient({
+        issueId: "issue-1",
+        identity: "beta",
+        incomingApplied: true,
+        consumedAt: null,
+      });
 
       const marked = await markEscalationHandoffConsumed(client, {
         issueId: "issue-1",
@@ -228,9 +244,50 @@ describe("the escalation hand-off store (#1917)", () => {
 
       expect(marked).toBe(true);
       expect(updateMany).toHaveBeenCalledWith({
-        where: { issueId: "issue-1", identity: "beta", consumedAt: null },
+        where: {
+          issueId: "issue-1",
+          identity: "beta",
+          consumedAt: null,
+          incomingApplied: true,
+        },
         data: { consumedAt: expect.any(Date) },
       });
+    });
+
+    it("spends a deliverable hand-off (#1918 review)", async () => {
+      // The destination's label is on the forge, so the brief is owed and the
+      // destination's claim spends it.
+      const { client } = fakeClient({
+        issueId: "issue-1",
+        identity: "beta",
+        incomingApplied: true,
+        consumedAt: null,
+      });
+
+      const marked = await markEscalationHandoffConsumed(client, {
+        issueId: "issue-1",
+        agentName: "beta",
+      });
+
+      expect(marked).toBe(true);
+    });
+
+    it("does not spend a hand-off whose brief was never deliverable (#1918 review)", async () => {
+      // The destination's label never landed, so no brief was ever owed: the
+      // claim must not consume the hand-off.
+      const { client } = fakeClient({
+        issueId: "issue-1",
+        identity: "beta",
+        incomingApplied: false,
+        consumedAt: null,
+      });
+
+      const marked = await markEscalationHandoffConsumed(client, {
+        issueId: "issue-1",
+        agentName: "beta",
+      });
+
+      expect(marked).toBe(false);
     });
 
     it("never marks a row twice", async () => {

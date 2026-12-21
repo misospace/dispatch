@@ -475,6 +475,8 @@ describe("fetchAgentQueueData — the escalation hand-off (#1917)", () => {
 
   const APPLIED_AT = new Date("2026-12-01T00:00:00.000Z");
   const CLAIMED_AT = new Date("2026-12-02T00:00:00.000Z");
+  /** The progress write that recorded the destination label's landing. */
+  const LANDED_AT = new Date("2026-12-01T12:00:00.000Z");
 
   function handoffRow(over: Record<string, unknown> = {}) {
     return {
@@ -488,7 +490,10 @@ describe("fetchAgentQueueData — the escalation hand-off (#1917)", () => {
       alternativesConsidered: ["Retry per call"],
       evidence: null,
       workCompleted: null,
+      state: "applied",
+      incomingApplied: true,
       appliedAt: APPLIED_AT,
+      updatedAt: APPLIED_AT,
       ...over,
     };
   }
@@ -519,9 +524,8 @@ describe("fetchAgentQueueData — the escalation hand-off (#1917)", () => {
     // this agent's escalations, not one per item.
     expect(mocks.escalationHandoffFindMany.mock.calls[0][0].where).toEqual({
       identity: "beta",
-      state: "applied",
       consumedAt: null,
-      appliedAt: { not: null },
+      incomingApplied: true,
       issue: { state: "open", repository: { enabled: true } },
     });
     expect(r.escalations).toEqual([
@@ -573,6 +577,68 @@ describe("fetchAgentQueueData — the escalation hand-off (#1917)", () => {
     // force-claim must not suppress this identity's brief.
     expect(mocks.escalationFindMany.mock.calls[0][0].where.OR).toEqual([
       { issueId: "escalated-issue", kind: "claim", agentName: "beta", occurredAt: { gt: APPLIED_AT } },
+    ]);
+  });
+
+  it("delivers a still-pending hand-off whose destination label landed (#1918 review)", async () => {
+    // #1918 review: the forge writes landed but the transfer's final local
+    // transaction failed, so the row is still PENDING. The brief is owed all
+    // the same: the destination's label is on the forge.
+    escalationQueue();
+    mockHandoff([handoffRow({ state: "pending", appliedAt: null, updatedAt: LANDED_AT })]);
+
+    const r = await fetchAgentQueueData(params({ agentName: "beta" }));
+
+    expect(r.rankedQueue[0].escalation).toEqual(brief);
+    expect(r.escalations).toEqual([
+      {
+        issueId: "escalated-issue",
+        repoFullName: "org/repo",
+        issueNumber: 42,
+        escalation: brief,
+      },
+    ]);
+  });
+
+  it("never delivers a hand-off whose destination label never landed (#1918 review)", async () => {
+    // The brief is owed only once the destination's label is on the forge: a
+    // hand-off that never got there carries no decision to deliver.
+    escalationQueue();
+    mockHandoff([handoffRow({ state: "pending", incomingApplied: false, appliedAt: null })]);
+
+    const r = await fetchAgentQueueData(params({ agentName: "beta" }));
+
+    expect(r.rankedQueue[0].escalation).toBeUndefined();
+    expect(r.escalations).toEqual([]);
+    // Nothing to consume either: the claim read is skipped.
+    expect(mocks.escalationFindMany).not.toHaveBeenCalled();
+  });
+
+  it("never delivers a hand-off without a landed label, whatever the row's state (#1918 review)", async () => {
+    // The in-code filter asks the row whether the destination's label landed,
+    // not whether the row carries an applied state: a hand-off that owes no
+    // decision must not deliver one.
+    escalationQueue();
+    mockHandoff([handoffRow({ state: "applied", appliedAt: APPLIED_AT, incomingApplied: false })]);
+
+    const r = await fetchAgentQueueData(params({ agentName: "beta" }));
+
+    expect(r.rankedQueue[0].escalation).toBeUndefined();
+    expect(r.escalations).toEqual([]);
+    expect(mocks.escalationFindMany).not.toHaveBeenCalled();
+  });
+
+  it("windows the consumption read on the pending row's landing timestamp (#1918 review)", async () => {
+    // A pending deliverable row has no applied timestamp: the window is the
+    // progress write that recorded the landing, so a claim AFTER that write
+    // consumes the brief and an earlier claim does not.
+    escalationQueue();
+    mockHandoff([handoffRow({ state: "pending", appliedAt: null, updatedAt: LANDED_AT })]);
+
+    await fetchAgentQueueData(params({ agentName: "beta" }));
+
+    expect(mocks.escalationFindMany.mock.calls[0][0].where.OR).toEqual([
+      { issueId: "escalated-issue", kind: "claim", agentName: "beta", occurredAt: { gt: LANDED_AT } },
     ]);
   });
 

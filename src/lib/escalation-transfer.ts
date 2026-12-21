@@ -120,21 +120,30 @@ const LIVE_AGENT_WORK_STATES = ["CLAIMED", "IN_PROGRESS", "BLOCKED"];
  * assignment is not the reporting worker's to give up, and a live lease keeps
  * the item out of every other agent's queue, so releasing it would strand the
  * item for everybody.
+ *
+ * The DESTINATION's own claim is not a foreign claim when the retry is
+ * finalizing THIS transfer: the destination is the agent the item is handed
+ * TO, so it may already hold the claim when the forge writes landed and the
+ * transfer's final local transaction did not.
  */
 async function findForeignLiveClaim(
   prisma: EscalationTransferClient,
   issueId: string,
   sourceAgentName: string,
+  alsoIgnoreAgentName?: string | null,
 ): Promise<string | null> {
+  const ignored = alsoIgnoreAgentName
+    ? [sourceAgentName, alsoIgnoreAgentName]
+    : [sourceAgentName];
   const leases = await prisma.lease.findMany({
-    where: { issueId, agentName: { not: sourceAgentName }, expiredAt: { gt: new Date() } },
+    where: { issueId, agentName: { notIn: ignored }, expiredAt: { gt: new Date() } },
     select: { agentName: true },
   });
   if (leases.length > 0) return leases[0].agentName as string;
   const work = await prisma.agentWork.findMany({
     where: {
       issueId,
-      agentName: { not: sourceAgentName },
+      agentName: { notIn: ignored },
       state: { in: LIVE_AGENT_WORK_STATES },
     },
     select: { agentName: true },
@@ -366,7 +375,21 @@ export async function applyEscalationTransfer(
       // No other agent may hold a live claim on the item: the transfer
       // releases the outgoing claimant's claim so the destination can take
       // the item, and it must never release somebody else's.
-      const foreignClaim = await findForeignLiveClaim(prisma, issueId, sourceAgentName);
+      // #1918 review: the DESTINATION's own claim does not block the retry
+      // that finalizes this transfer. The destination is the agent the item
+      // is handed TO, so it may already hold the claim when the forge writes
+      // landed and the transfer's final local transaction did not. Only THIS
+      // report's own incomplete hand-off, whose row records the destination
+      // label as landed, may ignore that claim: a third agent's claim still
+      // refuses the transfer.
+      const destinationClaimIsOwn =
+        resumingIncomplete && existing?.incomingApplied === true;
+      const foreignClaim = await findForeignLiveClaim(
+        prisma,
+        issueId,
+        sourceAgentName,
+        destinationClaimIsOwn ? target.identity : null,
+      );
       if (foreignClaim) {
         return {
           complete: true,
@@ -431,6 +454,15 @@ export async function applyEscalationTransfer(
             }
             if (!incomingApplied) {
               await addIssueLabel(repoFullName, issueNumber, incomingLabel);
+              // #1918 review: the destination's label landed, so the row is
+              // DELIVERABLE from here on: the brief must reach the
+              // destination even when the transfer's final local transaction
+              // fails. The write is on the caller's client, NOT the region's
+              // transaction handle, so it survives that failure.
+              await recordEscalationHandoffProgress(prisma, row.id, {
+                pendingRemovals: [],
+                incomingApplied: true,
+              });
             }
             return true;
           } catch (error) {

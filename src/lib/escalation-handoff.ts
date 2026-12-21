@@ -69,6 +69,11 @@ export interface EscalationHandoffRow {
   pendingRemovals: string[];
   /** The labels whose removal the transfer ATTEMPTED before the forge call (#1918). */
   removalsAttempted?: string[];
+  /**
+   * Whether the destination's `agent/*` label landed on the forge. The brief
+   * is DELIVERABLE from that moment on — not only once the transfer's final
+   * local transaction commits (#1918 review).
+   */
   incomingApplied: boolean;
   appliedAt: Date | null;
   consumedAt: Date | null;
@@ -309,6 +314,10 @@ export async function markEscalationHandoffApplied(
  * agent does not: the brief is scoped to the destination, and a foreign
  * claim leaves the destination's own queue alone.
  *
+ * Only a DELIVERABLE hand-off can be spent: the destination's label must have
+ * landed on the forge (`incomingApplied`), so a claim never consumes a
+ * hand-off whose brief was never owed.
+ *
  * The write is a conditional `updateMany` (`consumedAt IS NULL`), so it is
  * idempotent and never aborts a transaction on a missing row.
  */
@@ -321,7 +330,12 @@ export async function markEscalationHandoffConsumed(
   if (!client || !client.escalationHandoff) return false;
   try {
     const result = await client.escalationHandoff.updateMany({
-      where: { issueId: input.issueId, identity: input.agentName, consumedAt: null },
+      where: {
+        issueId: input.issueId,
+        identity: input.agentName,
+        consumedAt: null,
+        incomingApplied: true,
+      },
       data: { consumedAt: new Date() },
     });
     return typeof result?.count === "number" ? result.count > 0 : false;

@@ -29,10 +29,7 @@ import {
 } from "@/lib/blocked-external-park";
 import type { RankedIssue } from "@/lib/agent-queue";
 import type { EscalationHandoff } from "@/lib/agent-task";
-import {
-  ESCALATION_HANDOFF_APPLIED,
-  toEscalationHandoffTransport,
-} from "@/lib/escalation-handoff";
+import { toEscalationHandoffTransport } from "@/lib/escalation-handoff";
 
 /**
  * Parameters for fetching the agent queue.
@@ -168,6 +165,14 @@ export interface PendingEscalation {
  * applied consumes it as well — only ever a claim by the destination
  * identity; another agent's claim never suppresses this identity's brief.
  *
+ * #1918 review: a hand-off is DELIVERABLE once the destination's `agent/*`
+ * label is on the forge, which the row records as `incomingApplied` — not
+ * only once the transfer's final local transaction committed. A transfer
+ * whose forge writes landed and whose local completion failed therefore still
+ * owes its brief, and the read loads hand-offs by deliverability rather than
+ * by the applied state. The consumption mark spends only a deliverable
+ * hand-off.
+ *
  * The read is bounded by the number of ESCALATIONS addressed to THIS agent,
  * not by the length of the queue's claim history: escalations are rare, and
  * a claim table read over every fetched issue would pull a row per past
@@ -199,9 +204,8 @@ async function loadPendingEscalations(
     handoffs = await prisma.escalationHandoff.findMany({
       where: {
         identity: requestingAgentName,
-        state: ESCALATION_HANDOFF_APPLIED,
         consumedAt: null,
-        appliedAt: { not: null },
+        incomingApplied: true,
         issue: { state: "open", repository: { enabled: true } },
       },
       orderBy: { appliedAt: "asc" },
@@ -216,7 +220,10 @@ async function loadPendingEscalations(
         alternativesConsidered: true,
         evidence: true,
         workCompleted: true,
+        state: true,
+        incomingApplied: true,
         appliedAt: true,
+        updatedAt: true,
       },
     });
   } catch (error) {
@@ -234,11 +241,13 @@ async function loadPendingEscalations(
     return { escalations: [], deferral: { scope: "all", issues: [] } };
   }
 
-  // Only the escalation identity's own hand-offs are delivered, and the
-  // transport needs the applied timestamp.
+  // Only the escalation identity's own DELIVERABLE hand-offs are delivered.
+  // A hand-off is deliverable once the destination's label is on the forge
+  // (the row's `incomingApplied`), not only once the transfer's final local
+  // transaction committed: a transfer whose forge writes landed and whose
+  // local completion failed still owes its brief.
   const addressed = handoffs.filter(
-    (row): row is typeof row & { appliedAt: Date } =>
-      row.identity === requestingAgentName && row.appliedAt !== null,
+    (row) => row.identity === requestingAgentName && row.incomingApplied === true,
   );
   if (addressed.length === 0) return { escalations: [], deferral: null };
 
@@ -254,7 +263,9 @@ async function loadPendingEscalations(
           issueId: row.issueId,
           kind: "claim",
           agentName: requestingAgentName,
-          occurredAt: { gt: row.appliedAt },
+          // A still-pending but deliverable row has no applied timestamp: its
+          // window is the progress write that recorded the landing.
+          occurredAt: { gt: row.appliedAt ?? row.updatedAt },
         })),
       },
       select: { issueId: true },

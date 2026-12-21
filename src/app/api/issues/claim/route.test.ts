@@ -1730,7 +1730,15 @@ describe("POST /api/issues/claim — the escalation hand-off (#1917)", () => {
     // the claim moves neither the label nor the status and the claim
     // recorder emits no event: the durable mark is the consumption point.
     expect(mocks.escalationHandoffUpdateMany).toHaveBeenCalledWith({
-      where: { issueId: "issue-1", identity: "test-agent", consumedAt: null },
+      // #1918 review: only a DELIVERABLE hand-off can be spent — the
+      // destination's label must have landed on the forge, so a claim never
+      // consumes a hand-off whose brief was never owed.
+      where: {
+        issueId: "issue-1",
+        identity: "test-agent",
+        consumedAt: null,
+        incomingApplied: true,
+      },
       data: { consumedAt: expect.any(Date) },
     });
   });

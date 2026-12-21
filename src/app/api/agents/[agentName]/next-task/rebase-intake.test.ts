@@ -450,6 +450,9 @@ describe("rebase-only intake — the escalation brief still reaches the destinat
       alternativesConsidered: ["Retry per call"],
       evidence: null,
       workCompleted: null,
+      // #1918 review: the brief is deliverable once the destination's label
+      // landed on the forge, so the fixture records that.
+      incomingApplied: true,
       appliedAt: new Date("2026-12-01T00:00:00.000Z"),
       ...over,
     };

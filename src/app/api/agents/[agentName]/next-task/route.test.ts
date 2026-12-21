@@ -5284,6 +5284,9 @@ describe("GET next-task escalation-brief delivery (#1917 review)", () => {
       alternativesConsidered: BRIEF.alternativesConsidered,
       evidence: null,
       workCompleted: null,
+      // #1918 review: the brief is deliverable once the destination's label
+      // landed on the forge, so the fixture records that.
+      incomingApplied: true,
       appliedAt: APPLIED_AT,
       ...over,
     };

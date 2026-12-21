@@ -321,6 +321,15 @@ DESTINATION IDENTITY: a later claim by another agent (an operator
 force-claim for someone else) leaves the brief undelivered-but-owed, not
 consumed.
 
+The brief is DELIVERABLE once the destination's `agent/<identity>` label is on
+the forge, which the row records as `incomingApplied` — not only after the
+transfer's final local transaction committed. A transfer whose forge writes
+landed and whose local completion transaction failed therefore still delivers
+its decision. The consumption mark spends only a deliverable hand-off, so a
+claim never consumes a hand-off whose brief was never owed, and the
+destination's own live claim does not block the retry that finalizes the
+transfer: a third agent's claim still refuses it with `foreign-claim`.
+
 The brief is delivered to the escalation identity alone. The shared queue
 serves the items of other agents too (`includeClaimed=true` returns them
 directly), so the brief never rides along with an item the requesting agent

@@ -14,7 +14,7 @@ const {
   removeIssueLabelMock: vi.fn(),
   releaseLeaseMock: vi.fn(),
   releaseAgentWorkMock: vi.fn(),
-  guardState: { busy: false, guardLost: false, inCallback: false },
+  guardState: { busy: false, guardLost: false, inCallback: false, inFencedWrite: false },
 }));
 
 vi.mock("@/lib/claim-gate", () => ({ getLiveIssueLabels: getLiveIssueLabelsMock }));
@@ -42,7 +42,14 @@ vi.mock("@/lib/issue-mutation-guard", () => ({
         stillHoldsGuard: async () => true,
         runFencedRemoteWrite: async (fn: any) => {
           if (guardState.guardLost) return { status: "guard-lost" };
-          return { status: "written", value: await fn(undefined) };
+          // `inFencedWrite` lets a test prove a write landed INSIDE the
+          // fenced region rather than after it.
+          guardState.inFencedWrite = true;
+          try {
+            return { status: "written", value: await fn(undefined) };
+          } finally {
+            guardState.inFencedWrite = false;
+          }
         },
       });
       return { status: result.complete ? "completed" : "retained", value: result.value };
@@ -97,6 +104,27 @@ interface FakePrismaClient {
    * be greater than zero.
    */
   dedupeWriteDepths: number[];
+  /**
+   * Whether each hand-off write ran INSIDE the fenced write region. The
+   * region is the atomic block around the forge calls.
+   */
+  fencedWrites: boolean[];
+}
+
+/**
+ * The live-claim rows a query returns: the fake honors the agent
+ * exclusion, so a query that ignores an identity really ignores it.
+ */
+function liveClaimRows(
+  rows: Array<{ agentName: string }>,
+  where: any,
+): Array<{ agentName: string }> {
+  const excluded = new Set<string>();
+  const agentName = where?.agentName;
+  if (typeof agentName === "string") excluded.add(agentName);
+  if (typeof agentName?.not === "string") excluded.add(agentName.not);
+  for (const name of agentName?.notIn ?? []) excluded.add(name);
+  return rows.filter((row) => !excluded.has(row.agentName));
 }
 
 /** The hand-off row the fake store keeps, so a retry can resume it. */
@@ -110,6 +138,7 @@ function fakePrisma(
 ): FakePrismaClient {
   const handoff = { id: "handoff-1", ...(options.handoff ?? {}) };
   const dedupeWriteDepths: number[] = [];
+  const fencedWrites: boolean[] = [];
   let openTransactions = 0;
   const client: FakePrismaClient = {
     issue: {
@@ -127,6 +156,7 @@ function fakePrisma(
       }),
       update: vi.fn().mockImplementation(async (args: any) => {
         Object.assign(handoff, args.data);
+        fencedWrites.push(guardState.inFencedWrite);
         return handoff;
       }),
       updateMany: vi.fn().mockResolvedValue({ count: 0 }),
@@ -139,13 +169,18 @@ function fakePrisma(
       }),
     },
     lease: {
-      findMany: vi.fn().mockResolvedValue(options.leases ?? []),
+      findMany: vi.fn().mockImplementation(async ({ where }: any) =>
+        liveClaimRows(options.leases ?? [], where),
+      ),
     },
     agentWork: {
-      findMany: vi.fn().mockResolvedValue(options.agentWork ?? []),
+      findMany: vi.fn().mockImplementation(async ({ where }: any) =>
+        liveClaimRows(options.agentWork ?? [], where),
+      ),
     },
     $transaction: vi.fn(),
     dedupeWriteDepths,
+    fencedWrites,
   };
   client.$transaction.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) => {
     openTransactions += 1;
@@ -176,6 +211,7 @@ beforeEach(() => {
   guardState.busy = false;
   guardState.guardLost = false;
   guardState.inCallback = false;
+  guardState.inFencedWrite = false;
   resetLaneConfig();
   setLaneConfig({
     lanes: [
@@ -1321,6 +1357,108 @@ describe("applyEscalationTransfer (#1917)", () => {
       // The progress landed before the destination label was written.
       const stagedOrder = client.escalationHandoff.update.mock.invocationCallOrder[stagedIndex];
       expect(stagedOrder).toBeLessThan(addIssueLabelMock.mock.invocationCallOrder[0]);
+    });
+
+    it("records the destination label's landing right after the add (#1918 review)", async () => {
+      // The row must be DELIVERABLE as soon as the destination's label is on
+      // the forge: a transfer whose final local transaction fails must still
+      // deliver its brief. The progress therefore lands right after the add,
+      // inside the fenced write region, on the caller's client.
+      const client = fakePrisma({ id: "issue-1", state: "open" });
+
+      await transfer(client, { reportKey: "key-1" });
+
+      const landingIndex = client.escalationHandoff.update.mock.calls.findIndex(
+        (call: any) =>
+          call[0].data.state === undefined && call[0].data.incomingApplied === true,
+      );
+      expect(landingIndex).toBeGreaterThanOrEqual(0);
+      const landing = client.escalationHandoff.update.mock.calls[landingIndex][0].data;
+      expect(landing).toEqual({ pendingRemovals: [], incomingApplied: true });
+      // The landing was recorded after the forge add...
+      const landingOrder = client.escalationHandoff.update.mock.invocationCallOrder[landingIndex];
+      expect(landingOrder).toBeGreaterThan(addIssueLabelMock.mock.invocationCallOrder[0]);
+      // ...and inside the fenced write region, so it survives a failure of
+      // the transfer's final local transaction.
+      expect(client.fencedWrites[landingIndex]).toBe(true);
+    });
+
+    it("finalizes the transfer when the destination identity holds a live claim (#1918 review)", async () => {
+      // The forge writes landed but the final local transaction failed, so the
+      // row is still pending and the destination already holds the claim it
+      // was given. The destination's own claim must not block the retry that
+      // finalizes the transfer.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/beta"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          leases: [{ agentName: "beta" }],
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            state: "pending",
+            pendingRemovals: [],
+            incomingApplied: true,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, { resumeOnly: true, reportKey: "key-1" });
+
+      expect(result.applied).toBe(true);
+      expect(result.resumed).toBe(true);
+      // The applied mark and the mirror are written.
+      const applied = client.escalationHandoff.update.mock.calls.at(-1)?.[0].data;
+      expect(applied.state).toBe("applied");
+      expect(applied.appliedAt).toEqual(expect.any(Date));
+      expect(client.issue.update).toHaveBeenCalledWith({
+        where: { id: "issue-1" },
+        data: {
+          labels: ["status/in-progress", "agent/beta"],
+          currentLane: "frontier",
+          lastSyncedAt: expect.any(Date),
+        },
+      });
+    });
+
+    it("still refuses the retry when a third agent holds a live claim (#1918 review)", async () => {
+      // Only the DESTINATION's own claim is ignored: a third agent's claim
+      // still refuses the transfer.
+      getLiveIssueLabelsMock.mockResolvedValue(["status/in-progress", "agent/beta"]);
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        {
+          leases: [{ agentName: "gamma" }],
+          handoff: {
+            id: "handoff-1",
+            issueId: "issue-1",
+            sourceAgentName: "alpha",
+            identity: "beta",
+            lane: "frontier",
+            briefDigest: digestOf(BRIEF),
+            reportKey: "key-1",
+            state: "pending",
+            pendingRemovals: [],
+            incomingApplied: true,
+            appliedAt: null,
+            consumedAt: null,
+          },
+        },
+      );
+
+      const result = await transfer(client, { resumeOnly: true, reportKey: "key-1" });
+
+      expect(result).toEqual({ applied: false, reason: "foreign-claim" });
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+      expect(removeIssueLabelMock).not.toHaveBeenCalled();
+      expect(client.issue.update).not.toHaveBeenCalled();
     });
 
     it("writes the completion onto the report's dedupe row with the applied mark (#1918 review)", async () => {
