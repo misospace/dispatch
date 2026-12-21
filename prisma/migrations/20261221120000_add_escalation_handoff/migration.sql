@@ -32,6 +32,7 @@ CREATE TABLE "EscalationHandoff" (
 "evidence" TEXT,
 "workCompleted" TEXT,
 "briefDigest" TEXT NOT NULL,
+"reportKey" TEXT,
 "state" TEXT NOT NULL DEFAULT 'pending',
 "pendingRemovals" TEXT[] DEFAULT ARRAY[]::TEXT[],
 "incomingApplied" BOOLEAN NOT NULL DEFAULT false,

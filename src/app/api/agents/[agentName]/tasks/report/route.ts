@@ -983,6 +983,13 @@ export async function POST(
     // INCOMPLETE one. The durable hand-off row records what landed on the
     // forge, so a retry completes the hand-off instead of stranding the item
     // with the outgoing label already gone and no escalation event.
+    //
+    // #1918 review: the hand-off row carries the report's idempotency key,
+    // so the retry's replay/resume is scoped to ITS OWN report. A duplicate
+    // whose row never existed (the first attempt died before the durable
+    // write, e.g. issue-busy) runs the full transfer; an APPLIED row replays
+    // only to its own key, so a fresh escalation of the same brief under a
+    // new key transfers again instead of being swallowed as a replay.
     let escalationTransfer: EscalationTransferResult | undefined;
     if (isEscalated) {
       if (!issueId) {
@@ -998,6 +1005,7 @@ export async function POST(
             target: escalationTarget!,
             brief: escalation!,
             resumeOnly: duplicate,
+            reportKey: typeof idempotencyKey === "string" ? idempotencyKey : null,
           });
         } catch (error) {
           console.warn(

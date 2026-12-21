@@ -215,9 +215,23 @@ landed on the forge), the brief, and the identity of the escalation.
 A transfer that dies half-way therefore leaves a record. A report that is
 retried finishes the hand-off instead of skipping it: the retry reads the
 live labels, writes only the missing labels, and commits the mirror and the
-`escalated` event. The idempotency key does not change this. A report that
-carries an idempotency key and lands in the duplicate branch still finishes
-an INCOMPLETE transfer. It never starts a NEW one.
+`escalated` event. A report that carries an idempotency key and lands in the
+duplicate branch still finishes an INCOMPLETE transfer.
+
+The row also carries the report's idempotency key — the REPORT epoch. The
+duplicate branch is scoped to its OWN report: it finishes its own incomplete
+transfer, replays its own applied one, and never starts a new one or touches
+one that belongs to a different report. When the first attempt died BEFORE
+the durable write (e.g. the issue was busy), the retry finds no row and runs
+the full transfer — the report's own side effect never started, so skipping
+it would strand the item forever.
+
+Replay is scoped to the epoch, NOT to the brief text: the same question
+re-escalated under a FRESH key (the operator gave the item back to the
+original worker and the worker escalated again) is a NEW transfer, with a new
+hand-off row, a new `escalated` event, and a freshly-armed brief. Only an
+INCOMPLETE resume skips the ownership proof (its row already shows the
+transfer owned the label); a fresh key re-proves it.
 
 A hand-off is CONSUMED when the escalation identity acquires the claim. The
 transfer installs the destination's `agent/<identity>` label, so that claim

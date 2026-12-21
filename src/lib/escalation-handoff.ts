@@ -62,6 +62,7 @@ export interface EscalationHandoffRow {
   identity: string;
   lane: string;
   briefDigest: string;
+  reportKey?: string | null;
   state: string;
   pendingRemovals: string[];
   incomingApplied: boolean;
@@ -117,6 +118,8 @@ export async function writeEscalationHandoff(
     lane: string;
     brief: EscalationBrief;
     briefDigest: string;
+    /** The idempotency key of the report that owns this transfer (#1918). */
+    reportKey: string | null;
     /** The agent/* labels the transfer still has to remove from the forge. */
     pendingRemovals: string[];
     /** Whether the destination's agent/* label already landed on the forge. */
@@ -138,6 +141,7 @@ export async function writeEscalationHandoff(
       evidence: input.brief.evidence ?? null,
       workCompleted: input.brief.workCompleted ?? null,
       briefDigest: input.briefDigest,
+      reportKey: input.reportKey,
       state: ESCALATION_HANDOFF_PENDING,
       pendingRemovals: input.pendingRemovals,
       incomingApplied: input.incomingApplied,
@@ -154,6 +158,7 @@ export async function writeEscalationHandoff(
       evidence: input.brief.evidence ?? null,
       workCompleted: input.brief.workCompleted ?? null,
       briefDigest: input.briefDigest,
+      reportKey: input.reportKey,
       state: ESCALATION_HANDOFF_PENDING,
       pendingRemovals: input.pendingRemovals,
       incomingApplied: input.incomingApplied,

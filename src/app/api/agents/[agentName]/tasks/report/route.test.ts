@@ -4231,4 +4231,44 @@ describe("POST /api/agents/[agentName]/tasks/report — the escalated outcome (#
       .find((d: any) => d.kind === "escalated");
     expect(escalationEvent).toBeDefined();
   });
+
+  it("transfers on the retry when the first attempt never created a hand-off", async () => {
+    // #1918 review: the first attempt recorded the report but never got as
+    // far as the durable hand-off row (e.g. the issue was busy). The retry
+    // of the SAME key must run the transfer, not skip it forever.
+    const first = await postRequest(escalatedBody({ idempotencyKey: "key-1" }));
+    expect(first.status).toBe(200);
+    // The route hands the report's own key to the transfer.
+    expect(prismaMock.escalationHandoff.upsert.mock.calls[0][0].create.reportKey).toBe("key-1");
+    const payloadHash = mockDedupe.create.mock.calls[0][0].data.payloadHash;
+
+    mockDedupe.create.mockRejectedValueOnce(
+      new Prisma.PrismaClientKnownRequestError("unique", { code: "P2002", clientVersion: "test" }),
+    );
+    mockDedupe.findUnique.mockResolvedValueOnce({
+      id: "claim-1",
+      agentName: "test-agent",
+      idempotencyKey: "key-1",
+      payloadHash,
+      agentRunId: "run-1",
+      prFixResolution: null,
+    } as never);
+    // The hand-off row never existed: the durable write never happened.
+    prismaMock.escalationHandoff.findUnique.mockResolvedValue(null);
+
+    const res = await postRequest(escalatedBody({ idempotencyKey: "key-1" }));
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.duplicate).toBe(true);
+    expect(body.escalationTransfer).toEqual({
+      applied: true,
+      lane: "frontier",
+      identity: "beta",
+      outgoingAgent: "test-agent",
+      resumed: false,
+    });
+    expect(removeIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/test-agent");
+    expect(addIssueLabelMock).toHaveBeenLastCalledWith("org/repo", 42, "agent/beta");
+  });
 });

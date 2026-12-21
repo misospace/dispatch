@@ -258,6 +258,10 @@ model EscalationHandoff {
   // sha256 over the canonical brief: the identity of THIS escalation, so a
   // retry resumes the same hand-off and a different escalation supersedes it.
   briefDigest            String
+  // The REPORT epoch (#1918 review): the idempotency key of the report that
+  // owns this transfer. An applied hand-off replays only to its own report;
+  // the same brief re-escalated under a fresh key is a NEW transfer.
+  reportKey              String?
   state                  String   @default("pending")
   // The agent/* labels the transfer still has to remove from the forge.
   pendingRemovals        String[] @default([])

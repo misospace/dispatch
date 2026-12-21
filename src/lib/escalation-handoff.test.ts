@@ -79,12 +79,14 @@ describe("the escalation hand-off store (#1917)", () => {
         lane: "frontier",
         brief: BRIEF,
         briefDigest: escalationBriefDigest(BRIEF, "alpha"),
+        reportKey: "key-1",
         pendingRemovals: ["agent/alpha"],
         incomingApplied: false,
       });
 
       const create = upsert.mock.calls[0][0].create;
       expect(create.state).toBe(ESCALATION_HANDOFF_PENDING);
+      expect(create.reportKey).toBe("key-1");
       expect(create.pendingRemovals).toEqual(["agent/alpha"]);
       expect(create.incomingApplied).toBe(false);
       expect(create.appliedAt).toBeNull();

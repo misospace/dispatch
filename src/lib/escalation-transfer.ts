@@ -7,6 +7,7 @@ import { assertValidLaneForWrite } from "@/lib/lane-config";
 import { fencedWriteTimeoutForCalls, withIssueMutationGuard } from "@/lib/issue-mutation-guard";
 import {
   ESCALATION_HANDOFF_APPLIED,
+  ESCALATION_HANDOFF_PENDING,
   escalationBriefDigest,
   markEscalationHandoffApplied,
   readEscalationHandoff,
@@ -76,6 +77,13 @@ export interface EscalationTransferInput {
    * with the outgoing label already gone.
    */
   resumeOnly?: boolean;
+  /**
+   * #1918 review: the REPORT epoch — the idempotency key of the report this
+   * transfer belongs to. An already-applied hand-off replays only to the
+   * report that produced it; a FRESH escalation of the same brief (another
+   * key) is a new transfer, not a replay.
+   */
+  reportKey?: string | null;
 }
 
 export interface EscalationTransferResult {
@@ -161,6 +169,8 @@ export async function applyEscalationTransfer(
     return { applied: false, reason: "lane-not-configured" };
   }
 
+  const reportKey =
+    typeof input.reportKey === "string" && input.reportKey.length > 0 ? input.reportKey : null;
   const digest = escalationBriefDigest(brief, sourceAgentName);
   const existing = await readEscalationHandoff(prisma, issueId);
   const sameEscalation =
@@ -168,10 +178,20 @@ export async function applyEscalationTransfer(
     existing.briefDigest === digest &&
     existing.sourceAgentName === sourceAgentName;
 
-  if (sameEscalation && existing.state === ESCALATION_HANDOFF_APPLIED) {
-    // This escalation already transferred the item. Nothing to write — and
-    // nothing to write AGAIN, which is what an idempotent replay of the
-    // report must not do.
+  // #1918 review: replay is scoped to the REPORT epoch, not to the brief
+  // text. The same brief re-escalated under a fresh key (the operator gave
+  // the item back to the original worker and the worker escalated the same
+  // unresolved question again) is a NEW transfer, not a replay.
+  if (
+    existing !== null &&
+    existing.state === ESCALATION_HANDOFF_APPLIED &&
+    reportKey !== null &&
+    existing.reportKey === reportKey &&
+    existing.sourceAgentName === sourceAgentName
+  ) {
+    // This exact report already transferred the item. Nothing to write —
+    // and nothing to write AGAIN, which is what an idempotent replay must
+    // not do.
     return {
       applied: true,
       lane: existing.lane,
@@ -181,11 +201,24 @@ export async function applyEscalationTransfer(
     };
   }
 
-  if (resumeOnly && !sameEscalation) {
-    // A retried report resumes an INCOMPLETE transfer; it never starts a
-    // new one. The original report owns the side effect.
+  // Only an INCOMPLETE row resumes, and only for its own escalation: the
+  // proof skip below is justified by the removal this row already made. An
+  // APPLIED row never resumes — its item already moved, so a fresh report
+  // must re-prove ownership like any other transfer.
+  const resumingIncomplete =
+    existing !== null &&
+    existing.state === ESCALATION_HANDOFF_PENDING &&
+    sameEscalation;
+
+  if (resumeOnly && existing !== null && !resumingIncomplete) {
+    // A retried report resumes or replays its OWN hand-off; it never starts
+    // a new one and never touches one that belongs to a different report.
     return { applied: false, reason: "no-pending-transfer" };
   }
+  // A retried report whose row never existed never got as far as the
+  // durable write (e.g. the issue was busy on the first attempt): the
+  // report's own side effect never started, so the retry runs the full
+  // transfer instead of stranding it.
 
   const guarded = await withIssueMutationGuard(
     { issueId, operation: "escalation-transfer", agentName: sourceAgentName },
@@ -207,8 +240,10 @@ export async function applyEscalationTransfer(
       // The reporting worker must OWN the issue: the live `agent/<name>`
       // label is the forge's own record of the claim, and the local cache can
       // lag it. Without this proof a worker could replace ANOTHER worker's
-      // assignment and release that worker's claim records.
-      if (!sameEscalation && !liveLabels.includes(sourceLabel)) {
+      // assignment and release that worker's claim records. Only resuming an
+      // INCOMPLETE transfer skips the proof — its row already shows the
+      // transfer owned the label, which a retry may have already removed.
+      if (!resumingIncomplete && !liveLabels.includes(sourceLabel)) {
         return {
           complete: true,
           value: { applied: false, reason: "not-assigned" } as EscalationTransferResult,
@@ -258,6 +293,7 @@ export async function applyEscalationTransfer(
         lane,
         brief,
         briefDigest: digest,
+        reportKey,
         pendingRemovals: removals,
         incomingApplied,
       });
@@ -379,7 +415,7 @@ export async function applyEscalationTransfer(
           lane,
           identity: target.identity,
           outgoingAgent: sourceAgentName,
-          resumed: sameEscalation,
+          resumed: resumingIncomplete,
         } as EscalationTransferResult,
       };
     },
