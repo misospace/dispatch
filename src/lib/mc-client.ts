@@ -358,6 +358,25 @@ export async function resolveIssue(
   };
 }
 
+async function postClaimIssue(
+  repoFullName: string,
+  issueNumber: number,
+  issueId: string,
+  agentName: string | undefined,
+  force: boolean | undefined,
+): Promise<ClaimIssueResult> {
+  return mcJson<ClaimIssueResult>("/api/issues/claim", {
+    method: "POST",
+    body: JSON.stringify({
+      issueId,
+      repoFullName,
+      issueNumber,
+      agentName,
+      force: force ?? false,
+    }),
+  });
+}
+
 export async function claimIssue(
   repoFullName: string,
   issueNumber: number,
@@ -366,16 +385,7 @@ export async function claimIssue(
 ): Promise<ClaimIssueResult> {
   const resolved = await resolveIssue(repoFullName, issueNumber);
 
-  return mcJson<ClaimIssueResult>("/api/issues/claim", {
-    method: "POST",
-    body: JSON.stringify({
-      issueId: resolved.issueId,
-      repoFullName,
-      issueNumber,
-      agentName,
-      force: force ?? false,
-    }),
-  });
+  return postClaimIssue(repoFullName, issueNumber, resolved.issueId, agentName, force);
 }
 
 export async function unclaimIssue(
@@ -639,7 +649,27 @@ export async function claimWork(
     }
   }
 
-  await claimIssue(repoFullName, issueNumber, resolvedAgent, options?.force);
+  // #1881: only the claim POST can leave the commit state unproven — a lost
+  // response may still have committed server-side. Definite 4xx rejections
+  // prove the claim did not commit, so they pass through with the server's
+  // own (accurate) message; transport failures and 5xx get the hedged report.
+  try {
+    await postClaimIssue(repoFullName, issueNumber, resolved.issueId, resolvedAgent, options?.force);
+  } catch (error) {
+    if (error instanceof DispatchClientError && error.statusCode !== null && error.statusCode < 500) {
+      throw error;
+    }
+    const reason = error instanceof Error ? error.message : String(error);
+    // #1881 review: a forced retry strips the current owner's label, not their
+    // lease, so retry guidance branches on force.
+    const retryGuidance = options?.force
+      ? `Verify who holds the claim, then retry claim_work without force: when this attempt committed, the retry is an idempotent refresh for the same agent. Re-running with force is a new takeover decision, not a safe replay. It removes the previous owner's ownership label but can leave their lease active, and that active lease refuses a later non-force retry with 409. If that happens, the server's refusal names the blocker. Weigh it before any further forced attempt.`
+      : `Retry claim_work without force: the retry is an idempotent refresh for the same agent when this attempt committed. If that retry is refused, the server's response names the blocker and the remedy.`;
+    throw new DispatchClientError(
+      `Claim attempt for issue #${issueNumber} in ${repoFullName} failed: ${reason}. The client cannot prove the claim request did not commit server-side, so the issue may remain claimed by ${resolvedAgent}. ${retryGuidance} To release the claim, call unclaim_issue. After a failure that followed the ownership write, it may answer 409 (retained claim guard) or 400 (stale local mirror) until a claim_work retry for the same agent finishes. A live park refuses that retry, not the release: unclaim does not consult the park, and the park refusal names the operator clear endpoint.`,
+      error instanceof DispatchClientError ? error.statusCode : null,
+    );
+  }
 
   // #1875: a failed status update leaves the claim committed — report it
   // explicitly instead of assuming nothing changed. Deliberately no
