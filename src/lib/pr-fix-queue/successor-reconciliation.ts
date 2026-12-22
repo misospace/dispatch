@@ -328,6 +328,35 @@ export async function reconcileSuccessorEvidence(
     liveReviews = null;
   }
 
+  // #1922 review: recheck the head AFTER the review fetch. A push that lands
+  // during the review read leaves the first head stale; issuance on it would
+  // anchor the baseline to a pre-push commit and the FIXED guard would accept
+  // a push that never happened. An unreadable recheck also defers — an
+  // unverifiable head is never a resolution.
+  if (liveHeadSha !== null && liveReviews !== null) {
+    let recheckedHeadSha: string | null = null;
+    try {
+      recheckedHeadSha = await fetchPullRequestHeadSha(item.repo, item.pr);
+    } catch (error) {
+      console.warn(
+        `[pr-fix-queue] successor head recheck failed for ${item.repo}#${item.pr}:`,
+        error instanceof Error ? error.message : error,
+      );
+    }
+    if (recheckedHeadSha !== liveHeadSha) {
+      return {
+        outcome: "defer",
+        reason: recheckedHeadSha === null
+          ? `The PR head could not be re-verified after the review read; the successor attempt defers until the live head is stable (#1922).`
+          : `The PR head moved during the review read (${liveHeadSha} -> ${recheckedHeadSha}); the successor attempt defers until the live head is stable (#1922).`,
+        findings: dedupeFindings(item.feedback ?? []),
+        additionalFindings: [],
+        verifiedHeadSha: null,
+        staleBaseline: true,
+      };
+    }
+  }
+
   const recordedReviews = await readReviewEvidenceRows(client, item.id);
 
   return decideSuccessorReconciliation({

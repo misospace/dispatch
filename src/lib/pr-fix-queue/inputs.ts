@@ -156,6 +156,12 @@ export interface MarkPrFixInput {
   // item; a repeated disagreement reopens via #940 and consumes the
   // consecutive-stagnation budget (#1543).
   alreadyAddressed?: boolean;
+  // #1922 review: an issuance-time disposition that requires the row to have
+  // NO live hand-out at settlement time. The caller checked the queue snapshot,
+  // but a concurrent poll may hand out the same generation between the read and
+  // the write; the settlement predicate pins `agentHandouts: { equals: [] }` so
+  // the write no-ops instead of settling underneath the new worker.
+  requireNoHandouts?: boolean;
   evidence?: string | null;
   /**
    * Structured outcome (#1218) for a BLOCKED/PARKED mark. BLOCKED defaults to

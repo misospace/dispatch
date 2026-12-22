@@ -1094,6 +1094,21 @@ export async function GET(
                   headSha: successorReconciliation.verifiedHeadSha,
                 }
               : null;
+          // #1922 review: pin the reconciled snapshot on EVERY ordinary issuance
+          // where the successor reconciliation ran, not just when a baseline
+          // rewrite is needed. The reconciliation read the candidate's head
+          // values; a concurrent queue update between the reconciliation and the
+          // append could change the head or generation, and the confirmation
+          // path could adopt a newer generation without rerunning reconciliation.
+          // Pin the candidate's head values so a drift no-ops the write and the
+          // next poll re-reconciles against the new head.
+          const successorPin =
+            successorReconciliation && successorReconciliation.outcome === "issue"
+              ? {
+                  headSha: candidate.headSha ?? null,
+                  attemptHeadSha: candidate.attemptHeadSha ?? null,
+                }
+              : {};
          try {
            // Conditional append fences concurrent polls for the same agent/generation,
            // and PINS the lane at issuance: the hand-out may only land while the row
@@ -1116,13 +1131,12 @@ export async function GET(
                  // head values the reconciliation read: a concurrent issuance
                  // or a head change between the reconciliation and this write
                  // invalidates it, so the hand-out defers to a fresh poll.
-                 ...(reanchor
-                   ? {
-                       agentHandouts: { equals: [] },
-                       headSha: candidate.headSha,
-                       attemptHeadSha: candidate.attemptHeadSha,
-                     }
-                   : {}),
+                 // #1922 review: the head pin applies on EVERY ordinary
+                 // issuance where the reconciliation ran, not just when a
+                 // rewrite is needed — a head change in the gap invalidates
+                 // the reconciled decision regardless.
+                 ...(reanchor ? { agentHandouts: { equals: [] } } : {}),
+                 ...successorPin,
                 AND: [
                   // #495: the same explicit-null-aware CI park guard as the
                   // dispatch stamp — the deferral can activate between the
@@ -1161,12 +1175,12 @@ export async function GET(
              // refused issuance — undo its stamp like the gate-refusal path,
              // so a watermark bounding a payload no worker received cannot
              // bind the next hand-out of this generation.
-             // #1922: the baseline re-anchor pins the head values the
-             // reconciliation read, so a head change between the
-             // reconciliation and this write misses the pin too. That miss is
-             // this pass's own refused issuance as well: the stamp goes back,
-             // and the next poll re-reconciles.
-             if (modelPhasePin || reanchor) {
+             // #1922: the baseline re-anchor and the successor head pin pin
+             // the head values the reconciliation read, so a head change
+             // between the reconciliation and this write misses the pin too.
+             // That miss is this pass's own refused issuance as well: the
+             // stamp goes back, and the next poll re-reconciles.
+             if (modelPhasePin || reanchor || Object.keys(successorPin).length > 0) {
                await clearRefusedDispatchStamp(client, candidate.id, confirmed.generation, confirmed.newlyDispatched);
              }
              return null;
@@ -1579,6 +1593,7 @@ export async function GET(
               pr: candidate.pr,
               status: "FIXED",
               alreadyAddressed: true,
+              requireNoHandouts: true,
               expectedGeneration: candidate.generation,
               note,
             });
@@ -1845,7 +1860,14 @@ export async function GET(
           task.issue.title = linkedContext.issueTitle ?? followupItem.title;
           task.issue.url = linkedContext.issueUrl ?? followupItem.url;
         }
-        if (linkedContext.reasons?.length) task.reasons = linkedContext.reasons;
+        // #1922 review: merge, don't replace — the task reasons from
+        // dispatchPrFixCandidate already carry the row's stored reasons plus
+        // any findings the successor reconciliation added from live reviews.
+        // Replacing them with the cached linked-health reasons would drop
+        // those reconciliation additions.
+        if (linkedContext.reasons?.length) {
+          task.reasons = [...new Set([...(task.reasons ?? []), ...linkedContext.reasons])];
+        }
         return respond(task);
       }
     }

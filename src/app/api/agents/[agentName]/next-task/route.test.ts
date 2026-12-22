@@ -5477,4 +5477,113 @@ describe("GET next-task — successor evidence reconciliation (#1922)", () => {
       delete process.env.DISPATCH_REBASE_AGENTS;
     }
   });
+
+  it("#1922 review: defers when the head moves during the review fetch", async () => {
+    // The head read returns LIVE_HEAD, the review fetch succeeds, but the
+    // recheck head read returns a NEWER head: a push landed during the review
+    // read. The reconciliation must defer, not issue on the stale head.
+    const row = successorRow();
+    scriptRow(row);
+    mocks.gprsReviews.mockResolvedValue([CHANGES_REQUESTED_REVIEW]);
+    const NEW_HEAD = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let headReadCount = 0;
+    mocks.gprsHeadSha.mockImplementation(async () => {
+      headReadCount += 1;
+      return headReadCount === 1 ? LIVE_HEAD : NEW_HEAD;
+    });
+
+    const body = await (
+      await GET(request("/api/agents/example-agent/next-task"), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })
+    ).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.shouldRun).toBe(false);
+    expect(handoutWrites()).toHaveLength(0);
+    expect(
+      mocks.prFixUpdateMany.mock.calls.filter(([args]: any) => args.data?.status === "FIXED"),
+    ).toHaveLength(0);
+  });
+
+  it("#1922 review: defers when the head recheck itself fails", async () => {
+    // The first head read succeeds, the review fetch succeeds, but the recheck
+    // head read throws: the head cannot be verified as stable, so defer.
+    const row = successorRow();
+    scriptRow(row);
+    mocks.gprsReviews.mockResolvedValue([]);
+    let headReadCount = 0;
+    mocks.gprsHeadSha.mockImplementation(async () => {
+      headReadCount += 1;
+      if (headReadCount === 1) return LIVE_HEAD;
+      throw new Error("forge unavailable");
+    });
+
+    const body = await (
+      await GET(request("/api/agents/example-agent/next-task"), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })
+    ).json();
+
+    expect(body.type).toBe("idle");
+    expect(handoutWrites()).toHaveLength(0);
+  });
+
+  it("#1922 review: pins the reconciled head snapshot on every ordinary issuance, not just when reanchoring", async () => {
+    // The baseline already matches the live head (no rewrite needed), but the
+    // append must still pin the head values the reconciliation read so a
+    // concurrent queue update in the gap no-ops the write.
+    const row = successorRow({
+      headSha: LIVE_HEAD,
+      attemptHeadSha: LIVE_HEAD,
+    });
+    scriptRow(row);
+    mocks.gprsReviews.mockResolvedValue([]);
+
+    const body = await (
+      await GET(request("/api/agents/example-agent/next-task"), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })
+    ).json();
+
+    expect(body.type).toBe("followup-pr");
+    const append = handoutWrites()[0];
+    // No reanchor: the data does not rewrite the baseline.
+    expect(append.data.attemptHeadSha).toBeUndefined();
+    expect(append.data.headSha).toBeUndefined();
+    // But the where clause still pins the reconciled head values.
+    expect(append.where.headSha).toBe(LIVE_HEAD);
+    expect(append.where.attemptHeadSha).toBe(LIVE_HEAD);
+  });
+
+  it("#1922 review: the dispose settlement pins agentHandouts equals [] atomically", async () => {
+    // The row is settled as already-addressed. The settlement write must pin
+    // `agentHandouts: { equals: [] }` so a concurrent hand-out in the gap
+    // no-ops the settlement instead of marking the row FIXED underneath the
+    // new worker.
+    const row = successorRow();
+    scriptRow(row);
+    mocks.prFixEvidenceFindMany.mockResolvedValue([
+      {
+        itemId: row.id,
+        identity: "review:org/repo#1918:6447585454",
+        kind: "review",
+        actionable: false,
+      },
+    ]);
+
+    const body = await (
+      await GET(request("/api/agents/example-agent/next-task"), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })
+    ).json();
+
+    expect(body.type).toBe("idle");
+    const settled = mocks.prFixUpdateMany.mock.calls.filter(
+      ([args]: any) => args.data?.status === "FIXED",
+    );
+    expect(settled).toHaveLength(1);
+    const settleWhere = settled[0][0].where;
+    expect(settleWhere.agentHandouts).toEqual({ equals: [] });
+  });
 });
