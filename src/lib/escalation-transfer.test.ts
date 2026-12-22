@@ -94,7 +94,7 @@ interface FakePrismaClient {
     update: Mock;
     updateMany: Mock;
   };
-  agentReportDedupe: { updateMany: Mock };
+  agentReportDedupe: { findUnique: Mock; updateMany: Mock };
   lease: { findMany: Mock };
   agentWork: { findMany: Mock };
   $transaction: Mock;
@@ -146,6 +146,8 @@ function fakePrisma(
     handoff?: Record<string, unknown> | null;
     leases?: Array<{ agentName: string; id?: string; claimToken?: string | null }>;
     agentWork?: Array<{ agentName: string; id?: string }>;
+    /** The report's dedupe row, as the report route left it (#1918 review). */
+    dedupeStored?: Record<string, unknown> | null;
   } = {},
 ): FakePrismaClient {
   const handoff = { id: "handoff-1", ...(options.handoff ?? {}) };
@@ -181,8 +183,10 @@ function fakePrisma(
       }),
       updateMany: vi.fn().mockResolvedValue({ count: 0 }),
     },
-    // #1918 review: the completion is stored on the report's dedupe row.
+    // #1918 review: the completion is stored on the report's dedupe row, and
+    // the transfer re-reads it under the guard.
     agentReportDedupe: {
+      findUnique: vi.fn().mockResolvedValue(options.dedupeStored ?? null),
       updateMany: vi.fn().mockImplementation(async () => {
         dedupeWriteDepths.push(openTransactions);
         dedupeWriteTxs.push(openTransactionId);
@@ -2630,6 +2634,60 @@ describe("applyEscalationTransfer (#1917)", () => {
       expect(client.escalationHandoff.upsert).not.toHaveBeenCalled();
       expect(client.issue.update).not.toHaveBeenCalled();
       expect(client.issueLifecycleEvent.create).not.toHaveBeenCalled();
+    });
+
+    it("replays the report's terminal result instead of starting a transfer (#1918 review)", async () => {
+      // The report route read a null result before a NEWER same-identity
+      // escalation superseded this report; the superseding transfer retired
+      // this report's key with the terminal `superseded`. The retry must
+      // replay that answer instead of replacing the newer hand-off with its
+      // stale brief.
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        { dedupeStored: { escalationTransfer: { applied: false, reason: "superseded" } } },
+      );
+
+      const result = await transfer(client, { reportKey: "key-1", resumeOnly: true });
+
+      expect(result).toEqual({ applied: false, reason: "superseded", resumed: true });
+      expect(client.escalationHandoff.upsert).not.toHaveBeenCalled();
+      expect(getLiveIssueLabelsMock).not.toHaveBeenCalled();
+      expect(addIssueLabelMock).not.toHaveBeenCalled();
+      expect(removeIssueLabelMock).not.toHaveBeenCalled();
+      expect(client.issue.update).not.toHaveBeenCalled();
+    });
+
+    it("re-reads the report's terminal result under the issue guard (#1918 review)", async () => {
+      // The recheck only closes the window if it reads the answer where the
+      // superseding transfer committed — under the guard.
+      const readUnderGuard: boolean[] = [];
+      const client = fakePrisma({ id: "issue-1", state: "open" });
+      client.agentReportDedupe.findUnique.mockImplementation(async () => {
+        readUnderGuard.push(guardState.inCallback);
+        return { escalationTransfer: { applied: false, reason: "superseded" } };
+      });
+
+      await transfer(client, { reportKey: "key-1" });
+
+      expect(readUnderGuard).toEqual([true]);
+      expect(client.agentReportDedupe.findUnique).toHaveBeenCalledWith({
+        where: { agentName_idempotencyKey: { agentName: "alpha", idempotencyKey: "key-1" } },
+        select: { escalationTransfer: true },
+      });
+    });
+
+    it("runs the transfer when the stored result is not terminal (#1918 review)", async () => {
+      // Only a TERMINAL answer is replayed: a non-terminal result (a failed
+      // attempt that is retryable) must not fence the transfer.
+      const client = fakePrisma(
+        { id: "issue-1", state: "open" },
+        { dedupeStored: { escalationTransfer: { applied: false, reason: "github-label-write-failed" } } },
+      );
+
+      const result = await transfer(client, { reportKey: "key-1" });
+
+      expect(result.applied).toBe(true);
+      expect(addIssueLabelMock).toHaveBeenCalledWith("org/repo", 42, "agent/beta");
     });
   });
 });

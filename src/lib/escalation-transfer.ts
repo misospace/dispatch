@@ -69,6 +69,7 @@ export interface EscalationTransferClient {
    * completion on its own afterwards.
    */
   agentReportDedupe?: {
+    findUnique: (args: any) => Promise<any>;
     updateMany: (args: any) => Promise<any>;
   };
   $transaction: <T>(fn: (tx: any) => Promise<T>) => Promise<T>;
@@ -142,6 +143,44 @@ export function isTerminalEscalationTransferResult(
 
 /** The AgentWork states that count as a live claim. */
 const LIVE_AGENT_WORK_STATES = ["CLAIMED", "IN_PROGRESS", "BLOCKED"];
+
+/**
+ * The report's OWN durable answer, read from its dedupe row (#1918 review).
+ *
+ * The report route reads that row BEFORE it calls the transfer, and a newer
+ * same-identity escalation can supersede this report in between: the newer
+ * report retires this report's key with the terminal `superseded`, and the
+ * older duplicate — whose route read a null result — would then find the
+ * newer APPLIED row (a different report epoch, so no replay) and start a
+ * FRESH transfer with its stale brief. The transfer therefore re-reads the
+ * row UNDER the issue guard, where the superseding transfer has already
+ * committed.
+ *
+ * A read failure is not fatal: the hand-off row's own state still fences the
+ * transfer, and a database that cannot answer this read cannot commit the
+ * transfer either.
+ */
+async function readStoredEscalationTransferResult(
+  prisma: EscalationTransferClient,
+  agentName: string,
+  reportKey: string,
+): Promise<EscalationTransferResult | null> {
+  if (!prisma.agentReportDedupe?.findUnique) return null;
+  try {
+    const row = await prisma.agentReportDedupe.findUnique({
+      where: { agentName_idempotencyKey: { agentName, idempotencyKey: reportKey } },
+      select: { escalationTransfer: true },
+    });
+    const stored = (row?.escalationTransfer ?? null) as EscalationTransferResult | null;
+    if (!stored || typeof stored !== "object") return null;
+    return stored;
+  } catch (error) {
+    console.warn(
+      `[escalation-transfer] could not re-read the stored transfer result for ${agentName}/${reportKey}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return null;
+  }
+}
 
 /**
  * The agent that holds a LIVE claim on the issue besides the reporting one.
@@ -224,6 +263,30 @@ export async function applyEscalationTransfer(
   const guarded = await withIssueMutationGuard(
     { issueId, operation: "escalation-transfer", agentName: sourceAgentName },
     async (_tx, context) => {
+      // #1918 review: the report's OWN terminal result is re-read UNDER the
+      // guard, before anything else. The report route read it before it
+      // called the transfer, and a NEWER same-identity escalation can
+      // supersede this report in between: the newer report retires this
+      // report's key with the terminal `superseded`, and this duplicate —
+      // whose route read a null result — would otherwise find the newer
+      // APPLIED row (a different report epoch, so no replay), still see its
+      // own live agent label, and replace the newer hand-off with the stale
+      // brief. The recheck closes that window: the superseding transfer
+      // committed under this same guard.
+      if (reportKey !== null) {
+        const stored = await readStoredEscalationTransferResult(
+          prisma,
+          sourceAgentName,
+          reportKey,
+        );
+        if (stored !== null && isTerminalEscalationTransferResult(stored)) {
+          return {
+            complete: true,
+            value: { ...stored, resumed: true } as EscalationTransferResult,
+          };
+        }
+      }
+
       // #1918 review: the hand-off is read and CLASSIFIED under the guard. A
       // pre-guard snapshot goes stale the moment another request completes
       // this hand-off, and acting on it would re-emit the escalation event
