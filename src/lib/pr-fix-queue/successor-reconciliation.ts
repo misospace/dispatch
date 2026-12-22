@@ -601,7 +601,7 @@ export async function reconcileSuccessorEvidence(
   client: PrFixQueueClient,
   item: SuccessorReconciliationItem,
 ): Promise<SuccessorReconciliationDecision> {
-  let liveHeadSha: string | null = await readLiveHeadSha(item.repo, item.pr, "head");
+  const liveHeadSha: string | null = await readLiveHeadSha(item.repo, item.pr, "head");
 
   let liveReviews: SuccessorLiveReview[] | null = null;
   try {
