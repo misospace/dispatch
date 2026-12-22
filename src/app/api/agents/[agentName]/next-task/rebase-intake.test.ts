@@ -214,6 +214,12 @@ vi.mock("@/lib/github", () => ({
 
 vi.mock("@/lib/lease", () => ({ findLeasedIssueIds: mocks.findLeasedIssueIds }));
 
+// #1918 review: the queue proves the destination still HOLDS the issue
+// before it delivers the brief, and the proof reads the LIVE labels.
+vi.mock("@/lib/claim-gate", () => ({
+  getLiveIssueLabels: vi.fn(async () => ["status/in-progress", "agent/example-agent"]),
+}));
+
 // The production queue-mutation functions surface outcomes to GitHub; no-op
 // them so the route can be exercised without network.
 vi.mock("@/lib/pr-fix-surfacing", () => ({

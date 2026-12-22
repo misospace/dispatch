@@ -21,6 +21,13 @@ const { mocks } = vi.hoisted(() => ({
     // can consume it.
     escalationHandoffFindMany: vi.fn().mockResolvedValue([]),
     escalationFindMany: vi.fn().mockResolvedValue([]),
+    // #1918 review: the live label read that proves the destination still
+    // holds the issue, and the assignment-change invalidation it triggers.
+    getLiveIssueLabels: vi.fn().mockResolvedValue(["agent/beta"]),
+    escalationHandoffFindUnique: vi.fn().mockResolvedValue(null),
+    escalationHandoffUpdate: vi.fn().mockResolvedValue({}),
+    escalationHandoffUpdateMany: vi.fn().mockResolvedValue({ count: 0 }),
+    agentReportDedupeUpdateMany: vi.fn().mockResolvedValue({ count: 0 }),
   },
 }));
 
@@ -30,10 +37,17 @@ vi.mock("@/lib/prisma", () => ({
     noPrConclusion: { findMany: mocks.noPrFindMany, deleteMany: mocks.noPrDeleteMany },
     blockedExternalPark: { findMany: mocks.blockedFindMany, deleteMany: mocks.blockedDeleteMany },
     issueLifecycleEvent: { findMany: mocks.escalationFindMany },
-    escalationHandoff: { findMany: mocks.escalationHandoffFindMany },
+    escalationHandoff: {
+      findMany: mocks.escalationHandoffFindMany,
+      findUnique: mocks.escalationHandoffFindUnique,
+      update: mocks.escalationHandoffUpdate,
+      updateMany: mocks.escalationHandoffUpdateMany,
+    },
+    agentReportDedupe: { updateMany: mocks.agentReportDedupeUpdateMany },
   },
   asPrFixQueueClient: (c: unknown) => c,
 }));
+vi.mock("@/lib/claim-gate", () => ({ getLiveIssueLabels: mocks.getLiveIssueLabels }));
 vi.mock("@/lib/agent-queue", () => ({ buildAgentQueue: mocks.buildAgentQueue }));
 vi.mock("@/lib/pr-fix-queue", () => ({
   listQueuedPrFixItems: mocks.listQueuedPrFixItems,
@@ -71,6 +85,11 @@ beforeEach(() => {
   mocks.blockedDeleteMany.mockResolvedValue({ count: 0 });
   mocks.escalationHandoffFindMany.mockResolvedValue([]);
   mocks.escalationFindMany.mockResolvedValue([]);
+  mocks.getLiveIssueLabels.mockResolvedValue(["agent/beta"]);
+  mocks.escalationHandoffFindUnique.mockResolvedValue(null);
+  mocks.escalationHandoffUpdate.mockResolvedValue({});
+  mocks.escalationHandoffUpdateMany.mockResolvedValue({ count: 0 });
+  mocks.agentReportDedupeUpdateMany.mockResolvedValue({ count: 0 });
 });
 
 describe("fetchAgentQueueData", () => {
@@ -828,5 +847,52 @@ it("returns no escalations when the stored brief is malformed or consumed", asyn
 
     expect(r.escalations).toEqual([]);
     expect(r.escalationDeferral).toBeNull();
+  });
+
+  it("stops delivering the brief once the destination no longer holds the issue (#1918 review)", async () => {
+    // #1918 review: `incomingApplied` says the destination's label LANDED; it
+    // does not say the label is still there. The forge no longer carries it —
+    // the assignment was taken away without going through a Dispatch
+    // assignment path — so the brief is not actionable any more.
+    escalationQueue();
+    mockHandoff([handoffRow()]);
+    mocks.getLiveIssueLabels.mockResolvedValue(["status/in-progress"]);
+
+    const r = await fetchAgentQueueData(params({ agentName: "beta" }));
+
+    expect(r.escalations).toEqual([]);
+    expect(r.rankedQueue[0].escalation).toBeUndefined();
+    expect(r.escalationDeferral).toBeNull();
+    // The change is recorded like every other assignment change, so the
+    // transfer cannot reinstall the label over it.
+    expect(mocks.escalationHandoffFindUnique).toHaveBeenCalledWith({
+      where: { issueId: "escalated-issue" },
+    });
+  });
+
+  it("defers exactly the issue whose live labels could not be read (#1918 review)", async () => {
+    // The assignment could not be proven, so the brief is withheld and the
+    // issue waits: a claim on a brief-less issue consumes the hand-off for
+    // good.
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mocks.findMany.mockResolvedValue([issue("escalated-issue"), issue("other")]);
+    mocks.buildAgentQueue.mockReturnValue([
+      { issueId: "escalated-issue", title: "#x", labels: [] },
+      { issueId: "other", title: "#y", labels: [] },
+    ]);
+    mockHandoff([handoffRow()]);
+    mocks.getLiveIssueLabels.mockRejectedValue(new Error("github is down"));
+
+    const r = await fetchAgentQueueData(params({ agentName: "beta" }));
+
+    expect(r.escalations).toEqual([]);
+    expect(r.escalationDeferral).toEqual({
+      scope: "issues",
+      issues: [{ issueId: "escalated-issue", repoFullName: "org/repo", issueNumber: 42 }],
+    });
+    // The unrelated issue still dispatches; only the affected one waits.
+    expect(r.rankedQueue.map((i) => i.issueId)).toEqual(["other"]);
+    expect(warnSpy).toHaveBeenCalled();
+    warnSpy.mockRestore();
   });
 });

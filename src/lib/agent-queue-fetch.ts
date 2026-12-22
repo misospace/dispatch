@@ -5,7 +5,7 @@ import { findLeasedIssueIds } from "@/lib/lease";
 import { parseExcludedLabels } from "@/lib/config";
 import { resolveRequestLane, getLaneIds, prFixLaneForRequest } from "@/lib/lane-config";
 import { dependencyKey } from "@/lib/issue-dependencies";
-import { normalizePrFixType } from "@/types";
+import { normalizePrFixType, AGENT_PREFIX } from "@/types";
 import {
   ADMISSION_ISSUE_SELECT,
   evaluateQueueAdmission,
@@ -29,7 +29,12 @@ import {
 } from "@/lib/blocked-external-park";
 import type { RankedIssue } from "@/lib/agent-queue";
 import type { EscalationHandoff } from "@/lib/agent-task";
-import { toEscalationHandoffTransport } from "@/lib/escalation-handoff";
+import {
+  invalidateEscalationHandoffOnAssignmentChange,
+  toEscalationHandoffTransport,
+  type EscalationHandoffClient,
+} from "@/lib/escalation-handoff";
+import { getLiveIssueLabels } from "@/lib/claim-gate";
 
 /**
  * Parameters for fetching the agent queue.
@@ -194,6 +199,17 @@ export interface PendingEscalation {
  *   then, so no brief can be lost and the poll degrades to today's behavior.
  *   A missing COLUMN (P2022) is NOT such an exception — the table and its
  *   rows exist, so their briefs do too, and the poll still fails closed.
+ *
+ * #1918 review: DELIVERABILITY is proven against the LIVE label set, not
+ * against the row's `incomingApplied` flag alone. The flag says the
+ * destination's label landed; it does not say the label is still there. A
+ * removal that never went through Dispatch's assignment paths — a label
+ * cleared on the forge, or a removal route that did not invalidate the row —
+ * would otherwise leave every later poll offering the old brief as
+ * actionable. A hand-off whose destination no longer holds the issue is
+ * invalidated (recorded like every other assignment change) and is not
+ * delivered; a live read that FAILS defers exactly that issue, because a
+ * brief withheld for a proven lost assignment is lost for good.
  */
 async function loadPendingEscalations(
   items: RankedIssue[],
@@ -251,6 +267,68 @@ async function loadPendingEscalations(
   );
   if (addressed.length === 0) return { escalations: [], deferral: null };
 
+  // #1918 review: the brief is owed to the destination identity only while it
+  // still HOLDS the issue. `incomingApplied` says the destination's label
+  // LANDED; it does not say the label is still there. A removal that never
+  // went through Dispatch's assignment paths — a label cleared on the forge,
+  // or a removal route that did not invalidate the row — would otherwise
+  // leave every later poll offering the old brief as actionable, and the
+  // destination would act on an issue that is not its own. The LIVE label
+  // set is the truth about the assignment, so the delivery is gated on it.
+  const liveChecks = await Promise.all(
+    addressed.map(async (row) => {
+      try {
+        const labels = await getLiveIssueLabels(row.repoFullName, row.issueNumber);
+        return { row, labels };
+      } catch (error) {
+        console.warn(
+          `[escalation-outcome] could not read the live labels of ${row.repoFullName}#${row.issueNumber}; its escalation is deferred: ${errorMessage(error)}`,
+        );
+        return { row, labels: null };
+      }
+    }),
+  );
+  const held: typeof addressed = [];
+  const unreadable: typeof addressed = [];
+  for (const check of liveChecks) {
+    if (check.labels === null) {
+      // The assignment could not be proven: the brief is withheld and the
+      // issue is deferred, exactly like an unreadable brief — a claim on a
+      // brief-less issue consumes the hand-off for good.
+      unreadable.push(check.row);
+      continue;
+    }
+    if (!check.labels.includes(`${AGENT_PREFIX}${check.row.identity}`)) {
+      // The destination lost the assignment: the brief is no longer owed, and
+      // the transfer must not reinstall the label over that decision. The
+      // change is recorded like every other assignment change.
+      await invalidateEscalationHandoffOnAssignmentChange(
+        prisma as unknown as EscalationHandoffClient,
+        { issueId: check.row.issueId, removedAgentNames: [check.row.identity] },
+      );
+      continue;
+    }
+    held.push(check.row);
+  }
+  const deferredIssueCoordinates = (rows: typeof addressed) =>
+    rows.map((row) => ({
+      issueId: row.issueId,
+      repoFullName: row.repoFullName,
+      issueNumber: row.issueNumber,
+    }));
+  if (held.length === 0) {
+    // Nothing is deliverable: every hand-off lost its assignment, or its
+    // assignment could not be proven. The consumption read has no row to
+    // window, so it is skipped.
+    return {
+      escalations: [],
+      deferral:
+        unreadable.length === 0
+          ? null
+          : { scope: "issues", issues: deferredIssueCoordinates(unreadable) },
+    };
+  }
+
   // #1918 review: only the DESTINATION's claim consumes — a later claim by
   // another agent (an operator force-claim for someone else) must not
   // suppress this identity's brief, the same agentName match the
@@ -259,7 +337,7 @@ async function loadPendingEscalations(
   try {
     consumed = await prisma.issueLifecycleEvent.findMany({
       where: {
-        OR: addressed.map((row) => ({
+        OR: held.map((row) => ({
           issueId: row.issueId,
           kind: "claim",
           agentName: requestingAgentName,
@@ -276,24 +354,23 @@ async function loadPendingEscalations(
     // consumes it for good. Defer exactly the loaded hand-offs' issues and
     // deliver no brief this poll; the next healthy poll delivers it.
     console.warn(
-      `[escalation-outcome] escalation consumption read failed; ${addressed.length} escalation(s) deferred: ${errorMessage(error)}`,
+      `[escalation-outcome] escalation consumption read failed; ${held.length} escalation(s) deferred: ${errorMessage(error)}`,
     );
     return {
       escalations: [],
       deferral: {
         scope: "issues",
-        issues: addressed.map((row) => ({
-          issueId: row.issueId,
-          repoFullName: row.repoFullName,
-          issueNumber: row.issueNumber,
-        })),
+        issues: [
+          ...deferredIssueCoordinates(unreadable),
+          ...deferredIssueCoordinates(held),
+        ],
       },
     };
   }
   const consumedIssueIds = new Set(consumed.map((row) => row.issueId));
 
   const pending: PendingEscalation[] = [];
-  for (const row of addressed) {
+  for (const row of held) {
     if (consumedIssueIds.has(row.issueId)) continue;
     const handoff = toEscalationHandoffTransport(row);
     if (!handoff) continue;
@@ -320,7 +397,13 @@ async function loadPendingEscalations(
     const brief = byIssueId.get(item.issueId);
     if (brief) item.escalation = brief;
   }
-  return { escalations: pending, deferral: null };
+  return {
+    escalations: pending,
+    deferral:
+      unreadable.length === 0
+        ? null
+        : { scope: "issues", issues: deferredIssueCoordinates(unreadable) },
+  };
 }
 
 /**
