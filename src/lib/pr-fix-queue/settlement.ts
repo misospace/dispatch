@@ -250,6 +250,35 @@ export async function markPrFixItem(
         ? { status: "QUEUED" }
         : {};
 
+  // #1922 review: an issuance-time disposition (the successor reconciliation's
+  // "dispose" outcome) must not settle a row that a concurrent poll just handed
+  // out. The caller checked the queue snapshot, but the snapshot can be stale by
+  // the time the write commits; pin `agentHandouts: { equals: [] }` on every
+  // settlement write path so the write no-ops when a hand-out landed in the gap.
+  const noHandoutPin: Record<string, unknown> =
+    input.requireNoHandouts === true ? { agentHandouts: { equals: [] } } : {};
+
+  // #1922 review: the disposition was decided on a reconciled snapshot (the
+  // RECORDED head read from the row, the durable-ledger sequence, and the
+  // queued feedback array). Pin all three on every settlement write so a head
+  // move, new evidence, or ANY feedback change in the read→write gap no-ops
+  // the write instead of marking the row FIXED on a stale "nothing remains"
+  // decision. The sequence pin alone misses feedback that ingestion appends
+  // without writing a ledger row (unreadable-thread inline comments), so the
+  // feedback snapshot pin closes that gap. The head pin is EXPLICIT-NULL-AWARE:
+  // a row whose recorded head is NULL is pinned on NULL (`{ headSha: null }`
+  // matches `IS NULL`, the same idiom the CI-park guard uses), so a null head
+  // is a pinned fact like any other.
+  const reconciledSnapshotPin: Record<string, unknown> = {
+    ...(input.expectedHeadSha !== undefined ? { headSha: input.expectedHeadSha } : {}),
+    ...(input.expectedEvidenceSequence !== undefined
+      ? { evidenceSequence: input.expectedEvidenceSequence }
+      : {}),
+    ...(input.expectedFeedback !== undefined && input.expectedFeedback !== null
+      ? { feedback: { equals: [...input.expectedFeedback] } }
+      : {}),
+  };
+
   if (nextStatus === "WAITING_EXTERNAL") {
     const result = await client.$transaction(async (tx) => {
       const { count } = await tx.prFixQueueItem.updateMany({
@@ -348,6 +377,8 @@ export async function markPrFixItem(
         id: row.id,
         ...(expectedGeneration !== undefined ? { generation: expectedGeneration } : {}),
         ...stickySettlementStatusFilter,
+        ...noHandoutPin,
+        ...reconciledSnapshotPin,
         postDispatchEvidenceKeys: { equals: row.postDispatchEvidenceKeys ?? [] },
       },
       data: reopenData,
@@ -753,6 +784,8 @@ export async function markPrFixItem(
         ...(expectedGeneration !== undefined ? { generation: expectedGeneration } : {}),
         ...(settlesAttempt ? { postDispatchEvidenceKeys: { equals: [] } } : {}),
         ...stickySettlementStatusFilter,
+        ...noHandoutPin,
+        ...reconciledSnapshotPin,
       };
       const { count } = await tx.prFixQueueItem.updateMany({ where: settleWhere, data });
       if (count !== 1) return null;
@@ -841,6 +874,8 @@ export async function markPrFixItem(
           ...(expectedGeneration !== undefined ? { generation: expectedGeneration } : {}),
           postDispatchEvidenceKeys: { equals: freshCacheKeys },
           ...stickySettlementStatusFilter,
+          ...noHandoutPin,
+          ...reconciledSnapshotPin,
         },
         data: { ...data, postDispatchEvidenceKeys: [] },
       });
@@ -891,6 +926,8 @@ export async function markPrFixItem(
           id: existing.id,
           ...(expectedGeneration !== undefined ? { generation: expectedGeneration } : {}),
           ...stickySettlementStatusFilter,
+          ...noHandoutPin,
+          ...reconciledSnapshotPin,
         },
         data: { ...data, postDispatchEvidenceKeys: [] },
       });
@@ -968,6 +1005,8 @@ export async function markPrFixItem(
         id: existing.id,
         ...(expectedGeneration !== undefined ? { generation: expectedGeneration } : {}),
         ...stickySettlementStatusFilter,
+        ...noHandoutPin,
+        ...reconciledSnapshotPin,
       },
       data: forceData,
     });

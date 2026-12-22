@@ -10,7 +10,7 @@ import {
 import { REBASE_MODEL_EXECUTOR_CAPABILITY } from "../rebase-intake";
 import { resolveIngestionClaimant } from "../pr-fix-ownership";
 import { type PrFixQueueClient } from "./client";
-import { appendFeedbackWithPublisher, normalizeFeedbackPublishers } from "./shared";
+import { appendFeedbackEvidenceKey, appendFeedbackWithPublisher, normalizeFeedbackEvidenceKeys, normalizeFeedbackPublishers } from "./shared";
 import { linkedIssueEscalationClassified, linkedIssueEscalationClassifiedForModelPhase, preserveEscalationLane, releaseLaneFromParentClass, storedEscalatedParentClass, type LinkedIssueEscalationClassification } from "./escalation-lane";
 import { maxPrFixStagnation } from "./external-wait";
 import { findHandoutReceipt, freshAttemptGeneration } from "./handout";
@@ -821,13 +821,24 @@ export async function transferRebaseEpisodeToFix(
     // dispatch-generated text with no forge publisher, so its provenance
     // entries are empty — the transferred row never carries machine authority.
     const retainedPublishers = normalizeFeedbackPublishers(row.feedbackPublishers, retainedFeedback.length);
+    // #1922 review: the evidence-key binding is filtered with the SAME predicate
+    // so it stays index-aligned with `feedback`. Retained review bodies keep
+    // their recorded binding; the dispatch-generated refusal walls appended
+    // below carry no forge evidence identity ("" = unbound).
+    const retainedBindings = normalizeFeedbackEvidenceKeys(row.feedbackEvidenceKeys, retainedFeedback.length);
     const retainedPair = retainedFeedback
-      .map((line, index) => ({ line, publisher: retainedPublishers[index] ?? "" }))
+      .map((line, index) => ({
+        line,
+        publisher: retainedPublishers[index] ?? "",
+        binding: retainedBindings[index] ?? "",
+      }))
       .filter((entry) => !isMechanicalRebaseInstruction(entry.line));
     let feedback: string[] = retainedPair.map((entry) => entry.line);
     let feedbackPublishers: string[] = retainedPair.map((entry) => entry.publisher);
+    let feedbackEvidenceKeys: string[] = retainedPair.map((entry) => entry.binding);
     for (const line of feedbackLines) {
       const appended = appendFeedbackWithPublisher(feedback, feedbackPublishers, line, "", 12);
+      feedbackEvidenceKeys = appendFeedbackEvidenceKey(feedbackEvidenceKeys, feedback.length, appended.appended, "", 12);
       feedback = appended.feedback;
       feedbackPublishers = appended.feedbackPublishers;
     }
@@ -857,6 +868,10 @@ export async function transferRebaseEpisodeToFix(
       // review bodies keep their recorded publisher, the instruction wall's
       // entries are empty (dispatch-generated, never machine authority).
       feedbackPublishers,
+      // #1922 review: the evidence-key binding for the feedback above — retained
+      // review bodies keep their recorded binding, the refusal walls are unbound
+      // (dispatch-generated, no forge evidence identity).
+      feedbackEvidenceKeys,
       // freshAttemptGeneration() is the shared fresh-attempt field set
       // (generation bump + snapshot/lane/park resets), so the fresh attempt's
       // identity semantics cannot drift from the other fresh-attempt writers.

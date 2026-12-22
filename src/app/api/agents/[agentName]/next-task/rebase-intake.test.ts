@@ -202,6 +202,22 @@ vi.mock("@/lib/github", () => ({
   fetchPullRequestHeadRepo: mocks.fetchPullRequestHeadRepo,
 }));
 
+// #1922: the successor evidence reconciliation reads the PR head and the PR
+// reviews through github-prs directly before every non-REBASE hand-out, so the
+// ordinary (non-rebase) row in the "still serves ordinary work" case needs a
+// READABLE head: an unreadable one defers the hand-out.
+vi.mock("@/lib/github-prs", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/github-prs")>()),
+  fetchPullRequestHeadSha: vi.fn().mockResolvedValue("46c3e2764d9b3f1a2c4e5f60718293a4b5c6d7e8"),
+  fetchPullRequestReviews: vi.fn().mockResolvedValue([]),
+  // The successor evidence reconciliation (#1922) also reads the live
+  // inline comments; an empty set is the neutral stub for route-level tests,
+  // and the classification reads stay stubbed so no fixture can hit network.
+  fetchPullRequestReviewComments: vi.fn().mockResolvedValue([]),
+  fetchPullRequestReviewThreadStates: vi.fn().mockResolvedValue(new Map()),
+  fetchPullRequestDetail: vi.fn().mockResolvedValue(null),
+}));
+
 vi.mock("@/lib/lease", () => ({ findLeasedIssueIds: mocks.findLeasedIssueIds }));
 
 // The production queue-mutation functions surface outcomes to GitHub; no-op

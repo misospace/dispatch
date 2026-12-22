@@ -271,6 +271,17 @@ model PrFixQueueItem {
   // from a configured reviewer publisher (#1833); unrecorded provenance
   // proves nothing and fails open.
   feedbackPublishers       String[]                 @default([])
+  // #1922 review: evidence-identity binding for `feedback`, index-aligned —
+  // the durable evidence key (`<kind>:<repo>#<pr>[:<sourceId>]`) that
+  // produced each body at ingestion (empty = unrecorded: legacy rows,
+  // dispatch-generated instruction walls, operator enqueues with no evidence
+  // identity). Successor-evidence reconciliation proves coverage PER BODY:
+  // a stored finding may only be disposed of when its bound key names a
+  // durable review/review_comment ledger row. A body whose thread state was
+  // unreadable at ingestion gets no ledger row, so its bound key proves
+  // nothing and the row keeps its work (fail closed) — a raw count cannot
+  // see that gap when enqueue dedup collapses two identities onto one body.
+  feedbackEvidenceKeys     String[]                 @default([])
   evidenceKeys             String[]                 @default([])
   status                   PrFixStatus              @default(QUEUED)
   // Structured outcome classification (#1218): why the item is in its current

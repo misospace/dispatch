@@ -156,6 +156,31 @@ export interface MarkPrFixInput {
   // item; a repeated disagreement reopens via #940 and consumes the
   // consecutive-stagnation budget (#1543).
   alreadyAddressed?: boolean;
+  // #1922 review: an issuance-time disposition that requires the row to have
+  // NO live hand-out at settlement time. The caller checked the queue snapshot,
+  // but a concurrent poll may hand out the same generation between the read and
+  // the write; the settlement predicate pins `agentHandouts: { equals: [] }` so
+  // the write no-ops instead of settling underneath the new worker.
+  requireNoHandouts?: boolean;
+  // #1922 review: the RECORDED head the disposition was decided against — the
+  // row's own `headSha` as read at decision time, NOT the forge's live head.
+  // When set (including an explicit null), the settlement predicate pins
+  // `headSha` so a head move in the read→write gap no-ops the write instead of
+  // settling on a stale disposition.
+  expectedHeadSha?: string | null;
+  // #1922 review: the durable-ledger sequence the disposition was decided on.
+  // When set (including an explicit null), the settlement predicate pins
+  // `evidenceSequence` so new evidence arriving in the gap no-ops the write
+  // instead of being absorbed by a stale "nothing remains" disposition.
+  expectedEvidenceSequence?: number | null;
+  // #1922 review: the queued feedback snapshot the disposition was decided on.
+  // The ledger sequence does NOT advance when ingestion appends feedback
+  // without writing a ledger row (an inline review comment with unreadable
+  // thread state), so the sequence pin alone misses that change. When set, the
+  // settlement predicate pins `feedback` to this exact array so ANY feedback
+  // change in the read→write gap — ledgered or not — no-ops the write instead
+  // of settling on a stale "nothing remains" decision.
+  expectedFeedback?: readonly string[] | null;
   evidence?: string | null;
   /**
    * Structured outcome (#1218) for a BLOCKED/PARKED mark. BLOCKED defaults to

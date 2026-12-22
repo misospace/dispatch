@@ -313,6 +313,48 @@ export async function fetchClosedPullRequests(repoFullName: string, maxItems = 1
   return fetchPaginated<GithubPR>(url, maxItems);
 }
 
+/** One inline review comment, projected to the fields the successor
+ * reconciliation reads (#1922). `user` is the commenter's login; `line` is
+ * the anchored line, falling back to the pre-rebase position. */
+export interface PullRequestReviewComment {
+  id: string;
+  user: string | null;
+  body: string | null;
+  path: string | null;
+  line: number | null;
+}
+
+/**
+ * Read a PR's inline review comments (paginated to the end, like the review
+ * read: a record cap would truncate the NEWEST findings). Null means GitHub
+ * was unavailable — an unreadable fact, never an empty comment set.
+ */
+export async function fetchPullRequestReviewComments(
+  repoFullName: string,
+  prNumber: number,
+): Promise<PullRequestReviewComment[] | null> {
+  try {
+    const comments = await fetchPaginated<{
+      id?: number;
+      user?: { login?: string | null } | null;
+      body?: string | null;
+      path?: string | null;
+      line?: number | null;
+      original_line?: number | null;
+    }>(`${GITHUB_API}/repos/${repoFullName}/pulls/${prNumber}/comments?per_page=100`);
+    return comments.map((comment) => ({
+      id: typeof comment.id === "number" ? String(comment.id) : "",
+      user: comment.user?.login ?? null,
+      body: comment.body ?? null,
+      path: comment.path ?? null,
+      line: comment.line ?? comment.original_line ?? null,
+    }));
+  } catch (error) {
+    console.warn(`[github-prs] inline review comments unavailable for ${repoFullName}#${prNumber}:`, error instanceof Error ? error.message : error);
+    return null;
+  }
+}
+
 export interface PrHealthSignals {
   reviewDecision: string | null;
   mergeStateStatus: string | null;

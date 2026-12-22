@@ -719,6 +719,123 @@ reviewers said the work was done.
   `CHANGES_REQUESTED` review event is never held, whatever other reviewers
   approved.
 
+### Successor evidence reconciliation before a hand-out (#1922)
+Dispatch issued a successor PR-fix attempt with the evidence of an older
+attempt. The PR had already been pushed, and a reviewer had requested
+changes against the new head. The successor attempt still carried the older
+commit as its baseline, and its review evidence did not hold the review at
+all. The new worker repeated the previous worker's work. The worker could
+also claim credit for the earlier push, because the FIXED publication guard
+compares the live head with the attempt baseline, and the stale baseline
+made that guard pass for a push that never happened.
+
+Before Dispatch grants a PR-fix hand-out, it now reconciles the recorded
+evidence of the row with the live state of the PR. The reconciliation reads
+the live head, the live reviews, and the live inline review comments through
+the configured forge capability (`fetchPullRequestHeadSha`,
+`fetchPullRequestReviews`, and `fetchPullRequestReviewComments`, plus the
+review-thread state read and the PR author when inline comments exist). It
+runs outside the issuance transaction, because the repository does not allow
+a network call inside one. The result is one of three outcomes:
+
+- **issue.** The attempt is granted. The hand-out carries the findings that
+  the recorded evidence did not hold — review findings and inline-comment
+  findings alike — so the worker receives every finding that stands at the
+  verified head. A finding is delivered in full, never truncated to an
+  evidence bound: a detected review whose findings were cut at the boundary
+  would be issued without them. The attempt's baseline is anchored to the
+  verified head, so the FIXED publication guard accepts only a push that
+  lands after the attempt started. A repeated finding is added once: a review
+  whose body the stored feedback already carries is not added again.
+- **defer.** The forge did not answer, or it did not answer completely. The
+  row stays `QUEUED`. Dispatch writes no dispatch stamp, records no hand-out,
+  consumes no attempt, and bumps no generation. The next poll retries the
+  row, in the same way that the CI-park, rebase-only-lane, and
+  approved-advisory holds retry. An unreadable fact is never a resolution.
+- **dispose.** Nothing remains to fix at the verified head. The work of the
+  row was review feedback, the durable ledger proves that review evidence
+  exists, every recorded finding is resolved or superseded, and no live
+  review or inline comment is outstanding. The row is settled through the
+  canonical settlement writer as an already-addressed fix (#1121), so no
+  worker run is spent on work that no longer exists. A row with a live
+  hand-out keeps its own attempt: an issuance-time disposition never settles
+  an active attempt.
+
+The reconciliation changes the payload and the baseline only. It writes no
+durable ledger row and moves no evidence watermark, so the ledger keeps its
+single writer and its dispatch boundary. The baseline is re-anchored only
+when the row has no live hand-out at its current generation, so the baseline
+of an active attempt never changes. The hand-out write is pinned on the head
+values that the reconciliation read, so a head change between the
+reconciliation and the write defers the hand-out to a fresh poll.
+
+The head is verified twice, and the second verification is the authoritative
+one. The first recheck runs after the review read, so a push that lands during
+that read ends the reconciliation early. The second recheck runs after the
+complete evidence scan — the inline comments, the review-thread states, and
+the PR detail — because a push that lands during those reads leaves the
+verified head stale, and the head pins of the hand-out write cannot see a
+forge-only change: the queue row still carries the old heads until the sync
+catches up. An attempt issued on that stale head would anchor its baseline to
+a pre-push commit, and the previous push would satisfy the successor's FIXED
+publication guard. A head that moved, or a head that cannot be re-read,
+defers the attempt.
+
+The reconciliation belongs to one generation, the one it read. If the
+confirming read finds that the row moved to a newer generation, for example
+because an operator requeued the row, then Dispatch refuses the hand-out and
+undoes its own dispatch stamp. An operator requeue raises the generation
+without changing the head values, so the head pins alone cannot detect this
+case. The next poll reconciles the live generation and hands the row out
+there.
+
+The dispose outcome writes the row through the same conditional settlement
+write as every other settlement. The write is pinned on the recorded head of
+the row and on the sequence of the durable evidence ledger, because the
+decision was made against those two values. The verified head stays in the
+note of the history row. If the write does not apply, for example because a
+concurrent poll handed the row out or new evidence arrived, then the row stays
+`QUEUED` and Dispatch reports the miss. It never records a settled row that
+the write did not produce.
+
+The dispose outcome proves coverage per body, not by count. Enqueue
+deduplicates identical bodies and caps stored feedback, so a raw count cannot
+prove that every stored finding belongs to a cleared ledger identity: two
+cleared review identities can collapse onto one stored body, while an
+actionable inline comment whose thread state was unreadable — enqueued without
+a ledger row of its own — adds a second, unaccounted body, and the counts then
+match even though the inline finding was never evaluated. Each feedback body
+is therefore bound at ingestion to the durable evidence key that produced it
+(`feedbackEvidenceKeys`, index-aligned with `feedback`), and dispose requires
+that every stored body's bound key name a durable review or review_comment
+ledger row. A body whose key names no ledger row — a legacy row, a
+dispatch-generated wall, or an unreadable-thread enqueue — proves nothing, so
+the row keeps its work.
+
+The live scan reconciles the inline evidence too, because the reviewer's
+anchored findings live on the inline comment surface: a review whose findings
+are all inline shows an empty summary body, and a review that sync has not
+recorded yet is invisible to the ledger. An inline comment is outstanding
+when it carries real, non-informational content from someone other than the
+PR author and its thread was not explicitly resolved or outdated — the
+ingestion gate's own filters, so the successor path and the lane-routing path
+never disagree about what stands. An unreadable thread state stays
+outstanding, exactly where ingestion defers. Outstanding inline comments
+block the dispose outcome and join the hand-out on issue; a comment whose
+ingestion-shaped body (`path:line — body`) the stored feedback already
+carries is not added again. A stored entry that merely repeats the comment's
+text does not cover it: it may be a review body, or a comment anchored
+somewhere else, and it carries no anchor of its own. Two comments with the
+same text on different files therefore both reach the worker, each with its
+own anchor. An unreadable inline read, or inline comments that cannot be
+classified because the PR author is unreadable, defers the attempt: the
+delayed-review failure class — a hand-out with a no-body placeholder, or a
+disposition over findings never evaluated — stays closed.
+
+The gate applies to the ordinary fix lanes. The mechanical REBASE lane is
+not gated: its work item is derived live by its executor, and its model-phase
+marker is scoped to a head.
+
 ### Audit trail
 
 Every transition appends an immutable `PrFixHistory` row. **Proposed** fields

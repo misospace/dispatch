@@ -49,3 +49,13 @@ export { resolvePrFixFromAgentReport } from "./pr-fix-queue/report-resolution";
 export type { AgentReportOutcome, PrFixReportAttempt, ResolvePrFixFromAgentReportInput, ResolvePrFixFromAgentReportResult } from "./pr-fix-queue/report-resolution";
 export { parseRebaseRefusal, isTransferEligibleRefusal, rebaseEpisodeIdentity, transferRebaseEpisodeToFix, NONMECHANICAL_CONFLICT_KIND } from "./pr-fix-queue/rebase-transfer";
 export type { RebaseRefusalContext, RebaseTransferResult, TransferRebaseEpisodeInput } from "./pr-fix-queue/rebase-transfer";
+export { decideSuccessorReconciliation, reconcileSuccessorEvidence } from "./pr-fix-queue/successor-reconciliation";
+export type {
+  SuccessorInlineThreadState,
+  SuccessorLiveInlineComment,
+  SuccessorLiveReview,
+  SuccessorReconciliationDecision,
+  SuccessorReconciliationInput,
+  SuccessorReconciliationItem,
+  SuccessorReconciliationOutcome,
+} from "./pr-fix-queue/successor-reconciliation";

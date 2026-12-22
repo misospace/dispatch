@@ -457,6 +457,11 @@ export function toAgentQueuePrFixItem(item: any) {
     // unrecorded). Additive internal metadata for the hand-out gates — the
     // worker task contract is unchanged; workers receive the feedback bodies.
     feedbackPublishers: item.feedbackPublishers ?? [],
+    // #1922 review: evidence-key bindings for `feedback`, index-aligned
+    // (empty entry = unbound). The successor reconciliation proves per-body
+    // coverage from these; additive internal metadata, the worker task
+    // contract is unchanged.
+    feedbackEvidenceKeys: item.feedbackEvidenceKeys ?? [],
     evidenceKeys: item.evidenceKeys ?? [],
     headSha: item.headSha,
     // Immutable per-attempt baseline for the current generation (#1074);
@@ -505,6 +510,9 @@ export function toAgentQueuePrFixItem(item: any) {
     // Additive on queue listings; the next-task hand-out re-reads it from
     // the confirming snapshot.
     mergeConflict: readMergeConflictFlag(item),
+    // #1922 review: the durable-ledger sequence, carried into the successor
+    // reconciliation's settlement predicate so new evidence in the gap no-ops.
+    evidenceSequence: item.evidenceSequence ?? null,
     queuedAt: item.queuedAt,
     updatedAt: item.updatedAt,
     rankingReason: `queued PR review-fix item (${fixType})`,

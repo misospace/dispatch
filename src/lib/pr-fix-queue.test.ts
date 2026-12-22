@@ -534,6 +534,63 @@ describe("PR review-fix queue", () => {
     expect(row.feedback.every((body: string, index: number) => row.feedbackPublishers[index] === `pub-${body.slice("body-".length)}`)).toBe(true);
   });
 
+  it("records the evidence-key binding index-aligned with feedback (#1922)", async () => {
+    await enqueuePrFixItem(client, {
+      repo: "org/repo",
+      pr: 14,
+      lane: "NORMAL",
+      reason: "review requested",
+      feedback: "reviewer body",
+      evidenceKey: "review:1",
+    });
+    expect(client.items[0].feedback).toEqual(["reviewer body"]);
+    expect(client.items[0].feedbackEvidenceKeys).toEqual(["review:1"]);
+
+    // A second observation appends its own evidence key to the binding.
+    const updated = await enqueuePrFixItem(client, {
+      repo: "org/repo",
+      pr: 14,
+      lane: "NORMAL",
+      reason: "review comment",
+      feedback: "later body",
+      evidenceKey: "review_comment:2",
+    });
+    expect(updated.feedback).toEqual(["reviewer body", "later body"]);
+    expect(updated.feedbackEvidenceKeys).toEqual(["review:1", "review_comment:2"]);
+
+    // A deduped body is not rebound: the first binding stands, so the arrays
+    // stay aligned and the body keeps the identity that first produced it.
+    const again = await enqueuePrFixItem(client, {
+      repo: "org/repo",
+      pr: 14,
+      lane: "NORMAL",
+      reason: "review comment",
+      feedback: "later body",
+      evidenceKey: "review_comment:3",
+    });
+    expect(again.feedback).toEqual(["reviewer body", "later body"]);
+    expect(again.feedbackEvidenceKeys).toEqual(["review:1", "review_comment:2"]);
+  });
+
+  it("caps the evidence-key binding with feedback, keeping index alignment (#1922)", async () => {
+    for (let i = 0; i < 14; i++) {
+      await enqueuePrFixItem(client, {
+        repo: "org/repo",
+        pr: 15,
+        lane: "NORMAL",
+        reason: "r",
+        feedback: `body-${i}`,
+        evidenceKey: `review:${i}`,
+      });
+    }
+    const row = client.items[0];
+    expect(row.feedback).toHaveLength(12);
+    expect(row.feedbackEvidenceKeys).toHaveLength(12);
+    // The oldest pair entries were evicted together: every remaining body
+    // still faces its own evidence key.
+    expect(row.feedback.every((body: string, index: number) => row.feedbackEvidenceKeys[index] === `review:${body.slice("body-".length)}`)).toBe(true);
+  });
+
   it("normalizes materialized publisher provenance to the feedback length", async () => {
     const first = await createLinkedPrFixItem(client, {
       repo: "org/repo",
@@ -548,6 +605,9 @@ describe("PR review-fix queue", () => {
     expect(first.item.feedback).toEqual(["body one", "body two"]);
     // The extra provenance entries are truncated to the feedback's length.
     expect(first.item.feedbackPublishers).toEqual(["saffron[bot]", "extra"]);
+    // #1922: materialized bodies are dispatch-generated, so they carry no
+    // per-body evidence binding — unbound ("") and aligned to the feedback.
+    expect(first.item.feedbackEvidenceKeys).toEqual(["", ""]);
 
     const second = await createLinkedPrFixItem(client, {
       repo: "org/repo",
