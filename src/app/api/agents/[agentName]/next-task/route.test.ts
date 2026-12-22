@@ -2077,7 +2077,65 @@ describe("GET /api/agents/[agentName]/next-task", () => {
     expect(row.dispatchedAt).not.toEqual(new Date("2026-01-02T00:00:00Z"));
   });
 
-  it("hands out a token for the NEW generation when the re-read shows generation moved (#1119)", async () => {
+  it("ships the payload from the confirming read, not the queue snapshot (#1119)", async () => {
+    // The row's reason and feedback changed between the queue read and the
+    // confirming read, at the same generation. The payload must carry the
+    // latest read, so the worker receives the work as it stands now.
+    const row: any = {
+      id: "prfix-1",
+      repo: "org/repo",
+      pr: 7,
+      issue: null,
+      branch: "fix/x",
+      url: "https://github.com/org/repo/pull/7",
+      title: "Fix something",
+      lane: "NORMAL",
+      status: "QUEUED",
+      reason: "CI failure on main",
+      feedback: ["update tests"],
+      evidenceKeys: ["ci:1"],
+      author: "bot",
+      generation: 2,
+      queuedAt: new Date("2026-01-01T00:00:00Z"),
+      updatedAt: new Date("2026-01-01T00:00:00Z"),
+      dispatchedAt: null,
+      dispatchedGeneration: null,
+      postDispatchEvidenceKeys: [],
+    };
+    mocks.prFixFindMany.mockResolvedValue([row]);
+    mocks.prFixUpdateMany.mockImplementation(async ({ where, data }: any) => {
+      if (!matchesFirstHandOut(row, where)) return { count: 0 };
+      applyUpdate(row, data);
+      return { count: 1 };
+    });
+    mocks.prFixFindUnique.mockImplementation(async () => ({
+      id: row.id,
+      reason: "CI failure on main (re-issued)",
+      feedback: ["update tests", "fix lint"],
+      generation: row.generation,
+    }));
+
+    const res = await GET(
+      request("/api/agents/example-agent/next-task?lane=local"),
+      { params: Promise.resolve({ agentName: "example-agent" }) },
+    );
+    const body = await res.json();
+    expect(body.type).toBe("followup-pr");
+    expect(body.reasons).toContain("CI failure on main (re-issued)");
+    expect(body.reasons).toContain("fix lint");
+  });
+
+  it("does not hand out a token for a generation the reconciliation did not decide (#1119 + #1922 review)", async () => {
+    // The row is re-issued between the queue read and the stamp, so the
+    // confirming read sees generation 3. #1119 requires the poll never to ship
+    // a token for a generation it did not confirm. The #1922 successor
+    // reconciliation adds the stronger rule: the issuance must not carry a
+    // reconciliation decided for ANOTHER generation — an operator requeue
+    // bumps the generation without changing either head SHA, so the head pins
+    // alone cannot catch it, and the newer generation would inherit a
+    // baseline verified against a head that may since have moved. The poll
+    // refuses the issuance and undoes its own stamp; the next poll reconciles
+    // the live generation and hands out there.
     const row: any = {
       id: "prfix-1",
       repo: "org/repo",
@@ -2143,19 +2201,17 @@ describe("GET /api/agents/[agentName]/next-task", () => {
 
     expect(res.status).toBe(200);
     const body = await res.json();
-    expect(body.type).toBe("followup-pr");
+    // No token: the issuance would carry a reconciliation decided for the
+    // previous generation.
+    expect(body.type).toBe("idle");
     // The first stamp targeted 2; the retry targeted the NEW generation.
     expect(stampCount).toBe(2);
     expect(stamps[0].generation).toBe(2);
     expect(stamps[1].generation).toBe(3);
-    // The handed-out token is the NEW generation, so the worker's settle
-    // report matches the live row instead of being rejected as a mismatch.
-    expect(body.prFixItem).toMatchObject({ id: "prfix-1", generation: 3 });
-    // The payload reasons come from the latest read, not the queue snapshot.
-    expect(body.reasons).toContain("CI failure on main (re-issued)");
-    expect(body.reasons).toContain("fix lint");
-    // The row is stamped at the generation the token names.
-    expect(row.dispatchedGeneration).toBe(3);
+    // The refusal undoes its own dispatch stamp, so the row is left
+    // undispatched and the next poll can hand it out at the live generation.
+    expect(row.dispatchedGeneration).toBe(null);
+    expect(row.postDispatchEvidenceKeys).toEqual([]);
   });
 
   it("does not hand out an unconfirmed token when the generation moves on both retry passes (#1119)", async () => {
@@ -5259,10 +5315,18 @@ describe("GET next-task — successor evidence reconciliation (#1922)", () => {
     body: "Please fix the flaky test",
   };
 
+  // The row the conditional writes act on: the scripted one, else the freshest
+  // (a materialized linked-PR row lands in `linkedRows`).
+  let scriptedRow: any = null;
+
   beforeEach(() => {
     delete process.env.DISPATCH_AUTH_MODE;
     resetAuthCaches();
-    mocks.prFixUpdateMany.mockResolvedValue({ count: 1 });
+    // Each case starts from a clean call log: the block's assertions count the
+    // writes of ONE poll.
+    vi.clearAllMocks();
+    mocks.linkedRows = [];
+    scriptedRow = null;
     mocks.prFixHistoryCreate.mockResolvedValue({});
     mocks.issueFindMany.mockResolvedValue([]);
     mocks.issueFindFirst.mockResolvedValue(null);
@@ -5283,7 +5347,30 @@ describe("GET next-task — successor evidence reconciliation (#1922)", () => {
       const rows = [...mocks.linkedRows, ...((await mocks.prFixFindMany()) ?? [])];
       return rows.find((row: any) => row.repo === where.repo_pr.repo && row.pr === where.repo_pr.pr) ?? null;
     });
+    // The issuance and the settlement are CONDITIONAL writes. Model them
+    // against the live row: a pin the row cannot satisfy is a real miss (the
+    // hand-out is dropped, the settlement no-ops), and a write that lands is
+    // reflected in the row the next read sees. The head pins are the ones the
+    // #1922 reconciliation added — they are exactly what the row must still
+    // carry for the write to apply.
+    mocks.prFixUpdateMany.mockImplementation(async ({ where, data }: any) => {
+      const row = liveRow();
+      if (!row) return { count: 1 };
+      if (where?.id !== undefined && row.id !== where.id) return { count: 0 };
+      if (where?.generation !== undefined && row.generation !== where.generation) return { count: 0 };
+      if (where?.headSha !== undefined && (row.headSha ?? null) !== where.headSha) return { count: 0 };
+      if (where?.attemptHeadSha !== undefined && (row.attemptHeadSha ?? null) !== where.attemptHeadSha) {
+        return { count: 0 };
+      }
+      applyUpdate(row, data);
+      return { count: 1 };
+    });
   });
+
+  /** The row the conditional writes act on: the scripted one, else the freshest. */
+  function liveRow(): any {
+    return scriptedRow ?? mocks.linkedRows[mocks.linkedRows.length - 1] ?? null;
+  }
 
   /** A successor attempt: a review-fix row whose baseline is the OLD head. */
   function successorRow(overrides: Record<string, unknown> = {}) {
@@ -5312,6 +5399,7 @@ describe("GET next-task — successor evidence reconciliation (#1922)", () => {
   }
 
   function scriptRow(row: Record<string, unknown>) {
+    scriptedRow = row;
     mocks.prFixFindMany.mockResolvedValue([row]);
     mocks.prFixFindUnique.mockImplementation(async ({ where }: any) =>
       where.id === row.id ? { ...row } : null,
@@ -5587,11 +5675,13 @@ describe("GET next-task — successor evidence reconciliation (#1922)", () => {
     expect(settleWhere.agentHandouts).toEqual({ equals: [] });
   });
 
-  it("#1922 review: the dispose settlement pins the reconciled head and evidence sequence", async () => {
-    // The disposition was decided on a reconciled snapshot (the verified head
-    // and the durable-ledger sequence). The settlement write must pin both so
-    // a head move or new evidence in the read→write gap no-ops the write
-    // instead of marking the row FIXED on a stale "nothing remains" decision.
+  it("#1922 review: the dispose settlement pins the RECORDED head, not the verified forge head", async () => {
+    // The disposition was decided on a reconciled snapshot: the VERIFIED forge
+    // head and the durable-ledger sequence. The conditional write must pin the
+    // RECORDED head the decision was made AGAINST — the row's own head as read
+    // from the row — because that is the row state the write targets. Pinning
+    // the forge head made the write miss on every poll while the forge was
+    // ahead of the queue, and the route logged FIXED anyway.
     const row = successorRow({ evidenceSequence: 42 });
     scriptRow(row);
     mocks.prFixEvidenceFindMany.mockResolvedValue([
@@ -5615,7 +5705,117 @@ describe("GET next-task — successor evidence reconciliation (#1922)", () => {
     );
     expect(settled).toHaveLength(1);
     const settleWhere = settled[0][0].where;
-    expect(settleWhere.headSha).toBe(LIVE_HEAD);
+    expect(settleWhere.headSha).toBe(OLD_HEAD);
     expect(settleWhere.evidenceSequence).toBe(42);
+    // The verified head is kept separate: it describes the decision, in the
+    // note the history records.
+    expect(mocks.prFixHistoryCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ note: expect.stringContaining(LIVE_HEAD) }),
+      }),
+    );
+  });
+
+  it("#1922 review: a disposition that does not land is not reported as FIXED", async () => {
+    // The settlement is a conditional write and can miss (a concurrent hand-out,
+    // a head move, new evidence). A miss leaves the row QUEUED — or requeues it
+    // as a fresh attempt — and never settles it. The route must report the
+    // miss instead of logging a FIXED disposition that did not happen: the
+    // operator otherwise sees a settled row that is still queued, and every
+    // poll repeats the same failed disposition.
+    const row = successorRow();
+    scriptRow(row);
+    mocks.prFixEvidenceFindMany.mockResolvedValue([
+      {
+        itemId: row.id,
+        identity: "review:org/repo#1918:6447585454",
+        kind: "review",
+        actionable: false,
+      },
+    ]);
+    // The settlement write cannot apply: the row moved under the decision.
+    mocks.prFixUpdateMany.mockImplementation(async ({ data }: any) =>
+      data?.status === "FIXED" ? { count: 0 } : { count: 1 },
+    );
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+
+    try {
+      const body = await (
+        await GET(request("/api/agents/example-agent/next-task"), {
+          params: Promise.resolve({ agentName: "example-agent" }),
+        })
+      ).json();
+
+      expect(body.type).toBe("idle");
+      expect(handoutWrites()).toHaveLength(0);
+      const dispositions = info.mock.calls.map(
+        (call: any[]) => (call.find((arg: any) => arg && typeof arg === "object") ?? {}).reason,
+      );
+      expect(dispositions, "a disposition that did not land is never logged as FIXED").not.toContain(
+        "successor-evidence-disposed",
+      );
+      expect(dispositions).toContain("successor-evidence-disposition-missed");
+    } finally {
+      info.mockRestore();
+    }
+  });
+
+  it("#1922 review: a linked-PR materialization keeps its own head pins, so the hand-out lands", async () => {
+    // The materialization persists the head it read from the forge into BOTH
+    // head columns. A candidate that omits them makes the issuance pin demand
+    // NULL heads, which the fresh row cannot satisfy — the same-poll hand-out
+    // is dropped and the work waits for a later poll.
+    mocks.prFixFindMany.mockResolvedValue([]);
+    mocks.issueFindMany.mockResolvedValue([linkedIssue(42, 15)]);
+    // The claimant-fact read sees the linked issue row; the lane read keeps
+    // its "no row" answer (a definitive NOT_ESCALATED parent).
+    mocks.issueFindFirst.mockImplementation(async ({ where, select }: any = {}) => {
+      if (select?.id === undefined && select?.labels === undefined) return null;
+      const rows = (await mocks.issueFindMany()) ?? [];
+      return rows.find((row: any) => row.number === where?.number) ?? null;
+    });
+    mocks.fetchPullRequestHeadSha.mockResolvedValue("b".repeat(40));
+    mocks.gprsHeadSha.mockResolvedValue("b".repeat(40));
+    mocks.prFixCreate.mockImplementation(async ({ data }: any) => {
+      const item = { id: "linked-prfix", generation: 1, status: "QUEUED", agentHandouts: [], ...data };
+      mocks.linkedRows.push(item);
+      return item;
+    });
+
+    const body = await (
+      await GET(request("/api/agents/example-agent/next-task?lane=local"), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })
+    ).json();
+
+    expect(body.type).toBe("followup-pr");
+    const append = handoutWrites()[0];
+    // The pins describe the row the write targets: the head the
+    // materialization persisted.
+    expect(append.where.headSha).toBe("b".repeat(40));
+    expect(append.where.attemptHeadSha).toBe("b".repeat(40));
+  });
+
+  it("#1922 review: a generation that moves under the reconciliation refuses the hand-out", async () => {
+    // The queue read saw generation 2; the confirming read sees generation 3
+    // (an operator requeue bumped it without changing either head SHA). The
+    // reconciliation was decided for generation 2, so the newer generation must
+    // not inherit its baseline — it would credit an earlier push as its own
+    // progress. The issuance is refused; the next poll re-reconciles.
+    const row = successorRow();
+    mocks.prFixFindMany.mockResolvedValue([row]);
+    mocks.prFixFindUnique.mockImplementation(async ({ where }: any) =>
+      where.id === row.id ? { ...row, generation: 3 } : null,
+    );
+    mocks.prFixUpdateMany.mockResolvedValue({ count: 1 });
+
+    const body = await (
+      await GET(request("/api/agents/example-agent/next-task"), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })
+    ).json();
+
+    expect(body.type).toBe("idle");
+    expect(handoutWrites(), "no hand-out on a generation the reconciliation did not decide").toHaveLength(0);
   });
 });

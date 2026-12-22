@@ -11,7 +11,7 @@ import {
 } from "@/lib/agent-task";
 import { isBacklogLane, prFixLaneForRequest } from "@/lib/lane-config";
 import { fetchAgentQueueData } from "@/lib/agent-queue-fetch";
-import { agentAlreadyHanded, agentHandoutToken, approvedAdvisoryMode, approvedAdvisoryRowHold, backfillPrFixClaimant, createLinkedPrFixItem, enforcePrFixHandoutLaneExclusivity, evaluatePrFixHandoutOwnership, handoutReceipt, hasInFlightRebaseHandout, isHeadRepoOfBaseRepo, isRebaseLaneAgent, isRebaseModelLaneAgent, linkedIssueEscalationClassified, linkedIssueEscalationClassifiedForModelPhase, linkedIssueEscalationClassifiedLocked, linkedIssueRowAbsent, markPrFixItem, newHandoutToken, normalizeQueueRepo, prFixOwnershipMode, readMergeConflictFlag, rebaseModelWorkerReachable, reconcileSuccessorEvidence, stampPrFixDispatch, storedEscalatedParentClass, withHandoutLaneExclusivityFence, withRebaseLaneAdmission, type LinkedIssueEscalationClassification, type PrFixQueueClient, type SuccessorReconciliationDecision } from "@/lib/pr-fix-queue";
+import { agentAlreadyHanded, agentHandoutToken, approvedAdvisoryMode, approvedAdvisoryRowHold, backfillPrFixClaimant, createLinkedPrFixItem, enforcePrFixHandoutLaneExclusivity, evaluatePrFixHandoutOwnership, handoutReceipt, hasInFlightRebaseHandout, isHeadRepoOfBaseRepo, isRebaseLaneAgent, isRebaseModelLaneAgent, linkedIssueEscalationClassified, linkedIssueEscalationClassifiedForModelPhase, linkedIssueEscalationClassifiedLocked, linkedIssueRowAbsent, markPrFixItem, newHandoutToken, normalizeQueueRepo, prFixOwnershipMode, readMergeConflictFlag, rebaseModelWorkerReachable, reconcileSuccessorEvidence, stampPrFixDispatch, storedEscalatedParentClass, withHandoutLaneExclusivityFence, withRebaseLaneAdmission, type LinkedIssueEscalationClassification, type MarkPrFixResult, type PrFixQueueClient, type SuccessorReconciliationDecision } from "@/lib/pr-fix-queue";
 import { prFixOwnershipEvidence } from "@/lib/pr-fix-ownership";
 import { fetchPullRequestLabels, fetchPullRequestHeadSha, fetchPullRequestHeadRepo } from "@/lib/github";
 import { NEEDS_HUMAN_LABEL } from "@/lib/pr-fix-surfacing";
@@ -928,6 +928,23 @@ export async function GET(
            await clearRefusedDispatchStamp(client, candidate.id, confirmed.generation, confirmed.newlyDispatched);
            return null;
          }
+         // #1922 review: the successor reconciliation was decided for the
+         // CANDIDATE's generation. A confirmation that advances to a newer
+         // generation (an operator requeue, a re-issue on new evidence) would
+         // hand out an attempt whose reconciled snapshot — the verified head,
+         // the baseline rewrite, the reviewed findings — belongs to a
+         // DIFFERENT attempt. An operator requeue bumps the generation without
+         // changing either head SHA, so the head pins alone cannot catch it:
+         // the newer generation would inherit the stale baseline and could
+         // credit an earlier push as its own progress. Refuse the issuance —
+         // the next poll re-reconciles against the live generation.
+         if (
+           successorReconciliation?.outcome === "issue" &&
+           confirmed.generation !== candidate.generation
+         ) {
+           await clearRefusedDispatchStamp(client, candidate.id, confirmed.generation, confirmed.newlyDispatched);
+           return null;
+         }
          // #1569: the OWNERSHIP arm of the hand-out gate, decided against the
          // CONFIRMED live row (not the queue-read snapshot) inside the same
          // issuance boundary the fence/admission transaction provides — a
@@ -1591,19 +1608,26 @@ export async function GET(
           // settlement decides the outcome, so an issuance-time disposition
           // never settles an active attempt's row out from under it.
           const note = `Settled as already addressed: the successor evidence reconciliation found nothing outstanding at the verified head ${reconciliation.verifiedHeadSha ?? "unknown"} — every recorded review finding is resolved and no review is outstanding (#1922).`;
+          let settlement: MarkPrFixResult;
           try {
-            await markPrFixItem(asPrFixQueueClient(prisma), {
+            settlement = await markPrFixItem(asPrFixQueueClient(prisma), {
               repo: candidate.repo,
               pr: candidate.pr,
               status: "FIXED",
               alreadyAddressed: true,
               requireNoHandouts: true,
               expectedGeneration: candidate.generation,
-              // #1922 review: pin the reconciled snapshot (head + ledger
-              // sequence) so a head move or new evidence in the gap no-ops
-              // the settlement instead of marking the row FIXED on a stale
-              // "nothing remains" decision.
-              expectedHeadSha: reconciliation.verifiedHeadSha,
+              // #1922 review: pin the RECORDED head the reconciliation read from
+              // the row — NOT the verified forge head. They are different facts:
+              // the forge head is what the "nothing remains" decision was made
+              // on, the recorded head is the row state that decision was made
+              // against. Pinning the forge head made the write miss every time
+              // the forge was ahead of the queue (sync had not caught up), and
+              // the route logged FIXED anyway. The verified head stays in the
+              // note; the ledger-sequence pin keeps the read→write gap closed,
+              // so new evidence or a head move no-ops the settlement instead of
+              // marking the row FIXED on a stale "nothing remains" decision.
+              expectedHeadSha: candidate.headSha ?? null,
               expectedEvidenceSequence: reconciliation.evidenceSequence,
               note,
             });
@@ -1614,6 +1638,24 @@ export async function GET(
               `next-task pr-fix successor reconciliation settlement failed for ${candidate.repo}#${candidate.pr}:`,
               error,
             );
+            return null;
+          }
+          // The settlement is a CONDITIONAL write: it can miss (a concurrent
+          // hand-out, a head move, new evidence). A miss leaves the row QUEUED
+          // — or requeues it as a fresh attempt — and never settles it. Report
+          // the miss instead of logging a FIXED disposition that did not
+          // happen: the next poll retries, and the operator sees the truth.
+          if (!settlement.mutated || settlement.item?.status !== "FIXED") {
+            console.info("[next-task-pr-fix]", {
+              repoFullName: candidate.repo,
+              pullRequestNumber: candidate.pr,
+              generation: candidate.generation,
+              phase: "QUEUED",
+              reason: "successor-evidence-disposition-missed",
+              detail: settlement.mutated
+                ? `the settlement wrote ${settlement.item?.status ?? "an unknown status"} instead of FIXED`
+                : `the settlement did not apply (${settlement.reason})`,
+            });
             return null;
           }
           console.info("[next-task-pr-fix]", {
@@ -1857,6 +1899,14 @@ export async function GET(
         // enters the mechanical rebase lane (REBASE); every other linked-PR
         // materialization stays the ordinary fix lane (OTHER).
         fixType: materialized.item.type ?? "OTHER",
+        // #1922 review: the materialized row's OWN head fields. The
+        // materialization persisted the head it read from the forge into both
+        // `headSha` and `attemptHeadSha`; a candidate that omits them makes the
+        // issuance pin demand NULL heads and misses the freshly created row,
+        // dropping this same-poll hand-out. The pin must describe the row the
+        // write targets.
+        headSha: materialized.item.headSha ?? null,
+        attemptHeadSha: materialized.item.attemptHeadSha ?? null,
         // #1569: the ownership pair createLinkedPrFixItem resolved at
         // creation rides the candidate so the ownership gate (and a granted
         // poll's evidence) sees the row's own recorded values.

@@ -763,6 +763,23 @@ of an active attempt never changes. The hand-out write is pinned on the head
 values that the reconciliation read, so a head change between the
 reconciliation and the write defers the hand-out to a fresh poll.
 
+The reconciliation belongs to one generation, the one it read. If the
+confirming read finds that the row moved to a newer generation, for example
+because an operator requeued the row, then Dispatch refuses the hand-out and
+undoes its own dispatch stamp. An operator requeue raises the generation
+without changing the head values, so the head pins alone cannot detect this
+case. The next poll reconciles the live generation and hands the row out
+there.
+
+The dispose outcome writes the row through the same conditional settlement
+write as every other settlement. The write is pinned on the recorded head of
+the row and on the sequence of the durable evidence ledger, because the
+decision was made against those two values. The verified head stays in the
+note of the history row. If the write does not apply, for example because a
+concurrent poll handed the row out or new evidence arrived, then the row stays
+`QUEUED` and Dispatch reports the miss. It never records a settled row that
+the write did not produce.
+
 The gate applies to the ordinary fix lanes. The mechanical REBASE lane is
 not gated: its work item is derived live by its executor, and its model-phase
 marker is scoped to a head.
