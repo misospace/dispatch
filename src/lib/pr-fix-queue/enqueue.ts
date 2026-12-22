@@ -8,7 +8,7 @@ import { evaluateRecovery, recoveryCooldownMs, type RecoveryDecision } from "../
 import { ingestionClaimantPatch, resolveIngestionClaimant, claimantMayBeHumanOwned, prFixOwnershipEvidence } from "../pr-fix-ownership";
 import { prFixWorkerAgentIdentitySet } from "./handout-ownership";
 import { type PrFixQueueClient } from "./client";
-import { appendFeedbackWithPublisher, maxPrFixReclaims, normalizeFeedbackPublishers, normalizeQueueRepo, uniqueAppend } from "./shared";
+import { appendFeedbackEvidenceKey, appendFeedbackWithPublisher, maxPrFixReclaims, normalizeFeedbackEvidenceKeys, normalizeFeedbackPublishers, normalizeQueueRepo, uniqueAppend } from "./shared";
 import { rebaseExecutorClaimantExclusion } from "./lane-admission";
 import { rebaseEpisodeIdentity } from "./rebase-transfer";
 import { type CreateLinkedPrFixInput, type EnqueuePrFixInput } from "./inputs";
@@ -713,27 +713,58 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           (!ledgerView.prior || ledgerView.prior.version !== (input.evidenceVersion ?? ""));
         const assignedEvidenceSequence = (snapshot.evidenceSequence ?? 0) + 1;
 
-        // #1901: the feedback pair is computed ONCE so `feedback` and its
-        // publisher provenance can never drift out of index alignment across
-        // the preserve/replace/append branches below.
-        const feedbackWrite =
-          transferredEpisodeReobserved ||
-          reviewFeedbackConflictCollapse ||
-          reviewPrerequisiteConflictObservation
-            ? // #1817: the row's stored feedback is preserved untouched —
-              // its provenance is preserved with it (normalized to the
-              // stored feedback's length so a legacy row's pair stays
-              // aligned on the next append).
-              {
-                feedback: snapshot.feedback ?? [],
-                feedbackPublishers: normalizeFeedbackPublishers(snapshot.feedbackPublishers, (snapshot.feedback ?? []).length),
-              }
-            : reviewFeedbackCollapseLifted
-              ? // #1817: the row's remaining work IS the rebase — the row
-                // carries the REBASE observation's feedback (and publisher)
-                // alone.
-                { feedback: [input.feedback], feedbackPublishers: [input.feedbackPublisher ?? ""] }
-              : appendFeedbackWithPublisher(snapshot.feedback ?? [], snapshot.feedbackPublishers, input.feedback, input.feedbackPublisher, 12);
+        // #1901/#1922: the feedback triple is computed ONCE so `feedback`, its
+        // publisher provenance, and its evidence-key binding can never drift
+        // out of index alignment across the preserve/replace/append branches
+        // below.
+        const feedbackWrite = (() => {
+          if (
+            transferredEpisodeReobserved ||
+            reviewFeedbackConflictCollapse ||
+            reviewPrerequisiteConflictObservation
+          ) {
+            // #1817: the row's stored feedback is preserved untouched — its
+            // provenance and binding are preserved with it (normalized to the
+            // stored feedback's length so a legacy row's arrays stay aligned
+            // on the next append).
+            const feedback = snapshot.feedback ?? [];
+            return {
+              feedback,
+              feedbackPublishers: normalizeFeedbackPublishers(snapshot.feedbackPublishers, feedback.length),
+              feedbackEvidenceKeys: normalizeFeedbackEvidenceKeys(snapshot.feedbackEvidenceKeys, feedback.length),
+            };
+          }
+          if (reviewFeedbackCollapseLifted) {
+            // #1817: the row's remaining work IS the rebase — the row carries
+            // the REBASE observation's feedback (and publisher) alone, bound to
+            // that observation's evidence key.
+            return {
+              feedback: [input.feedback],
+              feedbackPublishers: [input.feedbackPublisher ?? ""],
+              feedbackEvidenceKeys: [input.evidenceKey ?? ""],
+            };
+          }
+          const appended = appendFeedbackWithPublisher(
+            snapshot.feedback ?? [],
+            snapshot.feedbackPublishers,
+            input.feedback,
+            input.feedbackPublisher,
+            12,
+          );
+          return {
+            feedback: appended.feedback,
+            feedbackPublishers: appended.feedbackPublishers,
+            // #1922 review: the binding follows the append — a dedupe hit keeps
+            // the body's first binding, a new body binds this observation's key.
+            feedbackEvidenceKeys: appendFeedbackEvidenceKey(
+              snapshot.feedbackEvidenceKeys,
+              (snapshot.feedback ?? []).length,
+              appended.appended,
+              input.evidenceKey,
+              12,
+            ),
+          };
+        })();
 
         const data = {
           // #1689 review: the collapse keeps the review row's stored lane. The
@@ -796,6 +827,7 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           // once above; both branches keep the arrays index-aligned.
           feedback: feedbackWrite.feedback,
           feedbackPublishers: feedbackWrite.feedbackPublishers,
+          feedbackEvidenceKeys: feedbackWrite.feedbackEvidenceKeys,
           evidenceKeys: nextEvidenceKeys,
           // #1098: the item URL is identity — write-once. Backfill it only
           // while empty; never overwrite an existing URL with a re-enqueue's
@@ -1247,6 +1279,10 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // row created by a configured reviewer's observation is hold-eligible
         // and one created by anyone else is never suppression authority.
         feedbackPublishers: [input.feedbackPublisher ?? ""],
+        // #1922 review: the first body's evidence binding rides with it, so
+        // the successor reconciliation can prove per-body coverage once the
+        // row's review evidence is reconciled.
+        feedbackEvidenceKeys: [input.evidenceKey ?? ""],
         evidenceKeys: [input.evidenceKey],
         ...(createsEvidenceLedger ? { evidenceSequence: 1 } : {}),
         // #1098: the item URL is identity (the PR URL) — set it at first
@@ -1508,6 +1544,11 @@ export async function createLinkedPrFixItem(
           // carry dispatch-generated feedback, so this is normally empty —
           // normalized to the feedback's length so the pair is always aligned.
           feedbackPublishers: normalizeFeedbackPublishers(input.feedbackPublishers, input.feedback.length),
+          // #1922 review: materialized bodies are dispatch-generated reason
+          // walls, not forge evidence bodies, so they carry no per-body
+          // evidence binding ("" = unbound, fail closed). Normalized to the
+          // feedback's length so the binding stays aligned.
+          feedbackEvidenceKeys: normalizeFeedbackEvidenceKeys([], input.feedback.length),
           evidenceKeys: [input.evidenceKey],
           ...(input.url ? { url: input.url } : {}),
           ...(input.title ? { title: input.title } : {}),

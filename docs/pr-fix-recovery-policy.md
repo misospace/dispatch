@@ -780,6 +780,20 @@ concurrent poll handed the row out or new evidence arrived, then the row stays
 `QUEUED` and Dispatch reports the miss. It never records a settled row that
 the write did not produce.
 
+The dispose outcome proves coverage per body, not by count. Enqueue
+deduplicates identical bodies and caps stored feedback, so a raw count cannot
+prove that every stored finding belongs to a cleared ledger identity: two
+cleared review identities can collapse onto one stored body, while an
+actionable inline comment whose thread state was unreadable — enqueued without
+a ledger row of its own — adds a second, unaccounted body, and the counts then
+match even though the inline finding was never evaluated. Each feedback body
+is therefore bound at ingestion to the durable evidence key that produced it
+(`feedbackEvidenceKeys`, index-aligned with `feedback`), and dispose requires
+that every stored body's bound key name a durable review or review_comment
+ledger row. A body whose key names no ledger row — a legacy row, a
+dispatch-generated wall, or an unreadable-thread enqueue — proves nothing, so
+the row keeps its work.
+
 The gate applies to the ordinary fix lanes. The mechanical REBASE lane is
 not gated: its work item is derived live by its executor, and its model-phase
 marker is scoped to a head.

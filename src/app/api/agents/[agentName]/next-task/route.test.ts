@@ -5386,6 +5386,10 @@ describe("GET next-task — successor evidence reconciliation (#1922)", () => {
       attemptType: "REVIEW_FEEDBACK",
       reason: "PR review: CHANGES_REQUESTED",
       feedback: ["recorded finding"],
+      // #1922 review: the recorded finding is bound to the review evidence
+      // identity the dispose tests put in the durable ledger, so the
+      // per-body coverage proof can name a ledger row for it.
+      feedbackEvidenceKeys: ["review:org/repo#1918:6447585454"],
       evidenceKeys: [],
       author: "bot",
       generation: 2,

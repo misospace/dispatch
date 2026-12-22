@@ -62,6 +62,13 @@ type PrFixCandidate = {
    * cannot weight the row (#1833).
    */
   feedbackPublishers?: (string | null)[];
+  /**
+   * #1922 review: evidence-key bindings for `feedback`, index-aligned (empty
+   * entry = unbound). The successor reconciliation proves per-body coverage:
+   * a stored finding may only be disposed of when its bound key names a
+   * durable review/review_comment ledger row.
+   */
+  feedbackEvidenceKeys?: (string | null)[];
   /** The queued item's PrFixType (e.g. REBASE, #1327); absent on legacy lines. */
   fixType?: PrFixType;
   /**
@@ -1574,6 +1581,7 @@ export async function GET(
           headSha: candidate.headSha ?? null,
           attemptHeadSha: candidate.attemptHeadSha ?? null,
           feedback: candidate.feedback,
+          feedbackEvidenceKeys: candidate.feedbackEvidenceKeys,
           fixType: candidate.fixType ?? null,
           attemptType: candidate.attemptType ?? null,
           evidenceSequence: candidate.evidenceSequence ?? null,

@@ -457,6 +457,11 @@ export function toAgentQueuePrFixItem(item: any) {
     // unrecorded). Additive internal metadata for the hand-out gates — the
     // worker task contract is unchanged; workers receive the feedback bodies.
     feedbackPublishers: item.feedbackPublishers ?? [],
+    // #1922 review: evidence-key bindings for `feedback`, index-aligned
+    // (empty entry = unbound). The successor reconciliation proves per-body
+    // coverage from these; additive internal metadata, the worker task
+    // contract is unchanged.
+    feedbackEvidenceKeys: item.feedbackEvidenceKeys ?? [],
     evidenceKeys: item.evidenceKeys ?? [],
     headSha: item.headSha,
     // Immutable per-attempt baseline for the current generation (#1074);

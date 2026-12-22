@@ -74,6 +74,13 @@ export interface SuccessorReconciliationInput {
   attemptHeadSha: string | null;
   /** The row's stored finding bodies. */
   recordedFeedback: readonly string[];
+  /** Index-aligned evidence-key bindings for `recordedFeedback` (#1922
+   * review): entry `i` names the durable evidence key that produced
+   * `recordedFeedback[i]` at ingestion (`""`/missing = unbound). Per-body
+   * coverage requires every stored body to be bound to a key that names a
+   * durable review/review_comment ledger row — a raw count cannot prove that
+   * when enqueue dedup collapses identities onto one body. */
+  recordedFeedbackEvidence?: readonly (string | null)[] | null;
   /** The durable review-evidence ledger rows (#1249). */
   recordedReviews: readonly ReviewEvidenceLedgerIdentity[];
   /** Whether the row's work is review feedback (the REVIEW_FEEDBACK lane). */
@@ -112,6 +119,8 @@ export interface SuccessorReconciliationItem {
   headSha?: string | null;
   attemptHeadSha?: string | null;
   feedback?: readonly string[] | null;
+  /** Index-aligned evidence-key bindings for `feedback` (#1922 review). */
+  feedbackEvidenceKeys?: readonly (string | null)[] | null;
   /** The queue row's current lane. */
   fixType?: string | null;
   /** The persisted DISPATCHED lane, when the generation was already handed out. */
@@ -301,10 +310,34 @@ export function decideSuccessorReconciliation(
     if (!version) return false;
     return version.includes("state=changes_requested") || version.includes("ri=findings");
   }).length;
+
+  // #1922 review: per-body coverage. The count above still cannot prove that
+  // EVERY stored body belongs to a cleared ledger identity, because enqueue
+  // deduplicates identical bodies: two cleared feedback-producing review
+  // identities can collapse onto ONE stored body, while an actionable inline
+  // comment whose thread state was unreadable (no ledger row of its own) adds
+  // a SECOND, unaccounted body — the counts then match (2 = 2) and the row
+  // would be disposed with the inline finding never evaluated. So each body is
+  // bound to the evidence identity that produced it, and EVERY body's bound key
+  // must name a durable review/review_comment ledger row. An unbound body
+  // (a legacy row, a dispatch-generated wall, or an unreadable-thread enqueue
+  // whose key has no ledger row) proves nothing, so the row keeps its work
+  // (fail closed).
+  const ledgerIdentities = new Set(input.recordedReviews.map((row) => row.identity));
+  const recordedFeedbackEvidence = Array.isArray(input.recordedFeedbackEvidence)
+    ? input.recordedFeedbackEvidence
+    : [];
+  const everyBodyBound = recordedFeedback.every((_body, index) => {
+    const entry = recordedFeedbackEvidence[index];
+    const key = typeof entry === "string" ? entry.trim() : "";
+    return key.length > 0 && ledgerIdentities.has(key);
+  });
+
   const nothingRemains =
     input.reviewDriven &&
     input.recordedReviews.length > 0 &&
     input.recordedFeedback.length <= feedbackProducingCount &&
+    everyBodyBound &&
     reconciliation.verdict === "cleared" &&
     standing.length === 0 &&
     outstanding.length === 0;
@@ -427,6 +460,7 @@ export async function reconcileSuccessorEvidence(
     recordedHeadSha: item.headSha ?? null,
     attemptHeadSha: item.attemptHeadSha ?? null,
     recordedFeedback: item.feedback ?? [],
+    recordedFeedbackEvidence: item.feedbackEvidenceKeys ?? [],
     recordedReviews,
     reviewDriven: normalizePrFixType(item.attemptType ?? item.fixType) === "REVIEW_FEEDBACK",
     liveHeadSha,
