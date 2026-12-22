@@ -14,7 +14,6 @@ import { CONFLICTING_STATUSES, FAILURE_CONCLUSIONS } from "@/lib/linked-pr-healt
 import { rebaseWorkItem } from "@/lib/pr-fix-rebase";
 import { extractFailureMarker, extractFailureWorkflow, isScanFailure } from "@/lib/ci-failure-ingestion";
 import { getConfiguredLanes, getEscalationLane } from "@/lib/lane-config";
-import { PARKED_COMMENT_MARKER, DISPATCH_FIX_REPLY_MARKER } from "@/lib/pr-fix-surfacing";
 import { fetchPullRequestHeadSha, fetchPullRequestReviews } from "@/lib/github-prs";
 import {
   conditionEvidenceKey,
@@ -28,7 +27,6 @@ import {
   classifyReviewerObservation,
   classifyReviewCheckFailure,
   reviewerIntakeVersionToken,
-  parseAiReviewerFindings,
   isReviewerIdentity,
   type ReviewerObservation,
 } from "@/lib/reviewer-observation";
@@ -287,40 +285,14 @@ export { parseAiReviewerFindings } from "@/lib/reviewer-observation";
 export type { AiReviewerFinding, AiReviewerPayload } from "@/lib/reviewer-observation";
 
 // ─── Informational bot comments ─────────────────────────────────────────────
+//
+// The predicate lives in the shared leaf module (#1922 review) so the
+// successor evidence reconciliation can reuse the ingestion gate without
+// closing an import cycle through this module's barrel import. Re-exported
+// here so every existing importer keeps working.
+import { isInformationalComment } from "@/lib/comment-informational";
 
-/**
- * Markers identifying comments that report state rather than request work:
- * CI size-diff tables, coverage summaries, and dispatch's own BLOCKED notice.
- * The sticky-comment convention (marvinpinto/sticky-pull-request-comment and
- * friends) embeds a hidden marker so the action can update its comment in
- * place — which makes it a structural discriminator, not a prose guess.
- */
-const INFORMATIONAL_COMMENT_MARKERS = [
-  "<!-- Sticky Pull Request Comment",
-  "<!-- dispatch-pr-fix-blocked -->",
-  PARKED_COMMENT_MARKER,
-  DISPATCH_FIX_REPLY_MARKER,
-];
-
-/**
- * Report whether a comment is informational rather than review feedback.
- *
- * The comment path previously ingested every non-author comment on a bot PR,
- * so a CI bot posting "size change: +0 B" became a REVIEW_FEEDBACK item;
- * classifyFeedback finds no actionable pattern in a markdown table, defaults
- * to needs_human, and the PR is BLOCKED on a human forever. Observed on
- * misospace/llmkube-images#114: a mergeable PR blocked by a size-diff table
- * reporting no change at all.
- *
- * An ai-pr-reviewer comment is exempt even when it carries a marker: it ships
- * a structured findings payload and is genuine review feedback that the
- * routing in `reviewLane` is built to act on.
- */
-export function isInformationalComment(body: string | undefined | null): boolean {
-  if (!body) return false;
-  if (parseAiReviewerFindings(body)) return false;
-  return INFORMATIONAL_COMMENT_MARKERS.some((marker) => body.includes(marker));
-}
+export { isInformationalComment };
 
 /**
  * Report whether a comment explicitly directs the loop at itself.

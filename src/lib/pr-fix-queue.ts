@@ -51,6 +51,8 @@ export { parseRebaseRefusal, isTransferEligibleRefusal, rebaseEpisodeIdentity, t
 export type { RebaseRefusalContext, RebaseTransferResult, TransferRebaseEpisodeInput } from "./pr-fix-queue/rebase-transfer";
 export { decideSuccessorReconciliation, reconcileSuccessorEvidence } from "./pr-fix-queue/successor-reconciliation";
 export type {
+  SuccessorInlineThreadState,
+  SuccessorLiveInlineComment,
   SuccessorLiveReview,
   SuccessorReconciliationDecision,
   SuccessorReconciliationInput,

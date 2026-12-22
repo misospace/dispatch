@@ -210,6 +210,12 @@ vi.mock("@/lib/github-prs", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/github-prs")>()),
   fetchPullRequestHeadSha: vi.fn().mockResolvedValue("46c3e2764d9b3f1a2c4e5f60718293a4b5c6d7e8"),
   fetchPullRequestReviews: vi.fn().mockResolvedValue([]),
+  // The successor evidence reconciliation (#1922) also reads the live
+  // inline comments; an empty set is the neutral stub for route-level tests,
+  // and the classification reads stay stubbed so no fixture can hit network.
+  fetchPullRequestReviewComments: vi.fn().mockResolvedValue([]),
+  fetchPullRequestReviewThreadStates: vi.fn().mockResolvedValue(new Map()),
+  fetchPullRequestDetail: vi.fn().mockResolvedValue(null),
 }));
 
 vi.mock("@/lib/lease", () => ({ findLeasedIssueIds: mocks.findLeasedIssueIds }));

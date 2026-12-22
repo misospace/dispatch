@@ -15,6 +15,9 @@ const { mocks } = vi.hoisted(() => ({
   mocks: {
     headSha: vi.fn(),
     reviews: vi.fn(),
+    reviewComments: vi.fn(),
+    threadStates: vi.fn(),
+    detail: vi.fn(),
   },
 }));
 
@@ -24,6 +27,9 @@ vi.mock("@/lib/github-prs", async (importOriginal) => {
     ...actual,
     fetchPullRequestHeadSha: mocks.headSha,
     fetchPullRequestReviews: mocks.reviews,
+    fetchPullRequestReviewComments: mocks.reviewComments,
+    fetchPullRequestReviewThreadStates: mocks.threadStates,
+    fetchPullRequestDetail: mocks.detail,
   };
 });
 
@@ -53,6 +59,23 @@ function liveReview(overrides: Record<string, unknown> = {}) {
   };
 }
 
+/** An inline review comment from a reviewer other than the PR author. */
+function inlineComment(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "500",
+    actorLogin: "reviewer",
+    body: "Anchor this finding on the exact line",
+    path: "src/flaky.ts",
+    line: 42,
+    ...overrides,
+  };
+}
+
+/** A thread-state map placing every listed comment id in an open thread. */
+function openThreads(...ids: string[]) {
+  return new Map(ids.map((id) => [id, { resolved: false, outdated: false }]));
+}
+
 function input(overrides: Partial<SuccessorReconciliationInput> = {}): SuccessorReconciliationInput {
   return {
     recordedHeadSha: OLD_HEAD,
@@ -62,6 +85,9 @@ function input(overrides: Partial<SuccessorReconciliationInput> = {}): Successor
     reviewDriven: false,
     liveHeadSha: LIVE_HEAD,
     liveReviews: [],
+    prAuthorLogin: "pr-author",
+    liveInlineComments: [],
+    liveThreadStates: new Map(),
     ...overrides,
   };
 }
@@ -530,14 +556,242 @@ describe("decideSuccessorReconciliation (#1922)", () => {
 
     expect(decision.outcome, "unbound bodies keep the row").toBe("issue");
   });
+
+  // ── #1922 review (round 4): the live INLINE evidence ────────────────────
+  //
+  // The reviewer's anchored findings live on `pulls/N/comments`, an endpoint
+  // the review-summary scan never read. A review whose findings are all
+  // inline shows an empty summary body, and a review sync has not recorded
+  // yet is invisible to the ledger — both must be reconciled before issuing
+  // or disposing.
+
+  it("#1922 review: carries the inline findings when an outstanding review's body is empty", () => {
+    // The delayed-review failure class: the review summary carries no body,
+    // so the placeholder alone would reach the worker instead of the findings.
+    const decision = decideSuccessorReconciliation(
+      input({
+        liveReviews: [liveReview({ body: "" })],
+        liveInlineComments: [inlineComment()],
+        liveThreadStates: openThreads("500"),
+      }),
+    );
+
+    expect(decision.outcome).toBe("issue");
+    expect(
+      decision.additionalFindings.find((finding) => finding.startsWith("Inline review comment 500")),
+      "the inline finding reaches the hand-out in full",
+    ).toContain("Anchor this finding on the exact line");
+    expect(
+      decision.additionalFindings.find((finding) => finding.startsWith("Inline review comment 500")),
+    ).toContain("src/flaky.ts:42");
+  });
+
+  it("#1922 review: carries an inline finding under a review that is not outstanding", () => {
+    // A machine reviewer's COMMENTED review (no findings envelope in the
+    // body) is not outstanding as a review, but its inline comments are
+    // findings of their own — ingestion enqueues them independently.
+    const decision = decideSuccessorReconciliation(
+      input({
+        liveReviews: [liveReview({ id: "300", actorLogin: "someone-else", state: "COMMENTED", body: "just a comment" })],
+        liveInlineComments: [inlineComment({ actorLogin: "someone-else" })],
+        liveThreadStates: openThreads("500"),
+      }),
+    );
+
+    expect(decision.outcome).toBe("issue");
+    expect(decision.additionalFindings).toHaveLength(1);
+    expect(decision.additionalFindings[0]).toContain("Inline review comment 500");
+  });
+
+  it("#1922 review: does not dispose when a live inline comment is outstanding", () => {
+    // The exact disposal hole: every recorded review is cleared (superseded),
+    // the ledger and the count guards all pass — but a live inline comment
+    // that sync has not recorded yet would never be evaluated.
+    const decision = decideSuccessorReconciliation(
+      input({
+        reviewDriven: true,
+        recordedFeedback: ["Please fix the flaky test"],
+        recordedFeedbackEvidence: ["review:acme/widgets#7:100"],
+        recordedReviews: [
+          { identity: "review:acme/widgets#7:100", kind: "review", actionable: true, version: "state=changes_requested|commit=abc" },
+        ],
+        liveReviews: [
+          liveReview({ id: "100" }),
+          liveReview({ id: "200", state: "APPROVED", submittedAt: "2026-10-08T11:00:00Z" }),
+        ],
+        liveInlineComments: [inlineComment({ id: "501" })],
+        liveThreadStates: openThreads("501"),
+      }),
+    );
+
+    expect(decision.outcome, "the unrecorded inline comment keeps the row").toBe("issue");
+    expect(decision.additionalFindings.some((finding) => finding.startsWith("Inline review comment 501"))).toBe(true);
+  });
+
+  it("#1922 review: disposes when the live inline comments sit in resolved or outdated threads", () => {
+    const decision = decideSuccessorReconciliation(
+      input({
+        reviewDriven: true,
+        recordedFeedback: ["Please fix the flaky test"],
+        recordedFeedbackEvidence: ["review:acme/widgets#7:100"],
+        recordedReviews: [
+          { identity: "review:acme/widgets#7:100", kind: "review", actionable: true, version: "state=changes_requested|commit=abc" },
+        ],
+        liveReviews: [
+          liveReview({ id: "100" }),
+          liveReview({ id: "200", state: "APPROVED", submittedAt: "2026-10-08T11:00:00Z" }),
+        ],
+        liveInlineComments: [
+          inlineComment({ id: "501" }),
+          inlineComment({ id: "502" }),
+        ],
+        liveThreadStates: new Map([
+          ["501", { resolved: true, outdated: false }],
+          ["502", { resolved: false, outdated: true }],
+        ]),
+      }),
+    );
+
+    expect(decision.outcome, "resolved/outdated threads demand no work").toBe("dispose");
+  });
+
+  it("#1922 review: defers when the inline comment read fails", () => {
+    const decision = decideSuccessorReconciliation(input({ liveInlineComments: null }));
+
+    expect(decision.outcome).toBe("defer");
+    expect(decision.reason).toContain("inline");
+  });
+
+  it("#1922 review: defers when inline comments exist but the PR author is unreadable", () => {
+    // The author's own comments are not findings; without the author the
+    // comment set cannot be classified.
+    const decision = decideSuccessorReconciliation(
+      input({
+        prAuthorLogin: null,
+        liveInlineComments: [inlineComment()],
+        liveThreadStates: openThreads("500"),
+      }),
+    );
+
+    expect(decision.outcome).toBe("defer");
+    expect(decision.reason).toContain("author");
+  });
+
+  it("#1922 review: skips the PR author's own inline comment", () => {
+    const decision = decideSuccessorReconciliation(
+      input({
+        liveInlineComments: [inlineComment({ actorLogin: "pr-author", body: "fixed in the next push" })],
+        liveThreadStates: openThreads("500"),
+      }),
+    );
+
+    expect(decision.additionalFindings).toHaveLength(0);
+  });
+
+  it("#1922 review: skips an informational inline comment", () => {
+    // Parity with the ingestion gate: a Dispatch marker comment reports
+    // state, it does not request work — it must never block the disposition.
+    const decision = decideSuccessorReconciliation(
+      input({
+        liveInlineComments: [inlineComment({ body: "<!-- dispatch-pr-fix-blocked -->\n> needs human" })],
+        liveThreadStates: openThreads("500"),
+      }),
+    );
+
+    expect(decision.additionalFindings).toHaveLength(0);
+  });
+
+  it("#1922 review: treats an unreadable thread state as outstanding (fail closed)", () => {
+    const decision = decideSuccessorReconciliation(
+      input({
+        reviewDriven: true,
+        recordedFeedback: ["Please fix the flaky test"],
+        recordedFeedbackEvidence: ["review:acme/widgets#7:100"],
+        recordedReviews: [
+          { identity: "review:acme/widgets#7:100", kind: "review", actionable: true, version: "state=changes_requested|commit=abc" },
+        ],
+        liveReviews: [
+          liveReview({ id: "100" }),
+          liveReview({ id: "200", state: "APPROVED", submittedAt: "2026-10-08T11:00:00Z" }),
+        ],
+        liveInlineComments: [inlineComment({ id: "501" })],
+        liveThreadStates: null,
+      }),
+    );
+
+    expect(decision.outcome, "unknown thread state stays actionable").toBe("issue");
+    expect(decision.additionalFindings.some((finding) => finding.startsWith("Inline review comment 501"))).toBe(true);
+  });
+
+  it("#1922 review: does not re-add an inline comment the recorded feedback already carries", () => {
+    const decision = decideSuccessorReconciliation(
+      input({
+        recordedFeedback: ["src/flaky.ts:42 — Anchor this finding on the exact line"],
+        liveInlineComments: [inlineComment()],
+        liveThreadStates: openThreads("500"),
+      }),
+    );
+
+    expect(decision.additionalFindings, "the ingestion-shaped body covers the comment").toHaveLength(0);
+  });
+
+  it("#1922 review: does not re-add an inline comment whose raw body is stored", () => {
+    const decision = decideSuccessorReconciliation(
+      input({
+        recordedFeedback: ["Anchor this finding on the exact line"],
+        liveInlineComments: [inlineComment()],
+        liveThreadStates: openThreads("500"),
+      }),
+    );
+
+    expect(decision.additionalFindings).toHaveLength(0);
+  });
+
+  // ── #1922 review (round 4): full finding delivery ───────────────────────
+
+  it("#1922 review: delivers a review finding longer than the evidence cap in full", () => {
+    // Truncating the reconstruction issued a DETECTED review without the
+    // findings past the boundary; ingestion stores the whole body, so the
+    // reconstruction must carry the same content.
+    const longBody = "F".repeat(1500) + "TAIL-FINDING " + "F".repeat(1500);
+    const decision = decideSuccessorReconciliation(
+      input({
+        liveReviews: [liveReview({ body: longBody })],
+      }),
+    );
+
+    expect(decision.outcome).toBe("issue");
+    expect(decision.additionalFindings[0]).toContain("TAIL-FINDING");
+    expect(decision.additionalFindings[0].length).toBeGreaterThan(3000);
+    expect(decision.additionalFindings[0]).not.toContain("…");
+  });
+
+  it("#1922 review: delivers an inline comment finding longer than the evidence cap in full", () => {
+    const longBody = "I".repeat(2500) + "TAIL-COMMENT";
+    const decision = decideSuccessorReconciliation(
+      input({
+        liveInlineComments: [inlineComment({ body: longBody })],
+        liveThreadStates: openThreads("500"),
+      }),
+    );
+
+    expect(decision.additionalFindings[0]).toContain("TAIL-COMMENT");
+    expect(decision.additionalFindings[0]).not.toContain("…");
+  });
 });
 
 describe("reconcileSuccessorEvidence (#1922)", () => {
   beforeEach(() => {
     mocks.headSha.mockReset();
     mocks.reviews.mockReset();
+    mocks.reviewComments.mockReset();
+    mocks.threadStates.mockReset();
+    mocks.detail.mockReset();
     mocks.headSha.mockResolvedValue(LIVE_HEAD);
     mocks.reviews.mockResolvedValue([]);
+    mocks.reviewComments.mockResolvedValue([]);
+    mocks.threadStates.mockResolvedValue(new Map());
+    mocks.detail.mockResolvedValue({ author: "pr-author" });
   });
 
   it("defers when the head read fails", async () => {
@@ -634,5 +888,137 @@ describe("reconcileSuccessorEvidence (#1922)", () => {
 
     expect(decision.outcome, "the recorded request was withdrawn by the reviewer's own approval").toBe("dispose");
     expect(decision.verifiedHeadSha).toBe(LIVE_HEAD);
+  });
+
+  it("#1922 review: reads the live inline evidence and carries it into the hand-out", async () => {
+    // The delayed-review failure class end to end: the review summary carries
+    // no body, the findings live in an inline comment sync has not recorded,
+    // and the hand-out must carry the finding itself.
+    mocks.reviews.mockResolvedValue([
+      {
+        id: 6447585454,
+        user: "reviewer",
+        state: "CHANGES_REQUESTED",
+        commitId: LIVE_HEAD,
+        submittedAt: "2026-10-08T10:00:00Z",
+        body: "",
+      },
+    ]);
+    mocks.reviewComments.mockResolvedValue([
+      { id: "500", user: "reviewer", body: "Anchor this finding on the exact line", path: "src/flaky.ts", line: 42 },
+    ]);
+    mocks.threadStates.mockResolvedValue(new Map([["500", { resolved: false, outdated: false }]]));
+    mocks.detail.mockResolvedValue({ author: "pr-author" });
+
+    const decision = await reconcileSuccessorEvidence(makeClient(), {
+      id: "prfix-1",
+      repo: "acme/widgets",
+      pr: 7,
+      attemptHeadSha: OLD_HEAD,
+      fixType: "REVIEW_FEEDBACK",
+    });
+
+    expect(decision.outcome).toBe("issue");
+    expect(
+      decision.additionalFindings.find((finding) => finding.startsWith("Inline review comment 500")),
+      "the inline finding is carried in full",
+    ).toContain("Anchor this finding on the exact line");
+  });
+
+  it("#1922 review: defers when the inline comment read fails", async () => {
+    mocks.reviewComments.mockResolvedValue(null);
+
+    const decision = await reconcileSuccessorEvidence(makeClient(), {
+      id: "prfix-1",
+      repo: "acme/widgets",
+      pr: 7,
+      attemptHeadSha: OLD_HEAD,
+      fixType: "REVIEW_FEEDBACK",
+    });
+
+    expect(decision.outcome).toBe("defer");
+    expect(decision.reason).toContain("inline");
+  });
+
+  it("#1922 review: does not read thread states or the author when there are no inline comments", async () => {
+    await reconcileSuccessorEvidence(makeClient(), {
+      id: "prfix-1",
+      repo: "acme/widgets",
+      pr: 7,
+      attemptHeadSha: OLD_HEAD,
+      fixType: "REVIEW_FEEDBACK",
+    });
+
+    expect(mocks.threadStates).not.toHaveBeenCalled();
+    expect(mocks.detail).not.toHaveBeenCalled();
+  });
+
+  it("#1922 review: defers when inline comments exist but the author read fails", async () => {
+    mocks.reviewComments.mockResolvedValue([
+      { id: "500", user: "reviewer", body: "Anchor this finding", path: "src/flaky.ts", line: 42 },
+    ]);
+    mocks.threadStates.mockResolvedValue(new Map([["500", { resolved: false, outdated: false }]]));
+    mocks.detail.mockResolvedValue(null);
+
+    const decision = await reconcileSuccessorEvidence(makeClient(), {
+      id: "prfix-1",
+      repo: "acme/widgets",
+      pr: 7,
+      attemptHeadSha: OLD_HEAD,
+      fixType: "REVIEW_FEEDBACK",
+    });
+
+    expect(decision.outcome).toBe("defer");
+    expect(decision.reason).toContain("author");
+  });
+
+  it("#1922 review: keeps the row when thread states are unreadable and an inline comment is outstanding", async () => {
+    // The dispose-eligible shape from the pure-function test, end to end:
+    // every recorded review is superseded and the ledger guards pass — the
+    // unreadable thread state must keep the outstanding inline comment (and
+    // thus the row) instead of disposing over an unevaluated finding.
+    mocks.reviews.mockResolvedValue([
+      {
+        id: 100,
+        user: "reviewer",
+        state: "CHANGES_REQUESTED",
+        commitId: LIVE_HEAD,
+        submittedAt: "2026-10-08T10:00:00Z",
+        body: "Please fix the flaky test",
+      },
+      {
+        id: 200,
+        user: "reviewer",
+        state: "APPROVED",
+        commitId: LIVE_HEAD,
+        submittedAt: "2026-10-08T11:00:00Z",
+        body: "looks good now",
+      },
+    ]);
+    mocks.reviewComments.mockResolvedValue([
+      { id: "501", user: "reviewer", body: "Anchor this finding on the exact line", path: "src/flaky.ts", line: 42 },
+    ]);
+    mocks.threadStates.mockResolvedValue(null);
+    mocks.detail.mockResolvedValue({ author: "pr-author" });
+
+    const decision = await reconcileSuccessorEvidence(
+      makeClient([
+        { identity: "review:acme/widgets#7:100", kind: "review", actionable: true, version: "state=changes_requested|commit=abc" },
+      ]),
+      {
+        id: "prfix-1",
+        repo: "acme/widgets",
+        pr: 7,
+        attemptHeadSha: OLD_HEAD,
+        feedback: ["Please fix the flaky test"],
+        feedbackEvidenceKeys: ["review:acme/widgets#7:100"],
+        fixType: "REVIEW_FEEDBACK",
+      },
+    );
+
+    expect(decision.outcome, "the unreadable thread state keeps the row").toBe("issue");
+    expect(
+      decision.additionalFindings.some((finding) => finding.startsWith("Inline review comment 501")),
+    ).toBe(true);
   });
 });

@@ -86,6 +86,7 @@ describe("github domain modules expose expected exports", () => {
       "fetchPullRequestListingEvidence",
       "fetchPullRequestMergeState",
       "fetchPullRequestPresence",
+      "fetchPullRequestReviewComments",
       "fetchPullRequestReviewThreadStates",
       "fetchPullRequestReviews",
       "fetchPullRequestState",

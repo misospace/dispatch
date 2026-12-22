@@ -199,6 +199,12 @@ vi.mock("@/lib/github-prs", async (importOriginal) => {
     ...actual,
     fetchPullRequestHeadSha: mocks.gprsHeadSha,
     fetchPullRequestReviews: mocks.gprsReviews,
+    // The successor evidence reconciliation (#1922) also reads the live
+    // inline comments; an empty set is the neutral stub for route-level tests,
+    // and the classification reads stay stubbed so no fixture can hit network.
+    fetchPullRequestReviewComments: vi.fn().mockResolvedValue([]),
+    fetchPullRequestReviewThreadStates: vi.fn().mockResolvedValue(new Map()),
+    fetchPullRequestDetail: vi.fn().mockResolvedValue(null),
   };
 });
 

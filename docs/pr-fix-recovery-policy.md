@@ -731,17 +731,22 @@ made that guard pass for a push that never happened.
 
 Before Dispatch grants a PR-fix hand-out, it now reconciles the recorded
 evidence of the row with the live state of the PR. The reconciliation reads
-the live head and the live reviews through the configured forge capability
-(`fetchPullRequestHeadSha` and `fetchPullRequestReviews`). It runs outside
-the issuance transaction, because the repository does not allow a network
-call inside one. The result is one of three outcomes:
+the live head, the live reviews, and the live inline review comments through
+the configured forge capability (`fetchPullRequestHeadSha`,
+`fetchPullRequestReviews`, and `fetchPullRequestReviewComments`, plus the
+review-thread state read and the PR author when inline comments exist). It
+runs outside the issuance transaction, because the repository does not allow
+a network call inside one. The result is one of three outcomes:
 
 - **issue.** The attempt is granted. The hand-out carries the findings that
-  the recorded evidence did not hold, so the worker receives every finding
-  that stands at the verified head. The attempt's baseline is anchored to the
+  the recorded evidence did not hold — review findings and inline-comment
+  findings alike — so the worker receives every finding that stands at the
+  verified head. A finding is delivered in full, never truncated to an
+  evidence bound: a detected review whose findings were cut at the boundary
+  would be issued without them. The attempt's baseline is anchored to the
   verified head, so the FIXED publication guard accepts only a push that
-  lands after the attempt started. A repeated finding is added once: a
-  review that the durable ledger already records is not added again.
+  lands after the attempt started. A repeated finding is added once: a review
+  whose body the stored feedback already carries is not added again.
 - **defer.** The forge did not answer, or it did not answer completely. The
   row stays `QUEUED`. Dispatch writes no dispatch stamp, records no hand-out,
   consumes no attempt, and bumps no generation. The next poll retries the
@@ -750,10 +755,11 @@ call inside one. The result is one of three outcomes:
 - **dispose.** Nothing remains to fix at the verified head. The work of the
   row was review feedback, the durable ledger proves that review evidence
   exists, every recorded finding is resolved or superseded, and no live
-  review is outstanding. The row is settled through the canonical settlement
-  writer as an already-addressed fix (#1121), so no worker run is spent on
-  work that no longer exists. A row with a live hand-out keeps its own
-  attempt: an issuance-time disposition never settles an active attempt.
+  review or inline comment is outstanding. The row is settled through the
+  canonical settlement writer as an already-addressed fix (#1121), so no
+  worker run is spent on work that no longer exists. A row with a live
+  hand-out keeps its own attempt: an issuance-time disposition never settles
+  an active attempt.
 
 The reconciliation changes the payload and the baseline only. It writes no
 durable ledger row and moves no evidence watermark, so the ledger keeps its
@@ -793,6 +799,23 @@ that every stored body's bound key name a durable review or review_comment
 ledger row. A body whose key names no ledger row — a legacy row, a
 dispatch-generated wall, or an unreadable-thread enqueue — proves nothing, so
 the row keeps its work.
+
+The live scan reconciles the inline evidence too, because the reviewer's
+anchored findings live on the inline comment surface: a review whose findings
+are all inline shows an empty summary body, and a review that sync has not
+recorded yet is invisible to the ledger. An inline comment is outstanding
+when it carries real, non-informational content from someone other than the
+PR author and its thread was not explicitly resolved or outdated — the
+ingestion gate's own filters, so the successor path and the lane-routing path
+never disagree about what stands. An unreadable thread state stays
+outstanding, exactly where ingestion defers. Outstanding inline comments
+block the dispose outcome and join the hand-out on issue; a comment whose
+body the stored feedback already carries (raw or in the ingestion
+`path:line — body` shape) is not added again. An unreadable inline read, or
+inline comments that cannot be classified because the PR author is unreadable,
+defers the attempt: the delayed-review failure class — a hand-out with a
+no-body placeholder, or a disposition over findings never evaluated — stays
+closed.
 
 The gate applies to the ordinary fix lanes. The mechanical REBASE lane is
 not gated: its work item is derived live by its executor, and its model-phase
