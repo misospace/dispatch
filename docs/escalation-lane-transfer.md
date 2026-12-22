@@ -148,6 +148,7 @@ An assignment whose revocation cannot be recorded is refused before any label wr
 A failed label write rolls the revocation back, so a failed assignment cannot silently discard the hand-off.
 A stale queue observation must match the hand-off row it read before it can revoke a replacement epoch.
 A foreign claim also revokes the hand-off so a retry cannot reinstall the old destination; its revocation rides in the fenced region that adds the claimant label, so a failed claim leaves the hand-off untouched.
+An operator work reassign away from the hand-off's destination revokes it the same way: the revocation rides in the fenced region that adds the new owner's label, and a reassign that cannot record it is refused before any write lands.
 
 ## PR-fix accounting
 
