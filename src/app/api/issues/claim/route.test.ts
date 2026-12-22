@@ -9,9 +9,14 @@ vi.mock("@/lib/issue-mutation-guard", () => ({
       // #1254: the fenced remote write is ATOMIC with the guard check — a
       // stolen guard means the forge function is NEVER called. `fencedGuardLost`
       // models the steal landing between the local re-check and the write.
+      // #1918 review: the region's transaction client carries the escalation
+      // hand-off delegate, so an in-region revocation reaches the same mock.
       runFencedRemoteWrite: async (fn: any) => {
         if (guardState.fencedGuardLost || !guardState.stillHolds) return { status: "guard-lost" };
-        return { status: "written", value: await fn(undefined) };
+        return {
+          status: "written",
+          value: await fn({ escalationHandoff: { update: mocks.escalationHandoffUpdate } }),
+        };
       },
     });
     return { status: result.complete ? "completed" : "retained", value: result.value };
@@ -1906,7 +1911,13 @@ describe("POST /api/issues/claim — the escalation hand-off (#1917)", () => {
     expect(mocks.escalationHandoffUpdate).not.toHaveBeenCalled();
   });
 
-  it("never fails the claim when the invalidation cannot be written", async () => {
+  it("fails the claim closed when the invalidation cannot be written", async () => {
+    // #1918 review: the foreign claim's revocation applies inside the fenced
+    // add region. When it cannot be written the region aborts before the
+    // label add: the claim is refused (409), the lease intent this attempt
+    // minted is dropped, and the hand-off is untouched for the retry — a
+    // pending row must never survive a foreign claim for a report retry to
+    // reinstall over it.
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     mocks.escalationHandoffFindUnique.mockResolvedValue({
       id: "handoff-1",
@@ -1917,11 +1928,51 @@ describe("POST /api/issues/claim — the escalation hand-off (#1917)", () => {
       updatedAt: new Date("2026-12-01T00:00:00.000Z"),
     });
     mocks.escalationHandoffUpdate.mockRejectedValue(new Error("database is down"));
+    mocks.leaseCreate.mockResolvedValue({ id: "lease-1", claimToken: "tok-1", renewedAt: null });
 
     const res = await POST(makeRequest());
 
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(409);
+    expect(mocks.addIssueLabel).not.toHaveBeenCalled();
+    expect(mocks.escalationHandoffUpdate).toHaveBeenCalledWith({
+      where: { id: "handoff-1", updatedAt: new Date("2026-12-01T00:00:00.000Z") },
+      data: { state: "revoked" },
+    });
+    // The receipt this attempt minted is dropped so the retry mints fresh.
+    expect(mocks.leaseDeleteMany).toHaveBeenCalledWith({
+      where: { id: "lease-1", claimToken: "tok-1", renewedAt: null },
+    });
+    expect(mocks.createAuditLog).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ success: false }) }),
+    );
     expect(warnSpy).toHaveBeenCalled();
     warnSpy.mockRestore();
+  });
+
+  it("fails the claim when the label add fails after the revocation applied", async () => {
+    // #1918 review: the revocation and the add share the fenced region — a
+    // failed add rolls the revocation back (the transaction's contract).
+    // The route pins: 5xx, no cache write, the revocation applied inside the
+    // region before the add, and the minted lease kept — the resumable claim
+    // path repairs it, unlike a clean refusal.
+    mocks.escalationHandoffFindUnique.mockResolvedValue({
+      id: "handoff-1",
+      issueId: "issue-1",
+      identity: "esc-identity",
+      state: "pending",
+      consumedAt: null,
+      updatedAt: new Date("2026-12-01T00:00:00.000Z"),
+    });
+    mocks.addIssueLabel.mockRejectedValue(new Error("github is down"));
+
+    const res = await POST(makeRequest());
+
+    expect(res.status).toBe(500);
+    expect(mocks.escalationHandoffUpdate).toHaveBeenCalledTimes(1);
+    expect(mocks.escalationHandoffUpdate.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.addIssueLabel.mock.invocationCallOrder[0],
+    );
+    expect(mocks.updateIssue).not.toHaveBeenCalled();
+    expect(mocks.leaseDeleteMany).not.toHaveBeenCalled();
   });
 });

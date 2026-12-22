@@ -64,10 +64,15 @@ vi.mock("@/lib/issue-mutation-guard", () => ({
       resuming: false,
       stillHoldsGuard: async () => guardState.stillHolds,
       // #1254: the fenced remote write is ATOMIC with the guard check — a
-      // stolen guard means the forge function is NEVER called.
+      // stolen guard means the forge function is NEVER called. #1918 review:
+      // the region's transaction client carries the escalation hand-off
+      // delegate, so an in-region revocation reaches the same mock.
       runFencedRemoteWrite: async (fn: any) => {
         if (!guardState.stillHolds) return { status: "guard-lost" };
-        return { status: "written", value: await fn(undefined) };
+        return {
+          status: "written",
+          value: await fn({ escalationHandoff: { update: mocks.escalationHandoffUpdate } }),
+        };
       },
     })).value,
   }),
@@ -848,5 +853,73 @@ describe("POST /api/issues/actions — the escalation hand-off", () => {
     expect(mocks.updateIssueLabels).toHaveBeenCalled();
     expect(warnSpy).toHaveBeenCalled();
     warnSpy.mockRestore();
+  });
+
+  it("does not revoke the hand-off when the guard is lost", async () => {
+    // #1918 review: a lost guard means the forge function is NEVER called —
+    // the revocation must not have applied either, so the failed assignment
+    // leaves the hand-off untouched for the operator's retry.
+    guardState.stillHolds = false;
+    mocks.escalationHandoffFindUnique.mockResolvedValue({
+      id: "handoff-1",
+      issueId: "issue-1",
+      identity: "esc-identity",
+      state: "pending",
+      consumedAt: null,
+    });
+
+    const res = await postRequest(makePayload({ value: "agent/worker" }));
+
+    expect(res.status).toBe(409);
+    expect(mocks.escalationHandoffUpdate).not.toHaveBeenCalled();
+    expect(mocks.updateIssueLabels).not.toHaveBeenCalled();
+  });
+
+  it("applies the revocation inside the fenced region, before the label write", async () => {
+    // #1918 review: the revocation and the label write are ONE unit — the
+    // revocation applies on the region's transaction client before the PUT.
+    // Atomicity itself is the transaction's contract; this pins the wiring
+    // and the order inside the region.
+    mocks.escalationHandoffFindUnique.mockResolvedValue({
+      id: "handoff-1",
+      issueId: "issue-1",
+      identity: "esc-identity",
+      state: "pending",
+      consumedAt: null,
+    });
+
+    const res = await postRequest(makePayload({ value: "agent/worker" }));
+
+    expect(res.status).toBe(200);
+    expect(mocks.escalationHandoffUpdate).toHaveBeenCalledTimes(1);
+    expect(mocks.escalationHandoffUpdate.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.updateIssueLabels.mock.invocationCallOrder[0],
+    );
+  });
+
+  it("leaves no success trail when the label write fails after the revocation applied", async () => {
+    // #1918 review: a failed label PUT rolls the revocation back (the
+    // transaction's contract). The route pins its failure shape: 5xx,
+    // failure audit, no cache write — a failed assignment never looks
+    // applied and never discards the hand-off silently.
+    mocks.escalationHandoffFindUnique.mockResolvedValue({
+      id: "handoff-1",
+      issueId: "issue-1",
+      identity: "esc-identity",
+      state: "pending",
+      consumedAt: null,
+    });
+    mocks.updateIssueLabels.mockRejectedValue(new Error("github is down"));
+
+    const res = await postRequest(makePayload({ value: "agent/worker" }));
+
+    expect(res.status).toBe(500);
+    expect(mocks.escalationHandoffUpdate).toHaveBeenCalledTimes(1);
+    expect(mocks.updateIssue).not.toHaveBeenCalled();
+    expect(mocks.createAuditLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ success: false }),
+      }),
+    );
   });
 });

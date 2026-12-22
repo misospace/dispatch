@@ -208,24 +208,50 @@ export async function markEscalationHandoffConsumed(
  */
 export type EscalationHandoffInvalidationOutcome = "revoked" | "not-applicable" | "failed";
 
+/**
+ * The read-and-decide half of an invalidation, split from the write so a
+ * route that owns a fenced region can plan BEFORE the region and apply the
+ * revocation INSIDE it, on the region's transaction client — making the
+ * revocation and the ownership write one atomic unit. Callers without a
+ * fenced region use the one-shot helper below instead.
+ */
+export type EscalationHandoffInvalidationPlan =
+  | { kind: "not-applicable" }
+  | { kind: "failed" }
+  | { kind: "revoke"; row: EscalationHandoffRow; fenceVersion: boolean };
+
+/**
+ * Thrown inside a fenced region when a planned revocation could not be
+ * recorded: the throw aborts the region, so the ownership write never runs
+ * and the revocation rolls back with it.
+ */
+export class EscalationHandoffInvalidationWriteError extends Error {
+  constructor() {
+    super("The escalation hand-off invalidation could not be recorded");
+    this.name = "EscalationHandoffInvalidationWriteError";
+  }
+}
+
 // P2021: the hand-off table does not exist, so no row can need revoking.
 // Fail open on schema drift — the same reading the claim route takes.
 function isMissingHandoffTable(error: unknown): boolean {
   return (error as { code?: unknown } | null | undefined)?.code === "P2021";
 }
 
-export async function invalidateEscalationHandoffOnAssignmentChange(
+interface InvalidationInput {
+  issueId: string;
+  grantedAgentName?: string | null;
+  removedAgentNames?: string[] | null;
+  expectedRow?: EscalationHandoffRow | null;
+  expectedRowId?: string;
+  expectedUpdatedAt?: Date;
+}
+
+export async function planEscalationHandoffInvalidation(
   client: EscalationHandoffClient | null | undefined,
-  input: {
-    issueId: string;
-    grantedAgentName?: string | null;
-    removedAgentNames?: string[] | null;
-    expectedRow?: EscalationHandoffRow | null;
-    expectedRowId?: string;
-    expectedUpdatedAt?: Date;
-  },
-): Promise<EscalationHandoffInvalidationOutcome> {
-  if (!client?.escalationHandoff) return "not-applicable";
+  input: InvalidationInput,
+): Promise<EscalationHandoffInvalidationPlan> {
+  if (!client?.escalationHandoff) return { kind: "not-applicable" };
   const {
     issueId,
     grantedAgentName,
@@ -234,7 +260,9 @@ export async function invalidateEscalationHandoffOnAssignmentChange(
     expectedRowId,
     expectedUpdatedAt,
   } = input;
-  if (grantedAgentName == null && (!removedAgentNames || removedAgentNames.length === 0)) return "not-applicable";
+  if (grantedAgentName == null && (!removedAgentNames || removedAgentNames.length === 0)) {
+    return { kind: "not-applicable" };
+  }
   const hasVersionExpectation =
     expectedRow !== undefined || expectedRowId !== undefined || expectedUpdatedAt !== undefined;
   if (
@@ -242,7 +270,7 @@ export async function invalidateEscalationHandoffOnAssignmentChange(
     expectedRow === undefined &&
     (expectedRowId === undefined || expectedUpdatedAt === undefined)
   ) {
-    return "not-applicable";
+    return { kind: "not-applicable" };
   }
   if (
     expectedRow !== undefined &&
@@ -250,7 +278,7 @@ export async function invalidateEscalationHandoffOnAssignmentChange(
       expectedRow.issueId !== issueId ||
       !hasValidEscalationHandoffVersion(expectedRow))
   ) {
-    return "not-applicable";
+    return { kind: "not-applicable" };
   }
   let row: EscalationHandoffRow | null;
   try {
@@ -262,12 +290,12 @@ export async function invalidateEscalationHandoffOnAssignmentChange(
       console.warn(
         `[escalation-outcome] the escalation hand-off table does not exist; assignment change for ${issueId} has no hand-off to revoke`,
       );
-      return "not-applicable";
+      return { kind: "not-applicable" };
     }
     console.warn(
       `[escalation-outcome] could not read the escalation hand-off for ${issueId}: ${error instanceof Error ? error.message : String(error)}`,
     );
-    return "failed";
+    return { kind: "failed" };
   }
   if (
     !row ||
@@ -275,46 +303,84 @@ export async function invalidateEscalationHandoffOnAssignmentChange(
     (row.state !== ESCALATION_HANDOFF_PENDING && row.state !== ESCALATION_HANDOFF_APPLIED) ||
     (hasVersionExpectation && !hasValidEscalationHandoffVersion(row))
   ) {
-    return "not-applicable";
+    return { kind: "not-applicable" };
   }
-  if (expectedRowId !== undefined && row.id !== expectedRowId) return "not-applicable";
+  if (expectedRowId !== undefined && row.id !== expectedRowId) return { kind: "not-applicable" };
   if (
     expectedUpdatedAt !== undefined &&
     (!hasValidEscalationHandoffVersion({ updatedAt: expectedUpdatedAt }) ||
       row.updatedAt.getTime() !== expectedUpdatedAt.getTime())
   ) {
-    return "not-applicable";
+    return { kind: "not-applicable" };
   }
   const tookAway =
     (grantedAgentName != null && row.identity !== grantedAgentName) ||
     (removedAgentNames?.includes(row.identity) ?? false);
-  if (!tookAway) return "not-applicable";
+  if (!tookAway) return { kind: "not-applicable" };
+  return { kind: "revoke", row, fenceVersion: hasVersionExpectation };
+}
 
+/**
+ * Applies a planned revocation. A caller inside a fenced region passes the
+ * region's transaction client, so the revocation commits with — or rolls back
+ * with — the ownership write. `"failed"` means the caller must abort the
+ * region instead of continuing to the ownership write.
+ */
+export async function applyEscalationHandoffInvalidationPlan(
+  client: EscalationHandoffClient | null | undefined,
+  plan: Extract<EscalationHandoffInvalidationPlan, { kind: "revoke" }>,
+): Promise<"revoked" | "failed"> {
+  if (!client?.escalationHandoff) return "failed";
   try {
     await client.escalationHandoff.update({
-      where: hasVersionExpectation ? { id: row.id, updatedAt: row.updatedAt } : { id: row.id },
+      where: plan.fenceVersion
+        ? { id: plan.row.id, updatedAt: plan.row.updatedAt }
+        : { id: plan.row.id },
       data: { state: ESCALATION_HANDOFF_REVOKED },
     });
+    return "revoked";
   } catch (error) {
     console.warn(
-      `[escalation-outcome] could not invalidate escalation hand-off for ${issueId}: ${error instanceof Error ? error.message : String(error)}`,
+      `[escalation-outcome] could not invalidate escalation hand-off for ${plan.row.issueId}: ${error instanceof Error ? error.message : String(error)}`,
     );
     return "failed";
   }
-  if (row.state === ESCALATION_HANDOFF_PENDING && row.reportKey && client.agentReportDedupe?.updateMany) {
-    try {
-      await client.agentReportDedupe.updateMany({
-        where: { agentName: row.sourceAgentName, idempotencyKey: row.reportKey },
-        data: { escalationTransfer: { applied: false, reason: "assignment-revoked" } },
-      });
-    } catch (error) {
-      // The revocation itself landed; the stamp is a fast-path cache and the
-      // row's state is authoritative for the report retry either way.
-      console.warn(
-        `[escalation-outcome] revoked escalation hand-off for ${issueId} but could not stamp its report retry: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
+}
+
+/**
+ * Best-effort fast-path stamp retiring a revoked pending epoch's report
+ * retry. The revoked row is authoritative either way, so a failed stamp only
+ * costs the retry its shortcut.
+ */
+export async function stampEscalationHandoffReportRevocation(
+  client: EscalationHandoffClient | null | undefined,
+  row: EscalationHandoffRow,
+): Promise<void> {
+  if (row.state !== ESCALATION_HANDOFF_PENDING || !row.reportKey) return;
+  if (!client?.agentReportDedupe?.updateMany) return;
+  try {
+    await client.agentReportDedupe.updateMany({
+      where: { agentName: row.sourceAgentName, idempotencyKey: row.reportKey },
+      data: { escalationTransfer: { applied: false, reason: "assignment-revoked" } },
+    });
+  } catch (error) {
+    // The revocation itself landed; the stamp is a fast-path cache and the
+    // row's state is authoritative for the report retry either way.
+    console.warn(
+      `[escalation-outcome] revoked escalation hand-off for ${row.issueId} but could not stamp its report retry: ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
+}
+
+export async function invalidateEscalationHandoffOnAssignmentChange(
+  client: EscalationHandoffClient | null | undefined,
+  input: InvalidationInput,
+): Promise<EscalationHandoffInvalidationOutcome> {
+  const plan = await planEscalationHandoffInvalidation(client, input);
+  if (plan.kind !== "revoke") return plan.kind;
+  const applied = await applyEscalationHandoffInvalidationPlan(client, plan);
+  if (applied !== "revoked") return "failed";
+  await stampEscalationHandoffReportRevocation(client, plan.row);
   return "revoked";
 }
 
