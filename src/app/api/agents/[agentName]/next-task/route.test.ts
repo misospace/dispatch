@@ -48,6 +48,11 @@ const { mocks } = vi.hoisted(() => ({
     // reconciliation's own scenarios script the reads explicitly.
     gprsHeadSha: vi.fn().mockResolvedValue("46c3e2764d9b3f1a2c4e5f60718293a4b5c6d7e8"),
     gprsReviews: vi.fn().mockResolvedValue([]),
+    // #1922 review: the successor evidence reconciliation reads the live
+    // inline comments and the PR author (to classify them) when comments
+    // exist. Both stay stubbed so no fixture can hit the network.
+    gprsReviewComments: vi.fn().mockResolvedValue([]),
+    gprsReviewDetail: vi.fn().mockResolvedValue(null),
     capacityHandoffFindMany: vi.fn().mockResolvedValue([]),
     capacityHandoffDeleteMany: vi.fn().mockResolvedValue({ count: 0 }),
     // #1327 review: when set, the REBASE admission transaction fails
@@ -202,9 +207,9 @@ vi.mock("@/lib/github-prs", async (importOriginal) => {
     // The successor evidence reconciliation (#1922) also reads the live
     // inline comments; an empty set is the neutral stub for route-level tests,
     // and the classification reads stay stubbed so no fixture can hit network.
-    fetchPullRequestReviewComments: vi.fn().mockResolvedValue([]),
+    fetchPullRequestReviewComments: mocks.gprsReviewComments,
     fetchPullRequestReviewThreadStates: vi.fn().mockResolvedValue(new Map()),
-    fetchPullRequestDetail: vi.fn().mockResolvedValue(null),
+    fetchPullRequestDetail: mocks.gprsReviewDetail,
   };
 });
 
@@ -5347,6 +5352,10 @@ describe("GET next-task — successor evidence reconciliation (#1922)", () => {
     // be readable for the attempt to be issued.
     mocks.gprsHeadSha.mockResolvedValue(LIVE_HEAD);
     mocks.gprsReviews.mockResolvedValue([]);
+    // The inline reads are reset per case: a case that scripts them must not
+    // leak its comments or its author into the next one.
+    mocks.gprsReviewComments.mockResolvedValue([]);
+    mocks.gprsReviewDetail.mockResolvedValue(null);
     mocks.prFixEvidenceFindMany.mockResolvedValue([]);
     // The settlement writer reads the row by (repo, pr); serve the queued row.
     mocks.prFixFindUniqueByRepo.mockImplementation(async ({ where }: any) => {
@@ -5626,6 +5635,40 @@ describe("GET next-task — successor evidence reconciliation (#1922)", () => {
 
     expect(body.type).toBe("idle");
     expect(handoutWrites()).toHaveLength(0);
+  });
+
+  it("#1922 review: defers when the head moves during the inline evidence scan", async () => {
+    // The first two head reads agree (the early recheck after the review
+    // read), then a push lands while the inline comments, thread states, and
+    // PR detail are read. The queue row still carries the OLD heads — sync had
+    // not caught up — so the hand-out write's head pins cannot see the
+    // forge-only change. The reconciliation must defer, so no successor
+    // attempt is issued on the stale baseline.
+    const row = successorRow();
+    scriptRow(row);
+    mocks.gprsReviews.mockResolvedValue([CHANGES_REQUESTED_REVIEW]);
+    mocks.gprsReviewComments.mockResolvedValue([
+      { id: "500", user: "reviewer", body: "Anchor this finding", path: "src/flaky.ts", line: 42 },
+    ]);
+    mocks.gprsReviewDetail.mockResolvedValue({ author: "bot" });
+    const NEW_HEAD = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let headReadCount = 0;
+    mocks.gprsHeadSha.mockImplementation(async () => {
+      headReadCount += 1;
+      return headReadCount < 3 ? LIVE_HEAD : NEW_HEAD;
+    });
+
+    const body = await (
+      await GET(request("/api/agents/example-agent/next-task"), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })
+    ).json();
+
+    expect(body.type).toBe("idle");
+    expect(handoutWrites(), "no hand-out on a head that moved during the evidence scan").toHaveLength(0);
+    expect(
+      mocks.prFixUpdateMany.mock.calls.filter(([args]: any) => args.data?.status === "FIXED"),
+    ).toHaveLength(0);
   });
 
   it("#1922 review: pins the reconciled head snapshot on every ordinary issuance, not just when reanchoring", async () => {

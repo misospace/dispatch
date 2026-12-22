@@ -769,6 +769,18 @@ of an active attempt never changes. The hand-out write is pinned on the head
 values that the reconciliation read, so a head change between the
 reconciliation and the write defers the hand-out to a fresh poll.
 
+The head is verified twice, and the second verification is the authoritative
+one. The first recheck runs after the review read, so a push that lands during
+that read ends the reconciliation early. The second recheck runs after the
+complete evidence scan — the inline comments, the review-thread states, and
+the PR detail — because a push that lands during those reads leaves the
+verified head stale, and the head pins of the hand-out write cannot see a
+forge-only change: the queue row still carries the old heads until the sync
+catches up. An attempt issued on that stale head would anchor its baseline to
+a pre-push commit, and the previous push would satisfy the successor's FIXED
+publication guard. A head that moved, or a head that cannot be re-read,
+defers the attempt.
+
 The reconciliation belongs to one generation, the one it read. If the
 confirming read finds that the row moved to a newer generation, for example
 because an operator requeued the row, then Dispatch refuses the hand-out and
@@ -810,12 +822,15 @@ ingestion gate's own filters, so the successor path and the lane-routing path
 never disagree about what stands. An unreadable thread state stays
 outstanding, exactly where ingestion defers. Outstanding inline comments
 block the dispose outcome and join the hand-out on issue; a comment whose
-body the stored feedback already carries (raw or in the ingestion
-`path:line — body` shape) is not added again. An unreadable inline read, or
-inline comments that cannot be classified because the PR author is unreadable,
-defers the attempt: the delayed-review failure class — a hand-out with a
-no-body placeholder, or a disposition over findings never evaluated — stays
-closed.
+ingestion-shaped body (`path:line — body`) the stored feedback already
+carries is not added again. A stored entry that merely repeats the comment's
+text does not cover it: it may be a review body, or a comment anchored
+somewhere else, and it carries no anchor of its own. Two comments with the
+same text on different files therefore both reach the worker, each with its
+own anchor. An unreadable inline read, or inline comments that cannot be
+classified because the PR author is unreadable, defers the attempt: the
+delayed-review failure class — a hand-out with a no-body placeholder, or a
+disposition over findings never evaluated — stays closed.
 
 The gate applies to the ordinary fix lanes. The mechanical REBASE lane is
 not gated: its work item is derived live by its executor, and its model-phase

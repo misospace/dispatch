@@ -406,15 +406,21 @@ export function decideSuccessorReconciliation(
   }
 
   // Same dedup principle as the review pass: deduplicate against what the
-  // worker ACTUALLY RECEIVES. A comment whose body (or the ingestion-shaped
-  // `path:line — body` feedback entry) is already stored is not re-added.
+  // worker ACTUALLY RECEIVES. A comment whose INGESTION-SHAPED body
+  // (`path:line — body`) is already stored is not re-added.
+  //
+  // #1922 review: a RAW body match is not coverage. It proves only that some
+  // stored entry carries the same text — a review body, or a comment anchored
+  // somewhere else — not that the entry carries THIS comment. Two comments
+  // with identical text on different files then lost the second comment's
+  // anchor: the worker never learned where the second finding lives. The
+  // coverage test therefore matches the location-preserving shape only.
   for (const comment of outstandingInline) {
-    const body = (comment.body ?? "").trim();
     const ingested = ingestedInlineFeedbackBody(comment).trim();
     const covered = recordedFeedback.some((entry) => {
       const text = (entry ?? "").trim();
       if (!text) return false;
-      return text === body || text === ingested;
+      return text === ingested;
     });
     if (covered) continue;
     additionalFindings.push(buildInlineFindingText(comment));
@@ -541,6 +547,46 @@ function toSuccessorLiveInlineComment(comment: PullRequestReviewComment): Succes
 }
 
 /**
+ * One live head read through the configured forge capability. Null means the
+ * forge could not be read — an unreadable fact, never a resolution.
+ */
+async function readLiveHeadSha(repo: string, pr: number, label: string): Promise<string | null> {
+  try {
+    return await fetchPullRequestHeadSha(repo, pr);
+  } catch (error) {
+    console.warn(
+      `[pr-fix-queue] successor ${label} read failed for ${repo}#${pr}:`,
+      error instanceof Error ? error.message : error,
+    );
+    return null;
+  }
+}
+
+/**
+ * The deferral a moving or unverifiable head produces: the row keeps its
+ * work, no attempt is consumed, and the next poll re-reads the live state.
+ */
+function deferForUnstableHead(
+  item: SuccessorReconciliationItem,
+  verified: string | null,
+  rechecked: string | null,
+  phase: string,
+): SuccessorReconciliationDecision {
+  return {
+    outcome: "defer",
+    reason:
+      rechecked === null
+        ? `The PR head could not be re-verified after the ${phase}; the successor attempt defers until the live head is stable (#1922).`
+        : `The PR head moved during the ${phase} (${verified} -> ${rechecked}); the successor attempt defers until the live head is stable (#1922).`,
+    findings: dedupeFindings(item.feedback ?? []),
+    additionalFindings: [],
+    verifiedHeadSha: null,
+    staleBaseline: true,
+    evidenceSequence: null,
+  };
+}
+
+/**
  * The IO adapter: read the live head, the live reviews, the live inline
  * comments (+ their thread states and the PR author when comments exist), and
  * the durable review-evidence ledger rows, then decide. Every forge read goes
@@ -555,16 +601,7 @@ export async function reconcileSuccessorEvidence(
   client: PrFixQueueClient,
   item: SuccessorReconciliationItem,
 ): Promise<SuccessorReconciliationDecision> {
-  let liveHeadSha: string | null = null;
-  try {
-    liveHeadSha = await fetchPullRequestHeadSha(item.repo, item.pr);
-  } catch (error) {
-    console.warn(
-      `[pr-fix-queue] successor head read failed for ${item.repo}#${item.pr}:`,
-      error instanceof Error ? error.message : error,
-    );
-    liveHeadSha = null;
-  }
+  let liveHeadSha: string | null = await readLiveHeadSha(item.repo, item.pr, "head");
 
   let liveReviews: SuccessorLiveReview[] | null = null;
   try {
@@ -582,29 +619,12 @@ export async function reconcileSuccessorEvidence(
   // during the review read leaves the first head stale; issuance on it would
   // anchor the baseline to a pre-push commit and the FIXED guard would accept
   // a push that never happened. An unreadable recheck also defers — an
-  // unverifiable head is never a resolution.
+  // unverifiable head is never a resolution. This is the EARLY exit: it skips
+  // the inline reads below when the head has already moved.
   if (liveHeadSha !== null && liveReviews !== null) {
-    let recheckedHeadSha: string | null = null;
-    try {
-      recheckedHeadSha = await fetchPullRequestHeadSha(item.repo, item.pr);
-    } catch (error) {
-      console.warn(
-        `[pr-fix-queue] successor head recheck failed for ${item.repo}#${item.pr}:`,
-        error instanceof Error ? error.message : error,
-      );
-    }
+    const recheckedHeadSha = await readLiveHeadSha(item.repo, item.pr, "head recheck");
     if (recheckedHeadSha !== liveHeadSha) {
-      return {
-        outcome: "defer",
-        reason: recheckedHeadSha === null
-          ? `The PR head could not be re-verified after the review read; the successor attempt defers until the live head is stable (#1922).`
-          : `The PR head moved during the review read (${liveHeadSha} -> ${recheckedHeadSha}); the successor attempt defers until the live head is stable (#1922).`,
-        findings: dedupeFindings(item.feedback ?? []),
-        additionalFindings: [],
-        verifiedHeadSha: null,
-        staleBaseline: true,
-        evidenceSequence: null,
-      };
+      return deferForUnstableHead(item, liveHeadSha, recheckedHeadSha, "review read");
     }
   }
 
@@ -636,6 +656,23 @@ export async function reconcileSuccessorEvidence(
       prAuthorLogin = detail?.author ?? null;
     } else {
       liveThreadStates = new Map();
+    }
+  }
+
+  // #1922 review: the FINAL head verification, after the COMPLETE evidence
+  // scan. The early recheck above runs before the inline comment, thread
+  // state, and PR detail reads, so a push that lands during those reads left
+  // the verified head stale: the hand-out would anchor the baseline to a
+  // pre-push commit, the queue-head pins would not see the forge-only change
+  // (sync had not moved the row), and the previous push could satisfy the
+  // successor's FIXED publication guard. The head is verified once more after
+  // the last read, so the decision is made on the head the evidence was read
+  // at — and an unverifiable recheck defers (an unreadable fact is never a
+  // resolution).
+  if (liveHeadSha !== null && liveReviews !== null && liveInlineComments !== null) {
+    const finalHeadSha = await readLiveHeadSha(item.repo, item.pr, "final head recheck");
+    if (finalHeadSha !== liveHeadSha) {
+      return deferForUnstableHead(item, liveHeadSha, finalHeadSha, "inline evidence read");
     }
   }
 
