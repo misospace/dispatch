@@ -350,11 +350,14 @@ describe("decideSuccessorReconciliation (#1922)", () => {
   it("#1922 review: disposes when feedback is covered by feedback-producing ledger identities", () => {
     // A CHANGES_REQUESTED review produced one feedback body and its ledger
     // identity carries `state=changes_requested` in the version, so the single
-    // feedback entry is covered by a feedback-producing identity.
+    // feedback entry is covered by a feedback-producing identity. The body is
+    // BOUND to that identity's evidence key, which is what proves per-body
+    // coverage (#1922 review).
     const decision = decideSuccessorReconciliation(
       input({
         reviewDriven: true,
         recordedFeedback: ["review finding"],
+        recordedFeedbackEvidence: ["review:acme/widgets#7:100"],
         recordedReviews: [
           { identity: "review:acme/widgets#7:100", kind: "review", actionable: false, version: "state=changes_requested|commit=abc" },
         ],
@@ -442,6 +445,7 @@ describe("decideSuccessorReconciliation (#1922)", () => {
       input({
         reviewDriven: true,
         recordedFeedback: ["machine finding from commented review"],
+        recordedFeedbackEvidence: ["review:acme/widgets#7:300"],
         recordedReviews: [
           {
             identity: "review:acme/widgets#7:300",
@@ -464,6 +468,7 @@ describe("decideSuccessorReconciliation (#1922)", () => {
       input({
         reviewDriven: true,
         recordedFeedback: ["inline comment finding"],
+        recordedFeedbackEvidence: ["review_comment:acme/widgets#7:400"],
         recordedReviews: [
           {
             identity: "review_comment:acme/widgets#7:400",
@@ -477,6 +482,53 @@ describe("decideSuccessorReconciliation (#1922)", () => {
     );
 
     expect(decision.outcome).toBe("dispose");
+  });
+
+  it("#1922 review: a dedup-collapsed body plus an unbound inline comment does not dispose despite matching counts", () => {
+    // The exact attack from the review. Two cleared feedback-producing review
+    // identities collapse onto ONE stored body (enqueue dedups identical
+    // bodies), while an actionable inline comment whose thread state was
+    // unreadable — enqueued WITHOUT a ledger row of its own — adds a SECOND
+    // body. The raw counts match (2 feedback = 2 feedback-producing
+    // identities), so the count guard alone would dispose. But the inline
+    // body is bound to a key with no durable ledger row, so per-body coverage
+    // cannot be proven and the row keeps its work (fail closed).
+    const decision = decideSuccessorReconciliation(
+      input({
+        reviewDriven: true,
+        recordedFeedback: ["Please fix the flaky test", "inline comment finding"],
+        recordedFeedbackEvidence: ["review:acme/widgets#7:100", "review_comment:acme/widgets#7:999"],
+        recordedReviews: [
+          { identity: "review:acme/widgets#7:100", kind: "review", actionable: true, version: "state=changes_requested|commit=abc" },
+          { identity: "review:acme/widgets#7:200", kind: "review", actionable: false, version: "state=changes_requested|commit=abc" },
+        ],
+        liveReviews: [
+          liveReview({ id: "100" }),
+          liveReview({ id: "200", state: "APPROVED", submittedAt: "2026-10-08T11:00:00Z" }),
+        ],
+      }),
+    );
+
+    expect(decision.outcome, "the unbound inline comment keeps the row").toBe("issue");
+  });
+
+  it("#1922 review: an unbound feedback body (legacy row) does not dispose", () => {
+    // A legacy row stored feedback bodies before evidence-key bindings
+    // existed, so the bodies are unbound (empty/missing). Per-body coverage
+    // cannot be proven, so the row keeps its work even when every ledger
+    // identity is cleared.
+    const decision = decideSuccessorReconciliation(
+      input({
+        reviewDriven: true,
+        recordedFeedback: ["review finding"],
+        recordedReviews: [
+          { identity: "review:acme/widgets#7:100", kind: "review", actionable: false, version: "state=changes_requested|commit=abc" },
+        ],
+        liveReviews: [],
+      }),
+    );
+
+    expect(decision.outcome, "unbound bodies keep the row").toBe("issue");
   });
 });
 

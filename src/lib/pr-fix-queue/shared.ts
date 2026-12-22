@@ -97,6 +97,8 @@ export function normalizeFeedbackPublishers(
  * `uniqueAppend`'s dedupe-and-cap semantics on BOTH arrays so the pair can
  * never drift out of index alignment. A body already stored is not re-published
  * (its first recorded publisher stands); the cap evicts the oldest pair.
+ * `appended` reports whether the body was newly stored (a dedupe hit keeps
+ * the first binding), so an index-aligned provenance array can follow.
  */
 export function appendFeedbackWithPublisher(
   feedback: readonly string[],
@@ -104,15 +106,57 @@ export function appendFeedbackWithPublisher(
   body: string,
   publisher: string | null | undefined,
   maxItems: number,
-): { feedback: string[]; feedbackPublishers: string[] } {
+): { feedback: string[]; feedbackPublishers: string[]; appended: boolean } {
   const aligned = normalizeFeedbackPublishers(publishers, feedback.length);
   if (feedback.includes(body)) {
-    return { feedback: feedback.slice(-maxItems), feedbackPublishers: aligned.slice(-maxItems) };
+    return { feedback: feedback.slice(-maxItems), feedbackPublishers: aligned.slice(-maxItems), appended: false };
   }
   return {
     feedback: [...feedback, body].slice(-maxItems),
     feedbackPublishers: [...aligned, typeof publisher === "string" ? publisher.trim() : ""].slice(-maxItems),
+    appended: true,
   };
+}
+
+/**
+ * Normalize the stored evidence-key binding of a feedback array to EXACTLY
+ * its length, mirroring `normalizeFeedbackPublishers`: entry `i` records the
+ * evidence key that produced `feedback[i]` (`""` = unrecorded — a legacy row,
+ * a dispatch-generated instruction wall, or an enqueue with no evidence
+ * identity). Shorter arrays pad with `""` (unbound); a longer one is
+ * truncated defensively.
+ */
+export function normalizeFeedbackEvidenceKeys(
+  keys: readonly (string | null | undefined)[] | null | undefined,
+  feedbackLength: number,
+): string[] {
+  const source = Array.isArray(keys) ? keys : [];
+  const next: string[] = [];
+  for (let index = 0; index < feedbackLength; index++) {
+    const entry = source[index];
+    next.push(typeof entry === "string" ? entry.trim() : "");
+  }
+  return next;
+}
+
+/**
+ * Follow a feedback append on the index-aligned evidence-key binding
+ * (#1922 review): the key is appended ONLY when the body was newly stored
+ * (a dedupe hit keeps the first binding, like the publisher provenance), and
+ * the cap evicts the oldest pair. `feedbackLengthBefore` is the stored
+ * feedback's length BEFORE the append decision.
+ */
+export function appendFeedbackEvidenceKey(
+  keys: readonly (string | null | undefined)[] | null | undefined,
+  feedbackLengthBefore: number,
+  bodyAppended: boolean,
+  evidenceKey: string | null | undefined,
+  maxItems: number,
+): string[] {
+  const aligned = normalizeFeedbackEvidenceKeys(keys, feedbackLengthBefore);
+  if (!bodyAppended) return aligned.slice(-maxItems);
+  const key = typeof evidenceKey === "string" ? evidenceKey.trim() : "";
+  return [...aligned, key].slice(-maxItems);
 }
 
 // ─── Durable evidence ledger helpers (#1249) ────────────────────────────────
