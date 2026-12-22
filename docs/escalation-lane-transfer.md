@@ -306,6 +306,18 @@ the original worker its live label would justify re-running the stale brief
  epoch and retires nothing, and an APPLIED row's owner already carries its
  terminal completion, so a replacement over an applied row retires nothing.
 
+ The transfer RE-READS the report's stored answer under the issue guard before
+ it starts anything (#1918 review). The report route reads that dedupe row
+ BEFORE it calls the transfer, and a NEWER same-identity escalation can
+ supersede this report in between: the newer report retires this report's key
+ with the terminal `superseded`, and the older duplicate — whose route read a
+ null result — would then find the newer APPLIED row (a DIFFERENT report epoch,
+ so no replay), still see its own live `agent/<name>` label, and replace the
+ newer hand-off with its stale brief. The recheck runs where the superseding
+ transfer committed, under the same guard, and replays the terminal answer
+ instead of starting a transfer. Only a TERMINAL answer is replayed: a
+ retryable result (a failed attempt) leaves the transfer free to run.
+
 Replay is scoped to the epoch, NOT to the brief text: the same question
 re-escalated under a FRESH key (the operator gave the item back to the
 original worker and the worker escalated again) is a NEW transfer, with a new
@@ -412,7 +424,8 @@ DESTINATION IDENTITY.
 
 An assignment change by ANYONE ELSE ends the hand-off instead of consuming it
 (#1918 review). Every authoritative assignment path through Dispatch — claim,
-unclaim, unassign, the assign action, and the operator work reassign — records
+unclaim, unassign, the assign action, the operator work reassign, and the
+generic label routes that clear an `agent/*` label — records
 the change against an unconsumed hand-off: a claim or assign by an agent other
 than the destination identity, or the removal of the destination's own
 `agent/*` label, marks a PENDING row REVOKED and strips deliverability from an
@@ -452,6 +465,17 @@ on that flag would strand the hand-off behind the destination's own force-claim
 — every retry refusing while the row's flag keeps the brief undeliverable. A
 destination lease whose label the forge does not carry is not addressed to the
 escalation, and stays foreign.
+
+Deliverability is proven against the LIVE label set, not against the row's
+`incomingApplied` flag alone (#1918 review). The flag says the destination's
+label LANDED; it does not say the label is still there. A removal that never
+went through Dispatch's assignment paths — a label cleared on the forge, or a
+removal route that did not invalidate the row — would otherwise leave every
+later poll offering the old brief as actionable, and the destination would act
+on an issue that is not its own. A hand-off whose destination no longer holds
+the issue is invalidated (recorded like every other assignment change) and is
+not delivered; a live read that FAILS defers exactly that issue, because a
+brief withheld for a proven lost assignment is lost for good.
 
 The brief is delivered to the escalation identity alone. The shared queue
 serves the items of other agents too (`includeClaimed=true` returns them
@@ -558,6 +582,9 @@ The transfer refuses rather than half-applies:
 | The process died after the add was ATTEMPTED but before it landed | the retry re-adds the destination label, then performs the removal it still owes — the add runs before any removal, so the source label is still live and the unfinished add is this transfer's own work, never a strand |
 | The escalation brief cannot be loaded for an issue | the issue is deferred for that poll (`escalationDeferral`), and no brief is delivered for it |
 | The hand-off read fails, so the affected set is unknown | the poll dispatches no issue work at all for that identity (`escalationDeferral`) |
+| The destination no longer holds the issue (the live labels do not carry its `agent/<identity>` label) | the hand-off is invalidated where the change is observed and the brief is not delivered — a destination is never handed a decision for an issue that is not its own |
+| The live labels of a deliverable hand-off cannot be read | that issue alone is deferred for the poll (`escalationDeferral`); the rest of the poll keeps serving |
+| The report's stored terminal answer (`applied`, `assignment-revoked`, `superseded`) is found when the transfer starts | the answer replays and no transfer starts — the retry never replaces a newer hand-off with its stale brief |
 
 A refused transfer never fails the report: the run stays recorded and the
 response carries the refusal in `escalationTransfer`. A report whose key was
