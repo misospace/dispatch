@@ -82,6 +82,9 @@ export interface SuccessorReconciliationInput {
   liveHeadSha: string | null;
   /** The PR's live reviews; null means the forge could not be read. */
   liveReviews: readonly SuccessorLiveReview[] | null;
+  /** The row's current durable-ledger sequence (#1249); carried into the
+   * settlement predicate so new evidence in the read→write gap no-ops. */
+  evidenceSequence?: number | null;
 }
 
 export interface SuccessorReconciliationDecision {
@@ -96,6 +99,9 @@ export interface SuccessorReconciliationDecision {
   verifiedHeadSha: string | null;
   /** Whether the recorded attempt baseline differs from the verified head. */
   staleBaseline: boolean;
+  /** The durable-ledger sequence the decision was made on; null when unreadable.
+   * Carried into the settlement predicate so new evidence in the gap no-ops. */
+  evidenceSequence: number | null;
 }
 
 /** The row projection the IO adapter reads. */
@@ -110,6 +116,9 @@ export interface SuccessorReconciliationItem {
   fixType?: string | null;
   /** The persisted DISPATCHED lane, when the generation was already handed out. */
   attemptType?: string | null;
+  /** The row's current durable-ledger sequence (#1249); carried into the
+   * settlement predicate so new evidence in the read→write gap no-ops. */
+  evidenceSequence?: number | null;
 }
 
 function normState(value: string | null | undefined): string {
@@ -191,6 +200,7 @@ export function decideSuccessorReconciliation(
       additionalFindings: [],
       verifiedHeadSha: null,
       staleBaseline: true,
+      evidenceSequence: input.evidenceSequence ?? null,
     };
   }
 
@@ -202,6 +212,7 @@ export function decideSuccessorReconciliation(
       additionalFindings: [],
       verifiedHeadSha: liveHead,
       staleBaseline: attemptBaseline !== liveHead,
+      evidenceSequence: input.evidenceSequence ?? null,
     };
   }
 
@@ -241,9 +252,17 @@ export function decideSuccessorReconciliation(
   // The verdict must be `cleared`: an identity that could not be evaluated
   // leaves the verdict `unknown`, and an unevaluated finding is not a resolved
   // one — the row keeps its work.
+  //
+  // #1922 review: a nonempty ledger with all entries cleared does NOT prove
+  // that all queued feedback is cleared. Ingestion can queue an actionable
+  // inline review comment without writing a ledger row when its thread state
+  // is unreadable, and this gate fetches review summaries, not inline threads.
+  // When the row carries more feedback entries than ledger rows, some feedback
+  // has no ledger entry and cannot be proven resolved — the row keeps its work.
   const nothingRemains =
     input.reviewDriven &&
     input.recordedReviews.length > 0 &&
+    input.recordedFeedback.length <= input.recordedReviews.length &&
     reconciliation.verdict === "cleared" &&
     standing.length === 0 &&
     outstanding.length === 0;
@@ -259,6 +278,7 @@ export function decideSuccessorReconciliation(
       additionalFindings,
       verifiedHeadSha: liveHead,
       staleBaseline,
+      evidenceSequence: input.evidenceSequence ?? null,
     };
   }
 
@@ -276,6 +296,7 @@ export function decideSuccessorReconciliation(
     additionalFindings,
     verifiedHeadSha: liveHead,
     staleBaseline,
+    evidenceSequence: input.evidenceSequence ?? null,
   };
 }
 
@@ -353,6 +374,7 @@ export async function reconcileSuccessorEvidence(
         additionalFindings: [],
         verifiedHeadSha: null,
         staleBaseline: true,
+        evidenceSequence: null,
       };
     }
   }
@@ -367,5 +389,6 @@ export async function reconcileSuccessorEvidence(
     reviewDriven: normalizePrFixType(item.attemptType ?? item.fixType) === "REVIEW_FEEDBACK",
     liveHeadSha,
     liveReviews,
+    evidenceSequence: item.evidenceSequence ?? null,
   });
 }
