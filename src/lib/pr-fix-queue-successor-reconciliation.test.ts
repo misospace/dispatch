@@ -735,7 +735,12 @@ describe("decideSuccessorReconciliation (#1922)", () => {
     expect(decision.additionalFindings, "the ingestion-shaped body covers the comment").toHaveLength(0);
   });
 
-  it("#1922 review: does not re-add an inline comment whose raw body is stored", () => {
+  it("#1922 review: a raw body alone does not cover an anchored comment", () => {
+    // #1922 review: a stored entry that merely repeats the comment's TEXT is
+    // not coverage — it may be a review body, or a comment anchored
+    // elsewhere. Matching it drops the comment's anchor from the hand-out, so
+    // the worker never learns where the finding lives. The coverage test
+    // matches the ingestion-shaped body, which preserves the anchor.
     const decision = decideSuccessorReconciliation(
       input({
         recordedFeedback: ["Anchor this finding on the exact line"],
@@ -744,7 +749,43 @@ describe("decideSuccessorReconciliation (#1922)", () => {
       }),
     );
 
+    expect(decision.additionalFindings).toHaveLength(1);
+    expect(decision.additionalFindings[0]).toContain("Inline review comment 500");
+    expect(decision.additionalFindings[0]).toContain("src/flaky.ts:42");
+  });
+
+  it("#1922 review: an unanchored comment is covered by the body it stores", () => {
+    // Ingestion stores an unanchored comment as its raw body, so that shape
+    // IS its ingestion-shaped body and covers it.
+    const decision = decideSuccessorReconciliation(
+      input({
+        recordedFeedback: ["Anchor this finding on the exact line"],
+        liveInlineComments: [inlineComment({ path: null, line: null })],
+        liveThreadStates: openThreads("500"),
+      }),
+    );
+
     expect(decision.additionalFindings).toHaveLength(0);
+  });
+
+  it("#1922 review: identical comments on different files keep both anchors", () => {
+    // Two reviewers' comments with the same text on different files: the
+    // stored entry covers only the first one, and the second comment joins
+    // the hand-out with its own anchor.
+    const decision = decideSuccessorReconciliation(
+      input({
+        recordedFeedback: ["src/flaky.ts:42 — Anchor this finding on the exact line"],
+        liveInlineComments: [
+          inlineComment({ id: "500" }),
+          inlineComment({ id: "501", path: "src/other.ts", line: 7 }),
+        ],
+        liveThreadStates: openThreads("500", "501"),
+      }),
+    );
+
+    expect(decision.additionalFindings).toHaveLength(1);
+    expect(decision.additionalFindings[0]).toContain("Inline review comment 501");
+    expect(decision.additionalFindings[0]).toContain("src/other.ts:7");
   });
 
   // ── #1922 review (round 4): full finding delivery ───────────────────────
@@ -1020,5 +1061,57 @@ describe("reconcileSuccessorEvidence (#1922)", () => {
     expect(
       decision.additionalFindings.some((finding) => finding.startsWith("Inline review comment 501")),
     ).toBe(true);
+  });
+
+  it("#1922 review: defers when the head moves during the inline evidence scan", async () => {
+    // The first two head reads agree (the early recheck after the review
+    // read), then a push lands while the inline comments, thread states, and
+    // PR details are read. The verified head is now stale: issuing on it
+    // would anchor the baseline to a pre-push commit and let the previous
+    // push satisfy the successor's FIXED guard. The final recheck defers.
+    mocks.reviewComments.mockResolvedValue([
+      { id: "500", user: "reviewer", body: "Anchor this finding", path: "src/flaky.ts", line: 42 },
+    ]);
+    mocks.threadStates.mockResolvedValue(new Map([["500", { resolved: false, outdated: false }]]));
+    const NEW_HEAD = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let headReadCount = 0;
+    mocks.headSha.mockImplementation(async () => {
+      headReadCount += 1;
+      return headReadCount < 3 ? LIVE_HEAD : NEW_HEAD;
+    });
+
+    const decision = await reconcileSuccessorEvidence(makeClient(), {
+      id: "prfix-1",
+      repo: "acme/widgets",
+      pr: 7,
+      attemptHeadSha: OLD_HEAD,
+      fixType: "REVIEW_FEEDBACK",
+    });
+
+    expect(decision.outcome).toBe("defer");
+    expect(decision.reason).toContain("moved during the inline evidence read");
+    expect(decision.verifiedHeadSha).toBeNull();
+  });
+
+  it("#1922 review: defers when the final head recheck fails", async () => {
+    // The head cannot be verified as stable after the evidence scan, so the
+    // decision cannot be made on a known head: defer.
+    let headReadCount = 0;
+    mocks.headSha.mockImplementation(async () => {
+      headReadCount += 1;
+      if (headReadCount < 3) return LIVE_HEAD;
+      throw new Error("forge unavailable");
+    });
+
+    const decision = await reconcileSuccessorEvidence(makeClient(), {
+      id: "prfix-1",
+      repo: "acme/widgets",
+      pr: 7,
+      attemptHeadSha: OLD_HEAD,
+      fixType: "REVIEW_FEEDBACK",
+    });
+
+    expect(decision.outcome).toBe("defer");
+    expect(decision.reason).toContain("could not be re-verified");
   });
 });
