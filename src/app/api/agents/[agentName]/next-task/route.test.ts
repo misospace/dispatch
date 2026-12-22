@@ -5472,7 +5472,37 @@ describe("GET next-task escalation-brief delivery", () => {
 
     expect(body.type).toBe("followup-pr");
     expect(body.pullRequest.number).toBe(12);
+    expect(body.issue.number).toBe(42);
     expect(body.escalation).toEqual(BRIEF);
+  });
+
+  it("defers a confirmed relink onto a pending transfer", async () => {
+    liveHandoff({ state: "pending", identity: "someone-else" });
+    mocks.issueFindMany.mockResolvedValue([independentIssue(42)]);
+    prFixStore([queueRow(12, "QUEUED", { issue: 43 })]);
+    mocks.prFixFindUnique.mockResolvedValue(queueRow(12, "QUEUED", { issue: 42 }));
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.prFixItem).toBeUndefined();
+    expect(body.escalation).toBeUndefined();
+    expect(body.pendingEscalations).toBeUndefined();
+  });
+
+  it("defers a linked PR hand-out for a pending transfer without leaking the brief", async () => {
+    liveHandoff({ state: "pending", identity: "someone-else" });
+    mocks.issueFindMany.mockResolvedValue([independentIssue(42)]);
+    const queued = queueRow(12, "QUEUED");
+    prFixStore([queued]);
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.prFixItem).toBeUndefined();
+    expect(body.escalation).toBeUndefined();
+    expect(body.pendingEscalations).toBeUndefined();
+    expect(queued.agentHandouts).toEqual([]);
   });
 
   it("dispatches no PR-fix work when the hand-off read fails", async () => {
@@ -5499,7 +5529,7 @@ describe("GET next-task escalation-brief delivery", () => {
 
     expect(body.type).toBe("idle");
     expect(body.reason).toContain("escalation brief could not be loaded");
-    expect(body.reason).toContain("no issue work");
+    expect(body.reason).toContain("no issue or PR-fix work");
     expect(body.escalationDeferral).toEqual({
       scope: "all",
       issues: [],

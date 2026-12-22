@@ -100,6 +100,10 @@ It does not advance a generation or increment `fixAttempts`.
 A keyed retry replays the terminal result stored on its report dedupe row.
 A matching pending hand-off resumes with its persisted brief and destination.
 A pending report without a usable key match returns `issue-busy`.
+Infrastructure and label-write failures return HTTP 503.
+Other nonterminal refusals return HTTP 409.
+Retry the report with the same idempotency key to resume the pending row.
+The terminal epoch results `assignment-revoked` and `superseded` return HTTP 200 with `escalationTransfer.applied: false`.
 A new keyed epoch can replace an older pending epoch only when the old destination label is absent.
 
 If the atomic label write landed before the process stopped, a retry can finish the local mirror.
@@ -108,8 +112,8 @@ A retry with the source label still present repeats the atomic label write.
 Recovery finalization uses the fenced transaction.
 
 A destination cannot claim a pending hand-off.
-The claim returns HTTP 409 while recovery is unfinished.
-Only an applied hand-off can be consumed by the claim of the destination.
+The claim returns HTTP 409 until recovery finishes.
+Only an applied hand-off can be consumed by the destination.
 
 ## Brief delivery
 
@@ -119,13 +123,21 @@ The matching implement or PR hand-out carries the brief in `escalation`.
 An idle response carries the oldest brief in `escalation` and all deliverable briefs in `pendingEscalations`.
 Idle and rebase-only responses use this same delivery path.
 Unrelated non-idle hand-outs do not carry the pending list.
-The destination claim consumes the hand-off and stops later delivery.
+The destination must echo the exact stored brief in `escalationBrief` on the claim.
+The echo must contain the target, decision, alternatives, and any evidence or completed-work text.
+A claim without an exact echo returns HTTP 409 before any lease or label write.
+A client that cannot echo the brief cannot complete the transfer.
+Dispatch keeps the hand-off available instead of silently discarding the brief.
+Consumption and invalidation use the hand-off row ID and `updatedAt` version checked before the claim.
 
-A pending hand-off, a malformed brief, or an unreadable live assignment defers the affected issue.
+A pending hand-off defers the affected issue and its linked PR-fix work for every poller.
+This includes rebase-only polls.
+Brief delivery remains scoped to the destination identity.
+A malformed brief or an unreadable live assignment defers the affected issue and its linked work.
 For an applied hand-off, a missing destination assignment revokes the hand-off when invalidation succeeds.
 A done or blocked issue also revokes the hand-off when invalidation succeeds.
 A pending hand-off stays deferred until recovery finishes or the assignment changes.
-A failed hand-off read fails closed for issue dispatch on that poll.
+A failed hand-off read fails closed: the poll dispatches no issue or PR-fix work.
 
 ## Assignment changes
 

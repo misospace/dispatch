@@ -369,6 +369,23 @@ function isUniqueViolation(error: unknown): boolean {
   return error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002";
 }
 
+// Only applied and terminal epoch results are final. Every other negative
+// result is re-derived by a retry.
+function escalationTransferRetryStatus(
+  result: EscalationTransferResult | undefined,
+): 409 | 503 | null {
+  if (!result || result.applied) return null;
+  if (result.reason === "assignment-revoked" || result.reason === "superseded") return null;
+  if (
+    result.reason === "live-labels-unavailable" ||
+    result.reason === "transfer-failed" ||
+    result.reason === "github-label-write-failed"
+  ) {
+    return 503;
+  }
+  return 409;
+}
+
 export async function POST(
   request: Request,
   { params }: { params: Promise<{ agentName: string }> },
@@ -1050,6 +1067,13 @@ export async function POST(
           where: { agentName_idempotencyKey: { agentName, idempotencyKey } },
           data: { escalationTransfer: escalationTransfer as unknown as Prisma.InputJsonValue },
         });
+      }
+      const retryStatus = escalationTransferRetryStatus(escalationTransfer);
+      if (retryStatus) {
+        return errorResponse(
+          `Escalation transfer did not complete (${escalationTransfer?.reason ?? "unknown"}); retry the report`,
+          retryStatus,
+        );
       }
     }
 

@@ -17,12 +17,17 @@ import { supersedeOwnershipReleaseIntent } from "@/lib/ownership-reconciliation"
 import { clearNoPrConclusionPark, getLiveNoPrConclusion, getNoPrConclusionMode } from "@/lib/no-pr-conclusion";
 import { clearBlockedExternalPark, getBlockedExternalParkMode, getLiveBlockedExternalPark } from "@/lib/blocked-external-park";
 import {
+  hasValidEscalationHandoffVersion,
   invalidateEscalationHandoffOnAssignmentChange,
+  isEscalationHandoffClaimAcknowledged,
   markEscalationHandoffConsumed,
+  readEscalationHandoff,
   type EscalationHandoffClient,
+  type EscalationHandoffRow,
 } from "@/lib/escalation-handoff";
 import { isIssueExcludedByLabels } from "@/lib/issue-filters";
 import { parseExcludedLabels } from "@/lib/config";
+import { parseEscalationBrief, type EscalationBrief } from "@/lib/escalation-outcome";
 
 const IN_PROGRESS_STATUS = "status/in-progress";
 const RATE_LIMIT = { limit: 30, windowMs: 10_000 };
@@ -66,6 +71,14 @@ export async function POST(request: Request) {
     const scopeError = await enforceWorkerAgentScope(auth, agentName);
     if (scopeError) return scopeError;
 
+    let escalationBrief: EscalationBrief | null = null;
+    const rawEscalationBrief = parsed.body.escalationBrief;
+    if (rawEscalationBrief !== undefined && rawEscalationBrief !== null) {
+      const parsedBrief = parseEscalationBrief(rawEscalationBrief);
+      if (!parsedBrief.ok) return errorResponse(parsedBrief.reason, 400);
+      escalationBrief = parsedBrief.brief;
+    }
+
     // The audit actor is the immutable token-derived identity for a bound
     // worker; operators/maintainers keep the body-supplied agent name.
     const actor = getAuthorizedActor(auth, request, agentName);
@@ -98,6 +111,7 @@ export async function POST(request: Request) {
     // guard posture defers to (#1254). Automation never overrides.
     const guarded = await withIssueMutationGuard({ issueId: issueId as string, operation: "claim", agentName, override: force === true }, async (_tx, { resuming, runFencedRemoteWrite }) => {
     let remoteStarted = false;
+    let observedEscalationHandoff: EscalationHandoffRow | null = null;
     const value = await (async (): Promise<Response> => {
     // Fetch the issue from the local database to check its state and current labels
     const issue = await prisma.issue.findUnique({
@@ -243,22 +257,34 @@ export async function POST(request: Request) {
       return errorResponse("Cannot claim a done issue", 400);
     }
 
-    if (force !== true) {
-      try {
-        const handoff = await prisma.escalationHandoff.findUnique({
-          where: { issueId: issueId as string },
-          select: { identity: true, state: true, consumedAt: true },
-        });
+    try {
+      observedEscalationHandoff = await readEscalationHandoff(
+        prisma as unknown as EscalationHandoffClient,
+        issueId as string,
+      );
+      const handoff = observedEscalationHandoff;
+      if (handoff && handoff.consumedAt == null && handoff.state !== "revoked") {
         if (
-          handoff?.state === "pending" &&
-          handoff.consumedAt === null &&
-          handoff.identity === agentName
+          !hasValidEscalationHandoffVersion(handoff) ||
+          (handoff.state !== "pending" && handoff.state !== "applied")
         ) {
-          return errorResponse("Escalation transfer is still recovering; retry shortly", 409);
+          return errorResponse("Escalation hand-off state could not be verified; retry shortly", 409);
         }
-      } catch (error) {
-        if ((error as { code?: string })?.code !== "P2021") throw error;
+        if (handoff.identity === agentName) {
+          if (handoff.state === "pending") {
+            return errorResponse("Escalation transfer is still recovering; retry shortly", 409);
+          }
+          if (!isEscalationHandoffClaimAcknowledged(handoff, agentName, escalationBrief)) {
+            return errorResponse(
+              "Escalation brief acknowledgment required; claim again with the exact escalationBrief from the task",
+              409,
+            );
+          }
+        }
       }
+    } catch (error) {
+      if ((error as { code?: string })?.code !== "P2021") throw error;
+      observedEscalationHandoff = null;
     }
 
     const alreadyOwned = liveLabels.includes(`${AGENT_PREFIX}${agentName}`);
@@ -518,30 +544,24 @@ export async function POST(request: Request) {
         });
       });
 
-      // #1917: the escalation hand-off is consumed by the DESTINATION's
-      // claim. The transfer already installed the destination's `agent/*`
-      // label, so this claim moves neither the label nor (usually) the
-      // status and the claim recorder emits no event — the brief would
-      // otherwise keep riding on every later poll of the destination. The
-      // mark is written after the claim commits and is a hint, not a gate: a
-      // failing mark never fails the claim.
-      await markEscalationHandoffConsumed(prisma as unknown as EscalationHandoffClient, {
-        issueId: issueId as string,
-        agentName,
-      });
-
-      // a claim by an agent other than the hand-off's
-      // destination identity takes the item away from the escalation it was
-      // authorized for, and the label snapshot the resume fence reads cannot
-      // tell that override from the transfer's own unfinished add. Record the
-      // change against the hand-off so the brief stops and the report retry
-      // refuses instead of reinstalling the destination's labels over it.
-      // The destination's own claim consumed the hand-off above, so it skips
-      // this mark; best-effort, like the consumption mark.
-      await invalidateEscalationHandoffOnAssignmentChange(
-        prisma as unknown as EscalationHandoffClient,
-        { issueId: issueId as string, grantedAgentName: agentName },
-      );
+      // #1917: use the row version checked before the claim for both writes.
+      // A foreign claim revokes that epoch; it cannot revoke a replacement.
+      if (observedEscalationHandoff) {
+        await markEscalationHandoffConsumed(prisma as unknown as EscalationHandoffClient, {
+          issueId: issueId as string,
+          agentName,
+          brief: escalationBrief,
+          expectedRow: observedEscalationHandoff,
+        });
+        await invalidateEscalationHandoffOnAssignmentChange(
+          prisma as unknown as EscalationHandoffClient,
+          {
+            issueId: issueId as string,
+            grantedAgentName: agentName,
+            expectedRow: observedEscalationHandoff,
+          },
+        );
+      }
 
       // #1506: a force-claim is the operator's deliberate override of a
       // terminal no-PR park, so it discharges the park — but only after the

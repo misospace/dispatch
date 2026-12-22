@@ -529,10 +529,10 @@ describe("fetchAgentQueueData — the escalation hand-off (#1917)", () => {
       { issueId: "escalated-issue", repoFullName: "org/repo", issueNumber: 42, escalation: brief },
     ]);
     expect(mocks.escalationHandoffFindMany.mock.calls[0][0].where).toMatchObject({
-      identity: "beta",
       consumedAt: null,
       state: { in: ["pending", "applied"] },
     });
+    expect(mocks.escalationHandoffFindMany.mock.calls[0][0].where.identity).toBeUndefined();
   });
 
   it("does not attach the brief to another identity", async () => {
@@ -571,6 +571,48 @@ describe("fetchAgentQueueData — the escalation hand-off (#1917)", () => {
 
     expect(result.escalations).toEqual([]);
     expect(result.rankedQueue).toEqual([]);
+    expect(result.escalationDeferral?.scope).toBe("issues");
+  });
+
+  it("defers a pending transfer for the source poller without delivering its brief", async () => {
+    escalationQueue();
+    mocks.escalationHandoffFindMany.mockResolvedValue([handoffRow({ state: "pending" })]);
+    mocks.getLiveIssueLabels.mockResolvedValue(["agent/alpha", "status/ready"]);
+
+    const result = await fetchAgentQueueData(params({ agentName: "alpha" }));
+
+    expect(result.escalations).toEqual([]);
+    expect(result.rankedQueue).toEqual([]);
+    expect(result.escalationDeferral).toEqual({
+      scope: "issues",
+      issues: [{ issueId: "escalated-issue", repoFullName: "org/repo", issueNumber: 42 }],
+    });
+    expect(mocks.getLiveIssueLabels).not.toHaveBeenCalled();
+  });
+
+  it("defers linked PR-fix work for a pending transfer from every poller", async () => {
+    escalationQueue();
+    mocks.listQueuedPrFixItems.mockResolvedValue([
+      { id: "linked", repo: "org/repo", issue: 42, type: "OTHER" },
+      { id: "other", repo: "org/repo", issue: 7, type: "OTHER" },
+    ]);
+    mocks.escalationHandoffFindMany.mockResolvedValue([handoffRow({ state: "pending" })]);
+
+    const result = await fetchAgentQueueData(params({ agentName: "alpha" }));
+
+    expect(result.prFixItems.map((item) => item.id)).toEqual(["other"]);
+    expect(result.rankedQueue).toEqual([]);
+  });
+
+  it("defers rebase-only PR-fix work for a pending hand-off", async () => {
+    mocks.listQueuedPrFixItems.mockResolvedValue([
+      { id: "rebase", repo: "org/repo", issue: 42, type: "REBASE", attemptType: null },
+    ]);
+    mocks.escalationHandoffFindMany.mockResolvedValue([handoffRow({ state: "pending" })]);
+
+    const result = await fetchAgentQueueData({ ...params({ agentName: "alpha" }), rebaseOnly: true });
+
+    expect(result.prFixItems).toEqual([]);
     expect(result.escalationDeferral?.scope).toBe("issues");
   });
 

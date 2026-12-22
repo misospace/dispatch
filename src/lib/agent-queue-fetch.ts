@@ -94,14 +94,15 @@ export interface AgentQueueFetchResult {
   /** Available lane ids for error messages */
   availableLanes: string[];
   /**
-   * Deliverable hand-offs addressed to the requesting identity. Load them by
-   * destination identity, independently of queue filtering. A matching
-   * hand-out or an idle response must still carry the brief.
+   * Deliverable hand-offs addressed to the requesting identity. Pending
+   * hand-offs defer their issue for every poller. Applied briefs stay scoped
+   * to their destination, independently of queue filtering.
    */
   escalations: PendingEscalation[];
   /**
-   * Issues whose briefs could not be loaded. Defer them instead of allowing
-   * a claim that would consume the hand-off without delivering its brief.
+   * Issues whose briefs could not be loaded or whose transfer is still
+   * pending. Defer them instead of allowing a claim that would consume the
+   * hand-off without delivering its brief.
    */
   escalationDeferral: EscalationDeferral | null;
 }
@@ -109,6 +110,21 @@ export interface AgentQueueFetchResult {
 export interface EscalationDeferral {
   scope: "issues" | "all";
   issues: { issueId: string; repoFullName: string; issueNumber: number }[];
+}
+
+function filterDeferredPrFixItems(
+  items: ReturnType<typeof toAgentQueuePrFixItem>[],
+  deferral: EscalationDeferral | null,
+): ReturnType<typeof toAgentQueuePrFixItem>[] {
+  if (deferral === null) return items;
+  if (deferral.scope === "all") return [];
+  const deferred = new Set(
+    deferral.issues.map((entry) => `${entry.repoFullName.trim().toLowerCase()}#${entry.issueNumber}`),
+  );
+  return items.filter((item) => {
+    if (item.issue == null || typeof item.repo !== "string") return true;
+    return !deferred.has(`${item.repo.trim().toLowerCase()}#${item.issue}`);
+  });
 }
 
 export interface PendingEscalation {
@@ -126,7 +142,6 @@ async function loadPendingEscalations(
   try {
     handoffs = await prisma.escalationHandoff.findMany({
       where: {
-        identity: requestingAgentName,
         consumedAt: null,
         state: { in: [ESCALATION_HANDOFF_PENDING, ESCALATION_HANDOFF_APPLIED] },
         issue: { state: "open", repository: { enabled: true } },
@@ -166,7 +181,13 @@ async function loadPendingEscalations(
   const pending: PendingEscalation[] = [];
   const deferred: typeof handoffs = [];
   for (const row of handoffs) {
-    if (row.identity !== requestingAgentName || row.consumedAt != null) continue;
+    if (row.consumedAt != null) continue;
+    if (row.identity !== requestingAgentName) {
+      // A pending epoch can still own the source assignment. Defer it for
+      // every poller, but never deliver its brief to another identity.
+      if (row.state === ESCALATION_HANDOFF_PENDING) deferred.push(row);
+      continue;
+    }
 
     let labels: string[];
     try {
@@ -324,8 +345,8 @@ export async function fetchAgentQueueData(
     const rebaseItems = rebaseItemsRaw.filter(
       (item) => normalizePrFixType(item.attemptType ?? item.type) === "REBASE",
     );
-    // Load destination briefs for idle delivery. Rebase-only serves no issue
-    // work, so its deferral is diagnostic only.
+    // Load destination briefs for idle delivery. Pending hand-offs also defer
+    // linked rebase items so this scope cannot bypass the brief contract.
     const escalationLoad = await loadPendingEscalations([], agentName);
     return {
       resolvedLane,
@@ -334,12 +355,12 @@ export async function fetchAgentQueueData(
       fullQueue: [],
       withheldQueue: [],
       admissionMode,
-      prFixItems: rebaseItems.map(toAgentQueuePrFixItem),
+      prFixItems: filterDeferredPrFixItems(
+        rebaseItems.map(toAgentQueuePrFixItem),
+        escalationLoad.deferral,
+      ),
       availableLanes,
       escalations: escalationLoad.escalations,
-      // The deferral rides the response for observability. It gates nothing
-      // here: rebase-only intake dispatches no issue work, so no issue can be
-      // claimed without its brief.
       escalationDeferral: escalationLoad.deferral,
     };
   }
@@ -465,8 +486,8 @@ export async function fetchAgentQueueData(
     },
   );
 
-  // Attach deliverable briefs before admission copies the queue items. The
-  // destination-scoped list also covers issues that queue filtering removes.
+  // Attach deliverable briefs before admission copies the queue items.
+  // Pending rows defer every poller; applied briefs stay destination-scoped.
   const escalationLoad = await loadPendingEscalations(rankedQueue, agentName);
   const escalations = escalationLoad.escalations;
   const escalationDeferral = escalationLoad.deferral;
@@ -503,7 +524,10 @@ export async function fetchAgentQueueData(
   const isWithheldByAnyPark = (item: { issueId?: string }): boolean =>
     isParkWithheld(item) || isBlockedWithheld(item);
 
-  const prFixItems = prFixItemsRaw.map(toAgentQueuePrFixItem);
+  const prFixItems = filterDeferredPrFixItems(
+    prFixItemsRaw.map(toAgentQueuePrFixItem),
+    escalationDeferral,
+  );
 
   if (admissionMode === "off") {
     const conclusionWithheld = dispatchQueue

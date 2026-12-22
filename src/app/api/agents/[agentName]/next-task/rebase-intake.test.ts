@@ -498,6 +498,21 @@ describe("rebase-only intake — the escalation brief still reaches the destinat
     expect(body.pendingEscalations).toBeUndefined();
   });
 
+  it("carries the brief on a linked rebase hand-out", async () => {
+    mocks.prFixRows.push(rebaseRow(41, { issue: 7 }));
+    mocks.escalationHandoffFindMany.mockResolvedValue([handoffRow()]);
+
+    const body = await (await poll(REBASE_ONLY)).json();
+
+    expect(body.type).toBe("followup-pr");
+    expect(body.issue.number).toBe(7);
+    expect(body.escalation).toMatchObject({
+      target: "design-review-lane",
+      identity: AGENT,
+      issueNumber: 7,
+    });
+  });
+
   it("never delivers another identity's brief", async () => {
     mocks.escalationHandoffFindMany.mockResolvedValue([handoffRow({ identity: "someone-else" })]);
 
@@ -507,23 +522,36 @@ describe("rebase-only intake — the escalation brief still reaches the destinat
     expect(body.pendingEscalations).toBeUndefined();
   });
 
-  it("still serves the rebase lane when the brief cannot be loaded", async () => {
-    // The brief's loss must not take the mechanical lane down with it: the
-    // rebase-only poll dispatches no issue work, so no issue can be claimed
-    // without its brief.
+  it("withholds a rebase hand-out when the brief cannot be loaded", async () => {
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     mocks.prFixRows.push(rebaseRow());
     mocks.escalationHandoffFindMany.mockRejectedValue(new Error("connection reset"));
 
     const body = await (await poll(REBASE_ONLY)).json();
 
-    expect(body.type).toBe("followup-pr");
+    expect(body.type).toBe("idle");
+    expect(body.prFixItem).toBeUndefined();
+    expect(mocks.prFixRows[0].agentHandouts).toEqual([]);
     expect(body.escalationDeferral).toEqual({
       scope: "all",
       issues: [],
       note: expect.stringContaining("escalation brief could not be loaded"),
     });
     warnSpy.mockRestore();
+  });
+
+  it("defers a linked rebase item for a pending hand-off without leaking its brief", async () => {
+    mocks.prFixRows.push(rebaseRow(41, { issue: 7 }));
+    mocks.escalationHandoffFindMany.mockResolvedValue([
+      handoffRow({ state: "pending", identity: "someone-else" }),
+    ]);
+
+    const body = await (await poll(REBASE_ONLY)).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.escalation).toBeUndefined();
+    expect(body.pendingEscalations).toBeUndefined();
+    expect(mocks.prFixRows[0].agentHandouts).toEqual([]);
   });
 });
 

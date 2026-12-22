@@ -152,6 +152,9 @@ It preserves unrelated labels and releases only the recorded source claim.
 A retry with a key replays the stored result.
 A matching pending hand-off resumes with its persisted brief and destination.
 An ambiguous pending report without a key returns `issue-busy`.
+Infrastructure and label-write failures return HTTP 503. Other nonterminal refusals return HTTP 409.
+Retry with the same idempotency key to resume the transfer.
+The terminal epoch results `assignment-revoked` and `superseded` return HTTP 200 with `escalationTransfer.applied: false`.
 The destination cannot claim the issue while the hand-off is pending.
 Only an applied hand-off is consumed by the claim.
 
@@ -159,7 +162,13 @@ The applied brief rides on the matching implement or PR hand-out.
 An idle response carries the oldest brief in `escalation` and all deliverable briefs in `pendingEscalations`.
 Idle and rebase-only responses use this path.
 Unrelated non-idle hand-outs do not carry the pending list.
-A pending, malformed, or unreadable hand-off defers the affected issue.
+The claim body must carry an `escalationBrief` that exactly matches the stored brief.
+A claim without an exact echo returns HTTP 409 before any lease or label write.
+Consumption and invalidation use the observed hand-off row ID and `updatedAt` version.
+A pending hand-off defers the affected issue and its linked PR-fix work for every poller, including rebase-only polls.
+Only the destination receives its brief.
+A malformed or unreadable hand-off defers the affected issue and its linked work.
+A failed hand-off read dispatches no issue or PR-fix work.
 Assignment changes revoke the active hand-off.
 The escalated outcome never creates a PR-fix item, advances a generation, spends `fixAttempts`, or parks the issue for a human.
 

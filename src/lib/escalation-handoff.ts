@@ -136,18 +136,55 @@ export async function writeEscalationHandoff(
   return row as EscalationHandoffRow;
 }
 
+export function hasValidEscalationHandoffVersion(
+  row: Pick<EscalationHandoffRow, "updatedAt">,
+): boolean {
+  return row.updatedAt instanceof Date && !Number.isNaN(row.updatedAt.getTime());
+}
+
+export function isEscalationHandoffClaimAcknowledged(
+  row: EscalationHandoffRow,
+  agentName: string,
+  brief: EscalationBrief | null,
+): boolean {
+  return (
+    row.identity === agentName &&
+    row.state === ESCALATION_HANDOFF_APPLIED &&
+    row.consumedAt == null &&
+    hasValidEscalationHandoffVersion(row) &&
+    brief !== null &&
+    sameEscalationBrief(row, brief)
+  );
+}
+
+// The expected row is the version checked before the claim. The CAS prevents
+// an acknowledgment for one epoch from consuming a replacement epoch.
 export async function markEscalationHandoffConsumed(
   client: EscalationHandoffClient | null | undefined,
-  input: { issueId: string; agentName: string },
+  input: {
+    issueId: string;
+    agentName: string;
+    brief: EscalationBrief | null;
+    expectedRow: EscalationHandoffRow | null;
+  },
 ): Promise<boolean> {
-  if (!client?.escalationHandoff) return false;
+  if (!client?.escalationHandoff || !input.brief || !input.expectedRow) return false;
+  const row = input.expectedRow;
+  if (
+    row.issueId !== input.issueId ||
+    !isEscalationHandoffClaimAcknowledged(row, input.agentName, input.brief)
+  ) {
+    return false;
+  }
   try {
     const result = await client.escalationHandoff.updateMany({
       where: {
+        id: row.id,
         issueId: input.issueId,
         identity: input.agentName,
         consumedAt: null,
         state: ESCALATION_HANDOFF_APPLIED,
+        updatedAt: row.updatedAt,
       },
       data: { consumedAt: new Date() },
     });
@@ -166,25 +203,65 @@ export async function invalidateEscalationHandoffOnAssignmentChange(
     issueId: string;
     grantedAgentName?: string | null;
     removedAgentNames?: string[] | null;
+    expectedRow?: EscalationHandoffRow | null;
     expectedRowId?: string;
     expectedUpdatedAt?: Date;
   },
 ): Promise<boolean> {
   if (!client?.escalationHandoff) return false;
-  const { issueId, grantedAgentName, removedAgentNames, expectedRowId, expectedUpdatedAt } = input;
+  const {
+    issueId,
+    grantedAgentName,
+    removedAgentNames,
+    expectedRow,
+    expectedRowId,
+    expectedUpdatedAt,
+  } = input;
   if (grantedAgentName == null && (!removedAgentNames || removedAgentNames.length === 0)) return false;
+  const hasVersionExpectation =
+    expectedRow !== undefined || expectedRowId !== undefined || expectedUpdatedAt !== undefined;
+  if (
+    hasVersionExpectation &&
+    expectedRow === undefined &&
+    (expectedRowId === undefined || expectedUpdatedAt === undefined)
+  ) {
+    return false;
+  }
+  if (
+    expectedRow !== undefined &&
+    (!expectedRow ||
+      expectedRow.issueId !== issueId ||
+      !hasValidEscalationHandoffVersion(expectedRow))
+  ) {
+    return false;
+  }
   try {
-    const row = (await client.escalationHandoff.findUnique({ where: { issueId } })) as EscalationHandoffRow | null;
-    if (!row || row.consumedAt != null || row.state === ESCALATION_HANDOFF_REVOKED) return false;
+    const row =
+      expectedRow ??
+      ((await client.escalationHandoff.findUnique({ where: { issueId } })) as EscalationHandoffRow | null);
+    if (
+      !row ||
+      row.consumedAt != null ||
+      (row.state !== ESCALATION_HANDOFF_PENDING && row.state !== ESCALATION_HANDOFF_APPLIED) ||
+      (hasVersionExpectation && !hasValidEscalationHandoffVersion(row))
+    ) {
+      return false;
+    }
     if (expectedRowId !== undefined && row.id !== expectedRowId) return false;
-    if (expectedUpdatedAt !== undefined && row.updatedAt.getTime() !== expectedUpdatedAt.getTime()) return false;
+    if (
+      expectedUpdatedAt !== undefined &&
+      (!hasValidEscalationHandoffVersion({ updatedAt: expectedUpdatedAt }) ||
+        row.updatedAt.getTime() !== expectedUpdatedAt.getTime())
+    ) {
+      return false;
+    }
     const tookAway =
       (grantedAgentName != null && row.identity !== grantedAgentName) ||
       (removedAgentNames?.includes(row.identity) ?? false);
     if (!tookAway) return false;
 
     await client.escalationHandoff.update({
-      where: expectedUpdatedAt === undefined ? { id: row.id } : { id: row.id, updatedAt: expectedUpdatedAt },
+      where: hasVersionExpectation ? { id: row.id, updatedAt: row.updatedAt } : { id: row.id },
       data: { state: ESCALATION_HANDOFF_REVOKED },
     });
     if (row.state === ESCALATION_HANDOFF_PENDING && row.reportKey && client.agentReportDedupe?.updateMany) {

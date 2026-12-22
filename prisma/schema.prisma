@@ -229,7 +229,7 @@ model BlockedExternalPark {
 // One durable transfer epoch per issue. The row is written before the
 // atomic GitHub label update; a retry either finishes that update or commits
 // the local mirror after it landed. appliedAt records completion; consumedAt
-// spends the delivered brief on the destination's claim.
+// spends the brief after the destination echoes it on a claim.
 model EscalationHandoff {
   id                     String    @id @default(cuid())
   issueId                String    @unique

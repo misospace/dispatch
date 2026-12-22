@@ -96,18 +96,62 @@ describe("escalation hand-off", () => {
     expect(sameEscalationBrief(current, { ...BRIEF, decisionNeeded: "Another question" })).toBe(false);
   });
 
-  it("consumes only the destination's unspent hand-off", async () => {
-    const store = client(row());
-    await expect(markEscalationHandoffConsumed(store, { issueId: "issue-1", agentName: "beta" })).resolves.toBe(true);
+  it("consumes only the destination's unspent hand-off after an exact brief echo", async () => {
+    const current = row({ state: ESCALATION_HANDOFF_APPLIED, appliedAt: new Date() });
+    const store = client(current);
+    await expect(
+      markEscalationHandoffConsumed(store, { issueId: "issue-1", agentName: "beta", brief: BRIEF, expectedRow: current }),
+    ).resolves.toBe(true);
     expect(store.escalationHandoff.updateMany).toHaveBeenCalledWith({
       where: {
+        id: current.id,
         issueId: "issue-1",
         identity: "beta",
         consumedAt: null,
         state: ESCALATION_HANDOFF_APPLIED,
+        updatedAt: current.updatedAt,
       },
       data: { consumedAt: expect.any(Date) },
     });
+  });
+
+  it("leaves the hand-off unspent without the exact brief echo", async () => {
+    const current = row({ state: ESCALATION_HANDOFF_APPLIED, appliedAt: new Date() });
+    const store = client(current);
+    await expect(
+      markEscalationHandoffConsumed(store, { issueId: "issue-1", agentName: "beta", brief: null, expectedRow: current }),
+    ).resolves.toBe(false);
+    await expect(
+      markEscalationHandoffConsumed(store, {
+        issueId: "issue-1",
+        agentName: "beta",
+        brief: { ...BRIEF, decisionNeeded: "A different question" },
+        expectedRow: current,
+      }),
+    ).resolves.toBe(false);
+    expect(store.escalationHandoff.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("does not reread a replacement row when the expected version is stale", async () => {
+    const expected = row({ state: ESCALATION_HANDOFF_APPLIED, appliedAt: new Date(), updatedAt: new Date("2026-01-01T00:00:00Z") });
+    const replacement = row({ id: "handoff-2", state: ESCALATION_HANDOFF_APPLIED, appliedAt: new Date(), updatedAt: new Date("2026-01-02T00:00:00Z") });
+    const store = client(replacement);
+    store.escalationHandoff.updateMany.mockResolvedValue({ count: 0 });
+
+    await expect(
+      markEscalationHandoffConsumed(store, {
+        issueId: "issue-1",
+        agentName: "beta",
+        brief: BRIEF,
+        expectedRow: expected,
+      }),
+    ).resolves.toBe(false);
+    expect(store.escalationHandoff.findUnique).not.toHaveBeenCalled();
+    expect(store.escalationHandoff.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ id: expected.id, updatedAt: expected.updatedAt }),
+      }),
+    );
   });
 
   it("revokes a pending assignment change and retires its report", async () => {
@@ -141,6 +185,25 @@ describe("escalation hand-off", () => {
       }),
     ).resolves.toBe(false);
     expect(store.escalationHandoff.update).not.toHaveBeenCalled();
+  });
+
+  it("uses the observed row for invalidation without rereading a replacement", async () => {
+    const expected = row({ state: ESCALATION_HANDOFF_APPLIED, appliedAt: new Date() });
+    const replacement = row({ id: "handoff-2", state: ESCALATION_HANDOFF_APPLIED, appliedAt: new Date() });
+    const store = client(replacement);
+
+    await expect(
+      invalidateEscalationHandoffOnAssignmentChange(store, {
+        issueId: "issue-1",
+        grantedAgentName: "gamma",
+        expectedRow: expected,
+      }),
+    ).resolves.toBe(true);
+    expect(store.escalationHandoff.findUnique).not.toHaveBeenCalled();
+    expect(store.escalationHandoff.update).toHaveBeenCalledWith({
+      where: { id: expected.id, updatedAt: expected.updatedAt },
+      data: { state: ESCALATION_HANDOFF_REVOKED },
+    });
   });
 
   it("revokes delivery without changing an applied report's result", async () => {

@@ -341,7 +341,9 @@ async function rebaseModelPhaseProbeIdentity(
        dispatchReason = fresh.reason;
        dispatchFeedback = fresh.feedback ?? [];
        dispatchLane = fresh.lane ?? null;
-       dispatchIssue = typeof fresh.issue === "number" ? fresh.issue : null;
+       if ("issue" in fresh) {
+         dispatchIssue = typeof fresh.issue === "number" ? fresh.issue : null;
+       }
        dispatchAuthority = {
          rebaseEpisodeId: typeof fresh.rebaseEpisodeId === "string" ? fresh.rebaseEpisodeId : null,
          headSha: typeof fresh.headSha === "string" ? fresh.headSha : null,
@@ -718,7 +720,7 @@ export async function GET(
     escalationDeferralNote = deferral === null
       ? null
       : deferral.scope === "all"
-        ? "escalation brief could not be loaded for an unknown number of issues: no issue work was dispatched"
+        ? "escalation brief could not be loaded for an unknown number of issues: no issue or PR-fix work was dispatched"
         : `${deferral.issues.length} escalation brief${deferral.issues.length === 1 ? "" : "s"} could not be loaded or are still recovering`;
 
     // #1532: how many REBASE candidates this poll could not hand out, and how
@@ -765,6 +767,7 @@ export async function GET(
     const requestPrFixLane = prFixLaneForRequest(resolvedLane);
 
       const dispatchPrFixCandidate = async (candidate: PrFixCandidate) => {
+        if (isEscalationDeferred(candidate.repo, candidate.issue)) return null;
         // #495: an active CI park deferral suppresses the hand-out PER-ITEM and
         // GLOBALLY — any polling agent is held back while Courier's repair
         // opportunity stays open; the notice's agentName is transport identity
@@ -953,7 +956,7 @@ export async function GET(
          issuanceToRecord = null;
          const confirmed = await confirmPrFixHandOut(candidate, agentName, excluded, client);
          if (!confirmed) return null;
-         if (!rebaseOnly && isEscalationDeferred(candidate.repo, confirmed.issue)) {
+         if (isEscalationDeferred(candidate.repo, confirmed.issue)) {
            await clearRefusedDispatchStamp(client, candidate.id, confirmed.generation, confirmed.newlyDispatched);
            return null;
          }
@@ -988,7 +991,7 @@ export async function GET(
               id: candidate.id,
               repo: candidate.repo,
               pr: candidate.pr,
-              issue: candidate.issue ?? null,
+              issue: confirmed.issue,
               author: confirmed.author,
               claimant: null,
               fixType: confirmed.attemptType ?? dispatchedLane ?? null,
@@ -1004,7 +1007,7 @@ export async function GET(
             pr: candidate.pr,
             generation: confirmed.generation,
             lane: confirmed.lane,
-            issue: candidate.issue ?? null,
+            issue: confirmed.issue,
             author: confirmed.author,
             claimant: ownershipClaimant,
             claimantSource: ownershipClaimantSource,
@@ -1296,8 +1299,8 @@ export async function GET(
              number: candidate.pr,
              url: candidate.url ?? undefined,
            },
-           issue: candidate.issue
-             ? { repoFullName: candidate.repo, number: candidate.issue }
+           issue: confirmed.issue
+             ? { repoFullName: candidate.repo, number: confirmed.issue }
              : undefined,
             // #1327 review: ship the PERSISTED dispatched lane (the same
             // derivation settlement keys on), not the candidate's mutable
@@ -1545,7 +1548,7 @@ export async function GET(
     // skipped or contested candidate falls through to the next one, and
     // only a fully undispatchable PR-fix queue falls through to issue work.
     for (const candidate of prFixItems) {
-      if (!rebaseOnly && isEscalationDeferred(candidate.repo, candidate.issue)) continue;
+      if (isEscalationDeferred(candidate.repo, candidate.issue)) continue;
       const task = await dispatchPrFixCandidate(candidate);
       if (task) return respond(task);
       // #1532: a candidate this poll could not hand out. In the rebase-only
@@ -1598,6 +1601,10 @@ export async function GET(
       const repo = followupItem.repoFullName;
       const pr = health?.number;
       if (!pr || !repo) continue;
+      if (isEscalationDeferred(repo, followupItem.number)) {
+        deferredIssues.add(issueKey(repo, followupItem.number));
+        continue;
+      }
 
       // Queue rows own the PR identity in every state — including BLOCKED,
       // which `listQueuedPrFixItems` does not surface, so it never appears in
@@ -1754,7 +1761,7 @@ export async function GET(
         claimantSource: materialized.item.claimantSource ?? null,
         author: materialized.item.author ?? null,
       };
-      if (!rebaseOnly && isEscalationDeferred(candidate.repo, candidate.issue)) continue;
+      if (isEscalationDeferred(candidate.repo, candidate.issue)) continue;
       const task = await dispatchPrFixCandidate(candidate);
       if (task) {
         if (task.issue) {
