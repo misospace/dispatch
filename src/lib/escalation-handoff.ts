@@ -197,6 +197,23 @@ export async function markEscalationHandoffConsumed(
   }
 }
 
+/**
+ * The outcome of an assignment-change invalidation:
+ * - `revoked`: the hand-off (and, for a pending epoch, its report's dedupe
+ *   stamp) now records the revocation.
+ * - `not-applicable`: nothing needed revoking — no row, consumed, wrong
+ *   state or version, or the change does not take the hand-off's identity.
+ * - `failed`: a needed revocation could not be recorded. Write-path callers
+ *   must not treat the assignment as recorded; read-path callers must defer.
+ */
+export type EscalationHandoffInvalidationOutcome = "revoked" | "not-applicable" | "failed";
+
+// P2021: the hand-off table does not exist, so no row can need revoking.
+// Fail open on schema drift — the same reading the claim route takes.
+function isMissingHandoffTable(error: unknown): boolean {
+  return (error as { code?: unknown } | null | undefined)?.code === "P2021";
+}
+
 export async function invalidateEscalationHandoffOnAssignmentChange(
   client: EscalationHandoffClient | null | undefined,
   input: {
@@ -207,8 +224,8 @@ export async function invalidateEscalationHandoffOnAssignmentChange(
     expectedRowId?: string;
     expectedUpdatedAt?: Date;
   },
-): Promise<boolean> {
-  if (!client?.escalationHandoff) return false;
+): Promise<EscalationHandoffInvalidationOutcome> {
+  if (!client?.escalationHandoff) return "not-applicable";
   const {
     issueId,
     grantedAgentName,
@@ -217,7 +234,7 @@ export async function invalidateEscalationHandoffOnAssignmentChange(
     expectedRowId,
     expectedUpdatedAt,
   } = input;
-  if (grantedAgentName == null && (!removedAgentNames || removedAgentNames.length === 0)) return false;
+  if (grantedAgentName == null && (!removedAgentNames || removedAgentNames.length === 0)) return "not-applicable";
   const hasVersionExpectation =
     expectedRow !== undefined || expectedRowId !== undefined || expectedUpdatedAt !== undefined;
   if (
@@ -225,7 +242,7 @@ export async function invalidateEscalationHandoffOnAssignmentChange(
     expectedRow === undefined &&
     (expectedRowId === undefined || expectedUpdatedAt === undefined)
   ) {
-    return false;
+    return "not-applicable";
   }
   if (
     expectedRow !== undefined &&
@@ -233,50 +250,72 @@ export async function invalidateEscalationHandoffOnAssignmentChange(
       expectedRow.issueId !== issueId ||
       !hasValidEscalationHandoffVersion(expectedRow))
   ) {
-    return false;
+    return "not-applicable";
   }
+  let row: EscalationHandoffRow | null;
   try {
-    const row =
+    row =
       expectedRow ??
       ((await client.escalationHandoff.findUnique({ where: { issueId } })) as EscalationHandoffRow | null);
-    if (
-      !row ||
-      row.consumedAt != null ||
-      (row.state !== ESCALATION_HANDOFF_PENDING && row.state !== ESCALATION_HANDOFF_APPLIED) ||
-      (hasVersionExpectation && !hasValidEscalationHandoffVersion(row))
-    ) {
-      return false;
+  } catch (error) {
+    if (isMissingHandoffTable(error)) {
+      console.warn(
+        `[escalation-outcome] the escalation hand-off table does not exist; assignment change for ${issueId} has no hand-off to revoke`,
+      );
+      return "not-applicable";
     }
-    if (expectedRowId !== undefined && row.id !== expectedRowId) return false;
-    if (
-      expectedUpdatedAt !== undefined &&
-      (!hasValidEscalationHandoffVersion({ updatedAt: expectedUpdatedAt }) ||
-        row.updatedAt.getTime() !== expectedUpdatedAt.getTime())
-    ) {
-      return false;
-    }
-    const tookAway =
-      (grantedAgentName != null && row.identity !== grantedAgentName) ||
-      (removedAgentNames?.includes(row.identity) ?? false);
-    if (!tookAway) return false;
+    console.warn(
+      `[escalation-outcome] could not read the escalation hand-off for ${issueId}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return "failed";
+  }
+  if (
+    !row ||
+    row.consumedAt != null ||
+    (row.state !== ESCALATION_HANDOFF_PENDING && row.state !== ESCALATION_HANDOFF_APPLIED) ||
+    (hasVersionExpectation && !hasValidEscalationHandoffVersion(row))
+  ) {
+    return "not-applicable";
+  }
+  if (expectedRowId !== undefined && row.id !== expectedRowId) return "not-applicable";
+  if (
+    expectedUpdatedAt !== undefined &&
+    (!hasValidEscalationHandoffVersion({ updatedAt: expectedUpdatedAt }) ||
+      row.updatedAt.getTime() !== expectedUpdatedAt.getTime())
+  ) {
+    return "not-applicable";
+  }
+  const tookAway =
+    (grantedAgentName != null && row.identity !== grantedAgentName) ||
+    (removedAgentNames?.includes(row.identity) ?? false);
+  if (!tookAway) return "not-applicable";
 
+  try {
     await client.escalationHandoff.update({
       where: hasVersionExpectation ? { id: row.id, updatedAt: row.updatedAt } : { id: row.id },
       data: { state: ESCALATION_HANDOFF_REVOKED },
     });
-    if (row.state === ESCALATION_HANDOFF_PENDING && row.reportKey && client.agentReportDedupe?.updateMany) {
-      await client.agentReportDedupe.updateMany({
-        where: { agentName: row.sourceAgentName, idempotencyKey: row.reportKey },
-        data: { escalationTransfer: { applied: false, reason: "assignment-revoked" } },
-      });
-    }
-    return true;
   } catch (error) {
     console.warn(
       `[escalation-outcome] could not invalidate escalation hand-off for ${issueId}: ${error instanceof Error ? error.message : String(error)}`,
     );
-    return false;
+    return "failed";
   }
+  if (row.state === ESCALATION_HANDOFF_PENDING && row.reportKey && client.agentReportDedupe?.updateMany) {
+    try {
+      await client.agentReportDedupe.updateMany({
+        where: { agentName: row.sourceAgentName, idempotencyKey: row.reportKey },
+        data: { escalationTransfer: { applied: false, reason: "assignment-revoked" } },
+      });
+    } catch (error) {
+      // The revocation itself landed; the stamp is a fast-path cache and the
+      // row's state is authoritative for the report retry either way.
+      console.warn(
+        `[escalation-outcome] revoked escalation hand-off for ${issueId} but could not stamp its report retry: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+  return "revoked";
 }
 
 export function toEscalationHandoffTransport(row: EscalationHandoffBrief): EscalationHandoff | null {

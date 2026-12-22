@@ -135,6 +135,53 @@ export async function POST(request: Request) {
         });
       }
 
+      // An assign_agent by an identity other than the hand-off's destination
+      // takes the item away from the escalation it was authorized for: record
+      // the change against the hand-off so the brief stops and the report
+      // retry refuses instead of reinstalling the destination's labels over
+      // the new assignment.
+      // #1918 review: the revocation must land BEFORE the label write, under
+      // this guard. A pending row that survives a failed invalidation lets a
+      // keyed report retry reinstall the old destination over the newer
+      // assignment — the retry's live-label check only stops it when the
+      // source no longer owns the issue. Failing closed here writes nothing,
+      // so the operator retries against an untouched hand-off.
+      if (payload.action === "assign_agent") {
+        const invalidated = await invalidateEscalationHandoffOnAssignmentChange(
+          prisma as unknown as EscalationHandoffClient,
+          {
+            issueId,
+            grantedAgentName: payload.value.slice(AGENT_PREFIX.length),
+          },
+        );
+        if (invalidated === "failed") {
+          try {
+            await prisma.auditLog.create({
+              data: {
+                actor: auditActor,
+                action: payload.action,
+                repoFullName,
+                issueNumber,
+                issueId,
+                beforeLabels: currentLabels,
+                afterLabels: [],
+                success: false,
+                errorMessage: "Assignment refused: the escalation hand-off invalidation could not be written",
+              },
+            });
+          } catch {
+            // Audit log failure should not mask the real error
+          }
+          return {
+            complete: true,
+            value: errorResponse(
+              "Escalation hand-off invalidation failed; the assignment was not applied — retry shortly",
+              409,
+            ),
+          };
+        }
+      }
+
       // Analyze conflicts using the shared conflict resolution module
       const analysis = analyzeAssignmentConflict(currentLabels);
 
@@ -192,22 +239,6 @@ export async function POST(request: Request) {
         where: { id: issueId },
         data: { labels: newLabels, lastSyncedAt: new Date() },
       });
-
-      // an assign_agent by an agent other than the hand-off's
-      // destination identity takes the item away from the escalation it was
-      // authorized for: record the change against the hand-off so the brief
-      // stops and the report retry refuses instead of reinstalling the
-      // destination's labels over the new assignment (best-effort, like the
-      // consumption mark).
-      if (payload.action === "assign_agent") {
-        await invalidateEscalationHandoffOnAssignmentChange(
-          prisma as unknown as EscalationHandoffClient,
-          {
-            issueId,
-            grantedAgentName: payload.value.slice(AGENT_PREFIX.length),
-          },
-        );
-      }
 
       // Build audit log notes with conflict analysis and force_claim acknowledgment
       const auditNotesParts: string[] = [];

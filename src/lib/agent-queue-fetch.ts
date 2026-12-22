@@ -214,7 +214,7 @@ async function loadPendingEscalations(
           expectedUpdatedAt: row.updatedAt,
         },
       );
-      if (!invalidated) deferred.push(row);
+      if (invalidated !== "revoked") deferred.push(row);
       continue;
     }
     if (row.state === ESCALATION_HANDOFF_PENDING || !claimable || !hasDestination) {

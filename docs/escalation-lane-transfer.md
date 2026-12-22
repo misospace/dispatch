@@ -143,6 +143,7 @@ A failed hand-off read fails closed: the poll dispatches no issue or PR-fix work
 
 Dispatch assignment routes and generic label removal routes use the issue mutation guard.
 Removing the destination assignment revokes the active hand-off.
+An assignment that cannot record its revocation is refused before the label write: the issue is unchanged, and the operator retries against the untouched hand-off.
 A stale queue observation must match the hand-off row it read before it can revoke a replacement epoch.
 A foreign claim also revokes the hand-off so a retry cannot reinstall the old destination.
 

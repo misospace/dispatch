@@ -795,13 +795,57 @@ describe("POST /api/issues/actions — the escalation hand-off", () => {
     expect(mocks.escalationHandoffUpdate).not.toHaveBeenCalled();
   });
 
-  it("never fails the assignment when the invalidation cannot be written", async () => {
+  it("refuses the assignment when the invalidation cannot be written", async () => {
+    // #1918 review: a pending hand-off that survives a failed invalidation
+    // lets a keyed report retry reinstall the old destination over the newer
+    // assignment, so the route fails closed BEFORE any label write instead
+    // of recording success. The operator retries against an untouched hand-off.
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     mocks.escalationHandoffFindUnique.mockRejectedValue(new Error("database is down"));
 
     const res = await postRequest(makePayload({ value: "agent/worker" }));
 
+    expect(res.status).toBe(409);
+    expect(mocks.updateIssueLabels).not.toHaveBeenCalled();
+    expect(mocks.createAuditLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ success: false, afterLabels: [] }),
+      }),
+    );
+    expect(warnSpy).toHaveBeenCalled();
+    warnSpy.mockRestore();
+  });
+
+  it("refuses the assignment when the revocation write fails", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mocks.escalationHandoffFindUnique.mockResolvedValue({
+      id: "handoff-1",
+      issueId: "issue-1",
+      identity: "esc-identity",
+      state: "pending",
+      consumedAt: null,
+    });
+    mocks.escalationHandoffUpdate.mockRejectedValue(new Error("row lock timeout"));
+
+    const res = await postRequest(makePayload({ value: "agent/worker" }));
+
+    expect(res.status).toBe(409);
+    expect(mocks.updateIssueLabels).not.toHaveBeenCalled();
+    warnSpy.mockRestore();
+  });
+
+  it("keeps the assignment when the hand-off table is missing", async () => {
+    // P2021 schema drift: no hand-off row can exist, so there is nothing to
+    // revoke — the assignment must not be bricked by a missing table.
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mocks.escalationHandoffFindUnique.mockRejectedValue(
+      Object.assign(new Error("table does not exist"), { code: "P2021" }),
+    );
+
+    const res = await postRequest(makePayload({ value: "agent/worker" }));
+
     expect(res.status).toBe(200);
+    expect(mocks.updateIssueLabels).toHaveBeenCalled();
     expect(warnSpy).toHaveBeenCalled();
     warnSpy.mockRestore();
   });

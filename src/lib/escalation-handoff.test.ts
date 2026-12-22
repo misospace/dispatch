@@ -162,7 +162,7 @@ describe("escalation hand-off", () => {
         issueId: "issue-1",
         removedAgentNames: ["beta"],
       }),
-    ).resolves.toBe(true);
+    ).resolves.toBe("revoked");
     expect(store.escalationHandoff.update).toHaveBeenCalledWith({
       where: { id: current.id },
       data: { state: ESCALATION_HANDOFF_REVOKED },
@@ -183,7 +183,7 @@ describe("escalation hand-off", () => {
         expectedRowId: current.id,
         expectedUpdatedAt: new Date("2026-01-01T00:00:00Z"),
       }),
-    ).resolves.toBe(false);
+    ).resolves.toBe("not-applicable");
     expect(store.escalationHandoff.update).not.toHaveBeenCalled();
   });
 
@@ -198,7 +198,7 @@ describe("escalation hand-off", () => {
         grantedAgentName: "gamma",
         expectedRow: expected,
       }),
-    ).resolves.toBe(true);
+    ).resolves.toBe("revoked");
     expect(store.escalationHandoff.findUnique).not.toHaveBeenCalled();
     expect(store.escalationHandoff.update).toHaveBeenCalledWith({
       where: { id: expected.id, updatedAt: expected.updatedAt },
@@ -218,6 +218,69 @@ describe("escalation hand-off", () => {
       data: { state: ESCALATION_HANDOFF_REVOKED },
     });
     expect(store.agentReportDedupe.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("reports failure when the invalidation read fails", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const store = client(row());
+    store.escalationHandoff.findUnique.mockRejectedValue(new Error("database is down"));
+
+    await expect(
+      invalidateEscalationHandoffOnAssignmentChange(store, {
+        issueId: "issue-1",
+        grantedAgentName: "gamma",
+      }),
+    ).resolves.toBe("failed");
+    expect(store.escalationHandoff.update).not.toHaveBeenCalled();
+    warnSpy.mockRestore();
+  });
+
+  it("reports failure when the revocation write fails", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const store = client(row());
+    store.escalationHandoff.update.mockRejectedValue(new Error("row lock timeout"));
+
+    await expect(
+      invalidateEscalationHandoffOnAssignmentChange(store, {
+        issueId: "issue-1",
+        grantedAgentName: "gamma",
+      }),
+    ).resolves.toBe("failed");
+    warnSpy.mockRestore();
+  });
+
+  it("treats a missing hand-off table as not applicable", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const store = client(row());
+    store.escalationHandoff.findUnique.mockRejectedValue(
+      Object.assign(new Error("table does not exist"), { code: "P2021" }),
+    );
+
+    await expect(
+      invalidateEscalationHandoffOnAssignmentChange(store, {
+        issueId: "issue-1",
+        grantedAgentName: "gamma",
+      }),
+    ).resolves.toBe("not-applicable");
+    expect(store.escalationHandoff.update).not.toHaveBeenCalled();
+    warnSpy.mockRestore();
+  });
+
+  it("keeps the revocation when only the dedupe stamp fails", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const store = client(row());
+    store.agentReportDedupe.updateMany.mockRejectedValue(new Error("dedupe is down"));
+
+    await expect(
+      invalidateEscalationHandoffOnAssignmentChange(store, {
+        issueId: "issue-1",
+        grantedAgentName: "gamma",
+      }),
+    ).resolves.toBe("revoked");
+    expect(store.escalationHandoff.update).toHaveBeenCalledWith(
+      expect.objectContaining({ data: { state: ESCALATION_HANDOFF_REVOKED } }),
+    );
+    warnSpy.mockRestore();
   });
 
   it("re-validates stored brief text before transport", () => {
