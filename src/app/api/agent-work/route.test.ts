@@ -91,7 +91,7 @@ vi.mock("@/lib/prisma", () => ({
       // #1395: reassign moves the cached agent/* label mirror.
       update: vi.fn(),
     },
-    // #1918 review: the reassign path records an assignment change against
+    // the reassign path records an assignment change against
     // an unconsumed escalation hand-off whose destination the handover took.
     escalationHandoff: {
       findUnique: vi.fn(),
@@ -827,13 +827,13 @@ describe("POST /api/agent-work", () => {
       });
       lease.deleteMany.mockResolvedValue({ count: 1 });
       auditLog.create.mockResolvedValue({ id: "audit-1" });
-      // #1918 review: no hand-off by default; the invalidation tests below
+      // no hand-off by default; the invalidation tests below
       // install one.
       escalationHandoff.findUnique.mockResolvedValue(null);
       escalationHandoff.update.mockResolvedValue({});
     });
 
-    describe("the escalation hand-off (#1918 review)", () => {
+    describe("the escalation hand-off", () => {
       it("records a reassign to a foreign agent against an unconsumed hand-off", async () => {
         // The handover moves the claim to an agent other than the hand-off's
         // destination identity: the item left the escalation it was authorized
@@ -858,7 +858,7 @@ describe("POST /api/agent-work", () => {
         expect(res.status).toBe(200);
         expect(escalationHandoff.update).toHaveBeenCalledWith({
           where: { id: "handoff-1" },
-          data: { state: "revoked", incomingApplied: false, pendingRemovals: [] },
+          data: { state: "revoked" },
         });
       });
 

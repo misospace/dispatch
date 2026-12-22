@@ -33,7 +33,7 @@ const { guardState, mocks } = vi.hoisted(() => ({
     releaseWork: vi.fn().mockResolvedValue(0),
     releaseIssueClaim: vi.fn(),
     supersedeIntent: vi.fn().mockResolvedValue(false),
-    // #1918 review: the unclaim path records an assignment change against an
+    // the unclaim path records an assignment change against an
     // unconsumed escalation hand-off whose destination the release took away.
     escalationHandoffFindUnique: vi.fn().mockResolvedValue(null),
     escalationHandoffUpdate: vi.fn().mockResolvedValue({}),
@@ -688,7 +688,7 @@ describe("POST /api/issues/unclaim — operator path (basic auth)", () => {
   });
 });
 
-describe("POST /api/issues/unclaim — the escalation hand-off (#1918 review)", () => {
+describe("POST /api/issues/unclaim — the escalation hand-off", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.escalationHandoffFindUnique.mockResolvedValue(null);
@@ -715,7 +715,7 @@ describe("POST /api/issues/unclaim — the escalation hand-off (#1918 review)", 
     expect(res.status).toBe(200);
     expect(mocks.escalationHandoffUpdate).toHaveBeenCalledWith({
       where: { id: "handoff-1" },
-      data: { state: "revoked", incomingApplied: false, pendingRemovals: [] },
+      data: { state: "revoked" },
     });
   });
 
@@ -736,7 +736,7 @@ describe("POST /api/issues/unclaim — the escalation hand-off (#1918 review)", 
     // `applied` — and only the deliverability flag is cleared.
     expect(mocks.escalationHandoffUpdate).toHaveBeenCalledWith({
       where: { id: "handoff-1" },
-      data: { incomingApplied: false },
+      data: { state: "revoked" },
     });
   });
 

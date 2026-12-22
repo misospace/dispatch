@@ -273,7 +273,7 @@ export async function withIssueMutationGuard<T>(
       if (removed.count !== 1) return { status: "busy", ownerToken: guard.ownerToken, operation: guard.operation };
       overrode = true;
     }
-    // #1918 review: crash recovery for the escalation transfer. The transfer
+    // crash recovery for the escalation transfer. The transfer
     // durably records the hand-off BEFORE the forge writes so a retry of the
     // same report can finish a half-applied one — but a process that died
     // mid-transfer leaves this guard `executing`, and every retry would read
@@ -543,12 +543,12 @@ export async function withIssueMutationGuard<T>(
     // mid-undo, a store outage) deletes its row instead of leaving a demoted
     // anchor that would wedge every writer on the issue, force-claim included.
     //
-    // #1917 review: same posture for "escalation-transfer" — the transfer
+    // same posture for "escalation-transfer" — the transfer
     // returns a refusal/completed result and its own writes are
     // self-contained (the durable hand-off row carries the recovery state),
     // so a leaked throw deletes its row instead of leaving a demoted anchor
     // that would wedge every writer on the issue, force-claim included.
-    if ((request.operation === "lease" || request.operation === "ownership" || request.operation === "unassign" || request.operation === "unclaim" || request.operation === "reassign" || request.operation === "attempt-requeue" || request.operation === "groom-undo" || request.operation === "escalation-transfer") && !resuming) {
+    if (request.operation === "escalation-transfer" || request.operation === "label" || request.operation === "unlabel" || ((request.operation === "lease" || request.operation === "ownership" || request.operation === "unassign" || request.operation === "unclaim" || request.operation === "reassign" || request.operation === "attempt-requeue" || request.operation === "groom-undo") && !resuming)) {
       await prisma.issueMutationGuard.deleteMany({ where: { issueId: request.issueId, ownerToken: guard.ownerToken, executing: true } });
     } else {
       await prisma.issueMutationGuard.updateMany({ where: { issueId: request.issueId, ownerToken: guard.ownerToken, executing: true }, data: { executing: false } });

@@ -552,7 +552,7 @@ export async function POST(
   // #1917: the `escalated` outcome carries the design question the worker
   // could not answer. The brief is bounded and validated here. The target is
   // resolved against the operator configuration only AFTER the idempotency
-  // key is parsed (#1918 review), so an exact retry of an already-accepted
+  // key is parsed, so an exact retry of an already-accepted
   // report can still reach the transfer's recovery; a report whose key was
   // never accepted is refused with no run, no item and no claimant change
   // (fail closed). On every other outcome an `escalation` block is ignored,
@@ -677,7 +677,7 @@ export async function POST(
     return errorResponse(`idempotencyKey must be at most ${MAX_IDEMPOTENCY_KEY_LENGTH} characters`, 400);
   }
 
-  // #1917 / #1918 review: resolve the reported target against the CURRENT
+  // resolve the reported target against the CURRENT
   // operator configuration — but only refuse a report whose key was never
   // accepted. An exact retry (same agent + key, dedupe row already present)
   // must still reach the hand-off's persisted destination so a transfer
@@ -885,10 +885,8 @@ export async function POST(
           (existing.prFixResolution as ResolvePrFixFromAgentReportResult | null) ?? undefined;
         storedCloseResolution =
           (existing.closeResolution as ResolveAlreadyDoneResult | null) ?? undefined;
-        // #1918 review: the transfer completion stored WITH the dedupe claim.
-        // The hand-off row's per-report receipts are capped, so this is the
-        // durable record of "this report's transfer completed" for exactly as
-        // long as the key is recognized as a duplicate.
+        // Persist the terminal result with the dedupe claim so an exact retry
+        // can replay it without depending on a replacement hand-off row.
         storedEscalationTransfer =
           (existing.escalationTransfer as EscalationTransferResult | null) ?? undefined;
       }
@@ -1011,35 +1009,15 @@ export async function POST(
       }
     }
 
-    // #1917: the escalation lane transfer. The item moves to the configured
-    // escalation identity on the configured lane, carrying the brief; no PR-fix
-    // generation advances and no attempt is spent, because a transfer is not a
-    // failed attempt. The transfer never fails the report: a refused transfer
-    // is a warning, so the run stays recorded and the worker is not retried
-    // into a loop.
-    //
-    // #1917 review: a duplicate (idempotent replay) does not re-transfer —
-    // the original report owns the side effect — but it DOES finish an
-    // INCOMPLETE one. The durable hand-off row records what landed on the
-    // forge, so a retry completes the hand-off instead of stranding the item
-    // with the outgoing label already gone and no escalation event.
-    //
-    // #1918 review: the hand-off row carries the report's idempotency key,
-    // so the retry's replay/resume is scoped to ITS OWN report. A duplicate
-    // whose row never existed (the first attempt died before the durable
-    // write, e.g. issue-busy) runs the full transfer; an APPLIED row replays
-    // only to its own key, so a fresh escalation of the same brief under a
-    // new key transfers again instead of being swallowed as a replay.
+    // Transfer the issue without settling PR-fix work. A duplicate replays a
+    // terminal result or resumes its own pending epoch. The hand-off key scopes
+    // replay to the report that created it.
     let escalationTransfer: EscalationTransferResult | undefined;
     if (isEscalated) {
       if (!issueId) {
         escalationTransfer = { applied: false, reason: "issue-not-tracked" };
       } else if (duplicate && isTerminalEscalationTransferResult(storedEscalationTransfer)) {
-        // #1918 review: the TERMINAL result stored on the dedupe row replays
-        // with the key — an applied completion, or the revocation an operator's
-        // assignment change produced — so no capped receipt, superseded
-        // hand-off row, or second retry of the same key can make this report
-        // look un-started and re-run the transfer.
+        // Replay the terminal result stored for this report key.
         escalationTransfer = { ...storedEscalationTransfer, resumed: true };
       } else {
         try {
@@ -1051,7 +1029,6 @@ export async function POST(
             sourceAgentName: agentName,
             target: escalationTarget,
             brief: escalation!,
-            resumeOnly: duplicate,
             reportKey: typeof idempotencyKey === "string" ? idempotencyKey : null,
           });
         } catch (error) {
@@ -1067,14 +1044,8 @@ export async function POST(
         );
       }
       if (isTerminalEscalationTransferResult(escalationTransfer) && typeof idempotencyKey === "string") {
-        // #1918 review: persist the TERMINAL result WITH the dedupe claim, the
-        // same pattern as the PR-fix and close resolutions: awaited, so a
-        // failure surfaces as a 5xx on THIS response and the retry — duplicate
-        // with no stored marker yet — re-derives the result from the hand-off
-        // row's report-key replay or per-report receipt and persists again.
-        // The revocation is terminal too: a second retry of the same key
-        // replays it from here instead of treating the revoked row as neither
-        // pending nor applied and transferring the issue again.
+        // Persist the terminal result with the dedupe claim. A retry without
+        // the marker re-derives it from the hand-off row.
         await prisma.agentReportDedupe.update({
           where: { agentName_idempotencyKey: { agentName, idempotencyKey } },
           data: { escalationTransfer: escalationTransfer as unknown as Prisma.InputJsonValue },

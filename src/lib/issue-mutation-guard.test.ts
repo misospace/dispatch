@@ -312,7 +312,7 @@ describe("issue mutation guard", () => {
     expect(callback).toHaveBeenCalledOnce();
   });
 
-  it("re-admits a silent escalation-transfer guard to the same agent (#1918 review)", async () => {
+  it("re-admits a silent escalation-transfer guard to the same agent", async () => {
     // A process that died mid-transfer leaves the anchor `executing`, and the
     // half-applied hand-off is only finishable by a retry of the same report.
     // Silence past the override window is the crash evidence; the takeover is
@@ -341,7 +341,7 @@ describe("issue mutation guard", () => {
     );
   });
 
-  it("keeps a live escalation-transfer holder's guard fail-closed to its retry (#1918 review)", async () => {
+  it("keeps a live escalation-transfer holder's guard fail-closed to its retry", async () => {
     // Silence is the evidence, not the retry itself: a holder stamped inside
     // the override window is provably alive (heartbeat, or a fenced region's
     // commit-time re-stamp), the takeover CAS misses, and the retry waits

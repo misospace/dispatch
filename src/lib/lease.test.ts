@@ -16,7 +16,7 @@ const { mocks } = vi.hoisted(() => ({
     // authority. If the mint stopped recording it, every retry would answer
     // `stale-generation` while the rest of the suite stayed green.
     attemptIssuanceCreate: vi.fn(),
-    // #1918 review: the recorded-claim AgentWork release surfaces.
+    // the recorded-claim AgentWork release surfaces.
     agentWorkFindMany: vi.fn(),
     agentWorkUpdate: vi.fn(),
     agentWorkHistoryCreate: vi.fn(),
@@ -924,7 +924,7 @@ describe("claim token fencing (#1256)", () => {
   });
 });
 
-describe("releaseLeaseByRecordedClaim (#1918 review)", () => {
+describe("releaseLeaseByRecordedClaim", () => {
   beforeEach(() => {
     mocks.leaseDeleteMany.mockResolvedValue({ count: 1 });
   });
@@ -957,7 +957,7 @@ describe("releaseLeaseByRecordedClaim (#1918 review)", () => {
   });
 });
 
-describe("releaseAgentWorkByRecordedIds (#1918 review)", () => {
+describe("releaseAgentWorkByRecordedIds", () => {
   beforeEach(() => {
     mocks.agentWorkFindMany.mockResolvedValue([]);
     mocks.agentWorkUpdate.mockResolvedValue({});

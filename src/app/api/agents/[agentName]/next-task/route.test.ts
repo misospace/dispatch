@@ -203,7 +203,7 @@ vi.mock("@/lib/lease", () => ({
   findLeasedIssueIds: mocks.findLeasedIssueIds,
 }));
 
-// #1918 review: the queue proves the destination still HOLDS the issue
+// the queue proves the destination still HOLDS the issue
 // before it delivers the brief, and the proof reads the LIVE labels.
 vi.mock("@/lib/claim-gate", () => ({
   getLiveIssueLabels: vi.fn(async () => ["status/in-progress", "agent/example-agent"]),
@@ -5230,16 +5230,16 @@ describe("GET next-task PR-fix ownership evidence (#1569)", () => {
   });
 });
 
-// ─── #1917 review: escalation-brief delivery is not tied to task type ─────
+// ─── escalation-brief delivery is not tied to task type ─────
 //
 // The transfer installs the destination's assignment; the decision it carries
 // must reach that identity whatever the poll returns. A transferred issue can
 // still be settled as PR-fix work, and it can be un-dispatchable entirely
 // (the PR-fix queue owns its linked PR) — neither state may swallow the brief.
 
-describe("GET next-task escalation-brief delivery (#1917 review)", () => {
+describe("GET next-task escalation-brief delivery", () => {
   const APPLIED_AT = new Date("2026-12-01T00:00:00.000Z");
-  // #1918 review: the delivered brief carries its issue coordinates — an
+  // the delivered brief carries its issue coordinates — an
   // idle response names no issue otherwise.
   const BRIEF = {
     target: "design-review-lane",
@@ -5290,9 +5290,10 @@ describe("GET next-task escalation-brief delivery (#1917 review)", () => {
       alternativesConsidered: BRIEF.alternativesConsidered,
       evidence: null,
       workCompleted: null,
-      // #1918 review: the brief is deliverable once the destination's label
+      // the brief is deliverable once the destination's label
       // landed on the forge, so the fixture records that.
-      incomingApplied: true,
+      state: "applied",
+      consumedAt: null,
       appliedAt: APPLIED_AT,
       ...over,
     };
@@ -5367,7 +5368,7 @@ describe("GET next-task escalation-brief delivery (#1917 review)", () => {
     expect(body.reason).toContain("design-review-lane");
   });
 
-  it("delivers the brief when queue eligibility filters the escalated issue out (#1918 review)", async () => {
+  it("delivers the brief when queue eligibility filters the escalated issue out", async () => {
     // The transfer preserves status labels: an item that escalated while
     // `status/in-review` lands on the destination still in-review, which the
     // default worker queue filters out. The decision must still reach the
@@ -5384,12 +5385,7 @@ describe("GET next-task escalation-brief delivery (#1917 review)", () => {
     expect(body.reason).toContain("design-review-lane");
   });
 
-  it("carries the pending briefs on a NON-idle hand-out of unrelated work (#1918 review)", async () => {
-    // The escalated issue stays filtered out of the implement queue while the
-    // destination keeps receiving other work: every poll would return the
-    // unrelated task before any idle response, so the pending list rides the
-    // hand-out — delivery of the decision is not gated on the poll finding
-    // no other work.
+  it("does not broadcast pending briefs on an unrelated hand-out", async () => {
     liveHandoff();
     mocks.issueFindMany.mockResolvedValue([
       independentIssue(42, { labels: ["priority/p2", "status/in-review", "agent/example-agent"] }),
@@ -5401,7 +5397,7 @@ describe("GET next-task escalation-brief delivery (#1917 review)", () => {
     expect(body.type).toBe("implement");
     expect(body.issue.number).toBe(7);
     expect(body.escalation).toBeUndefined();
-    expect(body.pendingEscalations).toEqual([BRIEF]);
+    expect(body.pendingEscalations).toBeUndefined();
   });
 
   it("never delivers another identity's brief", async () => {
@@ -5416,7 +5412,7 @@ describe("GET next-task escalation-brief delivery (#1917 review)", () => {
     expect(body.pendingEscalations).toBeUndefined();
   });
 
-  it("delivers EVERY pending hand-off's full brief on the idle response (#1918 review)", async () => {
+  it("delivers EVERY pending hand-off's full brief on the idle response", async () => {
     // Several filtered issues sharing this destination used to hide behind
     // the single oldest brief on every idle poll, and listing the later ones
     // without their decision text kept them unreadable while the oldest issue
@@ -5459,82 +5455,7 @@ describe("GET next-task escalation-brief delivery (#1917 review)", () => {
     expect(body.reason).toContain("org/repo#43");
   });
 
-  it("defers the escalated issue and says so when the consumption read fails (#1918 review)", async () => {
-    // The hand-off loaded, so the affected issue is known — but its
-    // consumption evidence could not be read. The issue must not be handed
-    // out without the brief: the claim would consume the hand-off for good.
-    liveHandoff();
-    mocks.lifecycleEventFindMany.mockRejectedValueOnce(new Error("claim table unavailable"));
-    mocks.issueFindMany.mockResolvedValue([independentIssue(42)]);
-
-    const body = await (await poll()).json();
-
-    expect(body.type).toBe("idle");
-    expect(body.escalation).toBeUndefined();
-    expect(body.reason).toContain("escalation brief could not be loaded");
-    expect(body.reason).toContain("org/repo#42");
-    expect(body.escalationDeferral).toEqual({
-      scope: "issues",
-      issues: [{ issueId: "issue-42", repoFullName: "org/repo", issueNumber: 42 }],
-      note: expect.stringContaining("escalation brief could not be loaded"),
-    });
-  });
-
-  it("defers the PR-fix candidate for a deferred issue when its brief cannot be loaded (#1918 review)", async () => {
-    // The hand-off loaded but the consumption evidence could not be read, so
-    // issue 42 is deferred. Its queued PR-fix candidate must NOT be handed out
-    // as a follow-up without the brief: the worker would act on the PR without
-    // ever receiving the decision. The candidate stays QUEUED for a healthy
-    // poll, and the poll ends idle saying why.
-    liveHandoff();
-    mocks.lifecycleEventFindMany.mockRejectedValueOnce(new Error("claim table unavailable"));
-    mocks.issueFindMany.mockResolvedValue([independentIssue(42)]);
-    prFixStore([queueRow(12, "QUEUED")]);
-
-    const body = await (await poll()).json();
-
-    expect(body.type).toBe("idle");
-    expect(body.prFixItem).toBeUndefined();
-    expect(body.reason).toContain("escalation brief could not be loaded");
-    expect(body.escalationDeferral).toMatchObject({ scope: "issues" });
-  });
-
-  it("still hands out a PR-fix candidate for an UNRELATED issue under a scoped deferral (#1918 review)", async () => {
-    // The deferral is scoped: only issue 42's brief could not be loaded. A
-    // queued PR-fix item for a different issue is not deferred and still
-    // dispatches with its (absent) brief, exactly as before.
-    liveHandoff();
-    mocks.lifecycleEventFindMany.mockRejectedValueOnce(new Error("claim table unavailable"));
-    mocks.issueFindMany.mockResolvedValue([independentIssue(43)]);
-    prFixStore([queueRow(13, "QUEUED", { issue: 43 })]);
-
-    const body = await (await poll()).json();
-
-    expect(body.type).toBe("followup-pr");
-    expect(body.pullRequest.number).toBe(13);
-  });
-
-  it("defers a PR-fix hand-out whose CONFIRMED issue was relinked onto a deferred issue (#1918 review)", async () => {
-    // The queue-read snapshot named an unrelated issue (43, not deferred), so the
-    // loop check passed — but confirmation rereads the live row and finds it
-    // relinked onto issue 42 (deferred) at the same generation. The hand-out must
-    // not ship brief-less: the confirmed-parent deferral holds it, the candidate
-    // stays QUEUED, and the poll ends idle. Without the confirmed-parent gate this
-    // exact candidate hands out as a follow-up (see the UNRELATED-issue test above).
-    liveHandoff();
-    mocks.lifecycleEventFindMany.mockRejectedValueOnce(new Error("claim table unavailable"));
-    mocks.issueFindMany.mockResolvedValue([]);
-    prFixStore([queueRow(12, "QUEUED", { issue: 43 })]);
-    mocks.prFixFindUnique.mockResolvedValue(queueRow(12, "QUEUED", { issue: 42 }));
-
-    const body = await (await poll()).json();
-
-    expect(body.type).toBe("idle");
-    expect(body.prFixItem).toBeUndefined();
-    expect(body.escalationDeferral).toMatchObject({ scope: "issues" });
-  });
-
-  it("selects the CONFIRMED parent's brief when a relink lands on a non-deferred issue (#1918 review)", async () => {
+  it("selects the CONFIRMED parent's brief when a relink lands on a non-deferred issue", async () => {
     // The counterpart of the relink deferral above: the queue-read snapshot
     // named an unrelated issue (43, which carries NO brief), so the snapshot's
     // brief lookup would ship the hand-out WITHOUT a decision — or attach some
@@ -5554,7 +5475,7 @@ describe("GET next-task escalation-brief delivery (#1917 review)", () => {
     expect(body.escalation).toEqual(BRIEF);
   });
 
-  it("dispatches no PR-fix work when the hand-off read fails (#1918 review)", async () => {
+  it("dispatches no PR-fix work when the hand-off read fails", async () => {
     // The affected set is unknown, so the poll fails closed for PR-fix
     // issuance too: no candidate is handed out without its brief.
     mocks.escalationHandoffFindMany.mockRejectedValueOnce(new Error("connection reset"));
@@ -5568,7 +5489,7 @@ describe("GET next-task escalation-brief delivery (#1917 review)", () => {
     expect(body.escalationDeferral).toMatchObject({ scope: "all" });
   });
 
-  it("dispatches no issue work and says so when the hand-off read fails (#1918 review)", async () => {
+  it("dispatches no issue work and says so when the hand-off read fails", async () => {
     // The affected set is unknown, so the poll fails closed: no issue work
     // is dispatched and the worker is told why.
     mocks.escalationHandoffFindMany.mockRejectedValueOnce(new Error("connection reset"));

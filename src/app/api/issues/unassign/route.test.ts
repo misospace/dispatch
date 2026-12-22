@@ -22,7 +22,7 @@ const { mocks, guardState } = vi.hoisted(() => ({
     // #1366: the label set the unassign PUTs is derived from the LIVE GitHub
     // labels (via the shared claim-gate read), not the cached row.
     getLiveIssueLabels: vi.fn().mockResolvedValue([] as string[]),
-    // #1918 review: the unassign path records an assignment change against
+    // the unassign path records an assignment change against
     // an unconsumed escalation hand-off whose destination the removal took.
     escalationHandoffFindUnique: vi.fn().mockResolvedValue(null),
     escalationHandoffUpdate: vi.fn().mockResolvedValue({}),
@@ -688,7 +688,7 @@ describe("POST /api/issues/unassign — #1366 live label set", () => {
   });
 });
 
-describe("POST /api/issues/unassign — the escalation hand-off (#1918 review)", () => {
+describe("POST /api/issues/unassign — the escalation hand-off", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.findIssue.mockResolvedValue({
@@ -719,7 +719,7 @@ describe("POST /api/issues/unassign — the escalation hand-off (#1918 review)",
     expect(res.status).toBe(200);
     expect(mocks.escalationHandoffUpdate).toHaveBeenCalledWith({
       where: { id: "handoff-1" },
-      data: { state: "revoked", incomingApplied: false, pendingRemovals: [] },
+      data: { state: "revoked" },
     });
   });
 
@@ -739,7 +739,7 @@ describe("POST /api/issues/unassign — the escalation hand-off (#1918 review)",
     // `applied` — and only the deliverability flag is cleared.
     expect(mocks.escalationHandoffUpdate).toHaveBeenCalledWith({
       where: { id: "handoff-1" },
-      data: { incomingApplied: false },
+      data: { state: "revoked" },
     });
   });
 

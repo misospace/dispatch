@@ -243,6 +243,24 @@ export async function POST(request: Request) {
       return errorResponse("Cannot claim a done issue", 400);
     }
 
+    if (force !== true) {
+      try {
+        const handoff = await prisma.escalationHandoff.findUnique({
+          where: { issueId: issueId as string },
+          select: { identity: true, state: true, consumedAt: true },
+        });
+        if (
+          handoff?.state === "pending" &&
+          handoff.consumedAt === null &&
+          handoff.identity === agentName
+        ) {
+          return errorResponse("Escalation transfer is still recovering; retry shortly", 409);
+        }
+      } catch (error) {
+        if ((error as { code?: string })?.code !== "P2021") throw error;
+      }
+    }
+
     const alreadyOwned = liveLabels.includes(`${AGENT_PREFIX}${agentName}`);
     const hasOtherOwner = liveLabels.some((label) => label.startsWith(AGENT_PREFIX) && label !== `${AGENT_PREFIX}${agentName}`);
     if (resuming && (!alreadyOwned || hasOtherOwner)) {
@@ -512,7 +530,7 @@ export async function POST(request: Request) {
         agentName,
       });
 
-      // #1918 review: a claim by an agent other than the hand-off's
+      // a claim by an agent other than the hand-off's
       // destination identity takes the item away from the escalation it was
       // authorized for, and the label snapshot the resume fence reads cannot
       // tell that override from the transfer's own unfinished add. Record the

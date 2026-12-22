@@ -52,7 +52,7 @@ model Issue {
   ownershipReconcileCandidate OwnershipReconcileCandidate?
   noPrConclusion              NoPrConclusion?
   blockedExternalPark         BlockedExternalPark?
-  escalationHandoffs          EscalationHandoff[]
+  escalationHandoff           EscalationHandoff?
 
   // Escalated lane outcome tracking
   decomposed     Boolean   @default(false)
@@ -226,80 +226,33 @@ model BlockedExternalPark {
   @@index([lastSettledAt])
 }
 
-// #1917: the durable escalation hand-off.
-//
-// One row per issue. It is BOTH the recoverable state of an escalation
-// transfer and the consumption mark of the hand-off:
-//   - the row is written BEFORE the forge writes, so a transfer that dies
-//     half-way leaves a record a retry can finish (the removed labels and
-//     the added one are recorded as they land);
-//   - `consumedAt` marks the hand-off spent: the destination identity
-//     acquired the claim, so a later poll must not attach the brief again.
-//
-// `state` is "pending" while the transfer is in flight or half-applied and
-// "applied" once it completed. One row per issue: a later escalation
-// supersedes the earlier hand-off in place.
+// One durable transfer epoch per issue. The row is written before the
+// atomic GitHub label update; a retry either finishes that update or commits
+// the local mirror after it landed. appliedAt records completion; consumedAt
+// spends the delivered brief on the destination's claim.
 model EscalationHandoff {
-  id                     String   @id @default(cuid())
-  issueId                String   @unique
-  issue                  Issue    @relation(fields: [issueId], references: [id], onDelete: Cascade)
+  id                     String    @id @default(cuid())
+  issueId                String    @unique
+  issue                  Issue     @relation(fields: [issueId], references: [id], onDelete: Cascade)
   repoFullName           String
   issueNumber            Int
-  // The reporting agent: the outgoing claimant the transfer moves the item off.
   sourceAgentName        String
   target                 String
-  // The escalation identity that takes the item over.
   identity               String
   lane                   String
-  decisionNeeded         String   @db.Text
-  alternativesConsidered String[] @default([])
-  evidence               String?  @db.Text
-  workCompleted          String?  @db.Text
-  // sha256 over the canonical brief: the identity of THIS escalation, so a
-  // retry resumes the same hand-off and a different escalation supersedes it.
-  briefDigest            String
-  // The REPORT epoch (#1918 review): the idempotency key of the report that
-  // owns this transfer. An applied hand-off replays only to its own report;
-  // the same brief re-escalated under a fresh key is a NEW transfer.
+  decisionNeeded         String    @db.Text
+  alternativesConsidered String[]  @default([])
+  evidence               String?   @db.Text
+  workCompleted          String?   @db.Text
   reportKey              String?
-  // Per-report completion receipts (#1918 review): digests binding the
-  // reporting agent to the idempotency key of every transfer this row has
-  // COMPLETED. The row is one-per-issue and a newer escalation replaces it, so
-  // without the carried receipts a completed report's retry would look like a
-  // report whose durable write never landed and would re-run the transfer.
-  completedReportReceipts String[] @default([])
-  state                  String   @default("pending")
-  // The agent/* labels the transfer still has to remove from the forge.
-  pendingRemovals        String[] @default([])
-  // The removals the transfer ATTEMPTED before the forge call (#1918 review):
-  // durable evidence separating "our removal landed and the progress write was
-  // lost by a crash" from "an operator removed the label", so a resume never
-  // reads the transfer's own removal as a revoke. A replacement row resets it.
-  removalsAttempted      String[] @default([])
-  // The destination agent/* label ADD the transfer ATTEMPTED before the forge
-  // call (#1918 review): the mirror of removalsAttempted. incomingApplied
-  // confirms the add LANDED and is written AFTER the forge call, so a crash
-  // between the add landing and that confirmation left the label live while
-  // the row claimed it never landed, and a resume re-installed it over an
-  // operator's revoke. This marker survives the crash so the resume refuses.
-  incomingAddAttempted   Boolean  @default(false)
-  // Whether the destination's agent/* label already landed on the forge.
-  incomingApplied        Boolean  @default(false)
-  // Cleanup fence (#1918 review): the source claim this transfer is
-  // authorized to release, recorded when the row is written. The cleanup
-  // deletes ONLY this lease row (id + claim token) and ONLY these AgentWork
-  // rows, so a same-identity retry whose first attempt already released the
-  // claim can never delete a claim the destination acquired in between. A
-  // replacement row records the new transfer's own fence.
+  state                  String    @default("pending")
   cleanupLeaseId         String?
   cleanupClaimToken      String?
   cleanupAgentWorkIds    String[]  @default([])
-  // When the transfer completed.
   appliedAt              DateTime?
-  // When the destination identity acquired the claim (the brief is spent).
   consumedAt             DateTime?
-  createdAt              DateTime @default(now())
-  updatedAt              DateTime @updatedAt
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
 
   @@index([identity, state])
 }
@@ -867,11 +820,7 @@ model AgentReportDedupe {
   // digest), persisted so an idempotent retry replays the close outcome instead
   // of re-running the GitHub close.
   closeResolution Json?
-  // #1918 review: the escalation transfer result, persisted WITH the dedupe
-  // claim. The hand-off row's per-report receipts are capped, so a completed
-  // report could outlive its receipt and re-run the transfer with a stale
-  // brief; here the completion lives exactly as long as the duplicate
-  // detection that trusts it.
+  // Terminal escalation transfer result for keyed report retries.
   escalationTransfer Json?
   createdAt       DateTime  @default(now())
 

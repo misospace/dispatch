@@ -214,7 +214,7 @@ vi.mock("@/lib/github", () => ({
 
 vi.mock("@/lib/lease", () => ({ findLeasedIssueIds: mocks.findLeasedIssueIds }));
 
-// #1918 review: the queue proves the destination still HOLDS the issue
+// the queue proves the destination still HOLDS the issue
 // before it delivers the brief, and the proof reads the LIVE labels.
 vi.mock("@/lib/claim-gate", () => ({
   getLiveIssueLabels: vi.fn(async () => ["status/in-progress", "agent/example-agent"]),
@@ -442,7 +442,7 @@ describe("rebase-only intake — eligible work only (#1532)", () => {
   });
 });
 
-describe("rebase-only intake — the escalation brief still reaches the destination (#1918 review)", () => {
+describe("rebase-only intake — the escalation brief still reaches the destination", () => {
   /** An applied, unconsumed hand-off addressed to the polling identity. */
   function handoffRow(over: Record<string, unknown> = {}) {
     return {
@@ -456,9 +456,10 @@ describe("rebase-only intake — the escalation brief still reaches the destinat
       alternativesConsidered: ["Retry per call"],
       evidence: null,
       workCompleted: null,
-      // #1918 review: the brief is deliverable once the destination's label
+      // the brief is deliverable once the destination's label
       // landed on the forge, so the fixture records that.
-      incomingApplied: true,
+      state: "applied",
+      consumedAt: null,
       appliedAt: new Date("2026-12-01T00:00:00.000Z"),
       ...over,
     };
@@ -486,19 +487,15 @@ describe("rebase-only intake — the escalation brief still reaches the destinat
     expect(body.pendingEscalations).toHaveLength(1);
   });
 
-  it("carries the brief on a rebase-only hand-out", async () => {
+  it("does not broadcast a pending brief on an unrelated rebase hand-out", async () => {
     mocks.prFixRows.push(rebaseRow());
     mocks.escalationHandoffFindMany.mockResolvedValue([handoffRow()]);
 
     const body = await (await poll(REBASE_ONLY)).json();
 
     expect(body.type).toBe("followup-pr");
-    expect(body.pendingEscalations).toHaveLength(1);
-    expect(body.pendingEscalations[0]).toMatchObject({
-      target: "design-review-lane",
-      repo: "org/repo",
-      issueNumber: 7,
-    });
+    expect(body.escalation).toBeUndefined();
+    expect(body.pendingEscalations).toBeUndefined();
   });
 
   it("never delivers another identity's brief", async () => {

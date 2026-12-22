@@ -496,7 +496,7 @@ export async function releaseAgentWorkByAgentAndIssue(agentName: string, issueId
 }
 
 /**
- * #1918 review: release ONLY the lease row an escalation transfer recorded as
+ * release ONLY the lease row an escalation transfer recorded as
  * its original claim. The delete is CAS'd on the row id AND the claim token:
  * a re-claimed row (fresh token, #1256) or a re-created row (fresh id) never
  * matches, so a same-identity retry whose first attempt already released the
@@ -524,7 +524,7 @@ export async function releaseLeaseByRecordedClaim(
 }
 
 /**
- * #1918 review: release ONLY the AgentWork rows an escalation transfer
+ * release ONLY the AgentWork rows an escalation transfer
  * recorded as its original claim. A later claim's fresh AgentWork rows keep
  * their own ids and survive; only the recorded ids that are still active are
  * marked RELEASED. An empty record releases nothing.

@@ -193,7 +193,7 @@ export async function POST(request: Request) {
         data: { labels: newLabels, lastSyncedAt: new Date() },
       });
 
-      // #1918 review: an assign_agent by an agent other than the hand-off's
+      // an assign_agent by an agent other than the hand-off's
       // destination identity takes the item away from the escalation it was
       // authorized for: record the change against the hand-off so the brief
       // stops and the report retry refuses instead of reinstalling the

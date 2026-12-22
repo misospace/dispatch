@@ -96,53 +96,17 @@ export interface IdleTask {
    * an ordinary consumer's task stays byte-identical to the pre-#1532 shape.
    */
   intake?: IntakeAck;
-  /**
-   * #1917 review: the escalation brief for an item this identity owns but the
-   * poll could not hand out (PR-fix queue ownership, a grooming-admission
-   * hold, or a park). The decision must not be lost behind settlement.
-   */
+  /** Briefs for transferred issues that this poll could not hand out. */
   escalation?: EscalationHandoff;
-  /**
-   * #1918 review: EVERY unconsumed hand-off addressed to this identity,
-   * oldest-applied first — the idle response cannot hand out the issues, so
-   * it must at least name them: `escalation` alone carries only the oldest
-   * brief, and several filtered issues sharing a destination would otherwise
-   * hide behind it. Each entry carries its OWN full brief (#1918 review
-   * round 5): the destination may not be able to claim the oldest issue, and
-   * a later escalation whose question is only listed — never delivered —
-   * stays unreadable while the oldest holds. The full brief for a claimed
-   * or handed-out issue still rides on its own task. #1918 review (round 6):
-   * the same list rides on EVERY next-task response, idle or not, so a
-   * destination that keeps receiving unrelated tasks is never served the
-   * other work's card without this identity's pending decisions.
-   */
   pendingEscalations?: PendingEscalationRef[];
 }
 
-/**
- * #1918 review: one entry of `IdleTask.pendingEscalations` — a full hand-off
- * brief addressed to this identity, with the issue coordinates required (the
- * idle response names no issue otherwise).
- */
 export interface PendingEscalationRef extends EscalationHandoff {
   repo: string;
   issueNumber: number;
 }
 
-/**
- * #1917: the escalation hand-off carried on a task.
- *
- * The escalated item IS the transferred issue, so the question the reporting
- * worker could not answer has to travel with the hand-out — otherwise the
- * escalation identity receives a card with no brief. Delivery is NOT tied to
- * the task type: the destination also receives it on a `followup-pr` hand-out
- * for the same issue, and on an `idle` response when the issue could not be
- * handed out at all (its linked PR belongs to the PR-fix queue, or a hold
- * withholds it), so PR-fix settlement can never swallow the decision.
- *
- * The block is present only for an issue that carries an unconsumed escalation
- * addressed to the polling identity; every other task stays byte-identical.
- */
+/** The bounded decision and destination carried by an escalated issue. */
 export interface EscalationHandoff {
   target: string;
   decisionNeeded: string;
@@ -151,11 +115,6 @@ export interface EscalationHandoff {
   workCompleted?: string;
   lane: string;
   identity: string;
-  /**
-   * #1918 review: the coordinates of the escalated issue. A hand-out already
-   * names its issue, but an `idle` response carries none — without them the
-   * destination cannot tell which issue the decision belongs to.
-   */
   repo?: string;
   issueNumber?: number;
 }
@@ -171,15 +130,7 @@ export interface ImplementTask {
   forbiddenActions: string[];
   /** #1532: the versioned intake acknowledgment (see `IdleTask.intake`). */
   intake?: IntakeAck;
-  /** #1917: the escalation brief (see `EscalationHandoff`). */
   escalation?: EscalationHandoff;
-  /**
-   * #1918 review (round 6): every unconsumed hand-off addressed to this
-   * identity, attached to EVERY next-task response (see `IdleTask
-   * .pendingEscalations`) — a destination kept busy with unrelated work must
-   * still receive the escalation of an issue this poll could not hand out.
-   */
-  pendingEscalations?: PendingEscalationRef[];
 }
 
 export interface FollowupPrTask {
@@ -236,20 +187,7 @@ export interface FollowupPrTask {
   forbiddenActions: string[];
   /** #1532: the versioned intake acknowledgment (see `IdleTask.intake`). */
   intake?: IntakeAck;
-  /**
-   * #1917 review: the escalation brief of the row's linked issue, when that
-   * issue carries an unconsumed escalation addressed to this identity. The
-   * transfer can land while the PR-fix queue still owns the item, so the
-   * follow-up hand-out must not deliver the card without the decision.
-   */
   escalation?: EscalationHandoff;
-  /**
-   * #1918 review (round 6): every unconsumed hand-off addressed to this
-   * identity, attached to EVERY next-task response (see `IdleTask
-   * .pendingEscalations`) — a destination kept busy with unrelated work must
-   * still receive the escalation of an issue this poll could not hand out.
-   */
-  pendingEscalations?: PendingEscalationRef[];
 }
 
 export type AgentTask = IdleTask | ImplementTask | FollowupPrTask;
@@ -292,9 +230,7 @@ export function createIdleTask(
     reason,
     ...(options.intake ? { intake: options.intake } : {}),
     ...(options.escalation ? { escalation: options.escalation } : {}),
-    ...(options.pendingEscalations && options.pendingEscalations.length > 0
-      ? { pendingEscalations: options.pendingEscalations }
-      : {}),
+    ...(options.pendingEscalations?.length ? { pendingEscalations: options.pendingEscalations } : {}),
   };
 }
 
@@ -307,7 +243,6 @@ export interface ImplementTaskInput {
   forbiddenActions?: string[];
   /** #1532: the versioned intake acknowledgment (see `IdleTask.intake`). */
   intake?: IntakeAck;
-  /** #1917: the escalation brief (see `EscalationHandoff`). */
   escalation?: EscalationHandoff;
 }
 
@@ -344,7 +279,6 @@ export interface FollowupPrTaskInput {
   forbiddenActions?: string[];
   /** #1532: the versioned intake acknowledgment (see `IdleTask.intake`). */
   intake?: IntakeAck;
-  /** #1917: the escalation brief (see `FollowupPrTask.escalation`). */
   escalation?: EscalationHandoff;
 }
 

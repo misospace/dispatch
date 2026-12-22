@@ -39,7 +39,7 @@ vi.mock("@/lib/prisma", () => ({
     auditLog: {
       create: vi.fn(),
     },
-    // #1918 review: clearing an `agent/*` label is an assignment change, so
+    // clearing an `agent/*` label is an assignment change, so
     // the escalation hand-off it was not authorized for is invalidated.
     escalationHandoff: {
       findUnique: vi.fn(),
@@ -55,6 +55,15 @@ vi.mock("@/lib/prisma", () => ({
 vi.mock("@/lib/github-issues", () => ({
   addIssueLabel: vi.fn(),
   removeIssueLabel: vi.fn(),
+}));
+
+vi.mock("@/lib/issue-mutation-guard", () => ({
+  withIssueMutationGuard: async (_request: unknown, callback: any) => {
+    const result = await callback(undefined, {
+      runFencedRemoteWrite: async (fn: any) => ({ status: "written", value: await fn() }),
+    });
+    return { status: "completed", value: result.value };
+  },
 }));
 
 const mockAuthorize = vi.mocked(authorizeRequest);
@@ -293,7 +302,7 @@ describe("POST /api/issues/label", () => {
     expect(mockFindUnique).not.toHaveBeenCalled();
   });
 
-  it("invalidates the escalation hand-off when the cleared label is an assignment (#1918 review)", async () => {
+  it("invalidates the escalation hand-off when the cleared label is an assignment", async () => {
     // Clearing the destination's `agent/*` label takes the issue away from
     // the escalation: the brief is no longer owed, and the transfer must not
     // reinstall the label over the removal.
@@ -307,7 +316,6 @@ describe("POST /api/issues/label", () => {
       identity: "beta",
       state: "applied",
       consumedAt: null,
-      incomingApplied: true,
     } as never);
 
     const res = await POST(makeRequest({ ...validBody, label: "agent/beta", action: "remove" }));
@@ -316,11 +324,11 @@ describe("POST /api/issues/label", () => {
     expect(mockRemoveLabel).toHaveBeenCalledWith("misospace/dispatch", 42, "agent/beta");
     expect(mockHandoffUpdate).toHaveBeenCalledWith({
       where: { id: "handoff-1" },
-      data: { incomingApplied: false },
+      data: { state: "revoked" },
     });
   });
 
-  it("leaves the escalation hand-off alone for a non-assignment label (#1918 review)", async () => {
+  it("leaves the escalation hand-off alone for a non-assignment label", async () => {
     const res = await POST(makeRequest({ ...validBody, label: "bug", action: "remove" }));
 
     expect(res.status).toBe(200);

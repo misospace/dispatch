@@ -110,7 +110,7 @@ vi.mock("@/lib/prisma", () => ({
     },
     // #1917: the claim route marks an escalation hand-off consumed when the
     // escalation identity acquires the claim.
-    // #1918 review: the claim route also records an assignment change against
+    // the claim route also records an assignment change against
     // an unconsumed hand-off whose destination the claim did not authorize.
     escalationHandoff: {
       updateMany: mocks.escalationHandoffUpdateMany,
@@ -1738,14 +1738,14 @@ describe("POST /api/issues/claim — the escalation hand-off (#1917)", () => {
     // the claim moves neither the label nor the status and the claim
     // recorder emits no event: the durable mark is the consumption point.
     expect(mocks.escalationHandoffUpdateMany).toHaveBeenCalledWith({
-      // #1918 review: only a DELIVERABLE hand-off can be spent — the
+      // only a DELIVERABLE hand-off can be spent — the
       // destination's label must have landed on the forge, so a claim never
       // consumes a hand-off whose brief was never owed.
       where: {
         issueId: "issue-1",
         identity: "test-agent",
         consumedAt: null,
-        incomingApplied: true,
+        state: "applied",
       },
       data: { consumedAt: expect.any(Date) },
     });
@@ -1762,7 +1762,7 @@ describe("POST /api/issues/claim — the escalation hand-off (#1917)", () => {
     warnSpy.mockRestore();
   });
 
-  it("records a foreign claim against an unconsumed hand-off (#1918 review)", async () => {
+  it("records a foreign claim against an unconsumed hand-off", async () => {
     // A claim by an agent other than the hand-off's destination identity
     // takes the item away from the escalation it was authorized for, and the
     // label snapshot the resume fence reads cannot tell that override from
@@ -1782,13 +1782,11 @@ describe("POST /api/issues/claim — the escalation hand-off (#1917)", () => {
     expect(res.status).toBe(200);
     expect(mocks.escalationHandoffUpdate).toHaveBeenCalledWith({
       where: { id: "handoff-1" },
-      data: { state: "revoked", incomingApplied: false, pendingRemovals: [] },
+      data: { state: "revoked" },
     });
   });
 
-  it("does not record the destination's own claim (#1918 review)", async () => {
-    // The destination's claim CONSUMES the hand-off (the mark above); it is
-    // not an assignment change to record against it.
+  it("refuses a destination claim while its transfer is still pending", async () => {
     mocks.escalationHandoffFindUnique.mockResolvedValue({
       id: "handoff-1",
       issueId: "issue-1",
@@ -1799,11 +1797,29 @@ describe("POST /api/issues/claim — the escalation hand-off (#1917)", () => {
 
     const res = await POST(makeRequest());
 
+    expect(res.status).toBe(409);
+    expect(mocks.leaseCreate).not.toHaveBeenCalled();
+    expect(mocks.addIssueLabel).not.toHaveBeenCalled();
+  });
+
+  it("does not record the destination's own claim", async () => {
+    // The destination's claim CONSUMES the hand-off (the mark above); it is
+    // not an assignment change to record against it.
+    mocks.escalationHandoffFindUnique.mockResolvedValue({
+      id: "handoff-1",
+      issueId: "issue-1",
+      identity: "test-agent",
+      state: "applied",
+      consumedAt: null,
+    });
+
+    const res = await POST(makeRequest());
+
     expect(res.status).toBe(200);
     expect(mocks.escalationHandoffUpdate).not.toHaveBeenCalled();
   });
 
-  it("strips deliverability from an applied hand-off a foreign claim takes away (#1918 review)", async () => {
+  it("strips deliverability from an applied hand-off a foreign claim takes away", async () => {
     mocks.escalationHandoffFindUnique.mockResolvedValue({
       id: "handoff-1",
       issueId: "issue-1",
@@ -1819,11 +1835,11 @@ describe("POST /api/issues/claim — the escalation hand-off (#1917)", () => {
     // `applied` — and only the deliverability flag is cleared.
     expect(mocks.escalationHandoffUpdate).toHaveBeenCalledWith({
       where: { id: "handoff-1" },
-      data: { incomingApplied: false },
+      data: { state: "revoked" },
     });
   });
 
-  it("leaves a consumed hand-off alone (#1918 review)", async () => {
+  it("leaves a consumed hand-off alone", async () => {
     mocks.escalationHandoffFindUnique.mockResolvedValue({
       id: "handoff-1",
       issueId: "issue-1",
@@ -1838,9 +1854,16 @@ describe("POST /api/issues/claim — the escalation hand-off (#1917)", () => {
     expect(mocks.escalationHandoffUpdate).not.toHaveBeenCalled();
   });
 
-  it("never fails the claim when the invalidation cannot be written (#1918 review)", async () => {
+  it("never fails the claim when the invalidation cannot be written", async () => {
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    mocks.escalationHandoffFindUnique.mockRejectedValue(new Error("database is down"));
+    mocks.escalationHandoffFindUnique.mockResolvedValue({
+      id: "handoff-1",
+      issueId: "issue-1",
+      identity: "esc-identity",
+      state: "applied",
+      consumedAt: null,
+    });
+    mocks.escalationHandoffUpdate.mockRejectedValue(new Error("database is down"));
 
     const res = await POST(makeRequest());
 

@@ -619,26 +619,13 @@ export async function GET(
     }
     return true;
   };
-  // #1918 review (round 6): every unconsumed hand-off addressed to this
-  // identity, filled once the queue read returns (see the pending-escalation
-  // block below). `respond` attaches it to EVERY response, idle or not: the
-  // brief for an issue this poll cannot hand out must not hide behind an
-  // unrelated implement or follow-up task on every single poll.
   let pendingEscalationRefs: PendingEscalationRef[] = [];
-  // #1918 review: the escalation briefs this poll could not load, and the
-  // note that tells the worker why the affected issues were not dispatched.
   let escalationDeferral: EscalationDeferral | null = null;
   let escalationDeferralNote: string | null = null;
   const respond = (task: ReturnType<typeof createIdleTask> | ReturnType<typeof createImplementTask> | ReturnType<typeof createFollowupPrTask>) => {
-    const withBriefs =
-      task.type !== "idle" && pendingEscalationRefs.length > 0
-        ? { ...task, pendingEscalations: pendingEscalationRefs }
-        : task;
-    // The deferral rides EVERY response: a destination kept busy with other
-    // work must still learn that an escalated issue was withheld from it.
     const withDeferral = escalationDeferral
-      ? { ...withBriefs, escalationDeferral: { ...escalationDeferral, note: escalationDeferralNote } }
-      : withBriefs;
+      ? { ...task, escalationDeferral: { ...escalationDeferral, note: escalationDeferralNote } }
+      : task;
     return NextResponse.json(exclusionVersion === "1"
       ? { ...withDeferral, prFixExclusions: { version: 1, skipped: [...skipped.values()] } }
       : withDeferral);
@@ -694,81 +681,45 @@ export async function GET(
     // re-creating the loop this fix removes.
     const deferredIssues = new Set<string>();
 
-    // #1917 review: the escalation brief must reach the destination identity
-    // whatever the poll ends up returning. The queue read already scoped the
-    // hand-offs to this agent and dropped consumed ones, so this is only a
-    // lookup: a `followup-pr` hand-out for the escalated issue carries it, and
-    // an issue this poll could not hand out (its linked PR belongs to the
-    // PR-fix queue, a grooming-admission hold / park withholds it, or —
-    // #1918 review — a preserved `status/in-review` label keeps it out of the
-    // implement queue altogether) still surfaces the decision on the idle
-    // response, so PR-fix settlement can never swallow it. The read is by
-    // destination identity, NOT by surviving queue items, precisely so an
-    // escalated issue that implements-eligibility filtering drops cannot take
-    // its brief with it.
     const pendingEscalations = new Map<string, EscalationHandoff>();
     for (const entry of escalations) {
       pendingEscalations.set(issueKey(entry.repoFullName, entry.issueNumber), entry.escalation);
     }
     const escalationForIssue = (repo: string | null | undefined, number: number | null | undefined) =>
       number == null ? undefined : pendingEscalations.get(issueKey(repo, number));
-    // #1918 review: the idle response cannot hand the issues out, so it names
-    // ALL of them — several filtered issues sharing this destination would
-    // otherwise hide behind the single oldest brief. #1918 review (round 5):
-    // every entry carries its OWN full brief, not just coordinates — if the
-    // oldest issue stays un-claimable, a later escalation's question must
-    // still reach the destination instead of surfacing only as a bare ref.
-    // Applied-first order, as the queue fetch returns it. Round 6: this is
-    // the hoisted list, so a non-idle hand-out response carries it too.
     pendingEscalationRefs = escalations.map((entry) => ({
       ...entry.escalation,
       repo: entry.repoFullName,
       issueNumber: entry.issueNumber,
     }));
-    // Insertion order is applied-first (the queue fetch orders it), so the
-    // answer is deterministic.
     const undeliveredEscalation = (): EscalationHandoff | undefined =>
       pendingEscalations.values().next().value;
-    // #1918 review: the idle response carries the brief — the oldest one, plus
-    // every remaining hand-off. It is built here, before the rebase-only
-    // intake returns, because that poll is ALSO this identity's poll: a
-    // destination that polls only in the rebase-only mode must still receive
-    // its decision, or the escalation strands with no way to deliver it.
     const escalationIdleOptions = () => ({
       escalation: undeliveredEscalation(),
       pendingEscalations: pendingEscalationRefs,
     });
-
-    // #1918 review: the escalation briefs this poll could not load. The
-    // affected issues were withheld from dispatch (the destination must not
-    // claim an issue whose decision it never received), so the worker is told
-    // how many and which — an unknown affected set is named as such.
+    const idleOptions = { intake: intakeAck, ...escalationIdleOptions() };
+    const deferredEscalationIssueKeys = new Set(
+      deferral?.scope === "issues"
+        ? deferral.issues.map((entry) => issueKey(entry.repoFullName, entry.issueNumber))
+        : [],
+    );
+    const isEscalationDeferred = (repo: string | null | undefined, issue: number | null | undefined): boolean => {
+      if (deferral === null) return false;
+      if (deferral.scope === "all") return true;
+      return issue != null && deferredEscalationIssueKeys.has(issueKey(repo, issue));
+    };
+    const escalationNote = pendingEscalationRefs.length === 0
+      ? null
+      : pendingEscalationRefs.length === 1
+        ? `escalation "${pendingEscalationRefs[0].target}" awaits this agent on ${pendingEscalationRefs[0].repo}#${pendingEscalationRefs[0].issueNumber}`
+        : `${pendingEscalationRefs.length} escalations await this agent on ${pendingEscalationRefs.map((entry) => `${entry.repo}#${entry.issueNumber}`).join(", ")}`;
     escalationDeferral = deferral;
     escalationDeferralNote = deferral === null
       ? null
       : deferral.scope === "all"
-        ? "escalation brief could not be loaded for an unknown number of issues: this poll dispatches no issue work for this identity"
-        : `escalation brief could not be loaded for ${deferral.issues.length} issue${deferral.issues.length === 1 ? "" : "s"} (${deferral.issues
-            .map((entry) => `${entry.repoFullName}#${entry.issueNumber}`)
-            .join(", ")}): they are deferred until the brief loads`;
-
-    // #1918 review: the deferral gates PR-fix issuance too. A linked follow-up
-    // hand-out for a deferred issue would dispatch work on an issue whose
-    // decision the destination never received — the same brief-less dispatch
-    // the deferral exists to prevent, on the path the issue-queue filters
-    // already cover. The REBASE-only intake keeps its intended behavior: it
-    // serves no issue work, so the deferral gates nothing there.
-    const deferredEscalationIssueKeys = new Set(
-      escalationDeferral?.scope === "issues"
-        ? escalationDeferral.issues.map((entry) => issueKey(entry.repoFullName, entry.issueNumber))
-        : [],
-    );
-    const isEscalationDeferred = (repo: string | null | undefined, issue: number | null | undefined): boolean => {
-      if (escalationDeferral === null) return false;
-      // The affected set is unknown: fail closed for every candidate.
-      if (escalationDeferral.scope === "all") return true;
-      return issue != null && deferredEscalationIssueKeys.has(issueKey(repo, issue));
-    };
+        ? "escalation brief could not be loaded for an unknown number of issues: no issue work was dispatched"
+        : `${deferral.issues.length} escalation brief${deferral.issues.length === 1 ? "" : "s"} could not be loaded or are still recovering`;
 
     // #1532: how many REBASE candidates this poll could not hand out, and how
     // many of them were withheld because this client never declared the
@@ -1002,27 +953,15 @@ export async function GET(
          issuanceToRecord = null;
          const confirmed = await confirmPrFixHandOut(candidate, agentName, excluded, client);
          if (!confirmed) return null;
+         if (!rebaseOnly && isEscalationDeferred(candidate.repo, confirmed.issue)) {
+           await clearRefusedDispatchStamp(client, candidate.id, confirmed.generation, confirmed.newlyDispatched);
+           return null;
+         }
 
          if (excluded(candidate.repo, candidate.pr, confirmed.generation)) {
            // #1867: confirmation already stamped this generation and pinned its
            // evidence watermark, so this refusal undoes its own flip like the
            // model-phase refusals below.
-           await clearRefusedDispatchStamp(client, candidate.id, confirmed.generation, confirmed.newlyDispatched);
-           return null;
-         }
-         // #1918 review: gate the CONFIRMED parent, not only the queue-read
-         // snapshot — confirmation rereads the linked issue and can confirm a
-         // different one at the same generation (the relink #1676 guards for the
-         // model-phase gate), so a candidate relinked onto a deferred issue must
-         // not ship brief-less. Post-stamp deferral rolls back the dispatch stamp.
-         if (!rebaseOnly && isEscalationDeferred(candidate.repo, confirmed.issue)) {
-           console.info("[next-task-pr-fix] deferring a PR-fix hand-out whose CONFIRMED issue is escalation-deferred (relinked onto a deferred issue after the queue-read check)", {
-             repoFullName: candidate.repo,
-             pullRequestNumber: candidate.pr,
-             generation: confirmed.generation,
-             phase: "QUEUED",
-             reason: "escalation-brief-deferral",
-           });
            await clearRefusedDispatchStamp(client, candidate.id, confirmed.generation, confirmed.newlyDispatched);
            return null;
          }
@@ -1373,18 +1312,8 @@ export async function GET(
             // the versioned `ownership` block above as authoritative.
             // Additive for every other consumer.
             prFixItem: { id: candidate.id, generation: confirmed.generation, handoutToken, fixType: confirmed.attemptType ?? candidate.fixType, originalClaimant: ownershipClaimant ?? undefined, claimantSource: ownershipClaimantSource ?? undefined },
-            reasons: taskReasons,
+           reasons: taskReasons,
             intake: intakeAck,
-            // #1917 review: the transferred issue can still be settled as
-            // follow-up PR work. The decision travels with that hand-out too,
-            // so PR-fix settlement never delivers the card without the brief.
-            // #1918 review: the brief is selected against the CONFIRMED parent,
-            // not the queue-read snapshot — confirmation rereads the linked
-            // issue and can confirm a DIFFERENT one at the same generation (an
-            // enqueue-side relink), so the snapshot's `candidate.issue` could
-            // attach the OLD issue's decision or omit the confirmed parent's.
-            // The deferral gate above already keys on `confirmed.issue`; the
-            // brief must follow it.
             escalation: escalationForIssue(candidate.repo, confirmed.issue),
           });
        };
@@ -1616,20 +1545,7 @@ export async function GET(
     // skipped or contested candidate falls through to the next one, and
     // only a fully undispatchable PR-fix queue falls through to issue work.
     for (const candidate of prFixItems) {
-      // #1918 review: a PR-fix candidate for an escalation-deferred issue is
-      // not dispatchable on this poll — the follow-up hand-out would carry no
-      // brief. The candidate stays QUEUED; the next healthy poll re-derives.
-      // The REBASE-only intake is exempt (it serves no issue work).
-      if (!rebaseOnly && isEscalationDeferred(candidate.repo, candidate.issue)) {
-        console.info("[next-task-pr-fix] deferring a PR-fix candidate whose issue is escalation-deferred (its brief could not be loaded)", {
-          repoFullName: candidate.repo,
-          pullRequestNumber: candidate.pr,
-          generation: candidate.generation,
-          phase: "QUEUED",
-          reason: "escalation-brief-deferral",
-        });
-        continue;
-      }
+      if (!rebaseOnly && isEscalationDeferred(candidate.repo, candidate.issue)) continue;
       const task = await dispatchPrFixCandidate(candidate);
       if (task) return respond(task);
       // #1532: a candidate this poll could not hand out. In the rebase-only
@@ -1648,14 +1564,10 @@ export async function GET(
     // implementation work — so the poll ends here, before the linked-PR
     // follow-up loop and before the ordinary issue pickup.
     if (rebaseOnly) {
-      // #1918 review: the brief rides THIS poll too. The rebase-only intake
-      // serves no issue work, but it is still the destination identity's
-      // poll, and a destination that polls only in this supported mode would
-      // otherwise never receive its decision — not even on an idle poll.
       if (!isRebaseLaneAgent(agentName)) {
         return respond(createIdleTask(
           `Rebase-only intake refused: agent ${agentName} is not in the rebase worker pool (DISPATCH_REBASE_AGENTS or DISPATCH_REBASE_DUAL_ROLE_AGENTS)`,
-          { intake: intakeAck, ...escalationIdleOptions() },
+          idleOptions,
         ));
       }
       // A deferred candidate is not "no work": the lane held an eligible item
@@ -1670,7 +1582,7 @@ export async function GET(
       const notes = [deferredNote, modelNote].filter(Boolean).join("; ");
       return respond(createIdleTask(
         `No rebase work available (rebase-only intake${notes ? `; ${notes}` : ""})`,
-        { intake: intakeAck, ...escalationIdleOptions() },
+        idleOptions,
       ));
     }
 
@@ -1842,6 +1754,7 @@ export async function GET(
         claimantSource: materialized.item.claimantSource ?? null,
         author: materialized.item.author ?? null,
       };
+      if (!rebaseOnly && isEscalationDeferred(candidate.repo, candidate.issue)) continue;
       const task = await dispatchPrFixCandidate(candidate);
       if (task) {
         if (task.issue) {
@@ -1875,8 +1788,6 @@ export async function GET(
           url: first.url,
         },
         intake: intakeAck,
-        // #1917: the escalation brief travels with the hand-out, so the
-        // escalation identity receives the question and not just the card.
         escalation: first.escalation,
       });
       return respond(task);
@@ -1919,24 +1830,6 @@ export async function GET(
     // candidate did not exist.
     const rebaseModelNote = modelHoldReason();
 
-    // #1917 review: an escalation addressed to this identity, whose issue this
-    // poll could not hand out, is delivered anyway — the decision must not
-    // disappear behind PR-fix settlement or an issue-side hold.
-    // #1918 review: the delivered brief carries its issue coordinates, and
-    // every remaining hand-off is listed so none hides behind the oldest.
-    const escalationNote =
-      pendingEscalationRefs.length === 1
-        ? `escalation "${pendingEscalationRefs[0].target}" awaits this agent on ${pendingEscalationRefs[0].repo}#${pendingEscalationRefs[0].issueNumber}, an issue this poll could not hand out`
-        : pendingEscalationRefs.length > 1
-          ? `${pendingEscalationRefs.length} escalations await this agent on issues this poll could not hand out (${pendingEscalationRefs
-              .map((entry) => `${entry.repo}#${entry.issueNumber}`)
-              .join(", ")})`
-          : null;
-    const idleOptions = {
-      intake: intakeAck,
-      ...escalationIdleOptions(),
-    };
-
     if (withheldQueue.length > 0) {
       // #1506/#1562: tell a grooming-admission hold apart from a park — an
       // operator un-parks a concluded or blocked-parked issue differently
@@ -1965,6 +1858,10 @@ export async function GET(
 
     if (deferredNote || excludedNote || capacityNote || rebaseNote || rebaseModelNote || escalationNote || escalationDeferralNote) {
       return respond(createIdleTask(`No work available (${[deferredNote, excludedNote, capacityNote, rebaseNote, rebaseModelNote, escalationNote, escalationDeferralNote].filter(Boolean).join("; ")})`, idleOptions));
+    }
+
+    if (deferredNote || excludedNote || capacityNote) {
+      return respond(createIdleTask(`No work available (${[deferredNote, excludedNote, capacityNote, escalationNote, escalationDeferralNote].filter(Boolean).join("; ")})`, idleOptions));
     }
 
     return respond(createIdleTask("No work available", idleOptions));

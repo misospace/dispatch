@@ -1202,12 +1202,18 @@ describe("makePrismaIssueStore — excluded-reconcile delete (#1587)", () => {
     expect(lockSql).not.toContain("FOR NO KEY UPDATE");
     // Every relation that holds live state is counted, under its own foreign
     // key name. A relation left out of this list cascades silently. A count
-    // may narrow the rows it looks at (the escalation hand-off counts only
-    // the unspent ones), so the foreign key name is what this asserts.
+    // may narrow the rows it looks at, so the foreign key name is what this asserts.
     dependentCounts.forEach(([, count, field]) => {
       expect(count).toHaveBeenCalledWith(
         expect.objectContaining({ where: expect.objectContaining({ [field]: "zombie-1" }) }),
       );
+    });
+    expect(mocks.escalationHandoffCount).toHaveBeenCalledWith({
+      where: {
+        issueId: "zombie-1",
+        consumedAt: null,
+        state: { in: ["pending", "applied"] },
+      },
     });
     expect(mocks.issueDeleteMany).toHaveBeenCalledWith({ where: { id: "zombie-1" } });
   });

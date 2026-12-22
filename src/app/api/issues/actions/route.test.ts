@@ -10,7 +10,7 @@ const { mocks, guardState } = vi.hoisted(() => ({
     createAuditLog: vi.fn().mockResolvedValue({ id: "log-1" }),
     updateIssueLabels: vi.fn().mockResolvedValue(undefined),
     getLiveIssueLabels: vi.fn().mockResolvedValue([] as string[]),
-    // #1918 review: the assign path records an assignment change against an
+    // the assign path records an assignment change against an
     // unconsumed escalation hand-off whose destination the assignment took.
     escalationHandoffFindUnique: vi.fn().mockResolvedValue(null),
     escalationHandoffUpdate: vi.fn().mockResolvedValue({}),
@@ -731,7 +731,7 @@ describe("POST /api/issues/actions — rate limit", () => {
   });
 });
 
-describe("POST /api/issues/actions — the escalation hand-off (#1918 review)", () => {
+describe("POST /api/issues/actions — the escalation hand-off", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.findIssue.mockResolvedValue({
@@ -765,7 +765,7 @@ describe("POST /api/issues/actions — the escalation hand-off (#1918 review)", 
     expect(res.status).toBe(200);
     expect(mocks.escalationHandoffUpdate).toHaveBeenCalledWith({
       where: { id: "handoff-1" },
-      data: { state: "revoked", incomingApplied: false, pendingRemovals: [] },
+      data: { state: "revoked" },
     });
   });
 

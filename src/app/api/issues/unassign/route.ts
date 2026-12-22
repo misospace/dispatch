@@ -223,7 +223,7 @@ export async function POST(request: Request) {
             data: { labels: newLabels, lastSyncedAt: new Date() },
           });
 
-          // #1918 review: the removed agent labels are the assignment the
+          // the removed agent labels are the assignment the
           // issue loses. When one of them was the hand-off's destination
           // identity, the brief is no longer owed and the transfer must not
           // reinstall the label over this removal: record the change against

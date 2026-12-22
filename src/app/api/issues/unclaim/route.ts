@@ -251,7 +251,7 @@ export async function POST(request: Request) {
             await releaseAgentWorkByAgentAndIssue(agentName as string, issueId as string);
           }
 
-          // #1918 review: the unclaimed agent's label is the assignment the
+          // the unclaimed agent's label is the assignment the
           // issue loses. When it was the hand-off's destination identity, the
           // brief is no longer owed and the transfer must not reinstall the
           // label over this release: record the change against the hand-off

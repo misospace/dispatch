@@ -30,6 +30,8 @@ import {
 import type { RankedIssue } from "@/lib/agent-queue";
 import type { EscalationHandoff } from "@/lib/agent-task";
 import {
+  ESCALATION_HANDOFF_APPLIED,
+  ESCALATION_HANDOFF_PENDING,
   invalidateEscalationHandoffOnAssignmentChange,
   toEscalationHandoffTransport,
   type EscalationHandoffClient,
@@ -92,48 +94,23 @@ export interface AgentQueueFetchResult {
   /** Available lane ids for error messages */
   availableLanes: string[];
   /**
-   * Hand-offs addressed to the requesting identity that still owe their
-   * brief (#1917, #1918 review). Loaded by destination identity, NOT from
-   * the queue's surviving items: a transfer preserves the issue's status
-   * labels, so the escalated issue can be absent from every queue list and
-   * the decision must still reach the destination (follow-up PR hand-out or
-   * idle response). Loaded in the rebase-only intake too — the brief rides
-   * the destination's poll whatever task types that poll may receive.
+   * Deliverable hand-offs addressed to the requesting identity. Load them by
+   * destination identity, independently of queue filtering. A matching
+   * hand-out or an idle response must still carry the brief.
    */
   escalations: PendingEscalation[];
   /**
-   * The escalation briefs this poll could NOT load (#1918 review). The
-   * affected issues are deferred: they are dispatched neither as implement
-   * pickup nor as linked-PR follow-up, because the destination would claim
-   * an issue whose decision it never received and the claim would consume
-   * the hand-off for good. Null when every brief loaded.
+   * Issues whose briefs could not be loaded. Defer them instead of allowing
+   * a claim that would consume the hand-off without delivering its brief.
    */
   escalationDeferral: EscalationDeferral | null;
 }
 
-/**
- * #1918 review: the escalation briefs a poll could not load.
- *
- * `scope: "issues"` names the affected issues — exactly the loaded hand-offs
- * whose consumption evidence could not be read. `scope: "all"` means the
- * affected set is UNKNOWN (the hand-off read itself failed), so the poll
- * dispatched no issue work at all. In the rebase-only intake nothing is
- * withheld (that mode dispatches no issue work anyway), so the deferral is
- * reported for the operator alone.
- */
 export interface EscalationDeferral {
   scope: "issues" | "all";
-  /** The affected issues with their coordinates; empty when the set is unknown. */
   issues: { issueId: string; repoFullName: string; issueNumber: number }[];
 }
 
-/**
- * One hand-off addressed to the requesting identity, still owed its brief.
- *
- * It carries the issue coordinates so a consumer (the next-task route) can
- * deliver the brief for an issue the queue itself never served — see
- * `loadPendingEscalations`.
- */
 export interface PendingEscalation {
   issueId: string;
   repoFullName: string;
@@ -141,76 +118,6 @@ export interface PendingEscalation {
   escalation: EscalationHandoff;
 }
 
-/**
- * Load the live escalation hand-offs addressed to the requesting identity
- * (#1917), and attach each brief to the matching ranked item.
- *
- * The hand-off is SCOPED to the destination identity: only the escalation
- * identity's poll carries the brief. The shared queue serves other agents'
- * items too — `includeClaimed=true` returns a claimed item directly — so
- * the brief must never ride along with an item the requesting agent cannot
- * act on. It carries the decision, the evidence, and what the reporting
- * worker already completed: not another worker's business.
- *
- * #1918 review: the read is keyed by DESTINATION IDENTITY, not by the queue
- * items that survived implement filtering. A transfer preserves the issue's
- * status labels, so a transferred item can keep `status/in-review` (or any
- * other status the default worker queue filters out) and never appear in the
- * destination's ranked queue — the brief must still reach that identity (on
- * a matching follow-up PR hand-out or the idle response), or the escalation
- * silently strands. The full list is therefore returned to the caller for
- * delivery independent of queue eligibility; the item-level attach stays as
- * a convenience for the implement hand-out path.
- *
- * The hand-off is CONSUMED when the destination acquires the claim. The
- * transfer already installed the destination's `agent/*` label, so the
- * destination's claim changes neither the label nor (usually) the status and
- * the claim recorder emits no event: the durable `consumedAt` mark the claim
- * writes is the consumption point. A claim recorded after the hand-off was
- * applied consumes it as well — only ever a claim by the destination
- * identity; another agent's claim never suppresses this identity's brief.
- *
- * #1918 review: a hand-off is DELIVERABLE once the destination's `agent/*`
- * label is on the forge, which the row records as `incomingApplied` — not
- * only once the transfer's final local transaction committed. A transfer
- * whose forge writes landed and whose local completion failed therefore still
- * owes its brief, and the read loads hand-offs by deliverability rather than
- * by the applied state. The consumption mark spends only a deliverable
- * hand-off.
- *
- * The read is bounded by the number of ESCALATIONS addressed to THIS agent,
- * not by the length of the queue's claim history: escalations are rare, and
- * a claim table read over every fetched issue would pull a row per past
- * claim on every worker poll. Hand-offs whose issue is no longer open (or
- * whose repository was disabled) are excluded: the issue closed, so the
- * question is answered or moot, and delivery must not outlive it.
- *
- * #1918 review: the two reads are handled differently, because they fail
- * differently. A brief that is not delivered is lost FOR GOOD the moment the
- * destination claims the issue without it — the claim consumes the hand-off.
- * So a failed read must not leave the affected issue dispatchable:
- *
- * - The consumption read fails: the affected set is known (the loaded
- *   hand-offs), so exactly those issues are deferred for this poll — no
- *   brief is delivered for them, and the next healthy poll delivers it.
- * - The hand-off read fails: the affected set is UNKNOWN, so the poll fails
- *   CLOSED for this identity and dispatches no issue work at all. The
- *   exception is a MISSING TABLE (Prisma P2021): no hand-off row can exist
- *   then, so no brief can be lost and the poll degrades to today's behavior.
- *   A missing COLUMN (P2022) is NOT such an exception — the table and its
- *   rows exist, so their briefs do too, and the poll still fails closed.
- *
- * #1918 review: DELIVERABILITY is proven against the LIVE label set, not
- * against the row's `incomingApplied` flag alone. The flag says the
- * destination's label landed; it does not say the label is still there. A
- * removal that never went through Dispatch's assignment paths — a label
- * cleared on the forge, or a removal route that did not invalidate the row —
- * would otherwise leave every later poll offering the old brief as
- * actionable. A hand-off whose destination no longer holds the issue is
- * invalidated (recorded like every other assignment change) and is not
- * delivered; a live read that FAILS defers exactly that issue, because a
- * brief withheld for a proven lost assignment is lost for good.
- */
 async function loadPendingEscalations(
   items: RankedIssue[],
   requestingAgentName: string,
@@ -221,10 +128,10 @@ async function loadPendingEscalations(
       where: {
         identity: requestingAgentName,
         consumedAt: null,
-        incomingApplied: true,
+        state: { in: [ESCALATION_HANDOFF_PENDING, ESCALATION_HANDOFF_APPLIED] },
         issue: { state: "open", repository: { enabled: true } },
       },
-      orderBy: { appliedAt: "asc" },
+      orderBy: { createdAt: "asc" },
       select: {
         id: true,
         issueId: true,
@@ -238,14 +145,12 @@ async function loadPendingEscalations(
         evidence: true,
         workCompleted: true,
         state: true,
-        incomingApplied: true,
+        consumedAt: true,
         appliedAt: true,
         updatedAt: true,
       },
     });
   } catch (error) {
-    // #1918 review: the affected set is UNKNOWN — a brief may be owed for an
-    // issue this poll would dispatch — so the poll fails closed.
     if (isPrismaSchemaError(error)) {
       console.warn(
         `[escalation-outcome] the escalation hand-off table does not exist; this poll carries no brief: ${errorMessage(error)}`,
@@ -258,135 +163,51 @@ async function loadPendingEscalations(
     return { escalations: [], deferral: { scope: "all", issues: [] } };
   }
 
-  // Only the escalation identity's own DELIVERABLE hand-offs are delivered.
-  // A hand-off is deliverable once the destination's label is on the forge
-  // (the row's `incomingApplied`), not only once the transfer's final local
-  // transaction committed: a transfer whose forge writes landed and whose
-  // local completion failed still owes its brief.
-  const addressed = handoffs.filter(
-    (row) => row.identity === requestingAgentName && row.incomingApplied === true,
-  );
-  if (addressed.length === 0) return { escalations: [], deferral: null };
+  const pending: PendingEscalation[] = [];
+  const deferred: typeof handoffs = [];
+  for (const row of handoffs) {
+    if (row.identity !== requestingAgentName || row.consumedAt != null) continue;
 
-  // #1918 review: the brief is owed to the destination identity only while it
-  // still HOLDS the issue. `incomingApplied` says the destination's label
-  // LANDED; it does not say the label is still there. A removal that never
-  // went through Dispatch's assignment paths — a label cleared on the forge,
-  // or a removal route that did not invalidate the row — would otherwise
-  // leave every later poll offering the old brief as actionable, and the
-  // destination would act on an issue that is not its own. The LIVE label
-  // set is the truth about the assignment, so the delivery is gated on it.
-  const liveChecks = await Promise.all(
-    addressed.map(async (row) => {
-      try {
-        const labels = await getLiveIssueLabels(row.repoFullName, row.issueNumber);
-        return { row, labels };
-      } catch (error) {
-        console.warn(
-          `[escalation-outcome] could not read the live labels of ${row.repoFullName}#${row.issueNumber}; its escalation is deferred: ${errorMessage(error)}`,
-        );
-        return { row, labels: null };
-      }
-    }),
-  );
-  const held: typeof addressed = [];
-  const unreadable: typeof addressed = [];
-  for (const check of liveChecks) {
-    if (check.labels === null) {
-      // The assignment could not be proven: the brief is withheld and the
-      // issue is deferred, exactly like an unreadable brief — a claim on a
-      // brief-less issue consumes the hand-off for good.
-      unreadable.push(check.row);
+    let labels: string[];
+    try {
+      labels = await getLiveIssueLabels(row.repoFullName, row.issueNumber);
+    } catch (error) {
+      console.warn(
+        `[escalation-outcome] could not read the live labels of ${row.repoFullName}#${row.issueNumber}; its escalation is deferred: ${errorMessage(error)}`,
+      );
+      deferred.push(row);
       continue;
     }
-    if (!check.labels.includes(`${AGENT_PREFIX}${check.row.identity}`)) {
-      // The destination lost the assignment: the brief is no longer owed, and
-      // the transfer must not reinstall the label over that decision. The
-      // change is recorded like every other assignment change — but fenced to
-      // the exact row this poll read: between the label read and this call a
-      // new escalation can replace the row, and the replacement must not be
-      // invalidated by a stale observation.
-      await invalidateEscalationHandoffOnAssignmentChange(
+
+    const destinationLabel = `${AGENT_PREFIX}${row.identity}`;
+    const hasDestination = labels.includes(destinationLabel);
+    const claimable = labels.includes("status/ready") || labels.includes("status/in-progress");
+    const humanHold = labels.includes("status/done") || labels.includes("status/blocked");
+    if (humanHold || (row.state === ESCALATION_HANDOFF_APPLIED && !hasDestination)) {
+      const invalidated = await invalidateEscalationHandoffOnAssignmentChange(
         prisma as unknown as EscalationHandoffClient,
         {
-          issueId: check.row.issueId,
-          removedAgentNames: [check.row.identity],
-          expectedRowId: check.row.id,
+          issueId: row.issueId,
+          removedAgentNames: [row.identity],
+          expectedRowId: row.id,
+          expectedUpdatedAt: row.updatedAt,
         },
       );
+      if (!invalidated) deferred.push(row);
       continue;
     }
-    held.push(check.row);
-  }
-  const deferredIssueCoordinates = (rows: typeof addressed) =>
-    rows.map((row) => ({
-      issueId: row.issueId,
-      repoFullName: row.repoFullName,
-      issueNumber: row.issueNumber,
-    }));
-  if (held.length === 0) {
-    // Nothing is deliverable: every hand-off lost its assignment, or its
-    // assignment could not be proven. The consumption read has no row to
-    // window, so it is skipped.
-    return {
-      escalations: [],
-      deferral:
-        unreadable.length === 0
-          ? null
-          : { scope: "issues", issues: deferredIssueCoordinates(unreadable) },
-    };
-  }
+    if (row.state === ESCALATION_HANDOFF_PENDING || !claimable || !hasDestination) {
+      deferred.push(row);
+      continue;
+    }
 
-  // #1918 review: only the DESTINATION's claim consumes — a later claim by
-  // another agent (an operator force-claim for someone else) must not
-  // suppress this identity's brief, the same agentName match the
-  // consumption mark's updateMany applies.
-  let consumed: { issueId: string }[];
-  try {
-    consumed = await prisma.issueLifecycleEvent.findMany({
-      where: {
-        OR: held.map((row) => ({
-          issueId: row.issueId,
-          kind: "claim",
-          agentName: requestingAgentName,
-          // A still-pending but deliverable row has no applied timestamp: its
-          // window is the progress write that recorded the landing.
-          occurredAt: { gt: row.appliedAt ?? row.updatedAt },
-        })),
-      },
-      select: { issueId: true },
-    });
-  } catch (error) {
-    // #1918 review: the consumption evidence could not be read, so a
-    // hand-off may already be consumed — and a claim on a brief-less issue
-    // consumes it for good. Defer exactly the loaded hand-offs' issues and
-    // deliver no brief this poll; the next healthy poll delivers it.
-    console.warn(
-      `[escalation-outcome] escalation consumption read failed; ${held.length} escalation(s) deferred: ${errorMessage(error)}`,
-    );
-    return {
-      escalations: [],
-      deferral: {
-        scope: "issues",
-        issues: [
-          ...deferredIssueCoordinates(unreadable),
-          ...deferredIssueCoordinates(held),
-        ],
-      },
-    };
-  }
-  const consumedIssueIds = new Set(consumed.map((row) => row.issueId));
-
-  const pending: PendingEscalation[] = [];
-  for (const row of held) {
-    if (consumedIssueIds.has(row.issueId)) continue;
-    const handoff = toEscalationHandoffTransport(row);
-    if (!handoff) continue;
-    // #1918 review: the brief travels WITH its issue coordinates. A queued
-    // item already names the issue, but the idle response has no item —
-    // without them the destination could not tell which issue to open.
+    const brief = toEscalationHandoffTransport(row);
+    if (!brief) {
+      deferred.push(row);
+      continue;
+    }
     const located: EscalationHandoff = {
-      ...handoff,
+      ...brief,
       repo: row.repoFullName,
       issueNumber: row.issueNumber,
     };
@@ -398,7 +219,6 @@ async function loadPendingEscalations(
     });
   }
 
-  // The implement hand-out reads the brief off the queue item itself.
   const byIssueId = new Map(pending.map((entry) => [entry.issueId, entry.escalation]));
   for (const item of items) {
     if (!item.issueId) continue;
@@ -408,9 +228,16 @@ async function loadPendingEscalations(
   return {
     escalations: pending,
     deferral:
-      unreadable.length === 0
+      deferred.length === 0
         ? null
-        : { scope: "issues", issues: deferredIssueCoordinates(unreadable) },
+        : {
+            scope: "issues",
+            issues: deferred.map((row) => ({
+              issueId: row.issueId,
+              repoFullName: row.repoFullName,
+              issueNumber: row.issueNumber,
+            })),
+          },
   };
 }
 
@@ -497,12 +324,8 @@ export async function fetchAgentQueueData(
     const rebaseItems = rebaseItemsRaw.filter(
       (item) => normalizePrFixType(item.attemptType ?? item.type) === "REBASE",
     );
-    // #1918 review: the brief is loaded by DESTINATION IDENTITY, independently
-    // of which task types this poll may receive. A destination that polls ONLY
-    // in this supported mode would otherwise never see its decision — not even
-    // on an idle poll — and the escalation would strand. The item list is
-    // empty (rebase-only serves no issue work), so nothing is attached to a
-    // queue item: the list is returned for delivery on the response.
+    // Load destination briefs for idle delivery. Rebase-only serves no issue
+    // work, so its deferral is diagnostic only.
     const escalationLoad = await loadPendingEscalations([], agentName);
     return {
       resolvedLane,
@@ -642,19 +465,15 @@ export async function fetchAgentQueueData(
     },
   );
 
-  // #1917: the escalation brief rides the implement task, so it is attached
-  // before the admission annotation copies the items. #1918 review: the read
-  // is by destination identity, so the returned list also covers escalated
-  // issues the queue filters out — their brief is delivered by the caller.
+  // Attach deliverable briefs before admission copies the queue items. The
+  // destination-scoped list also covers issues that queue filtering removes.
   const escalationLoad = await loadPendingEscalations(rankedQueue, agentName);
   const escalations = escalationLoad.escalations;
   const escalationDeferral = escalationLoad.deferral;
-  // #1918 review: an issue whose brief could not be loaded must not be
-  // dispatched — the destination would claim it without the decision, and
-  // that claim consumes the hand-off for good. The deferral covers the
-  // ranked queue (implement pickup) AND the full queue (the linked-PR
-  // follow-up hand-out, one of the paths the brief rides on). An unknown
-  // affected set dispatches no issue work at all.
+  // Defer an issue whose brief could not be loaded. A claim would consume
+  // the hand-off without delivering its decision. The deferral covers both
+  // implement pickup and linked-PR follow-up. An unknown affected set
+  // dispatches no issue work.
   const deferredIssueIds = new Set(escalationDeferral?.issues.map((entry) => entry.issueId) ?? []);
   const dispatchQueue: RankedIssue[] =
     escalationDeferral === null
