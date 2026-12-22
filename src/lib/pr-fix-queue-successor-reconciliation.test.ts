@@ -172,6 +172,44 @@ describe("decideSuccessorReconciliation (#1922)", () => {
 
     expect(decision.outcome).toBe("issue");
   });
+
+  it("#1922 review: does not dispose when feedback exceeds the ledger count (unaccounted inline comment)", () => {
+    // Ingestion can queue an actionable inline review comment WITHOUT writing
+    // a ledger row when its thread state is unreadable. The gate fetches review
+    // summaries, not inline threads, so a cleared older review must not cause
+    // the row to be marked FIXED while the inline finding is still pending.
+    // When the row carries more feedback entries than ledger rows, some
+    // feedback has no ledger entry and cannot be proven resolved.
+    const decision = decideSuccessorReconciliation(
+      input({
+        reviewDriven: true,
+        recordedFeedback: ["review finding", "inline comment finding"],
+        recordedReviews: [
+          { identity: "review:acme/widgets#7:100", kind: "review", actionable: false },
+        ],
+        liveReviews: [],
+      }),
+    );
+
+    expect(decision.outcome, "unaccounted feedback keeps the row").toBe("issue");
+  });
+
+  it("#1922 review: disposes when feedback count matches the ledger count", () => {
+    // With an equal count, every feedback entry is accounted for by a cleared
+    // ledger row — the disposition is safe.
+    const decision = decideSuccessorReconciliation(
+      input({
+        reviewDriven: true,
+        recordedFeedback: ["review finding"],
+        recordedReviews: [
+          { identity: "review:acme/widgets#7:100", kind: "review", actionable: false },
+        ],
+        liveReviews: [],
+      }),
+    );
+
+    expect(decision.outcome).toBe("dispose");
+  });
 });
 
 describe("reconcileSuccessorEvidence (#1922)", () => {

@@ -162,6 +162,15 @@ export interface MarkPrFixInput {
   // the write; the settlement predicate pins `agentHandouts: { equals: [] }` so
   // the write no-ops instead of settling underneath the new worker.
   requireNoHandouts?: boolean;
+  // #1922 review: the reconciled head the disposition was decided on. When set,
+  // the settlement predicate pins `headSha` so a head move in the read→write
+  // gap no-ops the write instead of settling on a stale disposition.
+  expectedHeadSha?: string | null;
+  // #1922 review: the durable-ledger sequence the disposition was decided on.
+  // When set, the settlement predicate pins `evidenceSequence` so new evidence
+  // arriving in the gap no-ops the write instead of being absorbed by a stale
+  // "nothing remains" disposition.
+  expectedEvidenceSequence?: number | null;
   evidence?: string | null;
   /**
    * Structured outcome (#1218) for a BLOCKED/PARKED mark. BLOCKED defaults to

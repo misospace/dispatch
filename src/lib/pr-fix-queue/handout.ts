@@ -505,6 +505,9 @@ export function toAgentQueuePrFixItem(item: any) {
     // Additive on queue listings; the next-task hand-out re-reads it from
     // the confirming snapshot.
     mergeConflict: readMergeConflictFlag(item),
+    // #1922 review: the durable-ledger sequence, carried into the successor
+    // reconciliation's settlement predicate so new evidence in the gap no-ops.
+    evidenceSequence: item.evidenceSequence ?? null,
     queuedAt: item.queuedAt,
     updatedAt: item.updatedAt,
     rankingReason: `queued PR review-fix item (${fixType})`,

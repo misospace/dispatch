@@ -258,6 +258,19 @@ export async function markPrFixItem(
   const noHandoutPin: Record<string, unknown> =
     input.requireNoHandouts === true ? { agentHandouts: { equals: [] } } : {};
 
+  // #1922 review: the disposition was decided on a reconciled snapshot (the
+  // verified head and the durable-ledger sequence). Pin both on every settlement
+  // write so a head move or new evidence in the read→write gap no-ops the write
+  // instead of marking the row FIXED on a stale "nothing remains" decision.
+  const reconciledSnapshotPin: Record<string, unknown> = {
+    ...(input.expectedHeadSha !== undefined && input.expectedHeadSha !== null
+      ? { headSha: input.expectedHeadSha }
+      : {}),
+    ...(input.expectedEvidenceSequence !== undefined && input.expectedEvidenceSequence !== null
+      ? { evidenceSequence: input.expectedEvidenceSequence }
+      : {}),
+  };
+
   if (nextStatus === "WAITING_EXTERNAL") {
     const result = await client.$transaction(async (tx) => {
       const { count } = await tx.prFixQueueItem.updateMany({
@@ -356,6 +369,8 @@ export async function markPrFixItem(
         id: row.id,
         ...(expectedGeneration !== undefined ? { generation: expectedGeneration } : {}),
         ...stickySettlementStatusFilter,
+        ...noHandoutPin,
+        ...reconciledSnapshotPin,
         postDispatchEvidenceKeys: { equals: row.postDispatchEvidenceKeys ?? [] },
       },
       data: reopenData,
@@ -762,6 +777,7 @@ export async function markPrFixItem(
         ...(settlesAttempt ? { postDispatchEvidenceKeys: { equals: [] } } : {}),
         ...stickySettlementStatusFilter,
         ...noHandoutPin,
+        ...reconciledSnapshotPin,
       };
       const { count } = await tx.prFixQueueItem.updateMany({ where: settleWhere, data });
       if (count !== 1) return null;
@@ -851,6 +867,7 @@ export async function markPrFixItem(
           postDispatchEvidenceKeys: { equals: freshCacheKeys },
           ...stickySettlementStatusFilter,
           ...noHandoutPin,
+          ...reconciledSnapshotPin,
         },
         data: { ...data, postDispatchEvidenceKeys: [] },
       });
@@ -902,6 +919,7 @@ export async function markPrFixItem(
           ...(expectedGeneration !== undefined ? { generation: expectedGeneration } : {}),
           ...stickySettlementStatusFilter,
           ...noHandoutPin,
+          ...reconciledSnapshotPin,
         },
         data: { ...data, postDispatchEvidenceKeys: [] },
       });
@@ -980,6 +998,7 @@ export async function markPrFixItem(
         ...(expectedGeneration !== undefined ? { generation: expectedGeneration } : {}),
         ...stickySettlementStatusFilter,
         ...noHandoutPin,
+        ...reconciledSnapshotPin,
       },
       data: forceData,
     });

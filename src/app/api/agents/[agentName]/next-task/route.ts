@@ -95,6 +95,9 @@ type PrFixCandidate = {
    * re-reads it from the confirming snapshot; this is the listing mirror.
    */
   mergeConflict?: { observedHeadSha: string | null; flaggedAt: string } | null;
+  /** The durable-ledger sequence (#1249); carried into the successor
+   * reconciliation's settlement predicate so new evidence in the gap no-ops. */
+  evidenceSequence?: number | null;
 };
 
 /**
@@ -1556,6 +1559,7 @@ export async function GET(
           feedback: candidate.feedback,
           fixType: candidate.fixType ?? null,
           attemptType: candidate.attemptType ?? null,
+          evidenceSequence: candidate.evidenceSequence ?? null,
         });
         successorReconciliation = reconciliation;
         if (reconciliation.outcome === "defer") {
@@ -1595,6 +1599,12 @@ export async function GET(
               alreadyAddressed: true,
               requireNoHandouts: true,
               expectedGeneration: candidate.generation,
+              // #1922 review: pin the reconciled snapshot (head + ledger
+              // sequence) so a head move or new evidence in the gap no-ops
+              // the settlement instead of marking the row FIXED on a stale
+              // "nothing remains" decision.
+              expectedHeadSha: reconciliation.verifiedHeadSha,
+              expectedEvidenceSequence: reconciliation.evidenceSequence,
               note,
             });
           } catch (error) {

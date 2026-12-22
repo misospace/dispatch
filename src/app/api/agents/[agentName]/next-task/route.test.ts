@@ -5586,4 +5586,36 @@ describe("GET next-task — successor evidence reconciliation (#1922)", () => {
     const settleWhere = settled[0][0].where;
     expect(settleWhere.agentHandouts).toEqual({ equals: [] });
   });
+
+  it("#1922 review: the dispose settlement pins the reconciled head and evidence sequence", async () => {
+    // The disposition was decided on a reconciled snapshot (the verified head
+    // and the durable-ledger sequence). The settlement write must pin both so
+    // a head move or new evidence in the read→write gap no-ops the write
+    // instead of marking the row FIXED on a stale "nothing remains" decision.
+    const row = successorRow({ evidenceSequence: 42 });
+    scriptRow(row);
+    mocks.prFixEvidenceFindMany.mockResolvedValue([
+      {
+        itemId: row.id,
+        identity: "review:org/repo#1918:6447585454",
+        kind: "review",
+        actionable: false,
+      },
+    ]);
+
+    const body = await (
+      await GET(request("/api/agents/example-agent/next-task"), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })
+    ).json();
+
+    expect(body.type).toBe("idle");
+    const settled = mocks.prFixUpdateMany.mock.calls.filter(
+      ([args]: any) => args.data?.status === "FIXED",
+    );
+    expect(settled).toHaveLength(1);
+    const settleWhere = settled[0][0].where;
+    expect(settleWhere.headSha).toBe(LIVE_HEAD);
+    expect(settleWhere.evidenceSequence).toBe(42);
+  });
 });
