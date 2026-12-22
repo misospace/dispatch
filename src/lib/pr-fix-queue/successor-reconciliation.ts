@@ -14,8 +14,10 @@
  * for the earlier push.
  *
  * The reconciliation is a PAYLOAD-and-BASELINE correction, never a second
- * evidence authority: it reads the live head and the live reviews, asks the
- * #1817 rules what still stands, and issues the attempt on the VERIFIED head.
+ * evidence authority: it reads the live head, the live reviews, and the live
+ * inline comments (#1922 review — the reviewer's anchored findings live there,
+ * invisible to the ledger until sync records them), asks the #1817 rules what
+ * still stands, and issues the attempt on the VERIFIED head.
  * It writes no ledger row and moves no watermark — the durable evidence ledger
  * keeps its single writer and its dispatch boundary.
  *
@@ -33,18 +35,22 @@
 
 import { normalizePrFixType } from "@/types";
 import {
+  fetchPullRequestDetail,
   fetchPullRequestHeadSha,
+  fetchPullRequestReviewComments,
   fetchPullRequestReviews,
+  fetchPullRequestReviewThreadStates,
   type PullRequestReview,
+  type PullRequestReviewComment,
 } from "../github-prs";
 import { classifyReviewerObservation } from "../reviewer-observation";
+import { isInformationalComment } from "../comment-informational";
 import { readReviewEvidenceRows } from "./evidence";
 import {
   reconcileReviewEvidence,
   supersededByOwnersLaterReview,
   type ReviewEvidenceLedgerIdentity,
 } from "./review-reconciliation";
-import { MAX_EVIDENCE_LENGTH } from "./shared";
 import { type PrFixQueueClient } from "./client";
 
 /**
@@ -62,6 +68,33 @@ export interface SuccessorLiveReview {
   submittedAt: string | null;
   /** The review body; null/empty means no comment body was published. */
   body: string | null;
+}
+
+/**
+ * One live inline review comment, projected to what the reconciliation reads
+ * (#1922 review): the reviewer's anchored findings live on `pulls/N/comments`,
+ * an endpoint the review-summary scan never read — a review whose findings are
+ * all inline shows an empty summary body, and a review that has not been
+ * synced yet is invisible to the ledger.
+ */
+export interface SuccessorLiveInlineComment {
+  /** The forge's review-comment id; the thread-state map's key. */
+  id: string;
+  /** The commenter's login — the PR author's own comments are not findings. */
+  actorLogin: string | null;
+  /** The comment body; null/empty means nothing was published. */
+  body: string | null;
+  /** The anchored file path, when the comment is anchored. */
+  path: string | null;
+  /** The anchored line, when the comment is anchored. */
+  line: number | null;
+}
+
+/** One inline comment's review-thread state (the GraphQL `reviewThreads`
+ * read): an explicitly resolved or outdated thread demands no work (#1249). */
+export interface SuccessorInlineThreadState {
+  resolved: boolean;
+  outdated: boolean;
 }
 
 /** What the reconciliation concluded about a successor attempt. */
@@ -89,6 +122,18 @@ export interface SuccessorReconciliationInput {
   liveHeadSha: string | null;
   /** The PR's live reviews; null means the forge could not be read. */
   liveReviews: readonly SuccessorLiveReview[] | null;
+  /** The PR author's login; null means the forge could not be read. The
+   * author's own inline comments are not review findings (ingestion skips
+   * them), so an unattributable comment set cannot be classified (#1922
+   * review). */
+  prAuthorLogin: string | null;
+  /** The PR's live inline review comments; null means the forge could not be
+   * read (#1922 review). */
+  liveInlineComments: readonly SuccessorLiveInlineComment[] | null;
+  /** Inline comment id -> thread state; null means the thread states could
+   * not be read — an unknown thread state stays actionable (#1249), so the
+   * comments it would have cleared remain outstanding (#1922 review). */
+  liveThreadStates: ReadonlyMap<string, SuccessorInlineThreadState> | null;
   /** The row's current durable-ledger sequence (#1249); carried into the
    * settlement predicate so new evidence in the read→write gap no-ops. */
   evidenceSequence?: number | null;
@@ -176,19 +221,45 @@ function isOutstandingLiveReview(
 
 /**
  * The finding text a missing review contributes to the hand-out: the review's
- * factual identity plus its body, bounded to `MAX_EVIDENCE_LENGTH`. The
- * template carries no URL — the worker reads the PR it is already working on.
+ * factual identity plus its body, delivered IN FULL. The template carries no
+ * URL — the worker reads the PR it is already working on.
+ *
+ * #1922 review: the body is NOT bounded to the evidence cap. Truncating the
+ * reconstruction issued a DETECTED review without the findings past the
+ * boundary, while ingestion stores the review's whole body as the feedback —
+ * the reconstruction must carry the same content.
  */
 function buildFindingText(review: SuccessorLiveReview): string {
   const actor = review.actorLogin?.trim() || "unknown";
   const commit = review.commitId?.trim() || "unknown";
   const body = review.body?.trim() ?? "";
-  const prefix = `Review ${review.id} requested changes on ${commit} by ${actor}: `;
   const detail = body || "no comment body was published with the review.";
-  const room = MAX_EVIDENCE_LENGTH - prefix.length;
-  if (room <= 0) return prefix.slice(0, MAX_EVIDENCE_LENGTH);
-  const text = detail.length <= room ? detail : `${detail.slice(0, room - 1)}…`;
-  return `${prefix}${text}`;
+  return `Review ${review.id} requested changes on ${commit} by ${actor}: ${detail}`;
+}
+
+/**
+ * The finding text an outstanding inline comment contributes to the hand-out
+ * (#1922 review): its identity (id, anchor, author) plus its full body. The
+ * anchor mirrors the ingestion feedback shape (`path:line`) so the worker can
+ * locate the thread; the body is delivered in full, never truncated.
+ */
+function buildInlineFindingText(comment: SuccessorLiveInlineComment): string {
+  const actor = comment.actorLogin?.trim() || "unknown";
+  const body = (comment.body ?? "").trim();
+  // The anchor uses ingestion's own truthy-line rule so the two shapes match.
+  const anchor = comment.path
+    ? ` on ${comment.path}${comment.line ? `:${comment.line}` : ""}`
+    : "";
+  return `Inline review comment ${comment.id}${anchor} by ${actor}: ${body}`;
+}
+
+/** The feedback body ingestion stores for an inline comment (`path:line — body`),
+ * used to recognize a comment the recorded evidence already carries. Mirrors
+ * ingestion's truthy-line rule exactly — the dedup contract is the stored shape. */
+function ingestedInlineFeedbackBody(comment: SuccessorLiveInlineComment): string {
+  const body = (comment.body ?? "").trim();
+  if (!comment.path) return body;
+  return `${comment.path}${comment.line ? `:${comment.line}` : ""} — ${body}`;
 }
 
 /** De-duplicate finding bodies by trimmed text, preserving order. */
@@ -244,6 +315,42 @@ export function decideSuccessorReconciliation(
     };
   }
 
+  // #1922 review: the reviewer's anchored findings live on the inline
+  // comment surface, which the review-summary scan never reads — a review
+  // whose findings are all inline shows an empty summary body, and a review
+  // sync has not recorded yet is invisible to the ledger. An unreadable
+  // inline read is an unreadable fact: it defers (fail closed), never an
+  // empty comment set.
+  const liveInlineComments = input.liveInlineComments;
+  if (liveInlineComments === null || liveInlineComments === undefined) {
+    return {
+      outcome: "defer",
+      reason: "The PR's inline review comments could not be read from the forge; the successor attempt defers until the live inline evidence is verifiable (#1922).",
+      findings: dedupeFindings(recordedFeedback),
+      additionalFindings: [],
+      verifiedHeadSha: liveHead,
+      staleBaseline: attemptBaseline !== liveHead,
+      evidenceSequence: input.evidenceSequence ?? null,
+    };
+  }
+
+  // The PR author's own inline comments are not review findings (ingestion
+  // skips them), so classifying the comment set requires the author. When
+  // comments exist and the author could not be read, the set cannot be
+  // classified — defer rather than guess which comments are findings.
+  const prAuthor = typeof input.prAuthorLogin === "string" ? input.prAuthorLogin.trim() : "";
+  if (liveInlineComments.length > 0 && !prAuthor) {
+    return {
+      outcome: "defer",
+      reason: "The PR author could not be read from the forge; the successor attempt defers until the inline review comments can be classified (#1922).",
+      findings: dedupeFindings(recordedFeedback),
+      additionalFindings: [],
+      verifiedHeadSha: liveHead,
+      staleBaseline: attemptBaseline !== liveHead,
+      evidenceSequence: input.evidenceSequence ?? null,
+    };
+  }
+
   const liveReviews = input.liveReviews;
   const outstanding = liveReviews.filter((review) => isOutstandingLiveReview(review, liveReviews, liveHead));
   const reconciliation = reconcileReviewEvidence({
@@ -277,6 +384,40 @@ export function decideSuccessorReconciliation(
     });
     if (covered) continue;
     additionalFindings.push(finding);
+  }
+
+  // #1922 review: the live INLINE evidence joins the same reconciliation,
+  // under the ingestion gate's own filters — real, non-informational content
+  // from someone other than the PR author, in a thread not explicitly
+  // resolved or outdated — so the successor path and the lane-routing path
+  // never disagree about what stands. An unreadable thread state stays
+  // outstanding (#1249): the scan fails closed exactly where ingestion defers.
+  const liveThreadStates = input.liveThreadStates ?? null;
+  const outstandingInline: SuccessorLiveInlineComment[] = [];
+  for (const comment of liveInlineComments) {
+    const body = (comment.body ?? "").trim();
+    if (!body) continue;
+    if (isInformationalComment(body)) continue;
+    const actor = (comment.actorLogin ?? "").trim();
+    if (actor && prAuthor && actor === prAuthor) continue;
+    const threadState = liveThreadStates?.get(comment.id);
+    if (threadState && (threadState.resolved || threadState.outdated)) continue;
+    outstandingInline.push(comment);
+  }
+
+  // Same dedup principle as the review pass: deduplicate against what the
+  // worker ACTUALLY RECEIVES. A comment whose body (or the ingestion-shaped
+  // `path:line — body` feedback entry) is already stored is not re-added.
+  for (const comment of outstandingInline) {
+    const body = (comment.body ?? "").trim();
+    const ingested = ingestedInlineFeedbackBody(comment).trim();
+    const covered = recordedFeedback.some((entry) => {
+      const text = (entry ?? "").trim();
+      if (!text) return false;
+      return text === body || text === ingested;
+    });
+    if (covered) continue;
+    additionalFindings.push(buildInlineFindingText(comment));
   }
 
   const findings = dedupeFindings([...recordedFeedback, ...additionalFindings]);
@@ -340,7 +481,8 @@ export function decideSuccessorReconciliation(
     everyBodyBound &&
     reconciliation.verdict === "cleared" &&
     standing.length === 0 &&
-    outstanding.length === 0;
+    outstanding.length === 0 &&
+    outstandingInline.length === 0;
 
   const staleBaseline = attemptBaseline !== liveHead;
   const recorded = typeof input.recordedHeadSha === "string" ? input.recordedHeadSha.trim() : "";
@@ -348,7 +490,7 @@ export function decideSuccessorReconciliation(
   if (nothingRemains) {
     return {
       outcome: "dispose",
-      reason: `Nothing remains to fix at the verified head ${liveHead}: every recorded review finding is resolved and no review is outstanding (#1922).`,
+      reason: `Nothing remains to fix at the verified head ${liveHead}: every recorded review finding is resolved and no review or inline comment is outstanding (#1922).`,
       findings,
       additionalFindings,
       verifiedHeadSha: liveHead,
@@ -362,7 +504,7 @@ export function decideSuccessorReconciliation(
     : "";
   const addedNote =
     additionalFindings.length > 0
-      ? ` ${additionalFindings.length} live review finding(s) the recorded evidence did not carry are added to the hand-out.`
+      ? ` ${additionalFindings.length} live finding(s) the recorded evidence did not carry are added to the hand-out.`
       : "";
   return {
     outcome: "issue",
@@ -387,11 +529,23 @@ function toSuccessorLiveReview(review: PullRequestReview): SuccessorLiveReview {
   };
 }
 
+/** Project one forge inline comment onto the reconciliation's live shape. */
+function toSuccessorLiveInlineComment(comment: PullRequestReviewComment): SuccessorLiveInlineComment {
+  return {
+    id: comment.id,
+    actorLogin: comment.user ?? null,
+    body: comment.body ?? null,
+    path: comment.path ?? null,
+    line: comment.line ?? null,
+  };
+}
+
 /**
- * The IO adapter: read the live head, the live reviews, and the durable
- * review-evidence ledger rows, then decide. Every forge read goes through the
- * repo's configured forge capability (`github-prs`); a read that fails is an
- * unreadable fact and defers the attempt.
+ * The IO adapter: read the live head, the live reviews, the live inline
+ * comments (+ their thread states and the PR author when comments exist), and
+ * the durable review-evidence ledger rows, then decide. Every forge read goes
+ * through the repo's configured forge capability (`github-prs`); a read that
+ * fails is an unreadable fact and defers the attempt.
  *
  * A client without the durable ledger surface cannot prove that the row's
  * recorded review evidence exists, so the decision can never dispose of such a
@@ -454,6 +608,37 @@ export async function reconcileSuccessorEvidence(
     }
   }
 
+  // #1922 review: the live INLINE evidence, read only when a decision is
+  // actually possible (head and reviews readable — otherwise the decision
+  // defers on the unreadable fact above). The thread-state GraphQL read and
+  // the author read exist only to classify the comment set, so they ride one
+  // parallel pair and only when comments exist (the sync's own bound).
+  let liveInlineComments: SuccessorLiveInlineComment[] | null = null;
+  let liveThreadStates: ReadonlyMap<string, SuccessorInlineThreadState> | null = null;
+  let prAuthorLogin: string | null = null;
+  if (liveHeadSha !== null && liveReviews !== null) {
+    try {
+      const comments = await fetchPullRequestReviewComments(item.repo, item.pr);
+      liveInlineComments = comments === null ? null : comments.map(toSuccessorLiveInlineComment);
+    } catch (error) {
+      console.warn(
+        `[pr-fix-queue] successor inline comment read failed for ${item.repo}#${item.pr}:`,
+        error instanceof Error ? error.message : error,
+      );
+      liveInlineComments = null;
+    }
+    if (liveInlineComments !== null && liveInlineComments.length > 0) {
+      const [threadStates, detail] = await Promise.all([
+        fetchPullRequestReviewThreadStates(item.repo, item.pr),
+        fetchPullRequestDetail(item.repo, item.pr),
+      ]);
+      liveThreadStates = threadStates;
+      prAuthorLogin = detail?.author ?? null;
+    } else {
+      liveThreadStates = new Map();
+    }
+  }
+
   const recordedReviews = await readReviewEvidenceRows(client, item.id);
 
   return decideSuccessorReconciliation({
@@ -465,6 +650,9 @@ export async function reconcileSuccessorEvidence(
     reviewDriven: normalizePrFixType(item.attemptType ?? item.fixType) === "REVIEW_FEEDBACK",
     liveHeadSha,
     liveReviews,
+    prAuthorLogin,
+    liveInlineComments,
+    liveThreadStates,
     evidenceSequence: item.evidenceSequence ?? null,
   });
 }
