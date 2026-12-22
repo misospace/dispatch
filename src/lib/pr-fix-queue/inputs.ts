@@ -173,6 +173,14 @@ export interface MarkPrFixInput {
   // `evidenceSequence` so new evidence arriving in the gap no-ops the write
   // instead of being absorbed by a stale "nothing remains" disposition.
   expectedEvidenceSequence?: number | null;
+  // #1922 review: the queued feedback snapshot the disposition was decided on.
+  // The ledger sequence does NOT advance when ingestion appends feedback
+  // without writing a ledger row (an inline review comment with unreadable
+  // thread state), so the sequence pin alone misses that change. When set, the
+  // settlement predicate pins `feedback` to this exact array so ANY feedback
+  // change in the read→write gap — ledgered or not — no-ops the write instead
+  // of settling on a stale "nothing remains" decision.
+  expectedFeedback?: readonly string[] | null;
   evidence?: string | null;
   /**
    * Structured outcome (#1218) for a BLOCKED/PARKED mark. BLOCKED defaults to

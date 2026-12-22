@@ -100,6 +100,10 @@ export async function readReviewEvidenceRows(
       kind: String(row.kind ?? ""),
       // Only an explicit false clears: a missing flag reads as actionable.
       actionable: row.actionable !== false,
+      // #1922 review: the canonical version string, so the successor
+      // reconciliation can distinguish a feedback-producing review
+      // (CHANGES_REQUESTED) from a record-only observation (APPROVED etc.).
+      version: typeof row.version === "string" ? row.version : "",
     }));
 }
 

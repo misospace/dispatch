@@ -1629,6 +1629,14 @@ export async function GET(
               // marking the row FIXED on a stale "nothing remains" decision.
               expectedHeadSha: candidate.headSha ?? null,
               expectedEvidenceSequence: reconciliation.evidenceSequence,
+              // #1922 review: pin the queued feedback snapshot too. The ledger
+              // sequence does not advance when ingestion appends feedback
+              // without a ledger row (unreadable-thread inline comments), so
+              // the sequence pin alone misses that change. Pinning the exact
+              // feedback array the reconciliation read makes ANY feedback
+              // change in the gap no-op the settlement — the next poll
+              // re-reconciles against the new snapshot.
+              expectedFeedback: candidate.feedback ?? [],
               note,
             });
           } catch (error) {

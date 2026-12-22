@@ -38,6 +38,12 @@ export interface ReviewEvidenceLedgerIdentity {
   kind: string;
   /** The ledger's stored actionability for the CURRENT version. */
   actionable: boolean;
+  /** The ledger's canonical version string (#1922 review): encodes the
+   * state-bearing fields, e.g. `state=CHANGES_REQUESTED|commit=...` for a
+   * review. Used to distinguish a feedback-producing review (CHANGES_REQUESTED)
+   * from a record-only observation (APPROVED/DISMISSED/COMMENTED/PENDING) that
+   * writes a ledger row but no feedback body. */
+  version?: string;
 }
 
 /** One live review, projected to what the reconciliation reads. */

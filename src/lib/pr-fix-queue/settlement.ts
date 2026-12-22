@@ -259,17 +259,23 @@ export async function markPrFixItem(
     input.requireNoHandouts === true ? { agentHandouts: { equals: [] } } : {};
 
   // #1922 review: the disposition was decided on a reconciled snapshot (the
-  // RECORDED head read from the row and the durable-ledger sequence). Pin both
-  // on every settlement write so a head move or new evidence in the read→write
-  // gap no-ops the write instead of marking the row FIXED on a stale "nothing
-  // remains" decision. The head pin is EXPLICIT-NULL-AWARE: a row whose
-  // recorded head is NULL is pinned on NULL (`{ headSha: null }` matches
-  // `IS NULL`, the same idiom the CI-park guard uses), so a null head is a
-  // pinned fact like any other.
+  // RECORDED head read from the row, the durable-ledger sequence, and the
+  // queued feedback array). Pin all three on every settlement write so a head
+  // move, new evidence, or ANY feedback change in the read→write gap no-ops
+  // the write instead of marking the row FIXED on a stale "nothing remains"
+  // decision. The sequence pin alone misses feedback that ingestion appends
+  // without writing a ledger row (unreadable-thread inline comments), so the
+  // feedback snapshot pin closes that gap. The head pin is EXPLICIT-NULL-AWARE:
+  // a row whose recorded head is NULL is pinned on NULL (`{ headSha: null }`
+  // matches `IS NULL`, the same idiom the CI-park guard uses), so a null head
+  // is a pinned fact like any other.
   const reconciledSnapshotPin: Record<string, unknown> = {
     ...(input.expectedHeadSha !== undefined ? { headSha: input.expectedHeadSha } : {}),
     ...(input.expectedEvidenceSequence !== undefined
       ? { evidenceSequence: input.expectedEvidenceSequence }
+      : {}),
+    ...(input.expectedFeedback !== undefined && input.expectedFeedback !== null
+      ? { feedback: { equals: [...input.expectedFeedback] } }
       : {}),
   };
 
