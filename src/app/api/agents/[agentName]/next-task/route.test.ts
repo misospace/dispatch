@@ -6118,6 +6118,7 @@ describe("GET next-task — successor evidence reconciliation (#1922)", () => {
         identity: "review:org/repo#1918:6447585454",
         kind: "review",
         actionable: false,
+        version: "state=changes_requested|commit=abc",
       },
     ]);
 
@@ -6258,6 +6259,7 @@ describe("GET next-task — successor evidence reconciliation (#1922)", () => {
         identity: "review:org/repo#1918:6447585454",
         kind: "review",
         actionable: false,
+        version: "state=changes_requested|commit=abc",
       },
     ]);
 
@@ -6291,6 +6293,7 @@ describe("GET next-task — successor evidence reconciliation (#1922)", () => {
         identity: "review:org/repo#1918:6447585454",
         kind: "review",
         actionable: false,
+        version: "state=changes_requested|commit=abc",
       },
     ]);
 
@@ -6308,6 +6311,11 @@ describe("GET next-task — successor evidence reconciliation (#1922)", () => {
     const settleWhere = settled[0][0].where;
     expect(settleWhere.headSha).toBe(OLD_HEAD);
     expect(settleWhere.evidenceSequence).toBe(42);
+    // #1922 review: the queued feedback snapshot is pinned too — the ledger
+    // sequence does not advance when ingestion appends feedback without a
+    // ledger row (unreadable-thread inline comments), so the feedback pin
+    // closes that gap.
+    expect(settleWhere.feedback).toEqual({ equals: ["recorded finding"] });
     // The verified head is kept separate: it describes the decision, in the
     // note the history records.
     expect(mocks.prFixHistoryCreate).toHaveBeenCalledWith(
@@ -6332,6 +6340,7 @@ describe("GET next-task — successor evidence reconciliation (#1922)", () => {
         identity: "review:org/repo#1918:6447585454",
         kind: "review",
         actionable: false,
+        version: "state=changes_requested|commit=abc",
       },
     ]);
     // The settlement write cannot apply: the row moved under the decision.

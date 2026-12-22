@@ -37,8 +37,8 @@ import type { ReviewEvidenceLedgerIdentity } from "./pr-fix-queue/review-reconci
 const LIVE_HEAD = "46c3e2764d9b3f1a2c4e5f60718293a4b5c6d7e8";
 const OLD_HEAD = "e4593829b1c2d3e4f5061728394a5b6c7d8e9f01";
 
-function ledgerRow(identity: string, actionable = true): ReviewEvidenceLedgerIdentity {
-  return { identity, kind: "review", actionable };
+function ledgerRow(identity: string, actionable = true, version = ""): ReviewEvidenceLedgerIdentity {
+  return { identity, kind: "review", actionable, version };
 }
 
 function liveReview(overrides: Record<string, unknown> = {}) {
@@ -143,6 +143,159 @@ describe("decideSuccessorReconciliation (#1922)", () => {
     expect(decision.findings, "the repeated body is not duplicated").toEqual(["Please fix the flaky test"]);
   });
 
+  it("#1922 review: a COMMENTED review from a configured reviewer with current-head machine findings is outstanding", () => {
+    // Ingestion treats a configured reviewer's current-head machine findings
+    // in a COMMENTED review as actionable (the handoff envelope carries
+    // PR-owned signals). The live scan must reuse the same classification or
+    // such a review would be omitted from the hand-out.
+    process.env.PR_REVIEWER_IDENTITIES = "ai-reviewer";
+    try {
+      const decision = decideSuccessorReconciliation(
+        input({
+          liveReviews: [
+            liveReview({
+              id: "300",
+              actorLogin: "ai-reviewer",
+              state: "COMMENTED",
+              body: "<!-- ai-pr-reviewer-handoff:v1 -->\n```json\n{\"schema\":\"review-handoff/v1\",\"review_id\":\"r1\",\"head_sha\":\"" + LIVE_HEAD + "\",\"verdict\":\"request_changes\",\"review_result\":\"issues\",\"required_checks\":\"\",\"items\":[{\"severity\":\"major\",\"message\":\"Fix the flaky test\"}]}\n```",
+            }),
+          ],
+        }),
+      );
+
+      expect(decision.outcome).toBe("issue");
+      expect(decision.additionalFindings).toHaveLength(1);
+      expect(decision.additionalFindings[0]).toContain("300");
+    } finally {
+      delete process.env.PR_REVIEWER_IDENTITIES;
+    }
+  });
+
+  it("#1922 review: a COMMENTED review from an unconfigured reviewer is not outstanding", () => {
+    process.env.PR_REVIEWER_IDENTITIES = "ai-reviewer";
+    try {
+      const decision = decideSuccessorReconciliation(
+        input({
+          liveReviews: [
+            liveReview({
+              id: "301",
+              actorLogin: "someone-else",
+              state: "COMMENTED",
+              body: "just a comment",
+            }),
+          ],
+        }),
+      );
+
+      expect(decision.additionalFindings).toHaveLength(0);
+    } finally {
+      delete process.env.PR_REVIEWER_IDENTITIES;
+    }
+  });
+
+  it("#1922 review: a machine-surface COMMENTED review superseded by a later approval is not outstanding", () => {
+    process.env.PR_REVIEWER_IDENTITIES = "ai-reviewer";
+    try {
+      const decision = decideSuccessorReconciliation(
+        input({
+          liveReviews: [
+            liveReview({
+              id: "300",
+              actorLogin: "ai-reviewer",
+              state: "COMMENTED",
+              submittedAt: "2026-10-08T10:00:00Z",
+              body: "<!-- ai-pr-reviewer-handoff:v1 -->\n```json\n{\"schema\":\"review-handoff/v1\",\"review_id\":\"r1\",\"head_sha\":\"" + LIVE_HEAD + "\",\"verdict\":\"request_changes\",\"review_result\":\"issues\",\"required_checks\":\"\",\"items\":[{\"severity\":\"major\",\"message\":\"Fix the flaky test\"}]}\n```",
+            }),
+            liveReview({
+              id: "301",
+              actorLogin: "ai-reviewer",
+              state: "APPROVED",
+              submittedAt: "2026-10-08T11:00:00Z",
+            }),
+          ],
+        }),
+      );
+
+      expect(decision.additionalFindings).toHaveLength(0);
+    } finally {
+      delete process.env.PR_REVIEWER_IDENTITIES;
+    }
+  });
+
+  it("#1922 review: a DISMISSED configured-reviewer review is not outstanding even with machine findings", () => {
+    // Ingestion withdraws DISMISSED reviews before consulting the machine
+    // surface. The live scan must do the same.
+    process.env.PR_REVIEWER_IDENTITIES = "ai-reviewer";
+    try {
+      const decision = decideSuccessorReconciliation(
+        input({
+          liveReviews: [
+            liveReview({
+              id: "302",
+              actorLogin: "ai-reviewer",
+              state: "DISMISSED",
+              body: "<!-- ai-pr-reviewer-handoff:v1 -->\n```json\n{\"schema\":\"review-handoff/v1\",\"review_id\":\"r1\",\"head_sha\":\"" + LIVE_HEAD + "\",\"verdict\":\"request_changes\",\"review_result\":\"issues\",\"required_checks\":\"\",\"items\":[{\"severity\":\"major\",\"message\":\"Fix the flaky test\"}]}\n```",
+            }),
+          ],
+        }),
+      );
+
+      expect(decision.additionalFindings).toHaveLength(0);
+    } finally {
+      delete process.env.PR_REVIEWER_IDENTITIES;
+    }
+  });
+
+  it("#1922 review: a PENDING configured-reviewer review is not outstanding", () => {
+    process.env.PR_REVIEWER_IDENTITIES = "ai-reviewer";
+    try {
+      const decision = decideSuccessorReconciliation(
+        input({
+          liveReviews: [
+            liveReview({
+              id: "303",
+              actorLogin: "ai-reviewer",
+              state: "PENDING",
+              body: "<!-- ai-pr-reviewer-handoff:v1 -->\n```json\n{\"schema\":\"review-handoff/v1\",\"review_id\":\"r1\",\"head_sha\":\"" + LIVE_HEAD + "\",\"verdict\":\"request_changes\",\"review_result\":\"issues\",\"required_checks\":\"\",\"items\":[{\"severity\":\"major\",\"message\":\"Fix the flaky test\"}]}\n```",
+            }),
+          ],
+        }),
+      );
+
+      expect(decision.additionalFindings).toHaveLength(0);
+    } finally {
+      delete process.env.PR_REVIEWER_IDENTITIES;
+    }
+  });
+
+  it("#1922 review: an outstanding review whose body was evicted from feedback is re-added despite the ledger ID", () => {
+    // Enqueue caps stored feedback at 12 entries. A review whose body was
+    // evicted is still outstanding, and its ledger ID must not suppress
+    // re-adding the finding — the worker would otherwise receive no copy.
+    const decision = decideSuccessorReconciliation(
+      input({
+        recordedFeedback: ["some newer feedback that evicted the review body"],
+        recordedReviews: [ledgerRow("review:acme/widgets#7:6447585454", true, "state=changes_requested|commit=abc")],
+        liveReviews: [liveReview()],
+      }),
+    );
+
+    expect(decision.additionalFindings, "the evicted review body is re-added").toHaveLength(1);
+    expect(decision.additionalFindings[0]).toContain("Please fix the flaky test");
+  });
+
+  it("#1922 review: an outstanding review whose body is still in feedback is not re-added", () => {
+    const decision = decideSuccessorReconciliation(
+      input({
+        recordedFeedback: ["Please fix the flaky test"],
+        recordedReviews: [ledgerRow("review:acme/widgets#7:6447585454", true, "state=changes_requested|commit=abc")],
+        liveReviews: [liveReview()],
+      }),
+    );
+
+    expect(decision.additionalFindings, "the recorded body covers the finding").toHaveLength(0);
+  });
+
   it("defers when the live head is unreadable", () => {
     const decision = decideSuccessorReconciliation(input({ liveHeadSha: null }));
 
@@ -185,7 +338,7 @@ describe("decideSuccessorReconciliation (#1922)", () => {
         reviewDriven: true,
         recordedFeedback: ["review finding", "inline comment finding"],
         recordedReviews: [
-          { identity: "review:acme/widgets#7:100", kind: "review", actionable: false },
+          { identity: "review:acme/widgets#7:100", kind: "review", actionable: false, version: "state=changes_requested|commit=abc" },
         ],
         liveReviews: [],
       }),
@@ -194,15 +347,130 @@ describe("decideSuccessorReconciliation (#1922)", () => {
     expect(decision.outcome, "unaccounted feedback keeps the row").toBe("issue");
   });
 
-  it("#1922 review: disposes when feedback count matches the ledger count", () => {
-    // With an equal count, every feedback entry is accounted for by a cleared
-    // ledger row — the disposition is safe.
+  it("#1922 review: disposes when feedback is covered by feedback-producing ledger identities", () => {
+    // A CHANGES_REQUESTED review produced one feedback body and its ledger
+    // identity carries `state=changes_requested` in the version, so the single
+    // feedback entry is covered by a feedback-producing identity.
+    const decision = decideSuccessorReconciliation(
+      input({
+        reviewDriven: true,
+        recordedFeedback: ["review finding"],
+        recordedReviews: [
+          { identity: "review:acme/widgets#7:100", kind: "review", actionable: false, version: "state=changes_requested|commit=abc" },
+        ],
+        liveReviews: [],
+      }),
+    );
+
+    expect(decision.outcome).toBe("dispose");
+  });
+
+  it("#1922 review: does not dispose when a record-only approval inflates the ledger count", () => {
+    // A record-only APPROVED review writes a ledger row but NO feedback body.
+    // An unreadable-thread inline comment appends feedback WITHOUT a ledger
+    // row. The raw counts match (2 feedback, 2 ledger rows) but coverage does
+    // not: only one ledger identity produced feedback. The disposition must
+    // not fire.
+    const decision = decideSuccessorReconciliation(
+      input({
+        reviewDriven: true,
+        recordedFeedback: ["review finding", "inline comment finding"],
+        recordedReviews: [
+          { identity: "review:acme/widgets#7:100", kind: "review", actionable: true, version: "state=changes_requested|commit=abc" },
+          { identity: "review:acme/widgets#7:200", kind: "review", actionable: false, version: "state=approved|commit=abc" },
+        ],
+        liveReviews: [],
+      }),
+    );
+
+    // The CHANGES_REQUESTED identity is `actionable: true` with no live review
+    // to supersede it, so the verdict is `actionable` — the row keeps its work
+    // regardless of the count. To isolate the count check, clear the identity
+    // via a superseding approval.
+    expect(decision.outcome).toBe("issue");
+  });
+
+  it("#1922 review: record-only approval plus unreadable-thread comment with matching counts does not dispose", () => {
+    // The exact scenario from the review: a cleared CHANGES_REQUESTED review
+    // (superseded by the reviewer's own approval) AND a record-only APPROVED
+    // review give two ledger identities; the review body AND an unreadable-
+    // thread inline comment give two feedback bodies. Counts match (2=2) but
+    // only one ledger identity produced feedback, so the inline comment is
+    // unaccounted for and the row must keep its work.
+    const decision = decideSuccessorReconciliation(
+      input({
+        reviewDriven: true,
+        recordedFeedback: ["Please fix the flaky test", "inline comment finding"],
+        recordedReviews: [
+          { identity: "review:acme/widgets#7:100", kind: "review", actionable: true, version: "state=changes_requested|commit=abc" },
+          { identity: "review:acme/widgets#7:200", kind: "review", actionable: false, version: "state=approved|commit=abc" },
+        ],
+        liveReviews: [
+          liveReview({ id: "100" }),
+          liveReview({ id: "200", state: "APPROVED", submittedAt: "2026-10-08T11:00:00Z" }),
+        ],
+      }),
+    );
+
+    expect(decision.outcome, "unaccounted inline comment keeps the row").toBe("issue");
+  });
+
+  it("#1922 review: does not dispose when a review identity has no version (legacy row)", () => {
+    // A legacy ledger row without a version cannot be classified as
+    // feedback-producing or record-only. Fail closed: it is not counted, so
+    // the disposition cannot prove coverage.
     const decision = decideSuccessorReconciliation(
       input({
         reviewDriven: true,
         recordedFeedback: ["review finding"],
         recordedReviews: [
           { identity: "review:acme/widgets#7:100", kind: "review", actionable: false },
+        ],
+        liveReviews: [],
+      }),
+    );
+
+    expect(decision.outcome, "unclassifiable legacy row keeps the row").toBe("issue");
+  });
+
+  it("#1922 review: a review with ri=findings in its version counts as feedback-producing", () => {
+    // A configured reviewer's current-head machine findings in a COMMENTED
+    // review produce feedback (ingestion enqueues it with ri=findings in the
+    // version). The count must include it so the disposition can prove
+    // coverage once the review is superseded.
+    const decision = decideSuccessorReconciliation(
+      input({
+        reviewDriven: true,
+        recordedFeedback: ["machine finding from commented review"],
+        recordedReviews: [
+          {
+            identity: "review:acme/widgets#7:300",
+            kind: "review",
+            actionable: false,
+            version: "state=commented|commit=abc|ri=findings",
+          },
+        ],
+        liveReviews: [],
+      }),
+    );
+
+    expect(decision.outcome).toBe("dispose");
+  });
+
+  it("#1922 review: a review_comment identity counts as feedback-producing", () => {
+    // An inline review comment identity always produces feedback (when its
+    // thread state was readable). It must count toward coverage.
+    const decision = decideSuccessorReconciliation(
+      input({
+        reviewDriven: true,
+        recordedFeedback: ["inline comment finding"],
+        recordedReviews: [
+          {
+            identity: "review_comment:acme/widgets#7:400",
+            kind: "review_comment",
+            actionable: false,
+            version: "commit=abc|updated=2026-10-08|resolved=y|outdated=n",
+          },
         ],
         liveReviews: [],
       }),

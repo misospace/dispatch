@@ -37,9 +37,9 @@ import {
   fetchPullRequestReviews,
   type PullRequestReview,
 } from "../github-prs";
+import { classifyReviewerObservation } from "../reviewer-observation";
 import { readReviewEvidenceRows } from "./evidence";
 import {
-  identityObjectId,
   reconcileReviewEvidence,
   supersededByOwnersLaterReview,
   type ReviewEvidenceLedgerIdentity,
@@ -125,10 +125,6 @@ function normState(value: string | null | undefined): string {
   return (value ?? "").trim().toUpperCase();
 }
 
-function normKind(value: string | null | undefined): string {
-  return (value ?? "").trim().toLowerCase();
-}
-
 /**
  * Whether a live review is still OUTSTANDING at the verified head: it asks for
  * changes and the reviewer's own newer review has not withdrawn it. The
@@ -136,13 +132,36 @@ function normKind(value: string | null | undefined): string {
  * against the verified head, carrying an affirmative disposition (APPROVED or
  * CHANGES_REQUESTED) — so the successor path and the lane-routing path can
  * never disagree about what stands.
+ *
+ * #1922 review: ingestion also treats a CONFIGURED REVIEWER's current-head
+ * machine findings in a COMMENTED review as actionable (the handoff/legacy
+ * envelope carries PR-owned signals). The live scan must reuse the same
+ * classification or a COMMENTED review with findings that arrives before sync
+ * records it would be omitted from the hand-out — and, if the older ledger
+ * entries are cleared, the row could be marked FIXED with that finding
+ * unresolved. A machine-surface review is outstanding under the same
+ * supersession rule as a native CHANGES_REQUESTED review.
  */
 function isOutstandingLiveReview(
   live: SuccessorLiveReview,
   liveReviews: readonly SuccessorLiveReview[],
   headSha: string,
 ): boolean {
-  if (normState(live.state) !== "CHANGES_REQUESTED") return false;
+  const state = normState(live.state);
+  if (state === "CHANGES_REQUESTED") {
+    return !supersededByOwnersLaterReview(live, liveReviews, headSha);
+  }
+  // #1922 review: ingestion withdraws DISMISSED and PENDING reviews before
+  // consulting the machine surface (`reviewEventActionable`). The live scan
+  // must do the same or a dismissed configured-reviewer review carrying a
+  // current-head findings envelope would be treated as outstanding.
+  if (state === "DISMISSED" || state === "PENDING") return false;
+  const observation = classifyReviewerObservation({
+    actorLogin: live.actorLogin,
+    body: live.body,
+    currentHeadSha: headSha,
+  });
+  if (observation.authority !== "current" || !observation.actionable) return false;
   return !supersededByOwnersLaterReview(live, liveReviews, headSha);
 }
 
@@ -225,22 +244,29 @@ export function decideSuccessorReconciliation(
   });
   const standing = reconciliation.standing;
 
-  // The review ids the durable ledger already carries. Only `review` rows name
-  // a review id; an inline `review_comment` identity names a comment id, which
-  // is not the same namespace.
-  const recordedReviewIds = new Set(
-    input.recordedReviews
-      .filter((row) => normKind(row.kind) === "review")
-      .map((row) => identityObjectId(row.identity))
-      .filter((id) => id !== ""),
-  );
-  const recordedFindingTexts = new Set(recordedFeedback.map((entry) => (entry ?? "").trim()));
-
+  // #1922 review: a review ID in the durable ledger does NOT prove its body is
+  // still in the payload. Enqueue caps stored feedback at 12 entries, so later
+  // feedback can evict the body of a review that still stands — reconciliation
+  // that skips by ledger ID would hand the successor no copy of the finding.
+  // Deduplicate against what the worker ACTUALLY RECEIVES: the recorded
+  // feedback bodies. A review whose body (or the formatted finding built from
+  // it) is already present is not re-added; a review whose body was evicted is
+  // carried into the hand-out again.
   const additionalFindings: string[] = [];
   for (const review of outstanding) {
-    if (recordedReviewIds.has(review.id)) continue;
     const finding = buildFindingText(review);
-    if (recordedFindingTexts.has(finding.trim())) continue;
+    const body = (review.body ?? "").trim();
+    const covered = recordedFeedback.some((entry) => {
+      const text = (entry ?? "").trim();
+      if (!text) return false;
+      if (text === finding.trim()) return true;
+      // Ingestion stores a review's body verbatim as feedback, so an exact
+      // body match means the worker already received it. A substring match is
+      // NOT enough: a longer feedback entry that merely contains the body
+      // could mask a distinct finding.
+      return body.length > 0 && text === body;
+    });
+    if (covered) continue;
     additionalFindings.push(finding);
   }
 
@@ -254,15 +280,31 @@ export function decideSuccessorReconciliation(
   // one — the row keeps its work.
   //
   // #1922 review: a nonempty ledger with all entries cleared does NOT prove
-  // that all queued feedback is cleared. Ingestion can queue an actionable
-  // inline review comment without writing a ledger row when its thread state
-  // is unreadable, and this gate fetches review summaries, not inline threads.
-  // When the row carries more feedback entries than ledger rows, some feedback
-  // has no ledger entry and cannot be proven resolved — the row keeps its work.
+  // that all queued feedback is cleared — COUNT alone cannot prove coverage.
+  // A record-only observation (an APPROVED/DISMISSED/COMMENTED/PENDING review)
+  // writes a ledger row but NO feedback body, while an inline review comment
+  // whose thread state was unreadable appends feedback WITHOUT a ledger row.
+  // The two can cancel out in a raw count (2 feedback, 2 ledger rows) while
+  // one feedback entry has no identity of its own and cannot be proven
+  // resolved. Coverage must therefore be counted against ledger identities
+  // that actually PRODUCE feedback: a review whose version names
+  // `state=changes_requested` or carries the `ri=findings` intake token (a
+  // configured reviewer's current-head machine findings), and every
+  // `review_comment` identity. A review identity with no version (a legacy
+  // row) cannot be classified — it is not counted, so the disposition cannot
+  // prove coverage and the row keeps its work (fail closed).
+  const feedbackProducingCount = input.recordedReviews.filter((row) => {
+    const kind = (row.kind ?? "").trim().toLowerCase();
+    if (kind === "review_comment") return true;
+    if (kind !== "review") return false;
+    const version = (row.version ?? "").toLowerCase();
+    if (!version) return false;
+    return version.includes("state=changes_requested") || version.includes("ri=findings");
+  }).length;
   const nothingRemains =
     input.reviewDriven &&
     input.recordedReviews.length > 0 &&
-    input.recordedFeedback.length <= input.recordedReviews.length &&
+    input.recordedFeedback.length <= feedbackProducingCount &&
     reconciliation.verdict === "cleared" &&
     standing.length === 0 &&
     outstanding.length === 0;
