@@ -266,6 +266,14 @@ export async function markPrFixItem(
         ? { status: "QUEUED" }
         : {};
 
+  // #1922 review: an issuance-time disposition (the successor reconciliation's
+  // "dispose" outcome) must not settle a row that a concurrent poll just handed
+  // out. The caller checked the queue snapshot, but the snapshot can be stale by
+  // the time the write commits; pin `agentHandouts: { equals: [] }` on every
+  // settlement write path so the write no-ops when a hand-out landed in the gap.
+  const noHandoutPin: Record<string, unknown> =
+    input.requireNoHandouts === true ? { agentHandouts: { equals: [] } } : {};
+
   if (nextStatus === "WAITING_EXTERNAL") {
     const result = await client.$transaction(async (tx) => {
       const { count } = await tx.prFixQueueItem.updateMany({
@@ -810,6 +818,7 @@ export async function markPrFixItem(
         ...(settlesAttempt ? { postDispatchEvidenceKeys: { equals: [] } } : {}),
         ...stickySettlementStatusFilter,
         ...publicationFence,
+        ...noHandoutPin,
         ...(publication ? { attemptEvidenceWatermark: existing.attemptEvidenceWatermark, evidenceSequence: existing.evidenceSequence } : {}),
       };
       const { count } = await tx.prFixQueueItem.updateMany({ where: settleWhere, data });
@@ -912,18 +921,8 @@ export async function markPrFixItem(
           postDispatchEvidenceKeys: { equals: freshCacheKeys },
           ...stickySettlementStatusFilter,
           ...publicationFence,
+          ...noHandoutPin,
           ...(publication ? { attemptEvidenceWatermark: fresh.attemptEvidenceWatermark, evidenceSequence: fresh.evidenceSequence } : {}),
-        },
-        data: {
-          ...data,
-          postDispatchEvidenceKeys: [],
-          // #1871: the re-decision re-earns the wait record from the fresh
-          // row and fresh entries — a proof that stopped holding in the gap
-          // writes no record, and one that newly holds writes its candidate
-          // head. Non-FIXED settles never touch the column.
-          ...(nextStatus === "FIXED"
-            ? { ...completedCandidate(fresh, freshReopenContext), reviewWaitHeadSha: freshWaitHead }
-            : {}),
         },
       });
       if (count !== 1) return null;
@@ -977,6 +976,7 @@ export async function markPrFixItem(
           id: existing.id,
           ...(expectedGeneration !== undefined ? { generation: expectedGeneration } : {}),
           ...stickySettlementStatusFilter,
+          ...noHandoutPin,
         },
         data: { ...data, postDispatchEvidenceKeys: [] },
       });
@@ -1055,6 +1055,7 @@ export async function markPrFixItem(
         ...(expectedGeneration !== undefined ? { generation: expectedGeneration } : {}),
         ...stickySettlementStatusFilter,
         ...publicationFence,
+        ...noHandoutPin,
       },
       data: forceData,
     });
