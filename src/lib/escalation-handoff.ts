@@ -218,16 +218,27 @@ export async function invalidateEscalationHandoffOnAssignmentChange(
     grantedAgentName?: string | null;
     /** The agents whose assignment the change REMOVED, when it removed any. */
     removedAgentNames?: string[] | null;
+    /**
+     * #1918 review: fence the invalidation to the row the caller actually
+     * observed. A read-only poll reads the live labels, then calls this
+     * helper; between those two steps a NEW escalation can replace the
+     * row. Without the fence the helper reloads by issueId and invalidates
+     * the replacement — hiding the new brief or revoking a pending transfer
+     * whose destination label is live. When expectedRowId is set, a reload
+     * that returns a different row is a no-op.
+     */
+    expectedRowId?: string;
   },
 ): Promise<boolean> {
   if (!client || !client.escalationHandoff) return false;
-  const { issueId, grantedAgentName, removedAgentNames } = input;
+  const { issueId, grantedAgentName, removedAgentNames, expectedRowId } = input;
   if (grantedAgentName == null && (removedAgentNames == null || removedAgentNames.length === 0)) {
     return false;
   }
   try {
     const row = await client.escalationHandoff.findUnique({ where: { issueId } });
     if (row == null || row.consumedAt != null) return false;
+    if (expectedRowId !== undefined && row.id !== expectedRowId) return false;
     if (row.state === ESCALATION_HANDOFF_REVOKED) return false;
     const tookAway =
       (grantedAgentName != null && row.identity !== grantedAgentName) ||

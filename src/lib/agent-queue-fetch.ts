@@ -226,6 +226,7 @@ async function loadPendingEscalations(
       },
       orderBy: { appliedAt: "asc" },
       select: {
+        id: true,
         issueId: true,
         repoFullName: true,
         issueNumber: true,
@@ -301,10 +302,17 @@ async function loadPendingEscalations(
     if (!check.labels.includes(`${AGENT_PREFIX}${check.row.identity}`)) {
       // The destination lost the assignment: the brief is no longer owed, and
       // the transfer must not reinstall the label over that decision. The
-      // change is recorded like every other assignment change.
+      // change is recorded like every other assignment change — but fenced to
+      // the exact row this poll read: between the label read and this call a
+      // new escalation can replace the row, and the replacement must not be
+      // invalidated by a stale observation.
       await invalidateEscalationHandoffOnAssignmentChange(
         prisma as unknown as EscalationHandoffClient,
-        { issueId: check.row.issueId, removedAgentNames: [check.row.identity] },
+        {
+          issueId: check.row.issueId,
+          removedAgentNames: [check.row.identity],
+          expectedRowId: check.row.id,
+        },
       );
       continue;
     }

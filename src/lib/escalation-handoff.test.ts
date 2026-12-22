@@ -561,6 +561,38 @@ describe("the escalation hand-off store (#1917)", () => {
       expect(client.escalationHandoff.update).not.toHaveBeenCalled();
     });
 
+    it("fences the invalidation to the observed row: a replacement row is a no-op (#1918 review)", async () => {
+      // A read-only poll reads the live labels, then calls this helper. Between
+      // those two steps a NEW escalation can replace the row. The helper must
+      // not invalidate the replacement based on a stale observation.
+      const { client } = fakeClient({ ...pendingRow(), id: "handoff-new" });
+
+      const invalidated = await invalidateEscalationHandoffOnAssignmentChange(client, {
+        issueId: "issue-1",
+        removedAgentNames: ["beta"],
+        expectedRowId: "handoff-1",
+      });
+
+      expect(invalidated).toBe(false);
+      expect(client.escalationHandoff.update).not.toHaveBeenCalled();
+    });
+
+    it("invalidates the observed row when the id matches (#1918 review)", async () => {
+      const { client } = fakeClient(pendingRow());
+
+      const invalidated = await invalidateEscalationHandoffOnAssignmentChange(client, {
+        issueId: "issue-1",
+        removedAgentNames: ["beta"],
+        expectedRowId: "handoff-1",
+      });
+
+      expect(invalidated).toBe(true);
+      expect(client.escalationHandoff.update).toHaveBeenCalledWith({
+        where: { id: "handoff-1" },
+        data: { state: "revoked", incomingApplied: false, pendingRemovals: [] },
+      });
+    });
+
     it("never breaks the caller when the write fails", async () => {
       const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
       const { client } = fakeClient(pendingRow());
