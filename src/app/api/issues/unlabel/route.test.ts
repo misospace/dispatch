@@ -11,6 +11,10 @@ const { mocks } = vi.hoisted(() => ({
     updateIssue: vi.fn(),
     createAuditLog: vi.fn(),
     removeIssueLabel: vi.fn(),
+    // #1918 review: clearing an `agent/*` label is an assignment change, so
+    // the escalation hand-off it was not authorized for is invalidated.
+    escalationHandoffFindUnique: vi.fn(),
+    escalationHandoffUpdate: vi.fn(),
   },
 }));
 
@@ -22,6 +26,12 @@ vi.mock("@/lib/prisma", () => ({
   prisma: {
     issue: { findUnique: mocks.findUnique, update: mocks.updateIssue },
     auditLog: { create: mocks.createAuditLog },
+    escalationHandoff: {
+      findUnique: mocks.escalationHandoffFindUnique,
+      update: mocks.escalationHandoffUpdate,
+      updateMany: vi.fn(),
+    },
+    agentReportDedupe: { updateMany: vi.fn() },
   },
 }));
 
@@ -62,6 +72,8 @@ describe("POST /api/issues/unlabel", () => {
     mocks.updateIssue.mockResolvedValue(undefined);
     mocks.createAuditLog.mockResolvedValue({ id: "log-1" });
     mocks.removeIssueLabel.mockResolvedValue(undefined);
+    mocks.escalationHandoffFindUnique.mockResolvedValue(null);
+    mocks.escalationHandoffUpdate.mockResolvedValue({});
   });
 
   it("accepts the bridge issueNumber payload and removes the label", async () => {
@@ -85,5 +97,41 @@ describe("POST /api/issues/unlabel", () => {
 
     expect(response.status).toBe(400);
     expect((await response.json()).error).toContain("issueNumber");
+  });
+
+  it("invalidates the escalation hand-off when the removed label is an assignment (#1918 review)", async () => {
+    // Clearing the destination's `agent/*` label takes the issue away from
+    // the escalation: the brief is no longer owed, and the transfer must not
+    // reinstall the label over the removal.
+    mocks.findUnique.mockResolvedValue({
+      id: "issue-1",
+      labels: ["status/backlog", "agent/beta"],
+      number: 42,
+      repository: { fullName: "org/repo" },
+    });
+    mocks.escalationHandoffFindUnique.mockResolvedValue({
+      id: "handoff-1",
+      issueId: "issue-1",
+      identity: "beta",
+      state: "applied",
+      consumedAt: null,
+      incomingApplied: true,
+    });
+
+    const response = await postRequest(makePayload({ label: "agent/beta" }));
+
+    expect(response.status).toBe(200);
+    expect(mocks.removeIssueLabel).toHaveBeenCalledWith("org/repo", 42, "agent/beta");
+    expect(mocks.escalationHandoffUpdate).toHaveBeenCalledWith({
+      where: { id: "handoff-1" },
+      data: { incomingApplied: false },
+    });
+  });
+
+  it("leaves the escalation hand-off alone for a non-assignment label (#1918 review)", async () => {
+    const response = await postRequest();
+
+    expect(response.status).toBe(200);
+    expect(mocks.escalationHandoffFindUnique).not.toHaveBeenCalled();
   });
 });

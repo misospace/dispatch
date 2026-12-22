@@ -4,6 +4,11 @@ import { prisma } from "@/lib/prisma";
 import { authorizeRequest, getAuthorizedActor, authErrorResponse } from "@/lib/auth";
 import { removeIssueLabel } from "@/lib/github-issues";
 import { enforceRateLimit } from "@/lib/rate-limit";
+import { AGENT_PREFIX } from "@/types";
+import {
+  invalidateEscalationHandoffOnAssignmentChange,
+  type EscalationHandoffClient,
+} from "@/lib/escalation-handoff";
 
 const RATE_LIMIT = { limit: 30, windowMs: 10_000 };
 
@@ -79,6 +84,23 @@ export async function POST(request: Request) {
       where: { id: issueId as string },
       data: { labels: labelsToSet, lastSyncedAt: new Date() },
     });
+
+    // #1918 review: removing an `agent/*` label IS an assignment change, so
+    // it ends the escalation hand-off it was not authorized for: the brief is
+    // no longer owed to the identity that lost the issue, and the transfer
+    // must not reinstall the label over this removal. The dedicated
+    // assignment endpoints record the same change; this generic label route
+    // has to as well, or a removal through it leaves every later poll
+    // offering the old brief as actionable.
+    if (labelName.startsWith(AGENT_PREFIX)) {
+      await invalidateEscalationHandoffOnAssignmentChange(
+        prisma as unknown as EscalationHandoffClient,
+        {
+          issueId: issueId as string,
+          removedAgentNames: [labelName.slice(AGENT_PREFIX.length)],
+        },
+      );
+    }
 
     await prisma.auditLog.create({
       data: {
