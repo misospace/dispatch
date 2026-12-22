@@ -59,6 +59,17 @@ The acknowledgment contains `granted: true` or `granted: false` with `reason: "n
 A peer that does not declare the capability keeps its existing behavior.
 A peer without a grant keeps its blocked-report fallback.
 
+## Peer compatibility
+
+The escalation contract has two halves.
+The outbound half: a peer declares `escalation-outcome:1` on `next-task` and sends the structured `escalated` report.
+The inbound half: the destination peer keeps the delivered brief and echoes it in `escalationBrief` on the claim.
+A peer without the inbound half cannot complete a transfer.
+Its claim returns HTTP 409 and the hand-off stays available.
+Enable a target only for a peer that carries both halves.
+A transferred issue then waits for a compatible peer or an operator.
+A foreign claim revokes the hand-off and takes the issue.
+
 ## Target configuration
 
 `DISPATCH_ESCALATION_TARGETS` is a JSON array.
