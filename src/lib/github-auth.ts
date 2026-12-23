@@ -1,5 +1,6 @@
 // Internal shared helper, do not re-export from barrel
 import { createPrivateKey } from "node:crypto";
+import { parseBoundedTimeoutMs } from "./config-parsers";
 
 const GITHUB_API = "https://api.github.com";
 
@@ -211,13 +212,13 @@ const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
  * through it) and the App installation-token POST, is what makes them so.
  */
 const DEFAULT_GITHUB_FETCH_TIMEOUT_MS = 30_000;
-const GITHUB_FETCH_TIMEOUT_FLOOR_MS = 1_000;
 
-/** #1347: configurable via `DISPATCH_GITHUB_TIMEOUT_MS` (floored at 1s). */
+/** #1347: configurable via `DISPATCH_GITHUB_TIMEOUT_MS` (floored at 1s, capped at the AbortSignal.timeout maximum, normalized to an integer). */
 export function githubFetchTimeoutMs(): number {
-  const raw = Number(process.env.DISPATCH_GITHUB_TIMEOUT_MS);
-  if (!Number.isFinite(raw) || raw <= 0) return DEFAULT_GITHUB_FETCH_TIMEOUT_MS;
-  return Math.max(raw, GITHUB_FETCH_TIMEOUT_FLOOR_MS);
+  return (
+    parseBoundedTimeoutMs(Number(process.env.DISPATCH_GITHUB_TIMEOUT_MS)) ??
+    DEFAULT_GITHUB_FETCH_TIMEOUT_MS
+  );
 }
 
 /**

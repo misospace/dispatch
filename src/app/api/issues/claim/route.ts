@@ -12,12 +12,27 @@ import { findAndReleaseStaleAgentWorkForIssue } from "@/lib/agent-work";
 import { transitionIssueStatus } from "@/lib/issue-status";
 import { recordClaimEvent } from "@/lib/issue-lifecycle";
 import { enforceRateLimit } from "@/lib/rate-limit";
-import { withIssueMutationGuard } from "@/lib/issue-mutation-guard";
+import { withIssueMutationGuard, type FencedRemoteWriteResult } from "@/lib/issue-mutation-guard";
 import { supersedeOwnershipReleaseIntent } from "@/lib/ownership-reconciliation";
 import { clearNoPrConclusionPark, getLiveNoPrConclusion, getNoPrConclusionMode } from "@/lib/no-pr-conclusion";
 import { clearBlockedExternalPark, getBlockedExternalParkMode, getLiveBlockedExternalPark } from "@/lib/blocked-external-park";
+import {
+  applyEscalationHandoffInvalidationPlan,
+  EscalationHandoffInvalidationWriteError,
+  hasValidEscalationHandoffVersion,
+  isEscalationHandoffClaimAcknowledged,
+  markEscalationHandoffConsumed,
+  planEscalationHandoffInvalidation,
+  readEscalationHandoff,
+  reconcileEscalationHandoffInvalidation,
+  stampEscalationHandoffReportRevocation,
+  type EscalationHandoffClient,
+  type EscalationHandoffInvalidationPlan,
+  type EscalationHandoffRow,
+} from "@/lib/escalation-handoff";
 import { isIssueExcludedByLabels } from "@/lib/issue-filters";
 import { parseExcludedLabels } from "@/lib/config";
+import { parseEscalationBrief, type EscalationBrief } from "@/lib/escalation-outcome";
 
 const IN_PROGRESS_STATUS = "status/in-progress";
 const RATE_LIMIT = { limit: 30, windowMs: 10_000 };
@@ -61,6 +76,14 @@ export async function POST(request: Request) {
     const scopeError = await enforceWorkerAgentScope(auth, agentName);
     if (scopeError) return scopeError;
 
+    let escalationBrief: EscalationBrief | null = null;
+    const rawEscalationBrief = parsed.body.escalationBrief;
+    if (rawEscalationBrief !== undefined && rawEscalationBrief !== null) {
+      const parsedBrief = parseEscalationBrief(rawEscalationBrief);
+      if (!parsedBrief.ok) return errorResponse(parsedBrief.reason, 400);
+      escalationBrief = parsedBrief.brief;
+    }
+
     // The audit actor is the immutable token-derived identity for a bound
     // worker; operators/maintainers keep the body-supplied agent name.
     const actor = getAuthorizedActor(auth, request, agentName);
@@ -93,6 +116,7 @@ export async function POST(request: Request) {
     // guard posture defers to (#1254). Automation never overrides.
     const guarded = await withIssueMutationGuard({ issueId: issueId as string, operation: "claim", agentName, override: force === true }, async (_tx, { resuming, runFencedRemoteWrite }) => {
     let remoteStarted = false;
+    let observedEscalationHandoff: EscalationHandoffRow | null = null;
     const value = await (async (): Promise<Response> => {
     // Fetch the issue from the local database to check its state and current labels
     const issue = await prisma.issue.findUnique({
@@ -238,6 +262,36 @@ export async function POST(request: Request) {
       return errorResponse("Cannot claim a done issue", 400);
     }
 
+    try {
+      observedEscalationHandoff = await readEscalationHandoff(
+        prisma as unknown as EscalationHandoffClient,
+        issueId as string,
+      );
+      const handoff = observedEscalationHandoff;
+      if (handoff && handoff.consumedAt == null && handoff.state !== "revoked") {
+        if (
+          !hasValidEscalationHandoffVersion(handoff) ||
+          (handoff.state !== "pending" && handoff.state !== "applied")
+        ) {
+          return errorResponse("Escalation hand-off state could not be verified; retry shortly", 409);
+        }
+        if (handoff.identity === agentName) {
+          if (handoff.state === "pending") {
+            return errorResponse("Escalation transfer is still recovering; retry shortly", 409);
+          }
+          if (!isEscalationHandoffClaimAcknowledged(handoff, agentName, escalationBrief)) {
+            return errorResponse(
+              "Escalation brief acknowledgment required; claim again with the exact escalationBrief from the task",
+              409,
+            );
+          }
+        }
+      }
+    } catch (error) {
+      if ((error as { code?: string })?.code !== "P2021") throw error;
+      observedEscalationHandoff = null;
+    }
+
     const alreadyOwned = liveLabels.includes(`${AGENT_PREFIX}${agentName}`);
     const hasOtherOwner = liveLabels.some((label) => label.startsWith(AGENT_PREFIX) && label !== `${AGENT_PREFIX}${agentName}`);
     if (resuming && (!alreadyOwned || hasOtherOwner)) {
@@ -314,7 +368,12 @@ export async function POST(request: Request) {
     // maintainer force-claim has taken this holder's guard away, the callback
     // must not commit remote ownership writes: it deletes the lease receipt it
     // MINTED, records a failure audit, then 409s. No GitHub label is written
-    // — the override's own claim converges the state.
+    // — the override's own claim converges the state. The invalidation-refusal
+    // path below reuses the same minted-receipt drop.
+    type LeaseReceipt = {
+      lease?: { id: string; claimToken?: string | null; renewedAt?: Date | null };
+      mintedToken?: boolean;
+    };
     // Mint-based rule: the row is deleted ONLY when THIS attempt minted the
     // receipt (`upsertLease` reports `mintedToken`). A plain renewal merely
     // echoed a live attempt's own token, so its row belongs to that attempt
@@ -323,10 +382,7 @@ export async function POST(request: Request) {
     // KEEP the claim token (#1256) and the losing attempt's own renewal
     // re-stamps `renewedAt` AFTER the winner's renewal, so the fence could
     // still match a live attempt's row and delete it.
-    const superseded = async (receipt?: {
-      lease?: { id: string; claimToken?: string | null; renewedAt?: Date | null };
-      mintedToken?: boolean;
-    }): Promise<Response> => {
+    const dropMintedLease = async (receipt?: LeaseReceipt): Promise<void> => {
       const leaseRow = receipt?.lease;
       const mintedToken = receipt?.mintedToken === true;
       if (leaseRow?.id && mintedToken) {
@@ -335,9 +391,12 @@ export async function POST(request: Request) {
             where: { id: leaseRow.id, claimToken: leaseRow.claimToken ?? null, renewedAt: leaseRow.renewedAt ?? null },
           });
         } catch {
-          // Best-effort: a failed cleanup must not mask the 409.
+          // Best-effort: a failed cleanup must not mask the refusal.
         }
       }
+    };
+    const superseded = async (receipt?: LeaseReceipt): Promise<Response> => {
+      await dropMintedLease(receipt);
       try {
         await prisma.auditLog.create({
           data: {
@@ -350,7 +409,7 @@ export async function POST(request: Request) {
             afterLabels: [],
             success: false,
             errorMessage:
-              leaseRow?.id && !mintedToken
+              receipt?.lease?.id && receipt.mintedToken !== true
                 ? "Claim was superseded by an operator override before the remote label write; the lease receipt belongs to a live attempt and was left intact"
                 : "Claim was superseded by an operator override before the remote label write",
           },
@@ -359,6 +418,32 @@ export async function POST(request: Request) {
         // A failing audit write must not mask the 409.
       }
       return errorResponse("Claim was superseded by an operator override before the remote label write", 409);
+    };
+    // #1918 review: the foreign claim's revocation could not be recorded
+    // inside the fenced add region. The region rolled back — no revocation,
+    // no label add — so drop the lease this attempt minted and refuse the
+    // claim; the hand-off is untouched for the retry.
+    const invalidationRefused = async (receipt?: LeaseReceipt): Promise<Response> => {
+      await dropMintedLease(receipt);
+      try {
+        await prisma.auditLog.create({
+          data: {
+            actor,
+            action: "claim_issue",
+            repoFullName,
+            issueNumber,
+            issueId: issueId as string,
+            beforeLabels: liveLabels,
+            afterLabels: [],
+            success: false,
+            errorMessage:
+              "Claim refused: the escalation hand-off invalidation could not be recorded; no label write landed",
+          },
+        });
+      } catch {
+        // A failing audit write must not mask the 409.
+      }
+      return errorResponse("Escalation hand-off invalidation failed; the claim was not applied — retry shortly", 409);
     };
 
     // Check for agent conflict — if another agent is assigned, require force-claim
@@ -423,6 +508,25 @@ export async function POST(request: Request) {
         mutationGuardHeld: true,
       });
 
+      // #1918 review: the foreign claim's revocation rides INSIDE the fenced
+      // add region below, on the region's transaction client: the revocation
+      // and the ownership label add commit together, or neither lands. The
+      // plan carries the pre-claim row version and performs no read, so it
+      // cannot fail before the region; a revocation that cannot be written
+      // aborts the region before the add and refuses the claim, so a failed
+      // claim leaves the hand-off untouched and a landed claim can never
+      // leave a pending hand-off for a report retry to reinstall over.
+      const invalidationPlan: EscalationHandoffInvalidationPlan = observedEscalationHandoff
+        ? await planEscalationHandoffInvalidation(
+            prisma as unknown as EscalationHandoffClient,
+            {
+              issueId: issueId as string,
+              grantedAgentName: agentName,
+              expectedRow: observedEscalationHandoff,
+            },
+          )
+        : { kind: "not-applicable" };
+
       // #1254: the remote add runs inside the FENCED write. A maintainer
       // force-claim can take this holder's guard between the claim-intent
       // (lease) commit and the label write; the fenced write makes the guard
@@ -434,15 +538,52 @@ export async function POST(request: Request) {
       // label. A receipt we did NOT mint (a plain renewal of a live attempt's
       // row) is left intact.
       remoteStarted = true;
-      const added = await runFencedRemoteWrite(async () => {
-        // The add is idempotent: a fresh claim lands it once; a resumed claim
-        // replays it, repairing a crash that died between the lease (intent)
-        // commit and the remote add without creating a second owner.
-        await addIssueLabel(repoFullName, issueNumber, agentLabel);
-        return true;
-      });
+      let added: FencedRemoteWriteResult<boolean>;
+      try {
+        added = await runFencedRemoteWrite(async (tx) => {
+          if (invalidationPlan.kind === "revoke") {
+            const applied = await applyEscalationHandoffInvalidationPlan(
+              tx as unknown as EscalationHandoffClient,
+              invalidationPlan,
+            );
+            if (applied !== "revoked") throw new EscalationHandoffInvalidationWriteError();
+          }
+          // The add is idempotent: a fresh claim lands it once; a resumed claim
+          // replays it, repairing a crash that died between the lease (intent)
+          // commit and the remote add without creating a second owner.
+          await addIssueLabel(repoFullName, issueNumber, agentLabel);
+          return true;
+        });
+      } catch (error) {
+        // The typed refusal rolled back cleanly: the region aborted before
+        // the add, so nothing landed — refuse the claim, hand-off untouched.
+        if (error instanceof EscalationHandoffInvalidationWriteError) {
+          return await invalidationRefused(lease);
+        }
+        // #1918 review: any other region failure is AMBIGUOUS — the add may
+        // have landed server-side before a GitHub error or a failed COMMIT
+        // rolled the revocation back. Reconcile against the live labels:
+        // when the claimant's label is live, record the revocation durably
+        // so a keyed report replay cannot reinstall the old destination
+        // over the claim.
+        await reconcileEscalationHandoffInvalidation(
+          prisma as unknown as EscalationHandoffClient,
+          invalidationPlan,
+          () => getLiveIssueLabels(repoFullName, issueNumber),
+          agentLabel,
+        );
+        throw error;
+      }
       if (added.status === "guard-lost") {
         return superseded(lease);
+      }
+      if (invalidationPlan.kind === "revoke") {
+        // Best-effort fast-path stamp for the report retry; the revoked row
+        // is authoritative either way.
+        await stampEscalationHandoffReportRevocation(
+          prisma as unknown as EscalationHandoffClient,
+          invalidationPlan.row,
+        );
       }
 
       // Remove ALL existing status labels (not just the first) before adding
@@ -494,6 +635,18 @@ export async function POST(request: Request) {
           metadata: force === true ? { force: true } : null,
         });
       });
+
+      // #1917: the consumption mark uses the row version checked before the
+      // claim, so it cannot consume a replacement epoch. The foreign claim's
+      // revocation already rode in the fenced add region above (#1918 review).
+      if (observedEscalationHandoff) {
+        await markEscalationHandoffConsumed(prisma as unknown as EscalationHandoffClient, {
+          issueId: issueId as string,
+          agentName,
+          brief: escalationBrief,
+          expectedRow: observedEscalationHandoff,
+        });
+      }
 
       // #1506: a force-claim is the operator's deliberate override of a
       // terminal no-PR park, so it discharges the park — but only after the

@@ -70,6 +70,51 @@ export function uniqueAppend(values: string[], value: string, maxItems: number):
   return next.slice(-maxItems);
 }
 
+// ─── Feedback publisher provenance (#1901) ───────────────────────────────────
+
+/**
+ * Normalize the stored publisher-provenance array of a feedback array to
+ * EXACTLY its length: entry `i` records the login that published `feedback[i]`
+ * (trimmed; `""` = unrecorded — a legacy row, a dispatch-generated instruction
+ * wall, or an operator enqueue with no forge publisher). Shorter arrays pad
+ * with `""` (untrusted); a longer one is truncated defensively.
+ */
+export function normalizeFeedbackPublishers(
+  publishers: readonly (string | null | undefined)[] | null | undefined,
+  feedbackLength: number,
+): string[] {
+  const source = Array.isArray(publishers) ? publishers : [];
+  const next: string[] = [];
+  for (let index = 0; index < feedbackLength; index++) {
+    const entry = source[index];
+    next.push(typeof entry === "string" ? entry.trim() : "");
+  }
+  return next;
+}
+
+/**
+ * Append one feedback body together with its publisher, mirroring
+ * `uniqueAppend`'s dedupe-and-cap semantics on BOTH arrays so the pair can
+ * never drift out of index alignment. A body already stored is not re-published
+ * (its first recorded publisher stands); the cap evicts the oldest pair.
+ */
+export function appendFeedbackWithPublisher(
+  feedback: readonly string[],
+  publishers: readonly (string | null | undefined)[] | null | undefined,
+  body: string,
+  publisher: string | null | undefined,
+  maxItems: number,
+): { feedback: string[]; feedbackPublishers: string[] } {
+  const aligned = normalizeFeedbackPublishers(publishers, feedback.length);
+  if (feedback.includes(body)) {
+    return { feedback: feedback.slice(-maxItems), feedbackPublishers: aligned.slice(-maxItems) };
+  }
+  return {
+    feedback: [...feedback, body].slice(-maxItems),
+    feedbackPublishers: [...aligned, typeof publisher === "string" ? publisher.trim() : ""].slice(-maxItems),
+  };
+}
+
 // ─── Durable evidence ledger helpers (#1249) ────────────────────────────────
 
 /**
@@ -147,4 +192,18 @@ export function prFixAckLivenessMs(): number {
 /** Current wall-clock as an ISO string, injectable in tests via options.now. */
 export function nowIso(now: Date = new Date()): string {
   return now.toISOString();
+}
+
+/**
+ * The operator-releasable hand-out shape (#1840): a QUEUED row whose dispatch
+ * stamp names its current generation. Shared by the requeue release gate and
+ * the queue page's QUEUED Requeue affordance so the two cannot drift; the API
+ * remains the enforcement point.
+ */
+export function prFixHandedOutAtCurrentGeneration(row: {
+  status: string;
+  generation?: number | null;
+  dispatchedGeneration?: number | null;
+}): boolean {
+  return row.status === "QUEUED" && row.dispatchedGeneration != null && row.dispatchedGeneration === row.generation;
 }

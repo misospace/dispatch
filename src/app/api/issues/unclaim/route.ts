@@ -10,6 +10,10 @@ import {
   releaseAgentWorkByAgentAndIssue,
 } from "@/lib/lease";
 import { releaseIssueClaim, fencedClaimClient, releaseIssueClaimWorstCaseCalls } from "@/lib/issue-claim";
+import {
+  invalidateEscalationHandoffOnAssignmentChange,
+  type EscalationHandoffClient,
+} from "@/lib/escalation-handoff";
 import { supersedeOwnershipReleaseIntent } from "@/lib/ownership-reconciliation";
 import { enforceRateLimit } from "@/lib/rate-limit";
 import { withIssueMutationGuard, fencedWriteTimeoutForCalls } from "@/lib/issue-mutation-guard";
@@ -246,6 +250,18 @@ export async function POST(request: Request) {
           if (!isAgentSelfUnclaim) {
             await releaseAgentWorkByAgentAndIssue(agentName as string, issueId as string);
           }
+
+          // the unclaimed agent's label is the assignment the
+          // issue loses. When it was the hand-off's destination identity, the
+          // brief is no longer owed and the transfer must not reinstall the
+          // label over this release: record the change against the hand-off
+          // (best-effort, like the consumption mark). Another agent's label
+          // leaves the item with the destination, and the resume finishes the
+          // removal the row already owes.
+          await invalidateEscalationHandoffOnAssignmentChange(
+            prisma as unknown as EscalationHandoffClient,
+            { issueId: issueId as string, removedAgentNames: [agentName as string] },
+          );
 
           // Write audit log
           await prisma.auditLog.create({

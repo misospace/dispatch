@@ -457,6 +457,10 @@ export function toAgentQueuePrFixItem(item: any) {
     outcome: item.outcome ?? null,
     reason: item.reason,
     feedback: item.feedback ?? [],
+    // #1901: publisher provenance for `feedback`, index-aligned (empty entry =
+    // unrecorded). Additive internal metadata for the hand-out gates — the
+    // worker task contract is unchanged; workers receive the feedback bodies.
+    feedbackPublishers: item.feedbackPublishers ?? [],
     evidenceKeys: item.evidenceKeys ?? [],
     headSha: item.headSha,
     // Immutable per-attempt baseline for the current generation (#1074);

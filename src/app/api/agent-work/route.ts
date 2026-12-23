@@ -17,6 +17,15 @@ import { withIssueMutationGuard, fencedWriteTimeoutForCalls } from "@/lib/issue-
 import { isIssueExcludedByLabels } from "@/lib/issue-filters";
 import { parseExcludedLabels } from "@/lib/config";
 import { AGENT_PREFIX } from "@/types";
+import {
+  applyEscalationHandoffInvalidationPlan,
+  EscalationHandoffInvalidationWriteError,
+  planEscalationHandoffInvalidation,
+  reconcileEscalationHandoffInvalidation,
+  stampEscalationHandoffReportRevocation,
+  type EscalationHandoffClient,
+  type EscalationHandoffInvalidationPlan,
+} from "@/lib/escalation-handoff";
 
 export const dynamic = "force-dynamic";
 
@@ -641,6 +650,48 @@ async function reassignAgentWork(body: Record<string, unknown>) {
             };
           }
 
+          // #1918 review: the hand-off revocation is planned BEFORE any
+          // ownership write lands and applied INSIDE the fenced label-add
+          // region below, on the region's transaction client — the
+          // revocation and the ownership move commit together, or neither
+          // lands. A plan that cannot be made refuses the reassign with
+          // nothing written, and the operator retries against the untouched
+          // hand-off; a failed add rolls the revocation back, so a failed
+          // reassign can never silently discard it.
+          const invalidationPlan: EscalationHandoffInvalidationPlan =
+            await planEscalationHandoffInvalidation(prisma as unknown as EscalationHandoffClient, {
+              issueId,
+              grantedAgentName: newAgentName,
+              removedAgentNames: [oldAgentName],
+            });
+          if (invalidationPlan.kind === "failed") {
+            try {
+              await prisma.auditLog.create({
+                data: {
+                  actor: "operator",
+                  action: "agent_work_reassign_failed",
+                  repoFullName,
+                  issueNumber,
+                  issueId,
+                  beforeLabels: liveLabels,
+                  afterLabels: [],
+                  success: false,
+                  errorMessage:
+                    "Reassign refused: the escalation hand-off invalidation could not be read",
+                },
+              });
+            } catch {
+              // Audit log failure should not mask the 409
+            }
+            return {
+              complete: true,
+              value: errorResponse(
+                "Escalation hand-off invalidation failed; the reassignment was not applied — retry shortly",
+                409,
+              ),
+            };
+          }
+
           // The release's dedupe identity is ONE CLAIM EPOCH, not the work
           // row's lifetime: a later handover cycle can release the SAME
           // `agent/<old>` label on the SAME issue in a different epoch (A→B,
@@ -855,19 +906,46 @@ async function reassignAgentWork(body: Record<string, unknown>) {
 
           const added = await (async () => {
             try {
-              return await runFencedRemoteWrite(async () => {
+              return await runFencedRemoteWrite(async (tx) => {
+                // #1918 review: the planned revocation rides in the SAME
+                // fenced region, before the label add, on the region's
+                // transaction client — the two commit together or roll back
+                // together.
+                if (invalidationPlan.kind === "revoke") {
+                  const applied = await applyEscalationHandoffInvalidationPlan(
+                    tx as unknown as EscalationHandoffClient,
+                    invalidationPlan,
+                  );
+                  if (applied !== "revoked") throw new EscalationHandoffInvalidationWriteError();
+                }
                 await addIssueLabel(repoFullName, issueNumber, newAgentLabel);
                 return true;
               });
             } catch (error) {
-              // The label write FAILED (a GitHub error, not a lost guard). The
-              // new owner's lease receipt was minted BEFORE the add, so it
-              // must not survive a failed add: a lease with no `agent/*` label
-              // on the issue blocks every other agent's claim with a 409 until
-              // it expires, and the new owner never got the claim. The
-              // cleanup runs OUTSIDE the fenced region — the region rolled
-              // back with the failed add.
+              // The region FAILED (a GitHub error, a revocation that could
+              // not be recorded, or another statement error). The new owner's
+              // lease receipt was minted BEFORE the add, so it must not
+              // survive the failure: a lease with no `agent/*` label on the
+              // issue blocks every other agent's claim with a 409 until it
+              // expires, and the new owner never got the claim. The cleanup
+              // runs OUTSIDE the fenced region.
               await deleteMintedReceipt();
+              // #1918 review: a non-typed failure is AMBIGUOUS — the add may
+              // have landed server-side before a GitHub error or a failed
+              // COMMIT rolled the revocation back. Reconcile against the
+              // live labels: when the new owner's label is live, record the
+              // revocation durably so a keyed report replay cannot reinstall
+              // the old destination over the hand-over. The typed refusal
+              // aborted the region before the add, so it needs no
+              // reconciliation.
+              if (!(error instanceof EscalationHandoffInvalidationWriteError)) {
+                await reconcileEscalationHandoffInvalidation(
+                  prisma as unknown as EscalationHandoffClient,
+                  invalidationPlan,
+                  () => getLiveIssueLabels(repoFullName, issueNumber),
+                  newAgentLabel,
+                );
+              }
               throw error;
             }
           })();
@@ -898,6 +976,14 @@ async function reassignAgentWork(body: Record<string, unknown>) {
                 409,
               ),
             };
+          }
+          if (invalidationPlan.kind === "revoke") {
+            // Best-effort fast-path stamp for the report retry; the revoked
+            // row is authoritative either way.
+            await stampEscalationHandoffReportRevocation(
+              prisma as unknown as EscalationHandoffClient,
+              invalidationPlan.row,
+            );
           }
 
           // 5. Move the AgentWork row, retire the old owner's lease rows,
@@ -967,6 +1053,11 @@ async function reassignAgentWork(body: Record<string, unknown>) {
           return { complete: true, value: NextResponse.json({ success: true, work, claimMoved: true }) };
         } catch (error) {
           console.error("Failed to reassign agent work:", error);
+          // #1918 review: a revocation that could not be recorded aborts
+          // the fenced region before the label add — refuse the reassign
+          // (409) instead of reporting a generic failure; the hand-off is
+          // untouched for the operator's retry.
+          const refused = error instanceof EscalationHandoffInvalidationWriteError;
           try {
             await prisma.auditLog.create({
               data: {
@@ -976,14 +1067,26 @@ async function reassignAgentWork(body: Record<string, unknown>) {
                 issueNumber: auditIssueNumber,
                 issueId,
                 success: false,
-                errorMessage: error instanceof Error ? error.message : "Unknown error",
+                errorMessage: refused
+                  ? "Reassign refused: the escalation hand-off invalidation could not be recorded; no label write landed"
+                  : error instanceof Error
+                    ? error.message
+                    : "Unknown error",
               },
             });
           } catch {
             // A failing audit write must not escape the callback: an escaped
             // throw demotes the guard to a row no writer can resume (#1361).
           }
-          return { complete: true, value: errorResponse("Failed to reassign agent work", 500) };
+          return {
+            complete: true,
+            value: errorResponse(
+              refused
+                ? "Escalation hand-off invalidation failed; the reassignment was not applied — retry shortly"
+                : "Failed to reassign agent work",
+              refused ? 409 : 500,
+            ),
+          };
         }
       },
     );

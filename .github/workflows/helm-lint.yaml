@@ -7,6 +7,7 @@ on:
       - scripts/check-helm-probes.py
       - scripts/check-helm-securitycontext.py
       - scripts/check-helm-secret-wiring.py
+      - scripts/check-helm-imagepullsecrets.py
       - .github/workflows/helm-lint.yaml
 
 jobs:
@@ -155,3 +156,23 @@ jobs:
       - name: Check rendered securityContext (empty keeps defaults)
         run: |
           python3 scripts/check-helm-securitycontext.py /tmp/dispatch-sc-empty.yaml /tmp/sc-empty.yaml
+
+      # Private-registry override: naming a pull Secret under
+      # `migrations.imagePullSecrets` must render it on the migrate Job, and
+      # the default render must omit the field entirely.
+      - name: Template chart (private image pull secret)
+        run: |
+          cat > /tmp/pull-secret-values.yaml <<'EOF'
+          controllers:
+            main:
+              containers:
+                main:
+                  image:
+                    repository: registry.example.com/misospace/dispatch
+          migrations:
+            imagePullSecrets:
+              - name: registry-creds
+          EOF
+          helm template dispatch charts/dispatch --values /tmp/pull-secret-values.yaml > /tmp/dispatch-pull-secret.yaml
+          python3 scripts/check-helm-imagepullsecrets.py /tmp/dispatch-pull-secret.yaml registry-creds
+          python3 scripts/check-helm-imagepullsecrets.py /tmp/dispatch-rendered.yaml

@@ -1,6 +1,6 @@
 # Accepted Security Risks
 
-**Last updated: 2026-12-10**
+**Last updated: 2026-12-23**
 
 There are currently no accepted npm advisories in the app dependency tree; the `site/` tree carries exactly one, recorded under [Site Dependency Tree](#site-dependency-tree).
 
@@ -14,7 +14,7 @@ One of those seven is kept clear only by a consumer-scoped npm `overrides` shim 
 
 - **Mitigation:** the audit gate runs against `site/` (working directory `site/`) in two places, and fails the build on high/critical vulnerabilities:
   - the `audit-site` job in `.github/workflows/security-audit.yaml` — every push to `main` and every pull request targeting `main`;
-  - the validate job in `.github/workflows/pages.yaml` — every push or pull request that touches `site/**`, which also covers pull requests that target a branch other than `main`. The Pages build and deploy depend on that job, so a red gate stops the publish instead of only turning the workflow red.
+  - the validate job in `.github/workflows/pages.yaml` — path-filtered on both triggers: pushes to `main` that touch `site/**` or the workflow file itself, and pull requests (any target branch) whose filter additionally carries `scripts/site-npm-audit.mjs` (#1907 widened the pull request filter so a pull request that changes only the audit script exercises the gate here too, which also covers pull requests that target a branch other than `main`). The push filter deliberately leaves the script out — a script-only push publishes nothing new — and the Security Audit workflow above already runs the gate on every push to `main`. The Pages build and deploy depend on that job, so a red gate stops the publish instead of only turning the workflow red.
 - Both call sites run the one gate script `scripts/site-npm-audit.mjs`, which invokes `npm audit --include=dev --audit-level=high` (plus the fetch-retry flags) and adjudicates the JSON report against a reviewed exception list. `site-package-audit.test.ts` pins both call sites to the identical script command, pins the script's audit scope and threshold, and pins the exception list and its expiry against this document, so neither the gate nor the exception can drift silently.
 - The dev-inclusive scope covers the whole site tree today: the site declares no `devDependencies` and its lockfile flags no package as dev-only, so the gate resolves to exactly the tree the build installs. A future site `devDependency` would widen the blocking scope past the app's prod-only gate (`#1166`) — deliberate, because a build-time dependency still shapes the published artifact.
 - The `--audit-level=high` threshold keeps moderate advisories non-fatal, the same severity policy the app gate uses.
@@ -27,6 +27,13 @@ One of those seven is kept clear only by a consumer-scoped npm `overrides` shim 
 - **Why no fix is available:** the advisory lists no patched version, and `astro` (7.4.12, the latest release) requires `picomatch@^4.0.7` directly. npm's suggested remediation — `astro` 5.3.0 — is a major downgrade of the site framework and was rejected.
 - **Accepted exception:** the gate admits `GHSA-fc5q-39xc-vjpf` and nothing else, **through 2027-02-17 (UTC, inclusive)**. The exception lives in `scripts/site-npm-audit.mjs` (`ADMITTED_ADVISORIES`); from the following day the gate fails again until a human renews it (a fresh accepted-risk record here) or removes it. Any advisory not on the list fails the gate unchanged.
 - **Re-review triggers (before the expiry, if any arrive first):** a patched `picomatch` release lands (then remove the exception and bump); the advisory's severity or exploitability changes; the site ever evaluates glob patterns supplied by an external input.
+
+### Resolved site advisory chain: domutils DoS (GHSA-42h4-gpjh-8xhf, GHSA-67qx-9g9r-35qr), fixed with a scoped `css-select` override
+
+- **Advisories:** two high-severity domutils denial-of-service advisories. GHSA-42h4-gpjh-8xhf: excessive CPU use in `removeSubsets()`. GHSA-67qx-9g9r-35qr: quadratic-time `find()` and `findAll()`. The vulnerable range is `<= 4.0.2` and domutils 4.1.0 carries the patch. The gate went red on main when these were published.
+- **Why the declared ranges could not resolve cleanly:** the chain runs astro → svgo → css-select → domutils. svgo 4.1.0 (the latest) declares `css-select: ^6.0.0`. css-select 6.0.0 is the only 6.x release and declares `domutils: ^3.2.2`. Every domutils 3.x and 4.0.x falls inside the vulnerable range. npm's only suggested fix was a major downgrade of astro. That was rejected, for the same reason as the picomatch record above.
+- **Fix:** a scoped npm override in `site/package.json`: `overrides.svgo["css-select"]: "^7.0.0"`. css-select 7.0.0 declares `domutils: ^4.0.2`, which resolves to the patched 4.1.2, and `css-what: ^8.0.0`, which resolves to 8.1.0. Its companion set (domhandler 6, dom-serializer 3, domelementtype 3, boolbase 2, nth-check 3) is designed to work together. svgo is the only consumer of css-select in the tree. `renovate.json` caps the override below 8.0.0, so Renovate cannot advance the shim two majors past svgo's declared range. This is the same guard pattern as the `effect` shim.
+- **Removal trigger:** remove the override and the cap once svgo upstream declares a css-select range that resolves to patched domutils, or once astro drops svgo.
 
 ## Non-NPM Risks
 

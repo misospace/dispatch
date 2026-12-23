@@ -1187,3 +1187,242 @@ describe("resolvePrFixFromAgentReport: REBASE→fix transfer (#1675)", () => {
     expect(client.items[0].status).toBe("FIXED");
   });
 });
+
+// ─── Review-lane refusal settlement (#1865) ──────────────────────────────────
+//
+// A REVIEW-lane hand-out's structured nonmechanical-conflict refusal is the
+// one refusal that does NOT decline to the ordinary blocked treatment: the
+// review attempt settled without progress (the pre-flight refused before
+// pushing), and a human hold would strand the row the #1817 prerequisite flip
+// exists to route. Behind the same fence (exact live receipt, no concurrent
+// writer, remote head verified unchanged) the refusal settles as a bounded
+// no-progress settlement: one unit of the #1543 budget, a park when exhausted,
+// and a fresh review attempt with room — arming the #1817 flip's guard. Every
+// OTHER non-REBASE lane keeps the decline, and the fence still fails closed.
+
+/** Seed a REVIEW-lane row dispatched to AGENT at GENERATION with the live receipt. */
+function seedReviewLaneRow(client: ReturnType<typeof makeClient>, overrides: Record<string, unknown> = {}) {
+  return seedRebaseRow(client, {
+    id: "item-review",
+    type: "REVIEW_FEEDBACK",
+    attemptType: "REVIEW_FEEDBACK",
+    reason: "Review feedback needs fixes",
+    feedback: ["rename the helper"],
+    claimant: "itsmiso-ai",
+    claimantSource: "pr-author",
+    conflictState: "CONFLICTING",
+    conflictHeadSha: HEAD,
+    conflictFlaggedAt: new Date(Date.UTC(2026, 10, 20, 11, 0, 0)),
+    ...overrides,
+  });
+}
+
+function reviewTransferInput(client: any, overrides: Record<string, unknown> = {}) {
+  return {
+    client,
+    itemId: "item-review",
+    generation: GENERATION,
+    agentName: AGENT,
+    handoutToken: TOKEN,
+    refusal: PARSED_REFUSAL,
+    ...overrides,
+  };
+}
+
+function reviewReportInput(client: any, overrides: Record<string, unknown> = {}) {
+  return {
+    repoFullName: REPO,
+    pullRequestNumber: PR,
+    outcome: "blocked" as const,
+    blockReason: "human_decision",
+    summary: "Review-fix pre-flight stopped on a non-mechanical conflict",
+    rebaseRefusal: refusalPayload(),
+    agentName: AGENT,
+    attempt: { itemId: "item-review", generation: GENERATION, handoutToken: TOKEN },
+    client,
+    ...overrides,
+  };
+}
+
+describe("review-lane conflict refusal settlement (#1865)", () => {
+  it("settles the refusal as a bounded no-progress attempt and re-opens the review work", async () => {
+    const client = makeClient();
+    seedReviewLaneRow(client);
+
+    const result = await transferRebaseEpisodeToFix(client, reviewTransferInput(client));
+    expect(result.action).toBe("refusal_settled");
+
+    const row = client.items[0];
+    // The consumed attempt paid one unit of the #1543 budget and the review
+    // work re-opened as a fresh attempt.
+    expect(row.status).toBe("QUEUED");
+    expect(row.type, "the review lane is not retyped by the settlement").toBe("REVIEW_FEEDBACK");
+    expect(row.generation).toBe(GENERATION + 1);
+    expect(row.attemptType, "the dispatched lane resets with the fresh attempt").toBeNull();
+    expect(row.dispatchedGeneration).toBeNull();
+    expect(row.dispatchedAt).toBeNull();
+    expect(row.fixAttempts).toBe(2);
+    expect(row.stagnationCount, "the refusal counts toward #1543 stagnation").toBe(1);
+    expect(row.attemptHeadSha, "the fresh attempt baselines on the verified head").toBe(HEAD);
+    expect(row.headSha, "the mutable head column is untouched").toBe(HEAD);
+    // The review work still stands: reason, feedback, marker and claimant
+    // survive the settlement.
+    expect(row.reason).toBe("Review feedback needs fixes");
+    expect(row.feedback).toEqual(["rename the helper"]);
+    expect(row.conflictState).toBe("CONFLICTING");
+    expect(row.conflictHeadSha).toBe(HEAD);
+    expect(row.claimant).toBe("itsmiso-ai");
+    // The consumed attempt's hand-out records die with it.
+    expect(row.agentHandouts).toEqual([]);
+    expect(row.handoutReceipts).toEqual([]);
+    expect(row.handoutAcks).toEqual([]);
+    expect(row.handoutAckTimes).toEqual([]);
+    // No episode record: the review row never transferred onto the fix lane.
+    expect(row.rebaseEpisodeTransferred).toBe(false);
+    // One audit row, and the report is re-queued rather than blocked.
+    const refusals = client.history.filter((h: any) => h.action === "rebase_refusal");
+    expect(refusals).toHaveLength(1);
+    expect(refusals[0].status).toBe("QUEUED");
+    expect(refusals[0].note).toContain("#1865");
+    expect(refusals[0].note).toContain("package-lock.json");
+  });
+
+  it("parks the row when the refusal exhausts the stagnation budget", async () => {
+    const client = makeClient();
+    seedReviewLaneRow(client, { stagnationCount: maxPrFixStagnation() - 1 });
+
+    const result = await transferRebaseEpisodeToFix(client, reviewTransferInput(client));
+    expect(result.action).toBe("parked");
+
+    const row = client.items[0];
+    expect(row.status).toBe("PARKED");
+    expect(row.outcome).toBe("no_progress");
+    expect(row.stagnationCount).toBe(maxPrFixStagnation());
+    expect(row.type, "the park never retypes the review row").toBe("REVIEW_FEEDBACK");
+    expect(row.generation, "a park never mints a fresh attempt").toBe(GENERATION);
+    expect(row.handoutReceipts).toEqual([]);
+    expect(row.disposedAt).toBeInstanceOf(Date);
+    const refusals = client.history.filter((h: any) => h.action === "rebase_refusal");
+    expect(refusals).toHaveLength(1);
+    expect(refusals[0].status).toBe("PARKED");
+    expect(refusals[0].note).toContain("stagnation budget is exhausted");
+  });
+
+  it("keeps the ordinary blocked treatment for other non-REBASE dispatched lanes", async () => {
+    // The carve-out is scoped to the review lane: a transferred fix attempt's
+    // second semantic refusal still declines to the ordinary blocked treatment
+    // (#1675).
+    const client = makeClient();
+    seedRebaseRow(client, { attemptType: "OTHER", type: "OTHER" });
+    const result = await transferRebaseEpisodeToFix(client, transferInput(client));
+    expect(result.action).toBe("declined");
+    expect(result.reason).toContain("not dispatched as a REBASE attempt");
+    expect(client.items[0].status).toBe("QUEUED");
+    expect(client.items[0].stagnationCount).toBe(0);
+  });
+
+  it("declines without the exact live receipt (fence fails closed)", async () => {
+    const client = makeClient();
+    seedReviewLaneRow(client);
+    const result = await transferRebaseEpisodeToFix(client, reviewTransferInput(client, { handoutToken: "hnd_deadbeef00" }));
+    expect(result.action).toBe("declined");
+    expect(result.reason).toContain("no live hand-out receipt");
+    const row = client.items[0];
+    expect(row.status).toBe("QUEUED");
+    expect(row.generation).toBe(GENERATION);
+    expect(row.stagnationCount).toBe(0);
+    expect(row.handoutReceipts).toHaveLength(1);
+    expect(client.history).toHaveLength(0);
+  });
+
+  it("declines when the remote head moved (a stale refusal is never re-based)", async () => {
+    const client = makeClient();
+    seedReviewLaneRow(client);
+    githubPrsMocks.fetchPullRequestHeadSha.mockResolvedValue("f".repeat(40));
+    const result = await transferRebaseEpisodeToFix(client, reviewTransferInput(client));
+    expect(result.action).toBe("declined");
+    expect(result.reason).toContain("no longer matches");
+    const row = client.items[0];
+    expect(row.status).toBe("QUEUED");
+    expect(row.generation).toBe(GENERATION);
+    expect(row.stagnationCount).toBe(0);
+    expect(row.handoutReceipts).toHaveLength(1);
+    expect(client.history).toHaveLength(0);
+  });
+
+  it("another live writer at the same generation refuses the settlement with zero mutation", async () => {
+    const client = makeClient();
+    seedReviewLaneRow(client, {
+      agentHandouts: [`${AGENT}@${GENERATION}`, "other@3"],
+      handoutReceipts: [`${TOKEN}@${AGENT}@${GENERATION}`, "hnd_999999999999@other@3"],
+    });
+    const result = await transferRebaseEpisodeToFix(client, reviewTransferInput(client));
+    expect(result.action).toBe("skipped");
+    const row = client.items[0];
+    expect(row.status).toBe("QUEUED");
+    expect(row.generation).toBe(GENERATION);
+    expect(row.handoutReceipts).toHaveLength(2);
+    expect(client.history).toHaveLength(0);
+  });
+
+  it("a stale episode record never swallows the review-lane refusal settlement", async () => {
+    // A review row that once carried a REBASE episode record must still settle
+    // the refusal: the episode duplicate gate is REBASE-transfer-specific.
+    const client = makeClient();
+    seedReviewLaneRow(client, {
+      rebaseEpisodeId: rebaseEpisodeIdentity(REPO, PR, BRANCH, HEAD),
+      rebaseEpisodeTransferred: true,
+      rebaseEpisodeTransferredAt: new Date(Date.UTC(2026, 10, 19, 0, 0, 0)),
+    });
+    const result = await transferRebaseEpisodeToFix(client, reviewTransferInput(client));
+    expect(result.action).toBe("refusal_settled");
+    expect(client.items[0].stagnationCount).toBe(1);
+  });
+
+  it("the report route maps the settlement to a requeued report, and a duplicate replay is inert", async () => {
+    const client = makeClient();
+    seedReviewLaneRow(client);
+
+    const result = await resolvePrFixFromAgentReport(reviewReportInput(client) as any);
+    expect(result.action, "the report re-queued the work rather than holding it").toBe("requeued");
+    const row = client.items[0];
+    expect(row.status).toBe("QUEUED");
+    expect(row.type).toBe("REVIEW_FEEDBACK");
+    expect(row.generation).toBe(GENERATION + 1);
+    expect(row.stagnationCount).toBe(1);
+    expect(surfacingMocks.surfacePrFixBlocked).not.toHaveBeenCalled();
+
+    // The same report again is stale: the attempt was re-issued, so the replay
+    // skips without mutation.
+    const replay = await resolvePrFixFromAgentReport(reviewReportInput(client) as any);
+    expect(replay.action).toBe("skipped");
+    expect(client.items[0].generation).toBe(GENERATION + 1);
+    expect(client.items[0].stagnationCount).toBe(1);
+  });
+
+  it("an exhausted-budget refusal report settles as parked and surfaces the park", async () => {
+    const client = makeClient();
+    seedReviewLaneRow(client, { stagnationCount: maxPrFixStagnation() - 1 });
+
+    const result = await resolvePrFixFromAgentReport(reviewReportInput(client) as any);
+    expect(result.action).toBe("parked");
+    expect(client.items[0].status).toBe("PARKED");
+    expect(client.items[0].outcome).toBe("no_progress");
+    expect(surfacingMocks.surfacePrFixParked).toHaveBeenCalledTimes(1);
+    expect(surfacingMocks.surfacePrFixBlocked).not.toHaveBeenCalled();
+  });
+
+  it("a review-lane refusal without the structured payload keeps the ordinary blocked hold", async () => {
+    // The settlement is armed by the #1675 structured refusal only: an ordinary
+    // blocked report from a review-lane attempt is unchanged.
+    const client = makeClient();
+    seedReviewLaneRow(client);
+    const result = await resolvePrFixFromAgentReport(reviewReportInput(client, { rebaseRefusal: undefined }) as any);
+    expect(result.action).toBe("blocked");
+    const row = client.items[0];
+    expect(row.status).toBe("BLOCKED");
+    expect(row.lane).toBe("NEEDS_HUMAN");
+    expect(row.outcome).toBe("human_decision");
+    expect(row.stagnationCount).toBe(0);
+  });
+});

@@ -446,3 +446,6 @@ family: maintainer-tier bearer.
 reset, budget-resetting — except the #1840 release of a `QUEUED` row whose
 current generation was handed out, which requires an explicit
 `confirmWriterDead: true` and CAS-pins the hand-out arrays it observed.
+That refusal returns an opaque snapshot fingerprint of the hand-out state it
+named. The confirmed retry can send the fingerprint back as `snapshotToken`,
+so the release acts only on the state the operator saw.

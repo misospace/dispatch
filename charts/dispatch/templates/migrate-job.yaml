@@ -27,6 +27,10 @@ spec:
         app.kubernetes.io/component: migrations
     spec:
       restartPolicy: Never
+      {{- with .Values.migrations.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- with .Values.migrations.podSecurityContext }}
       securityContext:
         {{- toYaml . | nindent 8 }}

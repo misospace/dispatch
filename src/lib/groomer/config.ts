@@ -13,6 +13,7 @@ import {
   resolveStageWindow,
   type StageWindow,
 } from "./stage-window";
+import { parseBoundedTimeoutMs } from "../config-parsers";
 
 export interface HostedGroomerConfig {
   enabled: boolean;
@@ -84,6 +85,16 @@ function computeDefaultTimeoutMs(maxContextBytes: number): number {
     60_000,
     Math.min(300_000, 60_000 + Math.ceil(maxContextBytes / 1024) * 5_000),
   );
+}
+
+// The groomer timeout is the abort delay for every plan/repair and exploration
+// request (AbortController + setTimeout). Node clamps a delay above 2^31 - 1 to
+// 1ms, so an oversized value aborts every request at once; normalize into the
+// integer range the #1902 helpers guard and fall back to the computed default
+// when malformed (#1914).
+function parseGroomerTimeoutMs(raw: string | undefined): number | null {
+  if (!raw) return null;
+  return parseBoundedTimeoutMs(Number(raw));
 }
 
 /**
@@ -232,7 +243,7 @@ export function getHostedGroomerConfig(): HostedGroomerConfig {
     exploreModel: exploreModel || model,
     responseFormat: parseBool(process.env.DISPATCH_LLM_RESPONSE_FORMAT, true),
     timeoutMs: 0, // computed below after maxContextBytes is resolved
-    maxContextBytes: process.env.DISPATCH_GROOMER_MAX_CONTEXT_BYTES ? parseInt(process.env.DISPATCH_GROOMER_MAX_CONTEXT_BYTES, 10) : 8192,
+    maxContextBytes: parseIntEnv(process.env.DISPATCH_GROOMER_MAX_CONTEXT_BYTES, 8192),
     repoContextEnabled: parseBool(process.env.DISPATCH_GROOMER_REPO_CONTEXT_ENABLED, false),
     maxContextFiles: parseIntEnv(process.env.DISPATCH_GROOMER_MAX_CONTEXT_FILES, 5),
     maxSearches: parseIntEnv(process.env.DISPATCH_GROOMER_MAX_SEARCHES, 3),
@@ -251,10 +262,12 @@ export function getHostedGroomerConfig(): HostedGroomerConfig {
     externalReplyPolicy,
   };
 
-  // timeoutMs: env override wins; otherwise scale with maxContextBytes.
-  config.timeoutMs = process.env.DISPATCH_GROOMER_TIMEOUT_MS
-    ? parseInt(process.env.DISPATCH_GROOMER_TIMEOUT_MS, 10)
-    : computeDefaultTimeoutMs(config.maxContextBytes);
+  // timeoutMs: normalized env override wins; malformed values fall back to the
+  // scaled default instead of an oversized delay aborting every request (#1914).
+  // maxContextBytes uses the same guarded parsing, so the derived default is never NaN.
+  config.timeoutMs =
+    parseGroomerTimeoutMs(process.env.DISPATCH_GROOMER_TIMEOUT_MS) ??
+    computeDefaultTimeoutMs(config.maxContextBytes);
 
   // #1789: each stage's own declared window. The plan stage's declaration is
   // parsed leniently (legacy semantics: an unusable value leaves the window

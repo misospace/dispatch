@@ -232,6 +232,29 @@ describe("groomer config", () => {
     expect(config.timeoutMs).toBe(45000);
   });
 
+  it("falls back to the scaled default for a malformed DISPATCH_GROOMER_TIMEOUT_MS (#1914)", () => {
+    process.env.DISPATCH_HOSTED_GROOMER_ENABLED = "true";
+    process.env.DISPATCH_LLM_BASE_URL = "https://llm.example.com";
+    process.env.DISPATCH_LLM_API_KEY = "test-key";
+    process.env.DISPATCH_GROOMER_MODEL = "gpt-4o-mini";
+    process.env.DISPATCH_GROOMER_TIMEOUT_MS = "abc";
+    // Default maxContextBytes = 8192 → 100000, never NaN.
+    expect(getHostedGroomerConfig().timeoutMs).toBe(100_000);
+  });
+
+  it("clamps DISPATCH_GROOMER_TIMEOUT_MS to the AbortSignal.timeout range (#1914)", () => {
+    process.env.DISPATCH_HOSTED_GROOMER_ENABLED = "true";
+    process.env.DISPATCH_LLM_BASE_URL = "https://llm.example.com";
+    process.env.DISPATCH_LLM_API_KEY = "test-key";
+    process.env.DISPATCH_GROOMER_MODEL = "gpt-4o-mini";
+    process.env.DISPATCH_GROOMER_TIMEOUT_MS = "2147483648";
+    expect(getHostedGroomerConfig().timeoutMs).toBe(2_147_483_647);
+    process.env.DISPATCH_GROOMER_TIMEOUT_MS = "999";
+    expect(getHostedGroomerConfig().timeoutMs).toBe(1_000);
+    process.env.DISPATCH_GROOMER_TIMEOUT_MS = "45000.7";
+    expect(getHostedGroomerConfig().timeoutMs).toBe(45_000);
+  });
+
   it("scales default timeoutMs with maxContextBytes (8192 → 100000)", () => {
     process.env.DISPATCH_HOSTED_GROOMER_ENABLED = "true";
     process.env.DISPATCH_LLM_BASE_URL = "https://llm.example.com";
@@ -291,6 +314,36 @@ describe("groomer config", () => {
     process.env.DISPATCH_LLM_API_KEY = "test-key";
     process.env.DISPATCH_GROOMER_MODEL = "gpt-4o-mini";
     const config = getHostedGroomerConfig();
+    expect(config.maxContextBytes).toBe(8192);
+  });
+
+  it("falls back to the default context budget for a malformed DISPATCH_GROOMER_MAX_CONTEXT_BYTES (#1914)", () => {
+    process.env.DISPATCH_HOSTED_GROOMER_ENABLED = "true";
+    process.env.DISPATCH_LLM_BASE_URL = "https://llm.example.com";
+    process.env.DISPATCH_LLM_API_KEY = "test-key";
+    process.env.DISPATCH_GROOMER_MODEL = "gpt-4o-mini";
+    process.env.DISPATCH_GROOMER_MAX_CONTEXT_BYTES = "abc";
+    // A bare parseInt would yield NaN, poisoning the derived default timeout
+    // (setTimeout treats NaN as ~1ms) and the legacy stage budgets.
+    const config = getHostedGroomerConfig();
+    expect(config.maxContextBytes).toBe(8192);
+    expect(config.timeoutMs).toBe(100_000);
+    expect(config.planWindow.maxContextBytes).toBe(8192);
+    expect(config.exploreWindow.maxContextBytes).toBe(8192);
+  });
+
+  it("falls back to the default context budget for a zero or negative DISPATCH_GROOMER_MAX_CONTEXT_BYTES (#1914)", () => {
+    process.env.DISPATCH_HOSTED_GROOMER_ENABLED = "true";
+    process.env.DISPATCH_LLM_BASE_URL = "https://llm.example.com";
+    process.env.DISPATCH_LLM_API_KEY = "test-key";
+    process.env.DISPATCH_GROOMER_MODEL = "gpt-4o-mini";
+    // A zero or negative budget would truncate the issue body to empty.
+    process.env.DISPATCH_GROOMER_MAX_CONTEXT_BYTES = "0";
+    let config = getHostedGroomerConfig();
+    expect(config.maxContextBytes).toBe(8192);
+    expect(config.timeoutMs).toBe(100_000);
+    process.env.DISPATCH_GROOMER_MAX_CONTEXT_BYTES = "-1";
+    config = getHostedGroomerConfig();
     expect(config.maxContextBytes).toBe(8192);
   });
 

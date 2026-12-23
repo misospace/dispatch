@@ -283,4 +283,20 @@ describe("fetchWithRetry bounded timeout (#1347)", () => {
     delete process.env.DISPATCH_GITHUB_TIMEOUT_MS;
     expect(githubFetchTimeoutMs()).toBe(30000);
   });
+
+  it("normalizes fractional and oversized values into the supported integer range", async () => {
+    // #1902: AbortSignal.timeout rejects a fractional delay with a RangeError.
+    process.env.DISPATCH_GITHUB_TIMEOUT_MS = "1000.5";
+    expect(githubFetchTimeoutMs()).toBe(1_000);
+    expect(() => AbortSignal.timeout(githubFetchTimeoutMs())).not.toThrow();
+    process.env.DISPATCH_GITHUB_TIMEOUT_MS = "45000.75";
+    expect(githubFetchTimeoutMs()).toBe(45_000);
+    // >= 2^31 overflows the 32-bit timer down to 1ms; >= 2^32 throws RangeError.
+    process.env.DISPATCH_GITHUB_TIMEOUT_MS = "2147483648";
+    expect(githubFetchTimeoutMs()).toBe(2_147_483_647);
+    process.env.DISPATCH_GITHUB_TIMEOUT_MS = "4294967296";
+    expect(githubFetchTimeoutMs()).toBe(2_147_483_647);
+    expect(() => AbortSignal.timeout(githubFetchTimeoutMs())).not.toThrow();
+    delete process.env.DISPATCH_GITHUB_TIMEOUT_MS;
+  });
 });

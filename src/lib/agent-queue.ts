@@ -18,6 +18,7 @@ import {
 import type { QueueAdmission } from "@/lib/queue-admission";
 import type { NoPrConclusionMark } from "@/lib/no-pr-conclusion";
 import type { BlockedExternalParkMark } from "@/lib/blocked-external-park";
+import type { EscalationHandoff } from "@/lib/agent-task";
 
 export { isRenovateIssue } from "@/lib/issue-filters";
 
@@ -79,6 +80,12 @@ export interface RankedIssue {
    * instead.
    */
   blockedExternalPark?: BlockedExternalParkMark | null;
+  /**
+   * Live escalation hand-off (#1917). Present only when the issue carries an
+   * escalation that no later claim consumed; the brief travels with the
+   * implement task so the escalation identity receives the question.
+   */
+  escalation?: EscalationHandoff;
 }
 
 // ─── Anti-starvation aging ──────────────────────────────────────────────────

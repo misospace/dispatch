@@ -83,7 +83,7 @@ The `next-task` endpoint returns one of three task types:
 
 - `work_scope`: only `rebase-only` exists in contract version 1. A client sends it only together with `work_scope_version`. A repeated scope parameter and a scope value over 64 characters are refused.
 - `work_scope_version`: only `1` exists in contract version 1.
-- `capabilities`: comma-separated `<name>:<version>` tokens. The known capabilities are `rebase-executor` version 1 (proof the client executes the mechanical-rebase contract), `pr-ownership-evidence` version 1 (#1569, requests the versioned `ownership` evidence block on a `followup-pr` task), and `rebase-model-executor` version 1 (#1674, advertises the model-assisted rebase execution contract; a model-required item is granted only when the operator also lists the agent in `DISPATCH_REBASE_MODEL_AGENTS` and the parent issue is not escalation-classified at the locked issuance read). A granted `rebase-model-executor:1` only authorizes Dispatch's half: the client must also create its model resolver only for a hand-out carrying an affirmative per-hand-out `rebaseModel` grant, so a peer enabled from local config alone is not compatible with this contract. A declaration is proof that the client implements that client-side execution contract. The declaration is bounded at 512 characters and 16 tokens. An empty element in the list is ignored.
+- `capabilities`: comma-separated `<name>:<version>` tokens. The known capabilities are `rebase-executor` version 1 (proof the client executes the mechanical-rebase contract), `pr-ownership-evidence` version 1 (#1569, requests the versioned `ownership` evidence block on a `followup-pr` task), and `rebase-model-executor` version 1 (#1674, advertises the model-assisted rebase execution contract; a model-required item is granted only when the operator also lists the agent in `DISPATCH_REBASE_MODEL_AGENTS` and the parent issue is not escalation-classified at the locked issuance read), and `escalation-outcome` version 1 (#1917, advertises the client-side contract for reporting the `escalated` outcome; a poll that declares it is granted it ONLY when this deployment has a usable escalation target (a configured target whose lane is claimable): verdict `{ name: "escalation-outcome", requested: 1, granted: true }`, otherwise `{ name: "escalation-outcome", requested: 1, granted: false, reason: "not-configured" }` and the peer must keep its own blocked fallback; a poll that never declared it keeps every other behavior unchanged). A granted `rebase-model-executor:1` only authorizes Dispatch's half: the client must also create its model resolver only for a hand-out carrying an affirmative per-hand-out `rebaseModel` grant, so a peer enabled from local config alone is not compatible with this contract. A declaration is proof that the client implements that client-side execution contract. The declaration is bounded at 512 characters and 16 tokens. An empty element in the list is ignored.
 
 A rejected declaration returns HTTP 400 before any queue read: an unknown `work_scope`, a scope without a version, a version without a scope, an unsupported scope version, a repeated scope parameter, a scope value over the size limit, a malformed capability token, a capability name declared twice, a declaration over the size limit, and a `rebase-only` request without a granted `rebase-executor:1` capability. An unknown capability name or version is not an error. It grants nothing and never broadens the queue.
 
@@ -140,6 +140,37 @@ The `tasks/report` endpoint accepts these outcomes:
 The three terminal no-PR outcomes (`no_changes_needed`, `already_addressed` on implement, `already_done`) park the issue in Dispatch only: no GitHub label and no close. The park is issue work: a report that carries a PR-fix attempt token is PR-fix work and parks nothing (the response echoes `conclusionPark: { applied: false, reason: "pr-fix-attempt" }`). A worker-tier report may only park an issue its agent actually owns: the route checks the issue's live GitHub label set for `agent/<bound agent>` before parking, and a report for an issue not live-assigned to the reporting agent parks nothing (`conclusionPark: { applied: false, reason: "not-assigned" }`); the report itself still succeeds. The park ends when the issue title or body is edited, or when an operator clears it (`DELETE /api/issues/[issueId]/no-pr-conclusion`, a status change, a board move, or a maintainer force-claim). A parked issue is refused by `POST /api/issues/claim` with 409 for every non-force claim.
 | `handed-off` | The worker accepted the task but handed it to another process; records a neutral terminal run status and preserves supplied issue/PR identity without settling the PR-fix queue. Independent pr-followup sync owns ingestion. |
 | `capacity-exhausted` | Explicit recognition that the worker's execution capacity cannot run the handed PR-fix attempt (#1256). Requires the issued `prFixItem` token (including its per-hand-out `handoutToken` receipt) and a `capacity` identifier; releases exactly the issued hand-out without spending repair budget and records a capacity-scoped cooldown. For claimed issue work use `POST /api/issues/capacity-handoff` instead. |
+| `escalated` | Hands an unresolved design question to the configured escalation identity (#1917). Requires the bounded `escalation` block and issue coordinates. Dispatch atomically installs the destination `agent/*` label and `status/ready`, releases only the recorded source claim, and records the transfer. It does not create a PR-fix item, advance a generation, spend `fixAttempts`, or park the issue for a human. An unknown target returns HTTP 400 before a run or transfer. |
+
+A worker must report `outcome: "escalated"` only when it cannot resolve a design question alone.
+The `escalation` block must contain an operator-configured target and the bounded decision, alternatives, evidence, and completed work.
+An unknown target is refused with HTTP 400 before a run or a claimant change.
+
+Dispatch stores one durable hand-off for each issue.
+It uses one atomic full-label GitHub `PUT` to install the destination `agent/*` label and `status/ready`.
+It preserves unrelated labels and releases only the recorded source claim.
+A retry with a key replays the stored result.
+A matching pending hand-off resumes with its persisted brief and destination.
+An ambiguous pending report without a key returns `issue-busy`.
+Infrastructure and label-write failures return HTTP 503. Other nonterminal refusals return HTTP 409.
+Retry with the same idempotency key to resume the transfer.
+The terminal epoch results `assignment-revoked` and `superseded` return HTTP 200 with `escalationTransfer.applied: false`.
+The destination cannot claim the issue while the hand-off is pending.
+Only an applied hand-off is consumed by the claim.
+
+The applied brief rides on the matching implement or PR hand-out.
+An idle response carries the oldest brief in `escalation` and all deliverable briefs in `pendingEscalations`.
+Idle and rebase-only responses use this path.
+Unrelated non-idle hand-outs do not carry the pending list.
+The claim body must carry an `escalationBrief` that exactly matches the stored brief.
+A claim without an exact echo returns HTTP 409 before any lease or label write.
+Consumption and invalidation use the observed hand-off row ID and `updatedAt` version.
+A pending hand-off defers the affected issue and its linked PR-fix work for every poller, including rebase-only polls.
+Only the destination receives its brief.
+A malformed or unreadable hand-off defers the affected issue and its linked work.
+A failed hand-off read dispatches no issue or PR-fix work.
+Assignment changes revoke the active hand-off.
+The escalated outcome never creates a PR-fix item, advances a generation, spends `fixAttempts`, or parks the issue for a human.
 
 Queue-backed `followup-pr` reports must echo the `prFixItem.{id, generation}` token issued by `next-task` on the task. Reports without it still record the AgentRun, but never settle PR-fix queue state — the item stays queued and the report is a no-op against the queue (#1074).
 

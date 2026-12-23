@@ -23,7 +23,7 @@
  */
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { classifyPrFixAttemptWriter, prFixSettlementGraceMs } from "@/lib/pr-fix-queue/attempt-writer";
-import { requeuePrFixItem } from "@/lib/pr-fix-queue/requeue";
+import { requeuePrFixItem, prFixHandoutSnapshotToken, PrFixRequeueConfirmationRequiredError } from "@/lib/pr-fix-queue/requeue";
 import { parseRequeuePrFixInput } from "@/lib/pr-fix-queue/inputs";
 
 const surfacingMocks = vi.hoisted(() => ({
@@ -542,6 +542,129 @@ describe("operator release of a QUEUED handed-out row (#1840)", () => {
     await expect(
       requeuePrFixItem(client as any, { repo: REPO, pr: PR, note: null, isPrMergedOrClosed: true, confirmWriterDead: true }),
     ).rejects.toThrow(/merged or closed/);
+  });
+});
+
+describe("hand-out snapshot fingerprint on the confirmation flow (#1849 review)", () => {
+  it("names the snapshot fingerprint in the confirmation refusal without exposing raw receipt tokens", async () => {
+    const row = stuckRow();
+    const client = makeClient({ items: [row], runs: [settledRun()] });
+
+    const error = await requeuePrFixItem(client as any, { repo: REPO, pr: PR, note: null, isPrMergedOrClosed: false }).catch((e) => e);
+
+    expect(error).toBeInstanceOf(PrFixRequeueConfirmationRequiredError);
+    expect(error.snapshotToken).toMatch(/^[0-9a-f]{64}$/);
+    expect(error.snapshotToken).not.toContain("hnd_0123456789abcdef");
+    expect(error.message).not.toContain("hnd_0123456789abcdef");
+    // The fingerprint covers the exact hand-out state the refusal read.
+    expect(error.snapshotToken).toBe(
+      prFixHandoutSnapshotToken({
+        generation: row.generation,
+        dispatchedGeneration: row.dispatchedGeneration,
+        handoutReceipts: row.handoutReceipts,
+        agentHandouts: row.agentHandouts,
+        handoutAcks: row.handoutAcks,
+        handoutAckTimes: row.handoutAckTimes,
+      }),
+    );
+  });
+
+  it("releases when the confirmed retry echoes the current snapshot", async () => {
+    const row = stuckRow();
+    const client = makeClient({ items: [row], runs: [settledRun()] });
+    const snapshot = prFixHandoutSnapshotToken({
+      generation: row.generation,
+      dispatchedGeneration: row.dispatchedGeneration,
+      handoutReceipts: row.handoutReceipts,
+      agentHandouts: row.agentHandouts,
+      handoutAcks: row.handoutAcks,
+      handoutAckTimes: row.handoutAckTimes,
+    });
+
+    const updated = await requeuePrFixItem(client as any, {
+      repo: REPO,
+      pr: PR,
+      note: null,
+      ...CONFIRMED,
+      snapshotToken: snapshot,
+    });
+
+    expect(updated).not.toBeNull();
+    expect(row.generation).toBe(4);
+    expect(row.dispatchedGeneration).toBeNull();
+  });
+
+  it("refuses a confirmed retry whose snapshot no longer matches and re-issues a fresh fingerprint", async () => {
+    const row = stuckRow();
+    const client = makeClient({ items: [row], runs: [] });
+    const staleSnapshot = prFixHandoutSnapshotToken({
+      generation: row.generation,
+      dispatchedGeneration: row.dispatchedGeneration,
+      handoutReceipts: row.handoutReceipts,
+      agentHandouts: row.agentHandouts,
+      handoutAcks: row.handoutAcks,
+      handoutAckTimes: row.handoutAckTimes,
+    });
+    // The hand-out rotated between the refusal and the confirm click: a new
+    // writer holds the SAME generation with a fresh receipt (#1256 rotation).
+    row.agentHandouts = ["other@3"];
+    row.handoutReceipts = ["hnd_ffffffffffffffff@other@3"];
+    row.handoutAcks = ["other@3"];
+    row.handoutAckTimes = ["2026-01-01T02:30:00Z"];
+
+    const error = await requeuePrFixItem(client as any, {
+      repo: REPO,
+      pr: PR,
+      note: null,
+      ...CONFIRMED,
+      snapshotToken: staleSnapshot,
+    }).catch((e) => e);
+
+    expect(error).toBeInstanceOf(PrFixRequeueConfirmationRequiredError);
+    expect(error.message).toMatch(/hand-out changed since the confirmation prompt/);
+    // A fresh fingerprint for the CURRENT holders, distinct from the stale one.
+    expect(error.snapshotToken).toMatch(/^[0-9a-f]{64}$/);
+    expect(error.snapshotToken).not.toBe(staleSnapshot);
+    expect(error.snapshotToken).toBe(
+      prFixHandoutSnapshotToken({
+        generation: row.generation,
+        dispatchedGeneration: row.dispatchedGeneration,
+        handoutReceipts: row.handoutReceipts,
+        agentHandouts: row.agentHandouts,
+        handoutAcks: row.handoutAcks,
+        handoutAckTimes: row.handoutAckTimes,
+      }),
+    );
+    // The new writer's hand-out is intact and nothing was released.
+    expect(row.generation).toBe(3);
+    expect(row.agentHandouts).toEqual(["other@3"]);
+    expect(client.history).toHaveLength(0);
+  });
+
+  it("keeps the explicit API/MCP confirmation path when no snapshot is echoed", async () => {
+    const row = stuckRow();
+    const client = makeClient({ items: [row], runs: [settledRun()] });
+
+    // The direct operator call (no prompt, no fingerprint) keeps the #1840
+    // behavior: the confirmation itself is the authority, and the in-request
+    // CAS still pins the arrays this call read.
+    const updated = await requeuePrFixItem(client as any, { repo: REPO, pr: PR, note: null, ...CONFIRMED });
+
+    expect(updated).not.toBeNull();
+    expect(row.generation).toBe(4);
+  });
+
+  it("parses the echoed snapshot only from a non-empty string", () => {
+    expect(parseRequeuePrFixInput({ repo: "org/repo", pr: 42, snapshotToken: "  abc123  " })).toMatchObject({
+      snapshotToken: "abc123",
+    });
+    expect(parseRequeuePrFixInput({ repo: "org/repo", pr: 42, snapshotToken: "   " })).toMatchObject({
+      snapshotToken: undefined,
+    });
+    expect(parseRequeuePrFixInput({ repo: "org/repo", pr: 42, snapshotToken: 7 })).toMatchObject({
+      snapshotToken: undefined,
+    });
+    expect(parseRequeuePrFixInput({ repo: "org/repo", pr: 42 })).toMatchObject({ snapshotToken: undefined });
   });
 });
 

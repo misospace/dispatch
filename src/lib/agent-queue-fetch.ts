@@ -5,7 +5,7 @@ import { findLeasedIssueIds } from "@/lib/lease";
 import { parseExcludedLabels } from "@/lib/config";
 import { resolveRequestLane, getLaneIds, prFixLaneForRequest } from "@/lib/lane-config";
 import { dependencyKey } from "@/lib/issue-dependencies";
-import { normalizePrFixType } from "@/types";
+import { normalizePrFixType, AGENT_PREFIX } from "@/types";
 import {
   ADMISSION_ISSUE_SELECT,
   evaluateQueueAdmission,
@@ -28,6 +28,15 @@ import {
   type BlockedExternalParkRow,
 } from "@/lib/blocked-external-park";
 import type { RankedIssue } from "@/lib/agent-queue";
+import type { EscalationHandoff } from "@/lib/agent-task";
+import {
+  ESCALATION_HANDOFF_APPLIED,
+  ESCALATION_HANDOFF_PENDING,
+  invalidateEscalationHandoffOnAssignmentChange,
+  toEscalationHandoffTransport,
+  type EscalationHandoffClient,
+} from "@/lib/escalation-handoff";
+import { getLiveIssueLabels } from "@/lib/claim-gate";
 
 /**
  * Parameters for fetching the agent queue.
@@ -84,6 +93,188 @@ export interface AgentQueueFetchResult {
   prFixItems: ReturnType<typeof toAgentQueuePrFixItem>[];
   /** Available lane ids for error messages */
   availableLanes: string[];
+  /**
+   * Deliverable hand-offs addressed to the requesting identity. Pending
+   * hand-offs defer their issue for every poller. Applied briefs stay scoped
+   * to their destination, independently of queue filtering.
+   */
+  escalations: PendingEscalation[];
+  /**
+   * Issues whose briefs could not be loaded or whose transfer is still
+   * pending. Defer them instead of allowing a claim that would consume the
+   * hand-off without delivering its brief.
+   */
+  escalationDeferral: EscalationDeferral | null;
+}
+
+export interface EscalationDeferral {
+  scope: "issues" | "all";
+  issues: { issueId: string; repoFullName: string; issueNumber: number }[];
+}
+
+function filterDeferredPrFixItems(
+  items: ReturnType<typeof toAgentQueuePrFixItem>[],
+  deferral: EscalationDeferral | null,
+): ReturnType<typeof toAgentQueuePrFixItem>[] {
+  if (deferral === null) return items;
+  if (deferral.scope === "all") return [];
+  const deferred = new Set(
+    deferral.issues.map((entry) => `${entry.repoFullName.trim().toLowerCase()}#${entry.issueNumber}`),
+  );
+  return items.filter((item) => {
+    if (item.issue == null || typeof item.repo !== "string") return true;
+    return !deferred.has(`${item.repo.trim().toLowerCase()}#${item.issue}`);
+  });
+}
+
+export interface PendingEscalation {
+  issueId: string;
+  repoFullName: string;
+  issueNumber: number;
+  escalation: EscalationHandoff;
+}
+
+async function loadPendingEscalations(
+  items: RankedIssue[],
+  requestingAgentName: string,
+): Promise<{ escalations: PendingEscalation[]; deferral: EscalationDeferral | null }> {
+  let handoffs;
+  try {
+    handoffs = await prisma.escalationHandoff.findMany({
+      where: {
+        consumedAt: null,
+        state: { in: [ESCALATION_HANDOFF_PENDING, ESCALATION_HANDOFF_APPLIED] },
+        issue: { state: "open", repository: { enabled: true } },
+      },
+      orderBy: { createdAt: "asc" },
+      select: {
+        id: true,
+        issueId: true,
+        repoFullName: true,
+        issueNumber: true,
+        identity: true,
+        lane: true,
+        target: true,
+        decisionNeeded: true,
+        alternativesConsidered: true,
+        evidence: true,
+        workCompleted: true,
+        state: true,
+        consumedAt: true,
+        appliedAt: true,
+        updatedAt: true,
+      },
+    });
+  } catch (error) {
+    if (isPrismaSchemaError(error)) {
+      console.warn(
+        `[escalation-outcome] the escalation hand-off table does not exist; this poll carries no brief: ${errorMessage(error)}`,
+      );
+      return { escalations: [], deferral: null };
+    }
+    console.warn(
+      `[escalation-outcome] escalation hand-off read failed; this poll dispatches no issue work: ${errorMessage(error)}`,
+    );
+    return { escalations: [], deferral: { scope: "all", issues: [] } };
+  }
+
+  const pending: PendingEscalation[] = [];
+  const deferred: typeof handoffs = [];
+  for (const row of handoffs) {
+    if (row.consumedAt != null) continue;
+    if (row.identity !== requestingAgentName) {
+      // A pending epoch can still own the source assignment. Defer it for
+      // every poller, but never deliver its brief to another identity.
+      if (row.state === ESCALATION_HANDOFF_PENDING) deferred.push(row);
+      continue;
+    }
+
+    let labels: string[];
+    try {
+      labels = await getLiveIssueLabels(row.repoFullName, row.issueNumber);
+    } catch (error) {
+      console.warn(
+        `[escalation-outcome] could not read the live labels of ${row.repoFullName}#${row.issueNumber}; its escalation is deferred: ${errorMessage(error)}`,
+      );
+      deferred.push(row);
+      continue;
+    }
+
+    const destinationLabel = `${AGENT_PREFIX}${row.identity}`;
+    const hasDestination = labels.includes(destinationLabel);
+    const claimable = labels.includes("status/ready") || labels.includes("status/in-progress");
+    const humanHold = labels.includes("status/done") || labels.includes("status/blocked");
+    if (humanHold || (row.state === ESCALATION_HANDOFF_APPLIED && !hasDestination)) {
+      const invalidated = await invalidateEscalationHandoffOnAssignmentChange(
+        prisma as unknown as EscalationHandoffClient,
+        {
+          issueId: row.issueId,
+          removedAgentNames: [row.identity],
+          expectedRowId: row.id,
+          expectedUpdatedAt: row.updatedAt,
+        },
+      );
+      if (invalidated !== "revoked") deferred.push(row);
+      continue;
+    }
+    if (row.state === ESCALATION_HANDOFF_PENDING || !claimable || !hasDestination) {
+      deferred.push(row);
+      continue;
+    }
+
+    const brief = toEscalationHandoffTransport(row);
+    if (!brief) {
+      deferred.push(row);
+      continue;
+    }
+    const located: EscalationHandoff = {
+      ...brief,
+      repo: row.repoFullName,
+      issueNumber: row.issueNumber,
+    };
+    pending.push({
+      issueId: row.issueId,
+      repoFullName: row.repoFullName,
+      issueNumber: row.issueNumber,
+      escalation: located,
+    });
+  }
+
+  const byIssueId = new Map(pending.map((entry) => [entry.issueId, entry.escalation]));
+  for (const item of items) {
+    if (!item.issueId) continue;
+    const brief = byIssueId.get(item.issueId);
+    if (brief) item.escalation = brief;
+  }
+  return {
+    escalations: pending,
+    deferral:
+      deferred.length === 0
+        ? null
+        : {
+            scope: "issues",
+            issues: deferred.map((row) => ({
+              issueId: row.issueId,
+              repoFullName: row.repoFullName,
+              issueNumber: row.issueNumber,
+            })),
+          },
+  };
+}
+
+/**
+ * Whether the failure is a MISSING TABLE (Prisma P2021): the hand-off table
+ * does not exist, so no hand-off row — and therefore no brief — can exist.
+ * Detected defensively: the error may be any shape.
+ */
+function isPrismaSchemaError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null | undefined)?.code;
+  return code === "P2021";
+}
+
+/** The message of a failure, whatever shape it carries. */
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 /**
@@ -132,6 +323,8 @@ export async function fetchAgentQueueData(
       admissionMode,
       prFixItems: [],
       availableLanes,
+      escalations: [],
+      escalationDeferral: null,
     };
   }
   const prFixLane = prFixLaneForRequest(resolvedLane);
@@ -152,6 +345,9 @@ export async function fetchAgentQueueData(
     const rebaseItems = rebaseItemsRaw.filter(
       (item) => normalizePrFixType(item.attemptType ?? item.type) === "REBASE",
     );
+    // Load destination briefs for idle delivery. Pending hand-offs also defer
+    // linked rebase items so this scope cannot bypass the brief contract.
+    const escalationLoad = await loadPendingEscalations([], agentName);
     return {
       resolvedLane,
       laneValid: true,
@@ -159,8 +355,13 @@ export async function fetchAgentQueueData(
       fullQueue: [],
       withheldQueue: [],
       admissionMode,
-      prFixItems: rebaseItems.map(toAgentQueuePrFixItem),
+      prFixItems: filterDeferredPrFixItems(
+        rebaseItems.map(toAgentQueuePrFixItem),
+        escalationLoad.deferral,
+      ),
       availableLanes,
+      escalations: escalationLoad.escalations,
+      escalationDeferral: escalationLoad.deferral,
     };
   }
 
@@ -285,17 +486,34 @@ export async function fetchAgentQueueData(
     },
   );
 
+  // Attach deliverable briefs before admission copies the queue items.
+  // Pending rows defer every poller; applied briefs stay destination-scoped.
+  const escalationLoad = await loadPendingEscalations(rankedQueue, agentName);
+  const escalations = escalationLoad.escalations;
+  const escalationDeferral = escalationLoad.deferral;
+  // Defer an issue whose brief could not be loaded. A claim would consume
+  // the hand-off without delivering its decision. The deferral covers both
+  // implement pickup and linked-PR follow-up. An unknown affected set
+  // dispatches no issue work.
+  const deferredIssueIds = new Set(escalationDeferral?.issues.map((entry) => entry.issueId) ?? []);
+  const dispatchQueue: RankedIssue[] =
+    escalationDeferral === null
+      ? rankedQueue
+      : escalationDeferral.scope === "all"
+        ? []
+        : rankedQueue.filter((item) => !item.issueId || !deferredIssueIds.has(item.issueId));
+
   // Attach park marks before admission annotation so they survive onto the
   // withheld entries (#1506, #1562). The marks are carried in every mode
   // except off.
   if (noPrMode !== "off") {
-    for (const item of rankedQueue) {
+    for (const item of dispatchQueue) {
       const park = item.issueId ? liveParks.get(item.issueId) : undefined;
       if (park) item.noPrConclusion = toNoPrConclusionMark(park);
     }
   }
   if (blockedMode !== "off") {
-    for (const item of rankedQueue) {
+    for (const item of dispatchQueue) {
       const park = item.issueId ? liveBlockedParks.get(item.issueId) : undefined;
       if (park) item.blockedExternalPark = toBlockedExternalParkMark(park, blockedThreshold);
     }
@@ -306,26 +524,31 @@ export async function fetchAgentQueueData(
   const isWithheldByAnyPark = (item: { issueId?: string }): boolean =>
     isParkWithheld(item) || isBlockedWithheld(item);
 
-  const prFixItems = prFixItemsRaw.map(toAgentQueuePrFixItem);
+  const prFixItems = filterDeferredPrFixItems(
+    prFixItemsRaw.map(toAgentQueuePrFixItem),
+    escalationDeferral,
+  );
 
   if (admissionMode === "off") {
-    const conclusionWithheld = rankedQueue
+    const conclusionWithheld = dispatchQueue
       .filter(isWithheldByAnyPark)
       .map((item) => ({ ...item, claimable: false }));
     return {
       resolvedLane,
       laneValid: true,
       rankedQueue: conclusionWithheld.length
-        ? rankedQueue.filter((item) => !isWithheldByAnyPark(item))
-        : rankedQueue,
+        ? dispatchQueue.filter((item) => !isWithheldByAnyPark(item))
+        : dispatchQueue,
       // fullQueue feeds linked-PR follow-up routing, which is PR work and
       // was never gated by issue-side holds — parked issues stay visible to
       // it (#1506, mirroring the PR-fix precedent from admission).
-      fullQueue: rankedQueue,
+      fullQueue: dispatchQueue,
       withheldQueue: conclusionWithheld,
       admissionMode,
       prFixItems,
       availableLanes,
+      escalations,
+      escalationDeferral,
     };
   }
 
@@ -335,12 +558,12 @@ export async function fetchAgentQueueData(
   const issueById = new Map<string, AdmissionIssueState>(
     filteredIssues.map((issue) => [issue.id, issue as unknown as AdmissionIssueState]),
   );
-  const rankedStates = rankedQueue
+  const rankedStates = dispatchQueue
     .map((item) => (item.issueId ? issueById.get(item.issueId) : undefined))
     .filter((state): state is AdmissionIssueState => state !== undefined);
   const runs = await loadAdmissionRuns(rankedStates);
 
-  const fullQueue: RankedIssue[] = rankedQueue.map((item) => {
+  const fullQueue: RankedIssue[] = dispatchQueue.map((item) => {
     const state = item.issueId ? issueById.get(item.issueId) : undefined;
     const admission = evaluateQueueAdmission(state ?? { labels: item.labels, title: item.title, body: null }, {
       mode: admissionMode,
@@ -368,6 +591,8 @@ export async function fetchAgentQueueData(
       admissionMode,
       prFixItems,
       availableLanes,
+      escalations,
+      escalationDeferral,
     };
   }
 
@@ -390,5 +615,7 @@ export async function fetchAgentQueueData(
     admissionMode,
     prFixItems,
     availableLanes,
+    escalations,
+    escalationDeferral,
   };
 }

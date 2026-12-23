@@ -30,6 +30,7 @@ const { mocks } = vi.hoisted(() => ({
     groomingChildClaimCount: vi.fn(),
     noPrConclusionCount: vi.fn(),
     blockedExternalParkCount: vi.fn(),
+    escalationHandoffCount: vi.fn(),
     issueLifecycleEventCount: vi.fn(),
     issueLaneCount: vi.fn(),
     issueLaneCreate: vi.fn(),
@@ -87,6 +88,7 @@ vi.mock("@/lib/prisma", () => ({
     groomingChildClaim: { count: mocks.groomingChildClaimCount },
     noPrConclusion: { count: mocks.noPrConclusionCount },
     blockedExternalPark: { count: mocks.blockedExternalParkCount },
+    escalationHandoff: { count: mocks.escalationHandoffCount },
     auditLog: { create: mocks.auditLogCreate },
   },
 }));
@@ -1129,6 +1131,7 @@ describe("makePrismaIssueStore — excluded-reconcile delete (#1587)", () => {
     ["GroomingChildClaim", mocks.groomingChildClaimCount, "parentIssueId"],
     ["NoPrConclusion", mocks.noPrConclusionCount, "issueId"],
     ["BlockedExternalPark", mocks.blockedExternalParkCount, "issueId"],
+    ["EscalationHandoff", mocks.escalationHandoffCount, "issueId"],
   ] as const;
   // The row's own derived history: removed with it, counted and recorded.
   const derivedCounts = [
@@ -1157,6 +1160,7 @@ describe("makePrismaIssueStore — excluded-reconcile delete (#1587)", () => {
         groomingChildClaim: { count: mocks.groomingChildClaimCount },
         noPrConclusion: { count: mocks.noPrConclusionCount },
         blockedExternalPark: { count: mocks.blockedExternalParkCount },
+        escalationHandoff: { count: mocks.escalationHandoffCount },
         issueLifecycleEvent: { count: mocks.issueLifecycleEventCount },
         issueLane: { count: mocks.issueLaneCount },
         auditLog: { create: mocks.auditLogCreate },
@@ -1197,9 +1201,19 @@ describe("makePrismaIssueStore — excluded-reconcile delete (#1587)", () => {
     expect(lockSql).toContain("FOR UPDATE");
     expect(lockSql).not.toContain("FOR NO KEY UPDATE");
     // Every relation that holds live state is counted, under its own foreign
-    // key name. A relation left out of this list cascades silently.
+    // key name. A relation left out of this list cascades silently. A count
+    // may narrow the rows it looks at, so the foreign key name is what this asserts.
     dependentCounts.forEach(([, count, field]) => {
-      expect(count).toHaveBeenCalledWith({ where: { [field]: "zombie-1" } });
+      expect(count).toHaveBeenCalledWith(
+        expect.objectContaining({ where: expect.objectContaining({ [field]: "zombie-1" }) }),
+      );
+    });
+    expect(mocks.escalationHandoffCount).toHaveBeenCalledWith({
+      where: {
+        issueId: "zombie-1",
+        consumedAt: null,
+        state: { in: ["pending", "applied"] },
+      },
     });
     expect(mocks.issueDeleteMany).toHaveBeenCalledWith({ where: { id: "zombie-1" } });
   });

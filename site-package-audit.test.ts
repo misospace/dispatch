@@ -99,6 +99,37 @@ function readTriggers(path: string): string {
   return end === -1 ? text : text.slice(0, end);
 }
 
+// One event block of the trigger section (events sit at two-space indent;
+// their keys at four). Used to pin `paths:` filters per event.
+function eventTrigger(triggers: string, event: string): string {
+  const lines = triggers.split("\n");
+  const start = lines.findIndex((line) => line === `  ${event}:`);
+  if (start === -1) throw new Error(`no ${event}: trigger found`);
+  const section: string[] = [];
+  for (const line of lines.slice(start + 1)) {
+    if (line.trim() !== "" && /^ {0,2}\S/.test(line)) break;
+    section.push(line);
+  }
+  return section.join("\n");
+}
+
+// The `paths:` list items of an event section, quotes stripped. Used to pin
+// the filter narrow by allowlist: a deny-shape regex only catches the exact
+// spelling it was written against, while an allowlist rejects every other
+// catch-all or unrelated-wide entry (`**/*`, `'**'`, `src/**`, ...).
+function pathFilterItems(section: string, event: string): string[] {
+  const lines = section.split("\n");
+  const start = lines.findIndex((line) => /^ {4}paths:\s*$/.test(line));
+  if (start === -1) throw new Error(`no paths: filter in ${event} trigger`);
+  const items: string[] = [];
+  for (const line of lines.slice(start + 1)) {
+    const match = line.match(/^ {6}-\s+(.+?)\s*$/);
+    if (!match) break;
+    items.push(match[1].replace(/^(['"])(.*)\1$/, "$2"));
+  }
+  return items;
+}
+
 // The step that audits the SITE tree: it runs the pinned gate command AND
 // points the working directory at site/. The working-directory pin keeps
 // the site gate distinguishable from any app-tree npm invocation, which is
@@ -209,6 +240,67 @@ describe("site/ npm audit gate (#1566)", () => {
     expect(triggers).toMatch(/pull_request:/);
     expect(triggers).toMatch(/push:/);
     expect(triggers).not.toMatch(/paths-ignore:/);
+  });
+
+  // #1907: the validate job runs scripts/site-npm-audit.mjs, so a pull
+  // request changing only the audit policy must exercise the gate here —
+  // on any target branch, which the Security Audit workflow does not cover.
+  // The push filter deliberately omits the script: a script-only push
+  // publishes nothing new, and the Security Audit workflow already runs
+  // the gate on every push to main.
+  it("the Pages path filters stay narrow and carry the audit script on pull_request (#1907)", () => {
+    const triggers = readTriggers(PAGES_WORKFLOW);
+    // Every entry must be one of these; anything else (a bare `**` or
+    // `**/*` catch-all, an unrelated wide tree like `src/**`) widens the
+    // trigger beyond what this pipeline validates.
+    const narrowEntries = [
+      /^site\/\*\*$/,
+      /^scripts\/site-npm-audit\.mjs$/,
+      /^\.github\/workflows\/pages\.yaml$/,
+    ];
+    for (const event of ["push", "pull_request"]) {
+      const section = eventTrigger(triggers, event);
+      // The narrow paths filter is what keeps unrelated pull requests from
+      // running the workflow; it must stay narrow and carry the site tree.
+      const items = pathFilterItems(section, event);
+      expect(items.length, `${event}: paths filter must not be empty`).toBeGreaterThan(0);
+      for (const item of items) {
+        expect(
+          narrowEntries.some((entry) => entry.test(item)),
+          `${event}: paths entry "${item}" widens the filter`,
+        ).toBe(true);
+      }
+      expect(items).toContain("site/**");
+    }
+    // The script rides the pull_request filter (the #1907 fix) and stays
+    // out of the push filter (a script-only push republishes nothing).
+    const pullRequestItems = pathFilterItems(
+      eventTrigger(triggers, "pull_request"),
+      "pull_request",
+    );
+    expect(pullRequestItems).toContain("scripts/site-npm-audit.mjs");
+    const pushItems = pathFilterItems(eventTrigger(triggers, "push"), "push");
+    expect(pushItems).not.toContain("scripts/site-npm-audit.mjs");
+  });
+
+  it("the Pages pull_request trigger runs for any target branch (#1907)", () => {
+    // A branches: filter would drop the non-main targets the Pages
+    // workflow exists to cover; Security Audit only runs for main.
+    const section = eventTrigger(readTriggers(PAGES_WORKFLOW), "pull_request");
+    expect(section).not.toMatch(/^ {4}branches:/m);
+  });
+
+  it("a pull request validates but never publishes Pages (#1907)", () => {
+    const jobs = readJobs(PAGES_WORKFLOW);
+    for (const jobName of ["build", "deploy"]) {
+      const job = jobs.find((candidate) => candidate.name === jobName);
+      expect(job, `pages.yaml must have a ${jobName} job`).toBeDefined();
+      const ifLine = job?.body.match(/^ {4}if:\s*(.+)$/m);
+      expect(ifLine, `${jobName} must stay gated to non-PR events`).not.toBeNull();
+      expect(ifLine![1]).toContain("github.event_name == 'push'");
+      expect(ifLine![1]).toContain("github.event_name == 'workflow_dispatch'");
+      expect(ifLine![1]).not.toContain("pull_request");
+    }
   });
 
   it("the Pages publish depends on the validation, so a red gate blocks it", () => {

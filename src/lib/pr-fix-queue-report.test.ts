@@ -114,6 +114,30 @@ describe("resolvePrFixFromAgentReport", () => {
     expect(fetchPullRequestMergeStateMock).not.toHaveBeenCalled();
   });
 
+  it("does not touch the queue for an escalated report (#1917)", async () => {
+    // An escalation transfers the ISSUE to the escalation identity; it is not
+    // an implementation of this fix round. The row is never looked up, never
+    // advanced, and never spends a fix attempt.
+    (prisma.prFixQueueItem.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue(FIXTURE_ITEM);
+
+    const result = await resolvePrFixFromAgentReport(baseInput({
+      outcome: "escalated",
+      attempt: ATTEMPT,
+    }));
+
+    expect(result).toEqual({
+      matched: false,
+      action: "none",
+      itemId: null,
+      reason: "escalated outcome: the lane transfer does not settle the queue item",
+    });
+    expect(prisma.prFixQueueItem.findUnique).not.toHaveBeenCalled();
+    expect(prisma.prFixQueueItem.updateMany).not.toHaveBeenCalled();
+    expect(prisma.prFixQueueItem.update).not.toHaveBeenCalled();
+    expect(prisma.prFixHistory.create).not.toHaveBeenCalled();
+    expect(fetchPullRequestMergeStateMock).not.toHaveBeenCalled();
+  });
+
   it("does nothing when the report carries no PR coordinates", async () => {
     const result = await resolvePrFixFromAgentReport(baseInput({
       repoFullName: null,
@@ -288,6 +312,36 @@ describe("resolvePrFixFromAgentReport", () => {
           lane: "NEEDS_HUMAN",
           outcome: "human_decision",
           decisionDetail: decision,
+          // #1900 review: the report posed an explicit question, so the hold
+          // records a human origin — row 16 holds it and recovery never
+          // retracts a needs-human surface nobody answered.
+          blockedOrigin: "human",
+        }),
+      }),
+    );
+  });
+
+  it("records a machine origin for a `human_decision` block carrying no question (#1900)", async () => {
+    (prisma.prFixQueueItem.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({ ...FIXTURE_ITEM });
+    (prisma.prFixQueueItem.updateMany as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 1 });
+
+    // The incident shape: the no-change run ends needing a human without
+    // asking anything. The #1340 synthesized context is not a question, so
+    // the hold is a machine settlement and recovery row 16a may reopen it.
+    const result = await resolvePrFixFromAgentReport(baseInput({
+      outcome: "blocked",
+      attempt: ATTEMPT,
+      blockReason: "human_decision",
+      summary: "no changes pushed; forge review evidence does not confirm queued feedback resolved",
+    }));
+    expect(result.action).toBe("blocked");
+    expect(prisma.prFixQueueItem.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          status: "BLOCKED",
+          lane: "NEEDS_HUMAN",
+          outcome: "human_decision",
+          blockedOrigin: "machine",
         }),
       }),
     );

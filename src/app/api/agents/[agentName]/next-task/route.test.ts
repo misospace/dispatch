@@ -36,6 +36,10 @@ const { mocks } = vi.hoisted(() => ({
     // #1638: the materialization gate proves the head repo against the base
     // repo; echo the requested repo so fixtures keep their behavior.
     fetchPullRequestHeadRepo: vi.fn(async (repo: string): Promise<string | null> => repo),
+    // #1901: the approved-advisory hand-out gate reads the PR head + reviews
+    // through github-prs directly (the queue lib, not the @/lib/github barrel).
+    gprsHeadSha: vi.fn().mockResolvedValue(null),
+    gprsReviews: vi.fn().mockResolvedValue(null),
     capacityHandoffFindMany: vi.fn().mockResolvedValue([]),
     capacityHandoffDeleteMany: vi.fn().mockResolvedValue({ count: 0 }),
     // #1327 review: when set, the REBASE admission transaction fails
@@ -49,6 +53,11 @@ const { mocks } = vi.hoisted(() => ({
     // #1569: the live Lease read the ownership gate's lazy claimant
     // re-resolution performs (the client's `lease` model).
     leaseFindFirst: vi.fn(),
+    // #1917: the escalation hand-off read (queue fetch) and the claim read that
+    // decides whether a hand-off was already consumed. The implementation is
+    // passed to `vi.fn` so `clearAllMocks` cannot strip the empty default.
+    escalationHandoffFindMany: vi.fn(async (): Promise<Record<string, unknown>[]> => []),
+    lifecycleEventFindMany: vi.fn(async (): Promise<Record<string, unknown>[]> => []),
   },
 }));
 
@@ -124,6 +133,9 @@ vi.mock("@/lib/prisma", () => {
         findMany: mocks.capacityHandoffFindMany,
         deleteMany: mocks.capacityHandoffDeleteMany,
       },
+      // #1917: the escalation hand-off reads the shared queue fetch performs.
+      escalationHandoff: { findMany: mocks.escalationHandoffFindMany },
+      issueLifecycleEvent: { findMany: mocks.lifecycleEventFindMany },
       // The #1327 REBASE admission transaction runs the concurrency gate,
       // the dispatch stamp, and the hand-out push on the TRANSACTION client;
       // it mirrors the top-level surface here. $executeRaw is a no-op
@@ -173,8 +185,28 @@ vi.mock("@/lib/github", () => ({
   fetchPullRequestHeadRepo: mocks.fetchPullRequestHeadRepo,
 }));
 
+// #1901: the queue lib (approved-advisory gate, reclaim sweep) reads the PR
+// head/reviews/state through github-prs directly. Mirror the real module and
+// override only the two reads the hand-out gate makes — every other
+// github-prs consumer keeps the production behavior, and the null defaults
+// fail the gate open for suites that do not script them.
+vi.mock("@/lib/github-prs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/github-prs")>();
+  return {
+    ...actual,
+    fetchPullRequestHeadSha: mocks.gprsHeadSha,
+    fetchPullRequestReviews: mocks.gprsReviews,
+  };
+});
+
 vi.mock("@/lib/lease", () => ({
   findLeasedIssueIds: mocks.findLeasedIssueIds,
+}));
+
+// the queue proves the destination still HOLDS the issue
+// before it delivers the brief, and the proof reads the LIVE labels.
+vi.mock("@/lib/claim-gate", () => ({
+  getLiveIssueLabels: vi.fn(async () => ["status/in-progress", "agent/example-agent"]),
 }));
 
 // The production queue-mutation functions (enqueue/mark/requeue) surface
@@ -4293,6 +4325,207 @@ describe("GET /api/agents/[agentName]/next-task — CI park deferral suppression
   });
 });
 
+// ─── #1901: approved-advisory first-hand-out hold ───────────────────────────
+//
+// Under DISPATCH_APPROVED_ADVISORY_MODE=hold, a REVIEW_FEEDBACK row whose
+// stored findings the machine surface proves advisory-only on a PR whose
+// current head carries an authoritative approval is not handed out — the row
+// stays QUEUED and the next poll re-decides. This covers a row admitted before
+// the mode flip on its FIRST hand-out, not only after a stale hand-out (the
+// recovery gate in the reclaim sweep). Every unproven arm fails open.
+
+describe("GET /api/agents/[agentName]/next-task — approved-advisory hand-out hold (#1901)", () => {
+  const ADV_HEAD = "76cb576500000000000000000000000000000000";
+  const ADV_OTHER_HEAD = "5d8ad35800000000000000000000000000000000";
+  const ADV_AI_INFO = '<!-- ai-pr-reviewer:{"review_result":"findings","open_findings":[{"severity":"info","message":"naming nit"}]} -->';
+  const ADV_AI_MAJOR = '<!-- ai-pr-reviewer:{"review_result":"findings","open_findings":[{"severity":"major","message":"real bug"}]} -->';
+  const url = "/api/agents/example-agent/next-task?lane=local";
+
+  beforeEach(() => {
+    delete process.env.DISPATCH_AUTH_MODE;
+    resetAuthCaches();
+    vi.clearAllMocks();
+    mocks.prFixFindMany.mockResolvedValue([]);
+    mocks.issueFindMany.mockResolvedValue([]);
+    mocks.findLeasedIssueIds.mockResolvedValue([]);
+    mocks.prFixUpdateMany.mockResolvedValue({ count: 1 });
+    mocks.prFixFindUnique.mockResolvedValue(null);
+    mocks.prFixFindUniqueByRepo.mockResolvedValue(null);
+    mocks.capacityHandoffFindMany.mockResolvedValue([]);
+    mocks.capacityHandoffDeleteMany.mockResolvedValue({ count: 0 });
+    // Fail-open defaults: an unbound head and no reviews never hold.
+    mocks.gprsHeadSha.mockResolvedValue(null);
+    mocks.gprsReviews.mockResolvedValue(null);
+    delete process.env.DISPATCH_APPROVED_ADVISORY_MODE;
+    // #1901: the recovery gate only trusts a machine surface from a
+    // configured reviewer publisher (#1833); these rows record that publisher.
+    process.env.PR_REVIEWER_IDENTITIES = "saffron[bot]";
+  });
+
+  afterEach(() => {
+    delete process.env.DISPATCH_APPROVED_ADVISORY_MODE;
+    delete process.env.PR_REVIEWER_IDENTITIES;
+  });
+
+  /** A QUEUED REVIEW_FEEDBACK row carrying machine-surfaced review findings. */
+  function advisoryRow(feedback: string[], overrides: Record<string, unknown> = {}): any {
+    return {
+      id: "prfix-901", repo: "org/repo", pr: 901, issue: null,
+      url: "https://github.com/org/repo/pull/901", lane: "NORMAL",
+      status: "QUEUED", reason: "PR review: findings carried without a blocking verdict",
+      feedback, evidenceKeys: [], author: "bot", generation: 1, agentHandouts: [],
+      type: "REVIEW_FEEDBACK",
+      // #1901: every body was published by the configured reviewer above.
+      feedbackPublishers: feedback.map(() => "saffron[bot]"),
+      ...overrides,
+    };
+  }
+
+  function advApproval(commitId: string | null = ADV_HEAD, actor = "saffron[bot]") {
+    return [{ id: 6421295035, user: actor, state: "APPROVED", submittedAt: "2026-12-19T03:33:03Z", commitId, body: null }];
+  }
+
+  it("defers the first hand-out of an approved advisory row under hold mode", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue(advApproval());
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO])]);
+    const response = await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.type).toBe("idle");
+    // The hold lands before any row write: no stamp, no claim, no watermark.
+    expect(mocks.prFixUpdateMany).not.toHaveBeenCalled();
+  });
+
+  it("emits the [next-task-pr-fix] diagnostic whose reason names the hold", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue(advApproval());
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO])]);
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    try {
+      await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) });
+      expect(info).toHaveBeenCalledWith(
+        "[next-task-pr-fix]",
+        expect.objectContaining({
+          repoFullName: "org/repo",
+          pullRequestNumber: 901,
+          generation: 1,
+          reason: "approved-advisory-hold",
+        }),
+      );
+    } finally {
+      info.mockRestore();
+    }
+  });
+
+  it("hands the same row out under the default work mode without any forge read", async () => {
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO])]);
+    const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
+    expect(body.type).toBe("followup-pr");
+    expect(body.prFixItem.id).toBe("prfix-901");
+    // The mode gate short-circuits before the forge reads.
+    expect(mocks.gprsHeadSha).not.toHaveBeenCalled();
+    expect(mocks.gprsReviews).not.toHaveBeenCalled();
+  });
+
+  it("hands the row out under hold mode when a LATER stored body carries a mandatory finding", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue(advApproval());
+    // The row accumulated an advisory payload AND a later major finding: the
+    // combined proof is mandatory, so the hand-out proceeds (#1901 review).
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO, ADV_AI_MAJOR])]);
+    const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
+    expect(body.type).toBe("followup-pr");
+    expect(body.prFixItem.id).toBe("prfix-901");
+  });
+
+  it("hands the row out under hold mode when no authoritative approval exists", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue([]);
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO])]);
+    const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
+    expect(body.type).toBe("followup-pr");
+  });
+
+  it("hands the row out under hold mode when the approval binds an older head", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue(advApproval(ADV_OTHER_HEAD));
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO])]);
+    const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
+    expect(body.type).toBe("followup-pr");
+  });
+
+  it("never gates non-REVIEW_FEEDBACK rows", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue(advApproval());
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO], { type: "CI_FAILURE" })]);
+    const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
+    expect(body.type).toBe("followup-pr");
+    // The type gate skips the forge reads entirely.
+    expect(mocks.gprsHeadSha).not.toHaveBeenCalled();
+    expect(mocks.gprsReviews).not.toHaveBeenCalled();
+  });
+
+  it("hands the row out under hold mode when no publisher provenance is recorded", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue(advApproval());
+    // A legacy row (or any row whose bodies carry no recorded publisher):
+    // the machine surface proves nothing, so the gate fails open (#1901).
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO], { feedbackPublishers: [] })]);
+    const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
+    expect(body.type).toBe("followup-pr");
+    expect(body.prFixItem.id).toBe("prfix-901");
+  });
+
+  it("hands the row out under hold mode when the machine surface was published by a foreign publisher", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue(advApproval());
+    // The look-alike attack (#1901 review): a body carrying an advisory
+    // machine surface that was NOT published by a configured reviewer is no
+    // suppression authority — the row dispatches exactly as before.
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO], { feedbackPublishers: ["someone-else"] })]);
+    const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
+    expect(body.type).toBe("followup-pr");
+    expect(body.prFixItem.id).toBe("prfix-901");
+  });
+
+  it("hands the row out under hold mode when ANY stored body carries a foreign publisher", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue(advApproval());
+    // Mixed provenance: one reviewer-published body and one foreign body —
+    // the set cannot be proven, so the hand-out proceeds (fail open).
+    mocks.prFixFindMany.mockResolvedValue([
+      advisoryRow([ADV_AI_INFO, ADV_AI_INFO], { feedbackPublishers: ["saffron[bot]", "someone-else"] }),
+    ]);
+    const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
+    expect(body.type).toBe("followup-pr");
+  });
+
+  it("hands the row out under hold mode without any forge read when the stored feedback carries no machine surface", async () => {
+    process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue(advApproval());
+    // Prose feedback carries no machine surface: the set is unprovable under
+    // ANY head binding, so the binding-agnostic floor skips both forge reads
+    // for a row that can never be held (#1901 review: per-poll cost).
+    mocks.prFixFindMany.mockResolvedValue([advisoryRow(["This test could be named more clearly."])]);
+    const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
+    expect(body.type).toBe("followup-pr");
+    expect(body.prFixItem.id).toBe("prfix-901");
+    expect(mocks.gprsHeadSha).not.toHaveBeenCalled();
+    expect(mocks.gprsReviews).not.toHaveBeenCalled();
+  });
+});
+
 // ─── #1503: escalation-lane (frontier) exclusivity at hand-out ──────────────
 //
 // A row linked to a frontier-classified issue is escalation-authoritative no
@@ -4994,5 +5227,313 @@ describe("GET next-task PR-fix ownership evidence (#1569)", () => {
     // implement pickup with it): no row is manufactured.
     expect(body.reason).toContain("deferred");
     expect(mocks.prFixCreate).not.toHaveBeenCalled();
+  });
+});
+
+// ─── escalation-brief delivery is not tied to task type ─────
+//
+// The transfer installs the destination's assignment; the decision it carries
+// must reach that identity whatever the poll returns. A transferred issue can
+// still be settled as PR-fix work, and it can be un-dispatchable entirely
+// (the PR-fix queue owns its linked PR) — neither state may swallow the brief.
+
+describe("GET next-task escalation-brief delivery", () => {
+  const APPLIED_AT = new Date("2026-12-01T00:00:00.000Z");
+  // the delivered brief carries its issue coordinates — an
+  // idle response names no issue otherwise.
+  const BRIEF = {
+    target: "design-review-lane",
+    decisionNeeded: "Which schema owns the retry budget?",
+    alternativesConsidered: ["Per-call budget"],
+    lane: "local",
+    identity: "example-agent",
+    repo: "org/repo",
+    issueNumber: 42,
+  };
+
+  beforeEach(() => {
+    delete process.env.DISPATCH_AUTH_MODE;
+    resetAuthCaches();
+    vi.clearAllMocks();
+    mocks.prFixFindMany.mockResolvedValue([]);
+    mocks.prFixUpdateMany.mockResolvedValue({ count: 1 });
+    mocks.prFixHistoryCreate.mockResolvedValue({});
+    mocks.prFixFindUniqueByRepo.mockResolvedValue(null);
+    mocks.issueFindMany.mockResolvedValue([]);
+    // #1503: the lane-exclusivity read says "not escalation-classified" unless
+    // a test opts in; the claimant-fact read must see the real issue row.
+    mocks.issueFindFirst.mockImplementation(async ({ where, select }: any = {}) => {
+      if (select?.id === undefined && select?.labels === undefined) return null;
+      const rows = (await mocks.issueFindMany()) ?? [];
+      return rows.find((row: any) => row.number === where?.number) ?? null;
+    });
+    mocks.issueFindFirstLocked.mockResolvedValue(null);
+    mocks.findLeasedIssueIds.mockResolvedValue([]);
+    mocks.fetchPullRequestLabels.mockResolvedValue([]);
+  });
+
+  function poll() {
+    return GET(request("/api/agents/example-agent/next-task?lane=local"), {
+      params: Promise.resolve({ agentName: "example-agent" }),
+    });
+  }
+
+  function handoffRow(over: Record<string, unknown> = {}) {
+    return {
+      issueId: "issue-42",
+      repoFullName: "org/repo",
+      issueNumber: 42,
+      identity: BRIEF.identity,
+      lane: BRIEF.lane,
+      target: BRIEF.target,
+      decisionNeeded: BRIEF.decisionNeeded,
+      alternativesConsidered: BRIEF.alternativesConsidered,
+      evidence: null,
+      workCompleted: null,
+      // the brief is deliverable once the destination's label
+      // landed on the forge, so the fixture records that.
+      state: "applied",
+      consumedAt: null,
+      appliedAt: APPLIED_AT,
+      ...over,
+    };
+  }
+
+  function liveHandoff(over: Record<string, unknown> = {}) {
+    mocks.escalationHandoffFindMany.mockResolvedValue([handoffRow(over)]);
+  }
+
+  function prFixStore(items: any[]) {
+    mocks.prFixFindMany.mockImplementation(async ({ where }: any = {}) => {
+      let result = items.slice();
+      if (where?.status) {
+        result = Array.isArray(where.status.in)
+          ? result.filter((i) => where.status.in.includes(i.status))
+          : result.filter((i) => i.status === where.status);
+      }
+      if (where?.lane) result = result.filter((i) => i.lane === where.lane);
+      return result;
+    });
+  }
+
+  function queueRow(pr: number, status: string, extra: Record<string, unknown> = {}) {
+    return {
+      id: `prfix-${pr}`, repo: "org/repo", pr, issue: 42, branch: "fix/x",
+      url: `https://github.com/org/repo/pull/${pr}`, title: "Fix", lane: "NORMAL",
+      status, reason: "PR review: CHANGES_REQUESTED", feedback: [],
+      evidenceKeys: ["review:1"], author: "bot", generation: 1,
+      queuedAt: new Date("2026-01-01T00:00:00Z"),
+      updatedAt: new Date("2026-01-01T00:00:00Z"),
+      agentHandouts: [],
+      ...extra,
+    };
+  }
+
+  it("carries the brief on the implement hand-out of the escalated issue", async () => {
+    liveHandoff();
+    mocks.issueFindMany.mockResolvedValue([independentIssue(42)]);
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("implement");
+    expect(body.issue.number).toBe(42);
+    expect(body.escalation).toEqual(BRIEF);
+  });
+
+  it("carries the brief on a follow-up PR hand-out for the same issue", async () => {
+    liveHandoff();
+    mocks.issueFindMany.mockResolvedValue([independentIssue(42)]);
+    prFixStore([queueRow(12, "QUEUED")]);
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("followup-pr");
+    expect(body.pullRequest.number).toBe(12);
+    expect(body.escalation).toEqual(BRIEF);
+  });
+
+  it("delivers the brief on the idle response when the PR-fix queue owns the issue", async () => {
+    // A BLOCKED row is never handed out, and the linked-PR pass defers the
+    // issue from implement pickup (#1145). The poll ends idle: the decision is
+    // still delivered instead of being lost behind the settlement.
+    liveHandoff();
+    mocks.issueFindMany.mockResolvedValue([linkedIssue(42, 12)]);
+    mocks.prFixFindUniqueByRepo.mockResolvedValue({ generation: 1, status: "BLOCKED" });
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.reason).toContain("deferred");
+    expect(body.escalation).toEqual(BRIEF);
+    expect(body.reason).toContain("design-review-lane");
+  });
+
+  it("delivers the brief when queue eligibility filters the escalated issue out", async () => {
+    // The transfer preserves status labels: an item that escalated while
+    // `status/in-review` lands on the destination still in-review, which the
+    // default worker queue filters out. The decision must still reach the
+    // destination identity — it is loaded by DESTINATION, not by queue items.
+    liveHandoff();
+    mocks.issueFindMany.mockResolvedValue([
+      independentIssue(42, { labels: ["priority/p2", "status/in-review", "agent/example-agent"] }),
+    ]);
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.escalation).toEqual(BRIEF);
+    expect(body.reason).toContain("design-review-lane");
+  });
+
+  it("does not broadcast pending briefs on an unrelated hand-out", async () => {
+    liveHandoff();
+    mocks.issueFindMany.mockResolvedValue([
+      independentIssue(42, { labels: ["priority/p2", "status/in-review", "agent/example-agent"] }),
+      independentIssue(7),
+    ]);
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("implement");
+    expect(body.issue.number).toBe(7);
+    expect(body.escalation).toBeUndefined();
+    expect(body.pendingEscalations).toBeUndefined();
+  });
+
+  it("never delivers another identity's brief", async () => {
+    liveHandoff({ identity: "beta" });
+    mocks.issueFindMany.mockResolvedValue([independentIssue(42)]);
+    prFixStore([queueRow(12, "QUEUED")]);
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("followup-pr");
+    expect(body.escalation).toBeUndefined();
+    expect(body.pendingEscalations).toBeUndefined();
+  });
+
+  it("delivers EVERY pending hand-off's full brief on the idle response", async () => {
+    // Several filtered issues sharing this destination used to hide behind
+    // the single oldest brief on every idle poll, and listing the later ones
+    // without their decision text kept them unreadable while the oldest issue
+    // stayed on hold. Every entry now carries its OWN brief with coordinates;
+    // `escalation` stays the oldest full brief, and the reason names every
+    // issue.
+    const LATER_AT = new Date("2026-12-02T00:00:00.000Z");
+    mocks.escalationHandoffFindMany.mockResolvedValue([
+      handoffRow(),
+      handoffRow({
+        issueId: "issue-43",
+        issueNumber: 43,
+        target: "arch-review-lane",
+        decisionNeeded: "Which provider owns the retry policy?",
+        appliedAt: LATER_AT,
+      }),
+    ]);
+    mocks.issueFindMany.mockResolvedValue([
+      independentIssue(42, { labels: ["priority/p2", "status/in-review", "agent/example-agent"] }),
+      independentIssue(43, { labels: ["priority/p2", "status/in-review", "agent/example-agent"] }),
+    ]);
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.escalation.issueNumber).toBe(42);
+    expect(body.pendingEscalations).toEqual([
+      BRIEF,
+      {
+        ...BRIEF,
+        target: "arch-review-lane",
+        decisionNeeded: "Which provider owns the retry policy?",
+        issueNumber: 43,
+      },
+    ]);
+    // The oldest issue's claimability never gates the newer question.
+    expect(body.pendingEscalations[1].decisionNeeded).toBe("Which provider owns the retry policy?");
+    expect(body.reason).toContain("2 escalations");
+    expect(body.reason).toContain("org/repo#42");
+    expect(body.reason).toContain("org/repo#43");
+  });
+
+  it("selects the CONFIRMED parent's brief when a relink lands on a non-deferred issue", async () => {
+    // The counterpart of the relink deferral above: the queue-read snapshot
+    // named an unrelated issue (43, which carries NO brief), so the snapshot's
+    // brief lookup would ship the hand-out WITHOUT a decision — or attach some
+    // other issue's. Confirmation rereads the live row and finds it relinked
+    // onto issue 42 (the escalated issue) at the same generation. The brief
+    // must follow the CONFIRMED parent — exactly as the deferral gate above
+    // already does — so the hand-out carries issue 42's brief.
+    liveHandoff();
+    mocks.issueFindMany.mockResolvedValue([independentIssue(42)]);
+    prFixStore([queueRow(12, "QUEUED", { issue: 43 })]);
+    mocks.prFixFindUnique.mockResolvedValue(queueRow(12, "QUEUED", { issue: 42 }));
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("followup-pr");
+    expect(body.pullRequest.number).toBe(12);
+    expect(body.issue.number).toBe(42);
+    expect(body.escalation).toEqual(BRIEF);
+  });
+
+  it("defers a confirmed relink onto a pending transfer", async () => {
+    liveHandoff({ state: "pending", identity: "someone-else" });
+    mocks.issueFindMany.mockResolvedValue([independentIssue(42)]);
+    prFixStore([queueRow(12, "QUEUED", { issue: 43 })]);
+    mocks.prFixFindUnique.mockResolvedValue(queueRow(12, "QUEUED", { issue: 42 }));
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.prFixItem).toBeUndefined();
+    expect(body.escalation).toBeUndefined();
+    expect(body.pendingEscalations).toBeUndefined();
+  });
+
+  it("defers a linked PR hand-out for a pending transfer without leaking the brief", async () => {
+    liveHandoff({ state: "pending", identity: "someone-else" });
+    mocks.issueFindMany.mockResolvedValue([independentIssue(42)]);
+    const queued = queueRow(12, "QUEUED");
+    prFixStore([queued]);
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.prFixItem).toBeUndefined();
+    expect(body.escalation).toBeUndefined();
+    expect(body.pendingEscalations).toBeUndefined();
+    expect(queued.agentHandouts).toEqual([]);
+  });
+
+  it("dispatches no PR-fix work when the hand-off read fails", async () => {
+    // The affected set is unknown, so the poll fails closed for PR-fix
+    // issuance too: no candidate is handed out without its brief.
+    mocks.escalationHandoffFindMany.mockRejectedValueOnce(new Error("connection reset"));
+    mocks.issueFindMany.mockResolvedValue([independentIssue(42)]);
+    prFixStore([queueRow(12, "QUEUED")]);
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.prFixItem).toBeUndefined();
+    expect(body.escalationDeferral).toMatchObject({ scope: "all" });
+  });
+
+  it("dispatches no issue work and says so when the hand-off read fails", async () => {
+    // The affected set is unknown, so the poll fails closed: no issue work
+    // is dispatched and the worker is told why.
+    mocks.escalationHandoffFindMany.mockRejectedValueOnce(new Error("connection reset"));
+    mocks.issueFindMany.mockResolvedValue([independentIssue(42)]);
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.reason).toContain("escalation brief could not be loaded");
+    expect(body.reason).toContain("no issue or PR-fix work");
+    expect(body.escalationDeferral).toEqual({
+      scope: "all",
+      issues: [],
+      note: expect.stringContaining("escalation brief could not be loaded"),
+    });
   });
 });

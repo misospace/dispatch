@@ -35,6 +35,17 @@ import {
 } from "@/lib/blocked-external-park";
 import { AGENT_PREFIX, getAgentFromLabels } from "@/types";
 import { enforceRateLimit } from "@/lib/rate-limit";
+import {
+  parseEscalationBrief,
+  type EscalationBrief,
+} from "@/lib/escalation-outcome";
+import { resolveEscalationTarget, type EscalationTargetConfig } from "@/lib/escalation-target";
+import {
+  applyEscalationTransfer,
+  isTerminalEscalationTransferResult,
+  type EscalationTransferClient,
+  type EscalationTransferResult,
+} from "@/lib/escalation-transfer";
 
 // The worker contract records exactly one report per task cycle and cycles are
 // model-driven (minutes apart); a burst is a broken client, and report
@@ -57,6 +68,9 @@ const VALID_OUTCOMES = [
   "handed-off",
   "waiting-external",
   "capacity-exhausted",
+  // #1917: the worker hit an unresolved design question and hands the item to
+  // the configured escalation identity. It is a transfer, not a failure.
+  "escalated",
 ] as const;
 type ValidOutcome = (typeof VALID_OUTCOMES)[number];
 
@@ -111,6 +125,11 @@ export interface TaskReportBody {
   // label). Validated fail-closed by parseExecutionMetadata; the parsed bag
   // participates in the idempotency payload hash like the other fields.
   executionMetadata?: Record<string, string>;
+  // #1917: the bounded brief of an `escalated` report: the design question
+  // the worker could not answer, and the operator-configured target that has
+  // to answer it. Ignored (never parsed, never hashed) for every other
+  // outcome, like `evidence`.
+  escalation?: EscalationBrief;
 }
 
 function deriveStatus(outcome: ValidOutcome): string {
@@ -121,6 +140,9 @@ function deriveStatus(outcome: ValidOutcome): string {
   // #1256: neutral terminal status — the worker's capacity gave the attempt
   // back; nothing succeeded or failed.
   if (outcome === "capacity-exhausted") return "capacity-exhausted";
+  // #1917: the attempt ended in a hand-off to the escalation identity, which
+  // is neither a completion nor a failure.
+  if (outcome === "escalated") return "escalated";
   return "completed";
 }
 
@@ -347,6 +369,23 @@ function isUniqueViolation(error: unknown): boolean {
   return error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002";
 }
 
+// Only applied and terminal epoch results are final. Every other negative
+// result is re-derived by a retry.
+function escalationTransferRetryStatus(
+  result: EscalationTransferResult | undefined,
+): 409 | 503 | null {
+  if (!result || result.applied) return null;
+  if (result.reason === "assignment-revoked" || result.reason === "superseded") return null;
+  if (
+    result.reason === "live-labels-unavailable" ||
+    result.reason === "transfer-failed" ||
+    result.reason === "github-label-write-failed"
+  ) {
+    return 503;
+  }
+  return 409;
+}
+
 export async function POST(
   request: Request,
   { params }: { params: Promise<{ agentName: string }> },
@@ -527,6 +566,36 @@ export async function POST(
     return errorResponse(`evidence must be at most ${MAX_EVIDENCE_LENGTH} characters`, 400);
   }
 
+  // #1917: the `escalated` outcome carries the design question the worker
+  // could not answer. The brief is bounded and validated here. The target is
+  // resolved against the operator configuration only AFTER the idempotency
+  // key is parsed, so an exact retry of an already-accepted
+  // report can still reach the transfer's recovery; a report whose key was
+  // never accepted is refused with no run, no item and no claimant change
+  // (fail closed). On every other outcome an `escalation` block is ignored,
+  // exactly like `evidence`.
+  const isEscalated = (outcome as ValidOutcome) === "escalated";
+  let escalation: EscalationBrief | undefined;
+  let escalationTarget: EscalationTargetConfig | undefined;
+  if (isEscalated) {
+    if (raw.escalation === undefined || raw.escalation === null) {
+      return errorResponse("an escalated report requires an escalation block", 400);
+    }
+    const parsedEscalation = parseEscalationBrief(raw.escalation);
+    if (!parsedEscalation.ok) {
+      return errorResponse(parsedEscalation.reason, 400);
+    }
+    escalation = parsedEscalation.brief;
+    if (
+      typeof raw.repoFullName !== "string" ||
+      raw.repoFullName.trim().length === 0 ||
+      typeof raw.issueNumber !== "number" ||
+      !Number.isInteger(raw.issueNumber)
+    ) {
+      return errorResponse("an escalated report requires repoFullName and issueNumber", 400);
+    }
+  }
+
   // #1143: the already_done close proposal. The worker supplies per-criterion
   // pinned excerpts; the server re-derives the catalog and applies the shared
   // close policy. Only parsed for already_done; ignored otherwise (like
@@ -625,6 +694,44 @@ export async function POST(
     return errorResponse(`idempotencyKey must be at most ${MAX_IDEMPOTENCY_KEY_LENGTH} characters`, 400);
   }
 
+  // resolve the reported target against the CURRENT
+  // operator configuration — but only refuse a report whose key was never
+  // accepted. An exact retry (same agent + key, dedupe row already present)
+  // must still reach the hand-off's persisted destination so a transfer
+  // already authorized and half-applied can finish even after the operator
+  // removed the target or made its lane non-claimable. The transfer resumes
+  // against the ROW's destination (never the current mapping), so an
+  // unavailable current target cannot re-home the item; only a new report is
+  // fail-closed refused here.
+  if (isEscalated) {
+    const resolvedTarget = resolveEscalationTarget(escalation!.target);
+    if (resolvedTarget) {
+      escalationTarget = resolvedTarget;
+    } else {
+      let retryOfAccepted = false;
+      if (typeof idempotencyKey === "string") {
+        try {
+          const priorClaim = await prisma.agentReportDedupe.findUnique({
+            where: { agentName_idempotencyKey: { agentName, idempotencyKey } },
+            select: { id: true },
+          });
+          retryOfAccepted = Boolean(priorClaim);
+        } catch {
+          // A read failure is not proof the key was never accepted: answering
+          // 400 here could permanently strand a recoverable retry, while a
+          // 5xx keeps the worker retrying until the lookup works again.
+          return errorResponse("could not verify whether this report was already accepted", 500);
+        }
+      }
+      if (!retryOfAccepted) {
+        return errorResponse(
+          `escalation target "${escalation!.target}" is not a configured escalation target`,
+          400,
+        );
+      }
+    }
+  }
+
   // #1143: an already_done close targets one concrete issue and must carry a
   // report-scoped idempotency key (the compare-and-swap token that keeps a
   // retried report from executing the close twice).
@@ -689,6 +796,10 @@ export async function POST(
     // #1183: validated execution metadata; undefined (absent/empty) leaves
     // the AgentRun column untouched, so existing workers change nothing.
     executionMetadata,
+    // #1917: the validated brief; present only for an `escalated` report, so
+    // it participates in the idempotency payload hash exactly when it means
+    // something.
+    ...(escalation ? { escalation } : {}),
   };
 
   try {
@@ -704,11 +815,14 @@ export async function POST(
     // Hand-offs and capacity exhaustion are NOT an implementation of the
     // round: the first returns the task to independent sync, the second
     // releases the same generation for a fresh worker with no progress. An
-    // `implement` report never stamps even when it echoes a token.
+    // `implement` report never stamps even when it echoes a token. An
+    // `escalated` report is not an implementation either (#1917): it hands the
+    // item to the escalation identity, so the round stays where it is.
     const prFixAttemptIdentity =
       report.taskType === "followup-pr" &&
       report.outcome !== "handed-off" &&
-      report.outcome !== "capacity-exhausted"
+      report.outcome !== "capacity-exhausted" &&
+      report.outcome !== "escalated"
         ? await verifyPrFixAttemptIdentity(prFixItem, report.repoFullName, report.pullRequestNumber)
         : null;
 
@@ -741,6 +855,7 @@ export async function POST(
     let duplicate = false;
     let storedResolution: ResolvePrFixFromAgentReportResult | undefined;
     let storedCloseResolution: ResolveAlreadyDoneResult | undefined;
+    let storedEscalationTransfer: EscalationTransferResult | undefined;
 
     if (typeof idempotencyKey === "string") {
       // Idempotent reporting (#1044): claim the key and create the AgentRun in
@@ -787,6 +902,10 @@ export async function POST(
           (existing.prFixResolution as ResolvePrFixFromAgentReportResult | null) ?? undefined;
         storedCloseResolution =
           (existing.closeResolution as ResolveAlreadyDoneResult | null) ?? undefined;
+        // Persist the terminal result with the dedupe claim so an exact retry
+        // can replay it without depending on a replacement hand-off row.
+        storedEscalationTransfer =
+          (existing.escalationTransfer as EscalationTransferResult | null) ?? undefined;
       }
     } else {
       run = await prisma.agentRun.create({ data: runData });
@@ -904,6 +1023,57 @@ export async function POST(
             data: { closeResolution: closeResolution as unknown as Prisma.InputJsonValue },
           });
         }
+      }
+    }
+
+    // Transfer the issue without settling PR-fix work. A duplicate replays a
+    // terminal result or resumes its own pending epoch. The hand-off key scopes
+    // replay to the report that created it.
+    let escalationTransfer: EscalationTransferResult | undefined;
+    if (isEscalated) {
+      if (!issueId) {
+        escalationTransfer = { applied: false, reason: "issue-not-tracked" };
+      } else if (duplicate && isTerminalEscalationTransferResult(storedEscalationTransfer)) {
+        // Replay the terminal result stored for this report key.
+        escalationTransfer = { ...storedEscalationTransfer, resumed: true };
+      } else {
+        try {
+          escalationTransfer = await applyEscalationTransfer({
+            prisma: prisma as unknown as EscalationTransferClient,
+            issueId,
+            repoFullName: report.repoFullName!,
+            issueNumber: report.issueNumber!,
+            sourceAgentName: agentName,
+            target: escalationTarget,
+            brief: escalation!,
+            reportKey: typeof idempotencyKey === "string" ? idempotencyKey : null,
+          });
+        } catch (error) {
+          console.warn(
+            `[escalation-transfer] the transfer for ${report.repoFullName}#${report.issueNumber} did not complete: ${error instanceof Error ? error.message : String(error)}`,
+          );
+          escalationTransfer = { applied: false, reason: "transfer-failed" };
+        }
+      }
+      if (!escalationTransfer.applied) {
+        console.warn(
+          `[escalation-transfer] ${agentName} reported escalated for ${report.repoFullName}#${report.issueNumber}; the transfer did not apply (${escalationTransfer.reason})`,
+        );
+      }
+      if (isTerminalEscalationTransferResult(escalationTransfer) && typeof idempotencyKey === "string") {
+        // Persist the terminal result with the dedupe claim. A retry without
+        // the marker re-derives it from the hand-off row.
+        await prisma.agentReportDedupe.update({
+          where: { agentName_idempotencyKey: { agentName, idempotencyKey } },
+          data: { escalationTransfer: escalationTransfer as unknown as Prisma.InputJsonValue },
+        });
+      }
+      const retryStatus = escalationTransferRetryStatus(escalationTransfer);
+      if (retryStatus) {
+        return errorResponse(
+          `Escalation transfer did not complete (${escalationTransfer?.reason ?? "unknown"}); retry the report`,
+          retryStatus,
+        );
       }
     }
 
@@ -1223,6 +1393,7 @@ export async function POST(
       ...(closeResolution ? { closeResolution } : {}),
       ...(conclusionPark ? { conclusionPark } : {}),
       ...(blockedExternalPark ? { blockedExternalPark } : {}),
+      ...(escalationTransfer ? { escalationTransfer } : {}),
       ...(duplicate ? { duplicate: true } : {}),
     });
   } catch (error) {

@@ -32,6 +32,7 @@
  * and the record shows that clamp instead of a pin the loop never had.
  */
 
+import { TIMEOUT_MAX_MS } from "../config-parsers";
 import { BYTES_PER_TOKEN } from "./stage-window";
 
 export type ContextMode = "small" | "medium" | "large";
@@ -185,7 +186,13 @@ export function resolveExplorationBudget(
 
   const totalOverride = parseIntEnv(env.DISPATCH_GROOMER_EXPLORE_MAX_BYTES, 1024);
   const fileOverride = parseIntEnv(env.DISPATCH_GROOMER_EXPLORE_MAX_FILE_BYTES, 512);
-  const timeoutOverride = parseIntEnv(env.DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS, 1_000);
+  // #1914: the timeout is the exploration loop's abort delay (setTimeout in
+  // explore.ts); Node clamps a delay above 2^31 - 1 down to 1ms. parseIntEnv
+  // rejects values below 1000 (the preset then applies) and integer-normalizes;
+  // the cap lives here so the record still shows what the operator asked for.
+  const requestedTimeout = parseIntEnv(env.DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS, 1_000);
+  const timeoutOverride =
+    requestedTimeout === null ? null : Math.min(requestedTimeout, TIMEOUT_MAX_MS);
 
   // #1789: with a declared exploration window the derived budget is the
   // ceiling of the tool output. An explicit byte budget above it contradicts
@@ -222,11 +229,11 @@ export function resolveExplorationBudget(
       effective: maxFileBytes,
     });
   }
-  if (timeoutOverride !== null) {
+  if (requestedTimeout !== null) {
     overrides.push({
       name: "DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS",
-      requested: timeoutOverride,
-      effective: timeoutOverride,
+      requested: requestedTimeout,
+      effective: timeoutOverride ?? requestedTimeout,
     });
   }
 

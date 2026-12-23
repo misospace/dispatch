@@ -50,6 +50,7 @@ vi.mock("./github-prs", () => ({
 import {
   enqueuePrFixItem,
   markPrFixItem,
+  requeuePrFixItem,
   reconcileStalePrFixItems,
   reconcileExternalWaitTriggers,
   type PrFixQueueClient,
@@ -500,7 +501,7 @@ describe("enqueue surfacing of fresh evidence on holds evidence must not overrid
     client = makeClient();
   });
 
-  it("flags a BLOCKED (human hold) item without reopening it (row 16, control 13)", async () => {
+  it("flags a BLOCKED (operator decision) item without reopening it (row 16, control 13)", async () => {
     await seedItem(client);
     await markPrFixItem(client, {
       repo: "acme/widgets",
@@ -508,7 +509,10 @@ describe("enqueue surfacing of fresh evidence on holds evidence must not overrid
       status: "BLOCKED",
       note: "scope question",
       outcome: "human_decision",
+      actorTier: "maintainer",
     });
+    // #1900: the operator-tier mark records a human origin — row 16 holds.
+    expect(client.items[0].blockedOrigin).toBe("human");
     const row = await enqueuePrFixItem(client, freshEnqueue("review:acme/widgets#7:r2"));
     expect(row.status).toBe("BLOCKED");
     expect(row.lane).toBe("NEEDS_HUMAN");
@@ -589,6 +593,359 @@ describe("enqueue surfacing of fresh evidence on holds evidence must not overrid
     const note = String(client.history.at(-1)?.note ?? "");
     expect(note).toContain("Reactivated on fresh actionable feedback during the external wait");
     expect(note).toContain("Stagnation budget exhausted: 6 consecutive attempts");
+  });
+});
+
+describe("machine no-change BLOCKED hold reactivation (row 16a, #1900)", () => {
+  let client: any;
+  const ORIGINAL_PR_FIX_AGENTS = process.env.DISPATCH_PR_FIX_AGENTS;
+  beforeEach(() => {
+    client = makeClient();
+    surfacingMocks.surfacePrFixBlocked.mockClear();
+    surfacingMocks.surfacePrFixRequeued.mockClear();
+  });
+  afterEach(() => {
+    if (ORIGINAL_PR_FIX_AGENTS === undefined) delete process.env.DISPATCH_PR_FIX_AGENTS;
+    else process.env.DISPATCH_PR_FIX_AGENTS = ORIGINAL_PR_FIX_AGENTS;
+  });
+
+  /**
+   * The #1887 / courier#1104 shape: the no-change run arrives as a
+   * `blocked` report — the report-chain settlement path — which marks the
+   * item BLOCKED/human_decision without an actor tier (machine origin) and
+   * releases the reporting agent's hand-out records, leaving no active
+   * hand-out on the row.
+   */
+  async function seedMachineBlocked(overrides: Record<string, unknown> = {}): Promise<any> {
+    await seedItem(client);
+    await markPrFixItem(client, {
+      repo: "acme/widgets",
+      pr: 7,
+      status: "BLOCKED",
+      note: "no changes pushed; forge review evidence does not confirm queued feedback resolved",
+      outcome: "human_decision",
+    });
+    expect(client.items[0].status).toBe("BLOCKED");
+    expect(client.items[0].blockedOrigin).toBe("machine");
+    Object.assign(client.items[0], overrides);
+    return client.items[0];
+  }
+
+  it("reactivates on a fresh CHANGES_REQUESTED at the same head after the cooldown (#1887 shape)", async () => {
+    await seedMachineBlocked({
+      // The incident rows sat flagged stale-disposition for hours.
+      disposedAt: new Date(Date.now() - 7 * HOUR),
+      staleDisposition: true,
+    });
+
+    const reactivated = await enqueuePrFixItem(client, freshEnqueue("review:acme/widgets#7:r2", "aaa1"));
+
+    expect(reactivated.status).toBe("QUEUED");
+    expect(reactivated.lane).toBe("NORMAL"); // the NEEDS_HUMAN hold lane is shed
+    // Fresh attempt: generation bump, attempt consumed, same-head baseline.
+    expect(reactivated.generation).toBe(2);
+    expect(reactivated.fixAttempts).toBe(2);
+    expect(reactivated.attemptHeadSha).toBe("aaa1");
+    // The hold's bookkeeping is shed, including the stale flag and origin.
+    expect(reactivated.outcome).toBeNull();
+    expect(reactivated.decisionDetail).toBeNull();
+    expect(reactivated.blockedOrigin).toBeNull();
+    expect(reactivated.staleDisposition).toBe(false);
+    expect(reactivated.disposedAt).toBeNull();
+    expect(reactivated.disposedEvidence).toBeNull();
+    expect(reactivated.recoveryAppliedAt).toBeInstanceOf(Date);
+    expect(client.history.at(-1)).toMatchObject({
+      note: expect.stringContaining("#1900"),
+    });
+  });
+
+  it("stays BLOCKED and flags while the recovery cooldown is still running", async () => {
+    await seedMachineBlocked(); // the mark stamped disposedAt = now
+    const row = await enqueuePrFixItem(client, freshEnqueue("review:acme/widgets#7:r2"));
+    expect(row.status).toBe("BLOCKED");
+    expect(row.generation).toBe(1);
+    expect(row.fixAttempts).toBe(1);
+    expect(row.blockedOrigin).toBe("machine");
+    expect(row.staleDisposition).toBe(true);
+    expect(row.recoveryAppliedAt).toBeNull();
+  });
+
+  it("holds on duplicate replayed evidence without flagging or reopening", async () => {
+    await seedMachineBlocked({ disposedAt: new Date(Date.now() - 7 * HOUR) });
+    // Exact replay of the seed observation: same identity, same version.
+    const row = await enqueuePrFixItem(client, {
+      repo: "acme/widgets",
+      pr: 7,
+      lane: "NORMAL",
+      reason: "PR review: CHANGES_REQUESTED",
+      feedback: "reviewer insists",
+      headSha: "aaa1",
+      ...ledgerFields("review:acme/widgets#7:r1", "aaa1"),
+    });
+    expect(row.status).toBe("BLOCKED");
+    expect(row.generation).toBe(1);
+    expect(row.staleDisposition).toBe(false);
+  });
+
+  it("holds a machine hold whose claimant is human-owned (control 13, #1615)", async () => {
+    process.env.DISPATCH_PR_FIX_AGENTS = "codex-worker";
+    await seedMachineBlocked({
+      claimant: "alice",
+      claimantSource: "owner-label",
+      disposedAt: new Date(Date.now() - 7 * HOUR),
+    });
+    const row = await enqueuePrFixItem(client, freshEnqueue("review:acme/widgets#7:r2"));
+    expect(row.status).toBe("BLOCKED");
+    expect(row.generation).toBe(1);
+    expect(row.staleDisposition).toBe(true);
+  });
+
+  it("holds an unprovable claimant when no worker identity space is declared (#1900 review)", async () => {
+    // #1615 classification fails open with an undeclared space; the reopen
+    // gate fails closed: a label-sourced claimant is not proven a worker,
+    // so the hold stands where #1615 dispatch would proceed.
+    delete process.env.DISPATCH_PR_FIX_AGENTS;
+    await seedMachineBlocked({
+      claimant: "alice",
+      claimantSource: "owner-label",
+      disposedAt: new Date(Date.now() - 7 * HOUR),
+    });
+    const row = await enqueuePrFixItem(client, freshEnqueue("review:acme/widgets#7:r2"));
+    expect(row.status).toBe("BLOCKED");
+    expect(row.generation).toBe(1);
+    expect(row.staleDisposition).toBe(true);
+  });
+
+  it("reactivates with an undeclared space when the claimant is lease-authenticated (#1900 review)", async () => {
+    // The report chain's own worker claimant is authenticated provenance —
+    // a worker by construction — so the feature keeps working with no
+    // DISPATCH_PR_FIX_AGENTS declared.
+    delete process.env.DISPATCH_PR_FIX_AGENTS;
+    await seedMachineBlocked({
+      claimant: "codex-worker",
+      claimantSource: "lease",
+      disposedAt: new Date(Date.now() - 7 * HOUR),
+    });
+    const row = await enqueuePrFixItem(client, freshEnqueue("review:acme/widgets#7:r2", "aaa1"));
+    expect(row.status).toBe("QUEUED");
+    expect(row.generation).toBe(2);
+  });
+
+  it("holds a machine hold with a live hand-out at the generation", async () => {
+    await seedMachineBlocked({
+      agentHandouts: ["worker-1@1"],
+      handoutReceipts: ["tok123@worker-1@1"],
+      handoutAcks: ["worker-1@1"],
+      dispatchedGeneration: 1,
+      disposedAt: new Date(Date.now() - 7 * HOUR),
+    });
+    const row = await enqueuePrFixItem(client, freshEnqueue("review:acme/widgets#7:r2"));
+    expect(row.status).toBe("BLOCKED");
+    expect(row.generation).toBe(1);
+    expect(row.staleDisposition).toBe(true);
+  });
+
+  it("holds a legacy BLOCKED row with unrecorded origin (fail closed)", async () => {
+    await seedMachineBlocked({
+      blockedOrigin: null,
+      disposedAt: new Date(Date.now() - 7 * HOUR),
+    });
+    const row = await enqueuePrFixItem(client, freshEnqueue("review:acme/widgets#7:r2"));
+    expect(row.status).toBe("BLOCKED");
+    expect(row.generation).toBe(1);
+    expect(row.staleDisposition).toBe(true);
+  });
+
+  it("a fresh non-change-request observation surfaces without reopening (row 16a kind gate)", async () => {
+    // Row 16a reopens only on reviewer change-request feedback. A fresh
+    // failing check (or merge condition) after the cooldown is surfaced as
+    // a stale disposition, not a charged reopen.
+    await seedMachineBlocked({ disposedAt: new Date(Date.now() - 7 * HOUR) });
+    const row = await enqueuePrFixItem(client, {
+      repo: "acme/widgets",
+      pr: 7,
+      lane: "NORMAL",
+      type: "CI_FAILURE",
+      reason: "CI failing: unit-tests",
+      feedback: "job failed",
+      headSha: "aaa1",
+      evidenceKey: "check_run:acme/widgets#7:ci-9",
+      evidenceKind: "check_run",
+      evidenceVersion: "head=aaa1|status=completed|conclusion=failure",
+      evidenceActionable: true,
+      evidenceHeadSha: "aaa1",
+    });
+    expect(row.status).toBe("BLOCKED");
+    expect(row.generation).toBe(1);
+    expect(row.fixAttempts).toBe(1);
+    expect(row.staleDisposition).toBe(true);
+    expect(row.blockedOrigin).toBe("machine");
+  });
+
+  it("bounds the reactivation at the stagnation cap (row 9 semantics)", async () => {
+    await seedMachineBlocked({
+      stagnationCount: 4,
+      disposedAt: new Date(Date.now() - 7 * HOUR),
+    });
+    expect(client.items[0].decisionDetail).not.toBeNull(); // the hold's synthesized context
+    const row = await enqueuePrFixItem(client, freshEnqueue("review:acme/widgets#7:r2", "aaa1"));
+    expect(row.status).toBe("PARKED");
+    expect(row.outcome).toBe("no_progress");
+    expect(row.generation).toBe(1); // a cap park mints no fresh attempt
+    expect(row.staleDisposition).toBe(true);
+    expect(row.blockedOrigin).toBeNull(); // the shed hold takes its origin…
+    expect(row.decisionDetail).toBeNull(); // …and its decision question with it
+  });
+
+  it("holds a settlement that posed a decision question to a human (#1900 review)", async () => {
+    // A worker-tier `blocked` report carrying an explicit question is a
+    // request for a human decision, not a no-change give-up: row 16 keeps
+    // it, because reopening would retract the needs-human surface nobody
+    // has answered.
+    await seedItem(client);
+    await markPrFixItem(client, {
+      repo: "acme/widgets",
+      pr: 7,
+      status: "BLOCKED",
+      note: "reviewers disagree on the migration order",
+      outcome: "human_decision",
+      decision: {
+        question: "Backfill before the deploy, or after?",
+        options: ["before", "after"],
+        evidence: "two conflicting review threads",
+      },
+    });
+    expect(client.items[0].blockedOrigin).toBe("human");
+    client.items[0].disposedAt = new Date(Date.now() - 7 * HOUR);
+
+    const row = await enqueuePrFixItem(client, freshEnqueue("review:acme/widgets#7:r2", "aaa1"));
+    expect(row.status).toBe("BLOCKED");
+    expect(row.generation).toBe(1);
+    expect(row.fixAttempts).toBe(1);
+    expect(row.staleDisposition).toBe(true);
+    expect(row.recoveryAppliedAt).toBeNull();
+  });
+
+  it("re-observing the same evidence after a reactivation is inert (restart-safe, no double charge)", async () => {
+    await seedMachineBlocked({ disposedAt: new Date(Date.now() - 7 * HOUR) });
+    const reactivated = await enqueuePrFixItem(client, freshEnqueue("review:acme/widgets#7:r2", "aaa1"));
+    expect(reactivated.status).toBe("QUEUED");
+    expect(reactivated.generation).toBe(2);
+
+    // A restart/re-read re-delivers the same (identity, version): the
+    // durable ledger holds it, so the decision is inert — no second
+    // generation, no second charge.
+    const again = await enqueuePrFixItem(client, freshEnqueue("review:acme/widgets#7:r2", "aaa1"));
+    expect(again.status).toBe("QUEUED");
+    expect(again.generation).toBe(2);
+    expect(again.fixAttempts).toBe(2);
+  });
+
+  it("an operator requeue releases the machine hold and clears the origin record", async () => {
+    await seedMachineBlocked({ disposedAt: new Date(Date.now() - 7 * HOUR) });
+    const item = await requeuePrFixItem(client, { repo: "acme/widgets", pr: 7 });
+    expect(item?.status).toBe("QUEUED");
+    expect(item?.blockedOrigin).toBeNull();
+    expect(item?.staleDisposition).toBe(false);
+  });
+});
+
+describe("blockedOrigin recording (#1900)", () => {
+  let client: any;
+  beforeEach(() => {
+    client = makeClient();
+  });
+
+  it("a worker-tier BLOCKED mark (the report-chain shape) records machine origin", async () => {
+    await seedItem(client);
+    await markPrFixItem(client, {
+      repo: "acme/widgets",
+      pr: 7,
+      status: "BLOCKED",
+      note: "worker hit a wall",
+      outcome: "human_decision",
+    });
+    expect(client.items[0].blockedOrigin).toBe("machine");
+  });
+
+  it("a worker-tier mark carrying a decision question records the human origin", async () => {
+    await seedItem(client);
+    await markPrFixItem(client, {
+      repo: "acme/widgets",
+      pr: 7,
+      status: "BLOCKED",
+      note: "worker escalated a scope call",
+      outcome: "human_decision",
+      decision: { question: "Ship behind the flag or gate the endpoint?", options: ["flag", "gate"] },
+    });
+    expect(client.items[0].blockedOrigin).toBe("human");
+  });
+
+  it("a decision payload without a question does not upgrade a machine settlement", async () => {
+    await seedItem(client);
+    await markPrFixItem(client, {
+      repo: "acme/widgets",
+      pr: 7,
+      status: "BLOCKED",
+      note: "worker hit a wall",
+      outcome: "human_decision",
+      decision: { evidence: "the failing job log", question: "   " },
+    });
+    expect(client.items[0].blockedOrigin).toBe("machine");
+  });
+
+  it("a NEEDS_HUMAN-lane enqueue records the human origin (#1218 genuine-human-decision path)", async () => {
+    await enqueuePrFixItem(client, {
+      repo: "acme/widgets",
+      pr: 7,
+      lane: "NEEDS_HUMAN",
+      reason: "empty review body",
+      feedback: "",
+      headSha: "aaa1",
+      ...ledgerFields("review:acme/widgets#7:r1", "aaa1"),
+    });
+    expect(client.items[0].status).toBe("BLOCKED");
+    expect(client.items[0].blockedOrigin).toBe("human");
+  });
+
+  it("a maintainer mark back to QUEUED clears the origin record", async () => {
+    await seedItem(client);
+    await markPrFixItem(client, {
+      repo: "acme/widgets",
+      pr: 7,
+      status: "BLOCKED",
+      note: "worker hit a wall",
+      outcome: "human_decision",
+    });
+    const released = await markPrFixItem(client, {
+      repo: "acme/widgets",
+      pr: 7,
+      status: "QUEUED",
+      actorTier: "maintainer",
+    });
+    if (!released.mutated) throw new Error("expected mutation: " + released.reason);
+    expect(released.item.blockedOrigin).toBeNull();
+  });
+
+  it("a BLOCKED → PARKED de-escalation clears the origin record", async () => {
+    await seedItem(client);
+    await markPrFixItem(client, {
+      repo: "acme/widgets",
+      pr: 7,
+      status: "BLOCKED",
+      note: "worker hit a wall",
+      outcome: "human_decision",
+    });
+    const deEscalated = await markPrFixItem(client, {
+      repo: "acme/widgets",
+      pr: 7,
+      status: "PARKED",
+      outcome: "no_progress",
+      actorTier: "maintainer",
+      allowStickyReclassify: true,
+    });
+    if (!deEscalated.mutated) throw new Error("expected mutation: " + deEscalated.reason);
+    expect(deEscalated.item.blockedOrigin).toBeNull();
   });
 });
 

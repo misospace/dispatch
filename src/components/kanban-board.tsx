@@ -76,6 +76,7 @@ export const KanbanBoard = forwardRef<KanbanBoardRef, KanbanBoardProps>(function
   const [lastRefreshedAt, setLastRefreshedAt] = useState<Date | null>(null);
   const pendingSyncReposRef = useRef<Set<string>>(new Set());
   const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refreshSeqRef = useRef(0);
 
   // #1590: un-routable issues are surfaced as their own display state instead
   // of being counted under Blocked.
@@ -112,6 +113,8 @@ export const KanbanBoard = forwardRef<KanbanBoardRef, KanbanBoardProps>(function
   }, [notification]);
 
   const doRefresh = useCallback(async () => {
+    // Newest-request-wins is deliberate (#1905): a late-settling older response may be fresher, but committing it could revert the board.
+    const seq = ++refreshSeqRef.current;
     setRefreshing(true);
     try {
       const params = new URLSearchParams(window.location.search);
@@ -122,13 +125,17 @@ export const KanbanBoard = forwardRef<KanbanBoardRef, KanbanBoardProps>(function
         throw new Error("Failed to refresh board");
       }
       const data = await res.json();
+      if (seq !== refreshSeqRef.current) return;
       setIssues(data);
       setLastRefreshedAt(new Date());
       setRefreshError(null);
     } catch {
+      if (seq !== refreshSeqRef.current) return;
       setRefreshError("Board refresh failed. Showing previous state.");
     } finally {
-      setRefreshing(false);
+      if (seq === refreshSeqRef.current) {
+        setRefreshing(false);
+      }
     }
   }, []);
 

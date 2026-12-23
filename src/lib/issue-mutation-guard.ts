@@ -46,8 +46,9 @@ export const GUARD_HEARTBEAT_MS = 60_000;
  * A silent-but-actually-live holder that resumes after an override loses
  * cleanly on the ownerToken CAS — the accepted cost of the deliberate
  * override, unchanged. The guard itself is NEVER time-expired: this bounds
- * only the deliberate, maintainer-only operator override, never an
- * automatic steal.
+ * the deliberate, maintainer-only operator override and the one narrow
+ * automatic re-entry (the same-agent `escalation-transfer` retry, see
+ * `withIssueMutationGuard`), never a steal across operations.
  */
 export const GUARD_OVERRIDE_MIN_AGE_MS = 5 * GUARD_HEARTBEAT_MS;
 
@@ -271,6 +272,35 @@ export async function withIssueMutationGuard<T>(
       });
       if (removed.count !== 1) return { status: "busy", ownerToken: guard.ownerToken, operation: guard.operation };
       overrode = true;
+    }
+    // crash recovery for the escalation transfer. The transfer
+    // durably records the hand-off BEFORE the forge writes so a retry of the
+    // same report can finish a half-applied one — but a process that died
+    // mid-transfer leaves this guard `executing`, and every retry would read
+    // `busy` before it could reach that record, stranding the item until an
+    // operator intervened. The re-entry is exact on operation AND agent — a
+    // retry path of the crashed writer's own identity, never another agent's
+    // or another operation's — and it only opens the door to the durable
+    // row: epoch classification, the live ownership proof, and the fenced
+    // label writes still gate everything a re-entered request may do.
+    // Silence is the override's own evidence: a live holder stamps every
+    // `GUARD_HEARTBEAT_MS`, every remote
+    // call is bounded (#1347), and a holder inside a fenced region serializes
+    // this `DELETE` behind its row lock, where the commit-time re-stamp makes
+    // the silence predicate false. A merely-slow holder therefore keeps its
+    // anchor: the CAS misses and the retry gets `busy` exactly as before.
+    if (
+      guard.executing &&
+      request.operation === "escalation-transfer" &&
+      guard.operation === "escalation-transfer" &&
+      request.agentName !== undefined &&
+      guard.agentName === request.agentName
+    ) {
+      const silenceCutoff = new Date(Date.now() - GUARD_OVERRIDE_MIN_AGE_MS);
+      const removed = await prisma.issueMutationGuard.deleteMany({
+        where: { issueId: request.issueId, ownerToken: guard.ownerToken, executing: true, updatedAt: { lte: silenceCutoff } },
+      });
+      if (removed.count === 1) overrode = true;
     }
   }
   if (overrode) {
@@ -512,7 +542,13 @@ export async function withIssueMutationGuard<T>(
     // writes are self-contained), so a leaked throw (a GitHub read failing
     // mid-undo, a store outage) deletes its row instead of leaving a demoted
     // anchor that would wedge every writer on the issue, force-claim included.
-    if ((request.operation === "lease" || request.operation === "ownership" || request.operation === "unassign" || request.operation === "unclaim" || request.operation === "reassign" || request.operation === "attempt-requeue" || request.operation === "groom-undo") && !resuming) {
+    //
+    // same posture for "escalation-transfer" — the transfer
+    // returns a refusal/completed result and its own writes are
+    // self-contained (the durable hand-off row carries the recovery state),
+    // so a leaked throw deletes its row instead of leaving a demoted anchor
+    // that would wedge every writer on the issue, force-claim included.
+    if (request.operation === "escalation-transfer" || request.operation === "label" || request.operation === "unlabel" || ((request.operation === "lease" || request.operation === "ownership" || request.operation === "unassign" || request.operation === "unclaim" || request.operation === "reassign" || request.operation === "attempt-requeue" || request.operation === "groom-undo") && !resuming)) {
       await prisma.issueMutationGuard.deleteMany({ where: { issueId: request.issueId, ownerToken: guard.ownerToken, executing: true } });
     } else {
       await prisma.issueMutationGuard.updateMany({ where: { issueId: request.issueId, ownerToken: guard.ownerToken, executing: true }, data: { executing: false } });
