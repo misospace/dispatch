@@ -463,6 +463,13 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           !(isReviewEvidence && waitRecordedAtObservedHead) &&
           (isReviewEvidence ? rowHeadUnchanged || headMovedPastBaseline : rowHeadUnchanged);
 
+        // A dispatch stamp naming the CURRENT generation means a writer holds
+        // the attempt right now: no routing arm retypes a row under a live
+        // writer — the flip below, the collapse lift, and the #1871 review-wait
+        // retirement all defer on it.
+        const dispatchedThisGeneration =
+          snapshot.dispatchedGeneration != null && snapshot.dispatchedGeneration === snapshot.generation;
+
         // #1871: the review-wait RE-DERIVATION. The #940 net above would reopen
         // this FIXED row on re-detected known review evidence with no wait
         // recorded at the observed head. Before reopening, re-evaluate the wait
@@ -519,6 +526,12 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           !strandsAnotherOpenFinding &&
           snapshot.status === "QUEUED" &&
           snapshot.type === "REVIEW_FEEDBACK" &&
+          // #1871 review: retire only a positively undispatched generation — a
+          // dispatch stamp naming the current generation means a live writer
+          // holds the attempt, and retiring under it orphans the worker (the
+          // hand-out bumps neither the generation nor the status, so the stamp
+          // pin in the write is what fences the read→write race).
+          !dispatchedThisGeneration &&
           isReviewEvidence &&
           versionUnchanged &&
           observedHead !== null &&
@@ -616,13 +629,6 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // mechanical lane, #1575); a terminal row is sticky and inert.
         const isNonTerminalStatus =
           snapshot.status === "QUEUED" || isDispositionedStatus;
-        // A dispatch stamp naming the CURRENT generation means a writer holds
-        // the attempt right now: no routing arm retypes a row under a live
-        // writer — the flip below defers on it, and so does the collapse lift
-        // (the row keeps the #1689 collapse and its marker; the next
-        // observation after the writer settles re-decides).
-        const dispatchedThisGeneration =
-          snapshot.dispatchedGeneration != null && snapshot.dispatchedGeneration === snapshot.generation;
         // #1817: the collapse is lifted ONLY when the row's review evidence is
         // verifiably CLEARED and the row is dispatchable. A held row
         // (BLOCKED/PARKED/WAITING_EXTERNAL) keeps the collapse exactly as
@@ -1207,6 +1213,15 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           // catches the writers that DO bump it), so a stale retirement misses
           // and the bounded loop re-decides from the fresh row.
           pinnedReviewRetireStatus: reviewWaitRetiredHead !== null ? snapshot.status : null,
+          // #1871 review: the retirement also pins the dispatch stamp it read.
+          // The hand-out stamp writes `dispatchedGeneration` WITHOUT bumping
+          // the generation or flipping the status, so the pins above cannot
+          // fence it — a concurrent first hand-out in the read→write gap must
+          // miss this pin and the bounded loop re-decides from the fresh row
+          // (which then shows the generation dispatched and refuses the
+          // retirement). `undefined` means "no pin"; null is a pin value.
+          pinnedDispatchedGeneration:
+            reviewWaitRetiredHead !== null ? (snapshot.dispatchedGeneration ?? null) : undefined,
         };
       };
 
@@ -1284,7 +1299,8 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         decided.pinnedGeneration !== null ||
         decided.pinnedConflictStatus !== null ||
         decided.pinnedEpisodeId !== null ||
-        decided.pinnedReviewRetireStatus !== null
+        decided.pinnedReviewRetireStatus !== null ||
+        decided.pinnedDispatchedGeneration !== undefined
       ) {
         let pinnedKeys: string[] | null = decided.pinnedKeys;
         let pinnedEvidenceSequence: number | null = decided.pinnedEvidenceSequence;
@@ -1292,6 +1308,7 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         let pinnedConflictStatus: string | null = decided.pinnedConflictStatus;
         let pinnedEpisodeId: string | null = decided.pinnedEpisodeId;
         let pinnedReviewRetireStatus: string | null = decided.pinnedReviewRetireStatus;
+        let pinnedDispatchedGeneration: number | null | undefined = decided.pinnedDispatchedGeneration;
         for (let i = 0; i < maxPinnedEnqueueWrites; i += 1) {
           const { count } = await tx.prFixQueueItem.updateMany({
             where: {
@@ -1303,6 +1320,13 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
               // settle that flips the status without a generation bump misses
               // it and the loop re-decides from the fresh row.
               ...(pinnedReviewRetireStatus !== null ? { status: pinnedReviewRetireStatus } : {}),
+              // #1871 review: the retirement's dispatch-stamp pin — a
+              // concurrent hand-out stamps `dispatchedGeneration` without
+              // bumping the generation or flipping the status, so it misses
+              // this pin and the loop re-decides from the fresh row.
+              ...(pinnedDispatchedGeneration !== undefined
+                ? { dispatchedGeneration: pinnedDispatchedGeneration }
+                : {}),
               // #1675 review: the conflict decision's read-set pins (status
               // covers dispositions that land without a generation bump; the
               // episode id pins the marker the no-bounce gate compared).
@@ -1354,6 +1378,7 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           pinnedConflictStatus = decided.pinnedConflictStatus;
           pinnedEpisodeId = decided.pinnedEpisodeId;
           pinnedReviewRetireStatus = decided.pinnedReviewRetireStatus;
+          pinnedDispatchedGeneration = decided.pinnedDispatchedGeneration;
         }
         if (updated === undefined) {
           // #1675 review: a REBASE conflict decision that would WRITE the

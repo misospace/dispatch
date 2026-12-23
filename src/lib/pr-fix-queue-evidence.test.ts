@@ -120,7 +120,14 @@ function applyData(row: any, data: any): void {
   }
 }
 
-function makeFake(withLedger = true): PrFixQueueClient & { items: any[]; ledger: any[]; history: any[] } {
+function makeFake(
+  withLedger = true,
+): PrFixQueueClient & {
+  items: any[];
+  ledger: any[];
+  history: any[];
+  hooks: { beforeUpdateMany: (() => void) | null };
+} {
   const items: any[] = [];
   const ledger: any[] = [];
   const history: any[] = [];
@@ -130,6 +137,7 @@ function makeFake(withLedger = true): PrFixQueueClient & { items: any[]; ledger:
     items,
     ledger,
     history,
+    hooks: { beforeUpdateMany: null },
     issue: { findFirst: async () => null },
     prFixQueueItem: {
       findUnique: async ({ where }: any) => {
@@ -165,6 +173,9 @@ function makeFake(withLedger = true): PrFixQueueClient & { items: any[]; ledger:
         return row;
       },
       updateMany: async ({ where, data }: any) => {
+        // Test hook: mutate the row right before the CAS evaluates its where
+        // clause, simulating a concurrent writer landing in the read→write gap.
+        client.hooks.beforeUpdateMany?.();
         const hit = items.filter((r) => matches(r, where));
         for (const row of hit) applyData(row, data);
         return { count: hit.length };
@@ -1776,5 +1787,75 @@ describe("addressed review feedback and the review-owned wait (#1871)", () => {
     expect(replay.status).toBe("QUEUED");
     expect(replay.generation).toBe(1);
     expect(replay.reviewWaitHeadSha ?? null).toBeNull();
+  });
+
+  it("the QUEUED-side retirement refuses a DISPATCHED generation: a live hand-out stamp on the current generation keeps the row dispatchable until the writer settles (#1871)", async () => {
+    const client = makeFake();
+    await enqueuePrFixItem(client, baseInput); // r1 @ aaa1, gen 1
+    dispatchStamp(client, 1);
+    await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+    headShaMock.current = "bbb2";
+    reviewWaitStateMock.current = null;
+    settled(
+      await markPrFixItem(client, { repo: "acme/widgets", pr: 7, status: "FIXED", expectedGeneration: 1 } as any),
+    );
+    // The #940 net reopens BEFORE the approval: a fresh attempt, gen 2, and the
+    // generation bump CLEARS the dispatch stamp (freshAttemptGeneration).
+    const reopened = await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+    expect(reopened.status).toBe("QUEUED");
+    expect(reopened.generation).toBe(2);
+    expect(client.items[0].dispatchedGeneration ?? null).toBeNull();
+    // A hand-out is issued for gen 2 BEFORE the approval lands: the stamp names
+    // the current generation, so a live writer holds the attempt right now.
+    dispatchStamp(client, 2);
+    expect(client.items[0].dispatchedGeneration).toBe(2);
+    // The reviewer's approval now lands at the candidate head (green CI).
+    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: true, checkStatus: "green" };
+    // The next sync re-detection of the SAME known replay must NOT retire: the
+    // generation is dispatched, and retiring under the live hand-out would
+    // orphan the worker (its report would settle a row already flipped to
+    // FIXED). The row stays dispatchable until the writer settles.
+    const replay = await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+    expect(replay.status).toBe("QUEUED");
+    expect(replay.generation).toBe(2);
+    expect(replay.reviewWaitHeadSha ?? null).toBeNull();
+    // The refused replay does not disturb the live hand-out's stamp.
+    expect(client.items[0].dispatchedGeneration).toBe(2);
+  });
+
+  it("the QUEUED-side retirement pins the dispatch stamp: a hand-out landing in the read→write gap misses the pin and the bounded loop re-decides the row dispatchable (#1871)", async () => {
+    const client = makeFake();
+    await enqueuePrFixItem(client, baseInput); // r1 @ aaa1, gen 1
+    dispatchStamp(client, 1);
+    await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+    headShaMock.current = "bbb2";
+    reviewWaitStateMock.current = null;
+    settled(
+      await markPrFixItem(client, { repo: "acme/widgets", pr: 7, status: "FIXED", expectedGeneration: 1 } as any),
+    );
+    // The #940 net reopens BEFORE the approval: fresh attempt, gen 2, stamp cleared.
+    const reopened = await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+    expect(reopened.status).toBe("QUEUED");
+    expect(reopened.generation).toBe(2);
+    expect(client.items[0].dispatchedGeneration ?? null).toBeNull();
+    // The reviewer's approval lands at the candidate head (green CI): the proof
+    // holds, so the retirement IS computed from this undispatched snapshot.
+    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: true, checkStatus: "green" };
+    // A hand-out is issued for gen 2 in the enqueue read→write gap: it stamps
+    // `dispatchedGeneration` WITHOUT bumping the generation or flipping the
+    // status, so the generation/status pins cannot fence it. The retirement's
+    // dispatch-stamp pin (read as null here) must miss, and the bounded loop
+    // must re-decide from the fresh row — which now shows the generation
+    // dispatched and REFUSES the retirement.
+    client.hooks.beforeUpdateMany = () => {
+      client.items[0].dispatchedGeneration = client.items[0].generation;
+    };
+    const after = await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+    // The retirement never landed: the row stays dispatchable for the worker.
+    expect(after.status).toBe("QUEUED");
+    expect(after.generation).toBe(2);
+    expect(after.reviewWaitHeadSha ?? null).toBeNull();
+    // The hand-out's stamp survives — the retirement did not clobber it.
+    expect(client.items[0].dispatchedGeneration).toBe(2);
   });
 });
