@@ -1,6 +1,6 @@
 # Accepted Security Risks
 
-**Last updated: 2026-12-20**
+**Last updated: 2026-12-23**
 
 There are currently no accepted npm advisories in the app dependency tree; the `site/` tree carries exactly one, recorded under [Site Dependency Tree](#site-dependency-tree).
 
@@ -27,6 +27,13 @@ One of those seven is kept clear only by a consumer-scoped npm `overrides` shim 
 - **Why no fix is available:** the advisory lists no patched version, and `astro` (7.4.12, the latest release) requires `picomatch@^4.0.7` directly. npm's suggested remediation — `astro` 5.3.0 — is a major downgrade of the site framework and was rejected.
 - **Accepted exception:** the gate admits `GHSA-fc5q-39xc-vjpf` and nothing else, **through 2027-02-17 (UTC, inclusive)**. The exception lives in `scripts/site-npm-audit.mjs` (`ADMITTED_ADVISORIES`); from the following day the gate fails again until a human renews it (a fresh accepted-risk record here) or removes it. Any advisory not on the list fails the gate unchanged.
 - **Re-review triggers (before the expiry, if any arrive first):** a patched `picomatch` release lands (then remove the exception and bump); the advisory's severity or exploitability changes; the site ever evaluates glob patterns supplied by an external input.
+
+### Resolved site advisory chain: domutils DoS (GHSA-42h4-gpjh-8xhf, GHSA-67qx-9g9r-35qr), fixed with a scoped `css-select` override
+
+- **Advisories:** two high-severity domutils denial-of-service advisories. GHSA-42h4-gpjh-8xhf: excessive CPU use in `removeSubsets()`. GHSA-67qx-9g9r-35qr: quadratic-time `find()` and `findAll()`. The vulnerable range is `<= 4.0.2` and domutils 4.1.0 carries the patch. The gate went red on main when these were published.
+- **Why the declared ranges could not resolve cleanly:** the chain runs astro → svgo → css-select → domutils. svgo 4.1.0 (the latest) declares `css-select: ^6.0.0`. css-select 6.0.0 is the only 6.x release and declares `domutils: ^3.2.2`. Every domutils 3.x and 4.0.x falls inside the vulnerable range. npm's only suggested fix was a major downgrade of astro. That was rejected, for the same reason as the picomatch record above.
+- **Fix:** a scoped npm override in `site/package.json`: `overrides.svgo["css-select"]: "^7.0.0"`. css-select 7.0.0 declares `domutils: ^4.0.2`, which resolves to the patched 4.1.2, and `css-what: ^8.0.0`, which resolves to 8.1.0. Its companion set (domhandler 6, dom-serializer 3, domelementtype 3, boolbase 2, nth-check 3) is designed to work together. svgo is the only consumer of css-select in the tree. `renovate.json` caps the override below 8.0.0, so Renovate cannot advance the shim two majors past svgo's declared range. This is the same guard pattern as the `effect` shim.
+- **Removal trigger:** remove the override and the cap once svgo upstream declares a css-select range that resolves to patched domutils, or once astro drops svgo.
 
 ## Non-NPM Risks
 
