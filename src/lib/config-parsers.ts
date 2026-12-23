@@ -66,6 +66,22 @@ export function parseExcludedLabels(input: string | undefined): string[] {
   return parseDelimitedList(input);
 }
 
+/** `AbortSignal.timeout` accepts only integers in [0, 2^31 - 1]: fractional or >= 2^32 values throw RangeError, and values >= 2^31 overflow the 32-bit timer down to 1ms (#1902). */
+export const TIMEOUT_MAX_MS = 2_147_483_647;
+
+const TIMEOUT_FLOOR_MS = 1_000;
+
+/**
+ * Parse a bounded millisecond configuration value (#1902): null when absent,
+ * malformed, or non-positive; otherwise the value floored at 1s and capped at
+ * `TIMEOUT_MAX_MS`, normalized to an integer. Shared by the GitHub fetch,
+ * Courier admission, MCP-client, and groomer timeout parsers.
+ */
+export function parseBoundedTimeoutMs(raw: number): number | null {
+  if (!Number.isFinite(raw) || raw <= 0) return null;
+  return Math.min(Math.max(Math.floor(raw), TIMEOUT_FLOOR_MS), TIMEOUT_MAX_MS);
+}
+
 /**
  * One operator-configured follow-up identity scope (#1665).
  *

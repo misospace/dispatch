@@ -143,7 +143,7 @@ COPY --from=mcp-deps /app/package.json ./package.json
 # pins this closure: every local import of a copied file must resolve to a
 # file in this COPY set.
 COPY src/mcp/server.ts ./src/mcp/
-COPY src/lib/mc-client.ts src/lib/dispatch-env.ts src/lib/lane-config.ts ./src/lib/
+COPY src/lib/mc-client.ts src/lib/config-parsers.ts src/lib/dispatch-env.ts src/lib/lane-config.ts ./src/lib/
 COPY src/types/index.ts ./src/types/
 
 RUN addgroup --system --gid 1001 nodejs \

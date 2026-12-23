@@ -1,3 +1,5 @@
+import { parseBoundedTimeoutMs } from "./config-parsers";
+
 export interface McIssue {
   id: string;
   number: number;
@@ -131,15 +133,9 @@ export function getDispatchConfig(): { baseUrl: string; token: string } {
 }
 
 const DEFAULT_MCP_FETCH_TIMEOUT_MS = 30_000;
-const MCP_FETCH_TIMEOUT_FLOOR_MS = 1_000;
-// AbortSignal.timeout accepts only integers in [0, 2^31 - 1]: fractional or
-// >= 2^32 values throw RangeError, and values >= 2^31 overflow the 32-bit
-// timer down to 1ms. Clamp the env value into that supported range.
-const MCP_FETCH_TIMEOUT_MAX_MS = 2_147_483_647;
 
 function normalizeMcTimeoutMs(raw: number): number {
-  if (!Number.isFinite(raw) || raw <= 0) return DEFAULT_MCP_FETCH_TIMEOUT_MS;
-  return Math.min(Math.max(Math.floor(raw), MCP_FETCH_TIMEOUT_FLOOR_MS), MCP_FETCH_TIMEOUT_MAX_MS);
+  return parseBoundedTimeoutMs(raw) ?? DEFAULT_MCP_FETCH_TIMEOUT_MS;
 }
 
 /** #1876: per-request bound on every Dispatch HTTP call, configurable via `DISPATCH_MCP_TIMEOUT_MS` (floored at 1s, capped at the AbortSignal.timeout maximum, normalized to an integer). */

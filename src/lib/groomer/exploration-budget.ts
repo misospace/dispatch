@@ -32,6 +32,7 @@
  * and the record shows that clamp instead of a pin the loop never had.
  */
 
+import { TIMEOUT_MAX_MS } from "../config-parsers";
 import { BYTES_PER_TOKEN } from "./stage-window";
 
 export type ContextMode = "small" | "medium" | "large";
@@ -80,10 +81,6 @@ export interface ExplorationBudget extends ExplorationBudgetLimits {
 const WINDOW_SHARE = 0.35;
 
 const LARGE_PRESET_BYTES = 98_304;
-
-// Exploration timeout cap: it is a setTimeout abort delay (explore.ts), and Node
-// clamps a delay above 2^31 - 1 down to 1ms (#1902 range, #1914).
-const EXPLORE_TIMEOUT_MAX_MS = 2_147_483_647;
 
 const MODES: Record<ContextMode, ExplorationBudgetLimits> = {
   small: { maxTotalBytes: 8_192, maxFileBytes: 4_096, timeoutMs: 90_000 },
@@ -195,7 +192,7 @@ export function resolveExplorationBudget(
   // the cap lives here so the record still shows what the operator asked for.
   const requestedTimeout = parseIntEnv(env.DISPATCH_GROOMER_EXPLORE_TIMEOUT_MS, 1_000);
   const timeoutOverride =
-    requestedTimeout === null ? null : Math.min(requestedTimeout, EXPLORE_TIMEOUT_MAX_MS);
+    requestedTimeout === null ? null : Math.min(requestedTimeout, TIMEOUT_MAX_MS);
 
   // #1789: with a declared exploration window the derived budget is the
   // ceiling of the tool output. An explicit byte budget above it contradicts
