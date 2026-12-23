@@ -10,5 +10,10 @@
   },
   "dependencies": {
     "astro": "^7.0.0"
+  },
+  "overrides": {
+    "svgo": {
+      "css-select": "^7.0.0"
+    }
   }
 }

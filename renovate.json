@@ -16,6 +16,13 @@
       "allowedVersions": "<4.0.0"
     },
     {
+      "description": "Keep the svgo css-select shim on the verified 7.x line: svgo 4 declares css-select ^6.0.0, so a future major would jump two majors past its range unverified. Retire the shim once svgo upstream adopts a css-select line that resolves patched domutils.",
+      "matchManagers": ["npm"],
+      "matchDepTypes": ["overrides"],
+      "matchPackageNames": ["css-select"],
+      "allowedVersions": "<8.0.0"
+    },
+    {
       "matchPackageNames": ["aquasecurity/trivy-action"],
       "enabled": false
     }
