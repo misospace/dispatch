@@ -787,18 +787,38 @@ export async function fetchPullRequestCheckFailures(repoFullName: string, ref: s
 export type PullRequestCheckStatus = "green" | "failing" | "unknown";
 
 /**
- * #1871: the tri-state CI verdict for one commit ref. "failing" — a check run
- * concluded with a failure conclusion; "unknown" — the read failed, the shape
- * is unknown, a run is still in flight, or a completed run's conclusion is not
- * an explicitly success-equivalent one (`stale`, `startup_failure`, empty, or
- * any other string decides nothing: green is NOT proven by absence); "green" —
- * the read succeeded, the response is well-formed and complete, and every check
- * run concluded `success`, `skipped`, or `neutral`. An empty check-run set is
- * vacuously green: there is no CI to wait for. A malformed (missing
- * `check_runs`) or truncated (>one page) response is NOT settled green — the
- * reader paginates to the end and refuses a non-array shape (#1871 review).
+ * #1871: the tri-state CI verdict for one commit ref, drawn from BOTH of
+ * GitHub's CI surfaces — Checks API check runs and the older commit-status
+ * contexts. "failing" — a check run concluded with a failure, or a status
+ * context reports failure/error; "unknown" — a read failed, the shape is
+ * unknown, a run or status context is still in flight, or a completed run's
+ * conclusion is not an explicitly success-equivalent one (`stale`,
+ * `startup_failure`, empty, or any other string decides nothing: green is NOT
+ * proven by absence); "green" — both surfaces read successfully, well-formed,
+ * and neither shows failing or pending work. A surface with NO contexts (no
+ * check runs, no status contexts) is vacuously green on that surface: there is
+ * no CI to wait for there. A malformed (missing `check_runs`) or truncated
+ * (>one page) response is NOT settled green — the reader paginates to the end
+ * and refuses a non-array shape (#1871 review).
  */
 export async function fetchPullRequestCheckStatus(
+  repoFullName: string,
+  ref: string,
+): Promise<PullRequestCheckStatus> {
+  const [checkRuns, statusContexts] = await Promise.all([
+    fetchCheckRunsVerdict(repoFullName, ref),
+    fetchStatusContextsVerdict(repoFullName, ref),
+  ]);
+  // Take the more conservative verdict: a failure on either surface fails, and
+  // an unproven surface (unknown) blocks green. A surface with no contexts is
+  // vacuous ("none") and never blocks — a check-runs-only repo stays green.
+  if (checkRuns === "failing" || statusContexts === "failing") return "failing";
+  if (checkRuns === "unknown" || statusContexts === "unknown") return "unknown";
+  return "green";
+}
+
+// #1871 review: the Checks API surface — check runs at the ref.
+async function fetchCheckRunsVerdict(
   repoFullName: string,
   ref: string,
 ): Promise<PullRequestCheckStatus> {
@@ -826,6 +846,45 @@ export async function fetchPullRequestCheckStatus(
       if (!SUCCESS_CONCLUSIONS.has(conclusion)) return "unknown";
     }
     return "green";
+  } catch {
+    return "unknown";
+  }
+}
+
+// #1871 review: the commit-status-contexts surface (the Status API). GitHub CI
+// can report here instead of — or in addition to — check runs (external CI,
+// legacy integrations), and a failing or still-pending context means CI is NOT
+// proven green, so the wait must not retire review work on it. "none" (no
+// contexts) is vacuous: this surface has no CI to wait for and never blocks the
+// verdict — otherwise every check-runs-only repo (GitHub's "pending" default for
+// an empty context set) would read as unproven.
+async function fetchStatusContextsVerdict(
+  repoFullName: string,
+  ref: string,
+): Promise<"green" | "failing" | "unknown" | "none"> {
+  try {
+    const response = await fetchWithRetry(
+      `${GITHUB_API}/repos/${repoFullName}/commits/${encodeURIComponent(ref)}/status`,
+      { headers: await getHeadersAsync() },
+    );
+    // Fail closed: a surface we cannot read proves nothing.
+    if (!response.ok) return "unknown";
+    const data = (await response.json()) as {
+      state?: unknown;
+      total_count?: unknown;
+      statuses?: unknown;
+    };
+    const statuses = Array.isArray(data.statuses) ? data.statuses : null;
+    const count =
+      typeof data.total_count === "number" ? data.total_count : statuses ? statuses.length : -1;
+    if (count < 0) return "unknown"; // malformed: neither total_count nor a statuses array
+    // No status contexts is vacuous — NOT GitHub's "pending" default.
+    if (count === 0) return "none";
+    const state = String(data.state ?? "").trim().toLowerCase();
+    if (state === "failure" || state === "error") return "failing";
+    if (state === "pending") return "unknown"; // a context is still running
+    if (state === "success") return "green";
+    return "unknown"; // an unrecognizable shape decides nothing
   } catch {
     return "unknown";
   }

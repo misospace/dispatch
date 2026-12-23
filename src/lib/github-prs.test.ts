@@ -314,7 +314,8 @@ describe("fetchPullRequestHealthSignals (#1784)", () => {
 });
 
 describe("fetchPullRequestReviewWaitState (#1871)", () => {
-  // The three legs: head detail, reviews, and check-runs at the head.
+  // The legs: head detail, reviews, check-runs, and commit-status contexts at
+  // the head (#1871 review: CI is reported on both surfaces).
   function mockWaitState(opts: {
     headSha?: string | null;
     headStatus?: number;
@@ -322,6 +323,8 @@ describe("fetchPullRequestReviewWaitState (#1871)", () => {
     reviewsStatus?: number;
     checkRuns?: unknown;
     checkStatus?: number;
+    statusContexts?: Array<{ state?: string; context?: string }>;
+    statusStatus?: number;
   }) {
     const {
       headSha = "bbb2",
@@ -330,6 +333,8 @@ describe("fetchPullRequestReviewWaitState (#1871)", () => {
       reviewsStatus = 200,
       checkRuns = [],
       checkStatus = 200,
+      statusContexts = [],
+      statusStatus = 200,
     } = opts;
     fetchMock.mockImplementation(async (url: string) => {
       if (url.includes("/reviews")) {
@@ -337,6 +342,21 @@ describe("fetchPullRequestReviewWaitState (#1871)", () => {
       }
       if (url.includes("/check-runs")) {
         return checkStatus === 200 ? jsonResponse(200, { check_runs: checkRuns }) : jsonResponse(checkStatus, { message: "forbidden" });
+      }
+      if (url.includes("/status")) {
+        // Mirror GitHub's combined-state rule: failure if any context fails or
+        // errors, pending if any is pending (or there are none), else success.
+        const state =
+          statusContexts.length === 0
+            ? "pending"
+            : statusContexts.some((s) => s.state === "failure" || s.state === "error")
+              ? "failure"
+              : statusContexts.some((s) => s.state === "pending")
+                ? "pending"
+                : "success";
+        return statusStatus === 200
+          ? jsonResponse(200, { state, statuses: statusContexts, total_count: statusContexts.length, sha: headSha })
+          : jsonResponse(statusStatus, { message: "forbidden" });
       }
       return headStatus === 200 ? jsonResponse(200, { head: { sha: headSha } }) : jsonResponse(headStatus, { message: "not found" });
     });
@@ -603,6 +623,61 @@ describe("fetchPullRequestReviewWaitState (#1871)", () => {
         { status: "completed", conclusion: "skipped" },
         { status: "completed", conclusion: "NEUTRAL" },
       ],
+    });
+
+    await expect(fetchPullRequestReviewWaitState("org/repo", 42)).resolves.toMatchObject({
+      checkStatus: "green",
+    });
+  });
+
+  // #1871 review: CI is reported on TWO surfaces. A failing or pending commit
+  // status context must not pass the wait proof even when check runs are green
+  // or empty — CI is then not proven green.
+  it("reports failing CI when a commit status context fails despite empty check runs (#1871 review)", async () => {
+    mockWaitState({
+      headSha: "bbb2",
+      reviews: [],
+      checkRuns: [],
+      statusContexts: [{ state: "failure", context: "ci/external" }],
+    });
+
+    await expect(fetchPullRequestReviewWaitState("org/repo", 42)).resolves.toMatchObject({
+      checkStatus: "failing",
+    });
+  });
+
+  it("reports unknown CI when a commit status context is still pending (#1871 review)", async () => {
+    mockWaitState({
+      headSha: "bbb2",
+      reviews: [],
+      checkRuns: [{ status: "completed", conclusion: "success" }],
+      statusContexts: [{ state: "pending", context: "ci/external" }],
+    });
+
+    await expect(fetchPullRequestReviewWaitState("org/repo", 42)).resolves.toMatchObject({
+      checkStatus: "unknown",
+    });
+  });
+
+  it("fails closed to unknown CI when the status-contexts read fails (#1871 review)", async () => {
+    mockWaitState({
+      headSha: "bbb2",
+      reviews: [],
+      checkRuns: [{ status: "completed", conclusion: "success" }],
+      statusStatus: 500,
+    });
+
+    await expect(fetchPullRequestReviewWaitState("org/repo", 42)).resolves.toMatchObject({
+      checkStatus: "unknown",
+    });
+  });
+
+  it("keeps a check-runs-only repo green: no status contexts is vacuous, not pending (#1871 review)", async () => {
+    mockWaitState({
+      headSha: "bbb2",
+      reviews: [],
+      checkRuns: [{ status: "completed", conclusion: "success" }],
+      statusContexts: [],
     });
 
     await expect(fetchPullRequestReviewWaitState("org/repo", 42)).resolves.toMatchObject({

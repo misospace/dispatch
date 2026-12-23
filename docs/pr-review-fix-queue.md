@@ -300,10 +300,17 @@ evidence as work; the #1866 incident had the same shape here.
   (`newerWithheldReviewSurface`), so a later abstaining re-review is not ignored
   in favor of the earlier approval; any reviewer whose newest disposition is a
   changes-request at that head blocks it (a stale changes-request at an older
-  head does not); CI at that head is proven green (no failing check run, none in
-  flight, a completed run whose conclusion is not an explicitly
-  success-equivalent one — `success`, `skipped`, `neutral` — is not green, and
-  a malformed or truncated read is not settled green); no review/comment entry
+  head does not); CI at that head is proven green on BOTH of GitHub's CI
+  surfaces — the Checks API check runs AND the older commit-status contexts
+  (external CI and legacy integrations report there instead of, or in addition
+  to, check runs): no failing check run or status context, none in flight, a
+  completed run whose conclusion is not an explicitly success-equivalent one —
+  `success`, `skipped`, `neutral` — is not green, a `failure`/`error` status
+  context or a still-`pending` one is not green, a status read that cannot be
+  read or recognized is not settled green, and a malformed or truncated check-
+  run read is not settled green; a surface with NO contexts is vacuous on that
+  surface (a check-runs-only repo stays green — GitHub's "pending" default for
+  an empty status-context set is NOT treated as pending CI); no review/comment entry
   names the current head or an unrecorded head; and — the consumption proof —
   EVERY remaining entry is
   authoritatively superseded: its review identity is withdrawn by the SAME
