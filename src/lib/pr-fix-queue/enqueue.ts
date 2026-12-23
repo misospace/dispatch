@@ -532,6 +532,14 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           // hand-out bumps neither the generation nor the status, so the stamp
           // pin in the write is what fences the read→write race).
           !dispatchedThisGeneration &&
+          // #1871 review: retirement requires a completed attempt cycle — a
+          // brand-new never-dispatched row sits at the schema-default
+          // fixAttempts=1, and only a row whose attempt settled, was
+          // reclaimed, or cycled re-enters dispatch at 2+. The issue retires
+          // an attempt that published a candidate (or equivalent evidence a
+          // completed attempt awaits re-review); evidence no worker ever held
+          // never retires on a later head's approval alone.
+          snapshot.fixAttempts >= 2 &&
           isReviewEvidence &&
           versionUnchanged &&
           observedHead !== null &&

@@ -388,6 +388,24 @@ evidence as work; the #1866 incident had the same shape here.
   fact — an unreadable state, a head mismatch, a current changes-request, a
   not-green CI, recorded feedback at the candidate — keeps the #940 reopen
   exactly as before.
+- **The QUEUED-side counterpart retires a row the #940 net reopened before the
+  approval arrived.** The re-derivation above keys on a `FIXED` row, but the
+  #940 net can reopen a row BEFORE the approval lands — the reopened row is
+  `QUEUED` and dispatchable, and a later approval had no path back to it (repeat
+  known evidence on a `QUEUED` row is sticky, so the addressed feedback would
+  re-dispatch). The next re-observation after the approval RETIRES the
+  dispatchable row on the same generation+status-pinned guarded write (settle
+  `FIXED` + record the wait), scoped to `REVIEW_FEEDBACK` rows so CI and
+  mechanical recovery stay independent of reviewer approval. Retirement
+  additionally requires a COMPLETED ATTEMPT CYCLE — the row sits at
+  `fixAttempts >= 2` (a brand-new never-dispatched row is at the schema default
+  1, and only a row whose attempt settled, was reclaimed, or cycled re-enters
+  dispatch) — and a positively undispatched generation (the dispatch-stamp pin
+  fences a concurrent hand-out landing in the read→write gap). The issue retires
+  an attempt that published a candidate or equivalent evidence a completed
+  attempt awaits re-review; it never retires evidence a worker never held, and
+  never under a live writer. Every other unproven fact keeps the sticky decision
+  exactly as before.
 - **Remaining path: no approval while the row churns.** The re-derivation
   re-earns the wait only while the row is `FIXED` and the forge accepts the
   observed head. When the approval never lands — or lands only after the
@@ -397,7 +415,15 @@ evidence as work; the #1866 incident had the same shape here.
   consequence is repeated hand-outs plus a park notice, not a single bounded
   one — the untrusted-tombstone recovery working as designed (a `FIXED` claim
   without authoritative acceptance stays recoverable), with the park notice as
-  the operator surface. Whether Courier should report "implementation complete,
+  the operator surface. This is the prescribed fallback, not an oversight: #1871
+  conditions the review-owned wait on an authoritative approval at the head,
+  green CI, and consumed work, and forbids holding unprovable work — a worker
+  without established addressed/consumed evidence "must not be falsely marked
+  FIXED," and the safe review hold must be distinguished from unknown/unresolved
+  work. Retiring before the forge accepts would drop a finding on the worker's
+  own unverified assertion. The churn is bounded by approval latency and ends at
+  the stagnation park; once the approval lands, the re-derivation stops it.
+  Whether Courier should report "implementation complete,
   awaiting reviewer" instead of a no-change NeedsHuman in that shape is a
   cross-repo contract question (#1871): the Dispatch-side wait cannot certify a
   proof the forge did not yet hold.

@@ -1789,6 +1789,26 @@ describe("addressed review feedback and the review-owned wait (#1871)", () => {
     expect(replay.reviewWaitHeadSha ?? null).toBeNull();
   });
 
+  it("the QUEUED-side retirement requires a completed attempt cycle: a brand-new never-dispatched row stays dispatchable even when the whole proof would otherwise hold (#1871)", async () => {
+    const client = makeFake();
+    await enqueuePrFixItem(client, baseInput); // r1 @ aaa1 — fresh row, fixAttempts=1
+    // The forge head moves past the row's finding and a configured approval
+    // stands at the new head (green CI). The replay's ledger row names the
+    // OLDER head (aaa1), so the acceptance proof's head and consumption checks
+    // all pass — but no attempt ever held this evidence: the row sits at the
+    // schema-default fixAttempts=1. The issue retires an attempt that published
+    // a candidate (or equivalent evidence a completed attempt awaits re-review);
+    // evidence a worker never held must not retire on a later head's approval
+    // alone — the row stays dispatchable for it.
+    headShaMock.current = "bbb2";
+    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: true, checkStatus: "green" };
+    const replay = await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+    expect(replay.status).toBe("QUEUED");
+    expect(replay.generation).toBe(1);
+    expect(replay.fixAttempts).toBe(1);
+    expect(replay.reviewWaitHeadSha ?? null).toBeNull();
+  });
+
   it("the QUEUED-side retirement refuses a DISPATCHED generation: a live hand-out stamp on the current generation keeps the row dispatchable until the writer settles (#1871)", async () => {
     const client = makeFake();
     await enqueuePrFixItem(client, baseInput); // r1 @ aaa1, gen 1
