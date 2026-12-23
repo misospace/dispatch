@@ -13,6 +13,7 @@ import {
   resolveStageWindow,
   type StageWindow,
 } from "./stage-window";
+import { parseBoundedTimeoutMs } from "../config-parsers";
 
 export interface HostedGroomerConfig {
   enabled: boolean;
@@ -91,17 +92,9 @@ function computeDefaultTimeoutMs(maxContextBytes: number): number {
 // 1ms, so an oversized value aborts every request at once; normalize into the
 // integer range the #1902 helpers guard and fall back to the computed default
 // when malformed (#1914).
-const GROOMER_TIMEOUT_FLOOR_MS = 1_000;
-const GROOMER_TIMEOUT_MAX_MS = 2_147_483_647;
-
 function parseGroomerTimeoutMs(raw: string | undefined): number | null {
   if (!raw) return null;
-  const parsed = Number(raw);
-  if (!Number.isFinite(parsed) || parsed <= 0) return null;
-  return Math.min(
-    Math.max(Math.floor(parsed), GROOMER_TIMEOUT_FLOOR_MS),
-    GROOMER_TIMEOUT_MAX_MS,
-  );
+  return parseBoundedTimeoutMs(Number(raw));
 }
 
 /**

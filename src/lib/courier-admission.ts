@@ -33,6 +33,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { parseDelimitedList } from "./config";
+import { parseBoundedTimeoutMs } from "./config-parsers";
 
 /** The operator-configured admission endpoint + credential, or why it is off. */
 export type CourierAdmissionConfig =
@@ -49,17 +50,13 @@ export type CourierAdmissionConfig =
   | { ok: false; reason: string };
 
 const DEFAULT_ADMISSION_TIMEOUT_MS = 30_000;
-const ADMISSION_TIMEOUT_FLOOR_MS = 1_000;
-// AbortSignal.timeout accepts only integers in [0, 2^31 - 1]: fractional or
-// >= 2^32 values throw RangeError, and values >= 2^31 overflow the 32-bit
-// timer down to 1ms. Clamp the env value into that supported range (#1902).
-const ADMISSION_TIMEOUT_MAX_MS = 2_147_483_647;
 
-/** `DISPATCH_COURIER_ADMISSION_TIMEOUT_MS`, floored at 1s, capped at the AbortSignal.timeout maximum, normalized to an integer (mirrors githubFetchTimeoutMs). */
+/** `DISPATCH_COURIER_ADMISSION_TIMEOUT_MS`, floored at 1s, capped at the AbortSignal.timeout maximum, normalized to an integer (see `parseBoundedTimeoutMs`). */
 export function courierAdmissionTimeoutMs(): number {
-  const raw = Number(process.env.DISPATCH_COURIER_ADMISSION_TIMEOUT_MS);
-  if (!Number.isFinite(raw) || raw <= 0) return DEFAULT_ADMISSION_TIMEOUT_MS;
-  return Math.min(Math.max(Math.floor(raw), ADMISSION_TIMEOUT_FLOOR_MS), ADMISSION_TIMEOUT_MAX_MS);
+  return (
+    parseBoundedTimeoutMs(Number(process.env.DISPATCH_COURIER_ADMISSION_TIMEOUT_MS)) ??
+    DEFAULT_ADMISSION_TIMEOUT_MS
+  );
 }
 
 /**
