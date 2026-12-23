@@ -18,6 +18,7 @@ import {
   buildPrFixBlockedContext,
   carriesLedgerFields,
   describeReviewWaitRederivation,
+  describeReviewWaitRetirement,
   encodePostDispatchEvidenceKey,
   readEvidenceLedgerView,
   readRecordedReviewEvidenceRows,
@@ -227,11 +228,17 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
   // (bounded, never throws, fails closed to null): the in-transaction decision
   // re-earns the wait on the same guarded write when the proof now positively
   // holds, and keeps the #940 reopen exactly as before on every unproven fact.
-  // The probe keeps the hot path free of the forge call — a non-review or
-  // keyless observation, a non-actionable version (the #940 net's own
-  // exclusions: none can trigger the re-derivation), a headless input, a
-  // non-FIXED row, or a wait already recorded at the observed head pays
-  // nothing.
+  // The probe ALSO covers a QUEUED review-feedback row: a replay that lands
+  // BEFORE the approval reopens the row (#940), and when the approval
+  // subsequently arrives the reopened QUEUED attempt would otherwise still be
+  // handed out — the in-transaction decision RETIRES it (settle FIXED + record
+  // the wait) on the same guarded write when the acceptance proof now holds.
+  // Scoped to REVIEW_FEEDBACK rows so CI and mechanical recovery stay
+  // independent of reviewer approval. The probe keeps the hot path free of the
+  // forge call — a non-review or keyless observation, a non-actionable version
+  // (the #940 net's own exclusions: none can trigger the re-derivation), a
+  // headless input, a non-review-work row, or a wait already recorded at the
+  // observed head pays nothing.
   const reobservedHead =
     typeof input.headSha === "string" && input.headSha.trim() ? input.headSha : null;
   let reviewWaitRederivationState: PullRequestReviewWaitState | null = null;
@@ -245,9 +252,14 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
   ) {
     const waitProbe = await client.prFixQueueItem.findUnique({
       where: { repo_pr: { repo: input.repo, pr: input.pr } },
-      select: { status: true, reviewWaitHeadSha: true },
+      select: { status: true, reviewWaitHeadSha: true, type: true },
     });
-    if (waitProbe?.status === "FIXED" && waitProbe.reviewWaitHeadSha !== reobservedHead) {
+    if (
+      waitProbe &&
+      (waitProbe.status === "FIXED" ||
+        (waitProbe.status === "QUEUED" && waitProbe.type === "REVIEW_FEEDBACK")) &&
+      waitProbe.reviewWaitHeadSha !== reobservedHead
+    ) {
       reviewWaitRederivationState = await fetchPullRequestReviewWaitState(input.repo, input.pr);
     }
   }
@@ -465,6 +477,48 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // Every unproven fact keeps the #940 reopen exactly as before.
         const reviewWaitRederivedHead =
           reopenFixStale &&
+          isReviewEvidence &&
+          versionUnchanged &&
+          observedHead !== null &&
+          reviewWaitRows !== null
+            ? reviewWaitRederivationHead(
+                observedHead,
+                reviewWaitRows,
+                snapshot.postDispatchEvidenceKeys ?? [],
+                reviewWaitRederivationState,
+              )
+            : null;
+
+        // #1871 review: the QUEUED-side counterpart. The #940 net above can
+        // reopen a FIXED row BEFORE the approval arrives; the reopened row is
+        // QUEUED and dispatchable, and a later approval has no path back to it
+        // — the #940 net and the re-derivation above both key on FIXED, and
+        // repeat known evidence on a QUEUED row is #25-sticky (the row stays
+        // dispatchable and is handed out again: the addressed feedback re-
+        // dispatches, the #1866 failure class). When this observation re-
+        // observes a REPLAY on a QUEUED REVIEW_FEEDBACK row with no wait
+        // recorded at the observed head, the same acceptance proof RETIRES the
+        // row (settle FIXED + record the wait) on this same guarded write.
+        // Scoped to REVIEW_FEEDBACK rows so CI and mechanical recovery stay
+        // independent of reviewer approval. Every unproven fact keeps the #25
+        // sticky decision exactly as before.
+        //
+        // The retirement must not strand an open finding: when the ledger
+        // carries ANOTHER actionable review finding besides the replayed
+        // evidence, that finding is standing work the approval (which may
+        // predate it) has not proven addressed — the row stays dispatchable
+        // for it. The clean retirement is the replayed evidence being the SOLE
+        // actionable finding: the one the candidate was built for, now
+        // approved at the observed head.
+        const strandsAnotherOpenFinding =
+          reviewWaitRows !== null &&
+          reviewWaitRows.some(
+            (row) => row.actionable && row.identity !== (input.evidenceKey ?? ""),
+          );
+        const reviewWaitRetiredHead =
+          !strandsAnotherOpenFinding &&
+          snapshot.status === "QUEUED" &&
+          snapshot.type === "REVIEW_FEEDBACK" &&
           isReviewEvidence &&
           versionUnchanged &&
           observedHead !== null &&
@@ -728,6 +782,12 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           // re-review is pending. Every unproven fact keeps the #940 recovery
           // from a no-progress FIXED tombstone exactly as before.
           resolvedStatus = reviewWaitRederivedHead !== null ? snapshot.status : nextStatus;
+        } else if (reviewWaitRetiredHead !== null) {
+          // #1871 review: the row was reopened BEFORE the approval arrived and
+          // is dispatchable; the proof now positively accepts the candidate, so
+          // RETIRE it (FIXED + wait record on this same guarded write) instead
+          // of handing the addressed feedback out again.
+          resolvedStatus = "FIXED";
         } else if (isKnownEvidence && rebaseEpisodeOpen) {
           resolvedStatus = nextStatus; // #1575: a still-conflicting PR re-enters the rebase lane
         } else if (isKnownEvidence) {
@@ -1052,13 +1112,16 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
                 conflictFlaggedAt: now,
               }
             : {}),
-          // #1871: the re-derived wait rides the SAME guarded write as the
-          // decision — the FIXED snapshot pins the generation, so a concurrent
-          // settle/requeue in the gap misses the pin and the bounded loop
-          // re-decides from the fresh row. A decision that did not re-derive
-          // never touches the column (a re-settle cannot carry an unproven
-          // wait forward).
-          ...(reviewWaitRederivedHead !== null ? { reviewWaitHeadSha: reviewWaitRederivedHead } : {}),
+          // #1871: the re-derived / re-derived-at-QUEUED wait rides the SAME
+          // guarded write as the decision — the FIXED snapshot pins the
+          // generation and the QUEUED retirement pins generation + status, so
+          // a concurrent settle/requeue in the gap misses the pin and the
+          // bounded loop re-decides from the fresh row. A decision that did
+          // not re-derive never touches the column (a re-settle cannot carry
+          // an unproven wait forward).
+          ...(reviewWaitRederivedHead !== null || reviewWaitRetiredHead !== null
+            ? { reviewWaitHeadSha: reviewWaitRederivedHead ?? reviewWaitRetiredHead }
+            : {}),
           ...metadataPatch(input),
         };
 
@@ -1069,6 +1132,10 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           // #1871: the head this decision RE-EARNED the review-owned wait at
           // (null: no re-derivation — the #940 reopen stands). Audit + note only.
           reviewWaitRederivedHead,
+          // #1871 review: the head this QUEUED decision RETIRED the row at
+          // (null: no retirement — the #25 sticky decision stands). Audit +
+          // note only.
+          reviewWaitRetiredHead,
           outcome: resolvedOutcome,
           isNewLedgerTransition,
           assignedEvidenceSequence,
@@ -1117,8 +1184,13 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           // after the transfer commits: the transfer's write bumps the
           // generation atomically with the marker, so the generation pin turns
           // the stale write into a miss and the re-decide sees the marker.
+          // #1871 review: a QUEUED retirement pins too — a concurrent transfer
+          // that keeps the row QUEUED still bumps the generation, and the
+          // retirement must never land after it.
           pinnedGeneration:
-            snapshot.status !== "QUEUED" || type === "REBASE" ? (snapshot.generation ?? null) : null,
+            snapshot.status !== "QUEUED" || type === "REBASE" || reviewWaitRetiredHead !== null
+              ? (snapshot.generation ?? null)
+              : null,
           // #1675 review: the conflict decision's full read-set pins. `status`
           // covers the transfer's bounded-exhaustion PARK (no generation bump)
           // and any disposition landing in the gap — a stale replay computed
@@ -1129,6 +1201,12 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           // that consumes them.
           pinnedConflictStatus: type === "REBASE" ? snapshot.status : null,
           pinnedEpisodeId: type === "REBASE" ? (snapshot.rebaseEpisodeId ?? null) : null,
+          // #1871 review: the QUEUED-side retirement settles a dispatchable
+          // row, and a concurrent settlement flips the status WITHOUT bumping
+          // the generation — pin the status too (the generation pin above
+          // catches the writers that DO bump it), so a stale retirement misses
+          // and the bounded loop re-decides from the fresh row.
+          pinnedReviewRetireStatus: reviewWaitRetiredHead !== null ? snapshot.status : null,
         };
       };
 
@@ -1156,14 +1234,16 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           rowSnapshot.type === "REBASE" && rowSnapshot.conflictState === "CONFLICTING";
         // #1871: the re-derivation's recorded-evidence read — ONLY when the
         // pre-transaction forge read fired for this observation AND the
-        // snapshot still matches its gate (FIXED, no wait recorded at the
-        // observed head). A snapshot that moved off that shape needs no rows:
-        // the decision no longer re-derives, and the null fails the proof
-        // closed instead of deciding against an unread set.
+        // snapshot still matches its gate (FIXED, or QUEUED review-feedback
+        // work, with no wait recorded at the observed head). A snapshot that
+        // moved off that shape needs no rows: the decision no longer
+        // re-derives, and the null fails the proof closed instead of deciding
+        // against an unread set.
         const reviewWaitRows =
           reviewWaitRederivationState !== null &&
           reobservedHead !== null &&
-          rowSnapshot.status === "FIXED" &&
+          (rowSnapshot.status === "FIXED" ||
+            (rowSnapshot.status === "QUEUED" && rowSnapshot.type === "REVIEW_FEEDBACK")) &&
           rowSnapshot.reviewWaitHeadSha !== reobservedHead
             ? await readRecordedReviewEvidenceRows(tx, existing.id)
             : null;
@@ -1203,13 +1283,15 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         decided.pinnedEvidenceSequence !== null ||
         decided.pinnedGeneration !== null ||
         decided.pinnedConflictStatus !== null ||
-        decided.pinnedEpisodeId !== null
+        decided.pinnedEpisodeId !== null ||
+        decided.pinnedReviewRetireStatus !== null
       ) {
         let pinnedKeys: string[] | null = decided.pinnedKeys;
         let pinnedEvidenceSequence: number | null = decided.pinnedEvidenceSequence;
         let pinnedGeneration: number | null = decided.pinnedGeneration;
         let pinnedConflictStatus: string | null = decided.pinnedConflictStatus;
         let pinnedEpisodeId: string | null = decided.pinnedEpisodeId;
+        let pinnedReviewRetireStatus: string | null = decided.pinnedReviewRetireStatus;
         for (let i = 0; i < maxPinnedEnqueueWrites; i += 1) {
           const { count } = await tx.prFixQueueItem.updateMany({
             where: {
@@ -1217,6 +1299,10 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
               ...(pinnedKeys !== null ? { postDispatchEvidenceKeys: { equals: pinnedKeys } } : {}),
               ...(pinnedEvidenceSequence !== null ? { evidenceSequence: pinnedEvidenceSequence } : {}),
               ...(pinnedGeneration !== null ? { generation: pinnedGeneration } : {}),
+              // #1871 review: the retirement's status pin — a concurrent
+              // settle that flips the status without a generation bump misses
+              // it and the loop re-decides from the fresh row.
+              ...(pinnedReviewRetireStatus !== null ? { status: pinnedReviewRetireStatus } : {}),
               // #1675 review: the conflict decision's read-set pins (status
               // covers dispositions that land without a generation bump; the
               // episode id pins the marker the no-bounce gate compared).
@@ -1267,6 +1353,7 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           pinnedGeneration = decided.pinnedGeneration;
           pinnedConflictStatus = decided.pinnedConflictStatus;
           pinnedEpisodeId = decided.pinnedEpisodeId;
+          pinnedReviewRetireStatus = decided.pinnedReviewRetireStatus;
         }
         if (updated === undefined) {
           // #1675 review: a REBASE conflict decision that would WRITE the
@@ -1378,6 +1465,12 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // derivation fired ON the would-be reopen, but the row stayed FIXED.
         historyData.note =
           describeReviewWaitRederivation(decided.reviewWaitRederivedHead) ?? undefined;
+      } else if (decided.reviewWaitRetiredHead) {
+        // #1871 review: the audit trail must say the dispatchable row was
+        // RETIRED — otherwise a QUEUED→FIXED flip on a replay looks like it
+        // silently skipped the hand-out.
+        historyData.note =
+          describeReviewWaitRetirement(decided.reviewWaitRetiredHead) ?? undefined;
       } else if (decided.reopenFixStale) {
         // #1871: the note names which arm reopened — the untrusted tombstone
         // (review evidence on a head that moved past the attempt baseline with

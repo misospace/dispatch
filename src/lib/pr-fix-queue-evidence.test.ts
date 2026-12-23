@@ -1646,4 +1646,135 @@ describe("addressed review feedback and the review-owned wait (#1871)", () => {
     expect(reopened.status).toBe("QUEUED");
     expect(reopened.generation).toBe(2);
   });
+
+  // The QUEUED-side gap: the #940 net can reopen a FIXED row BEFORE the
+  // approval arrives. The reopened row is dispatchable, and a later approval
+  // had no path back to it — the #940 net and the FIXED-side re-derivation
+  // both key on FIXED, and repeat known evidence on a QUEUED row is #25-
+  // sticky. The next re-observation after the approval RETIRES the row on the
+  // same guarded write (settle FIXED + record the wait) instead of handing the
+  // addressed feedback out again.
+  it("the #940 net reopened the row BEFORE the approval arrived: the next re-observation RETIRES the dispatchable row instead of handing it out again (#1871)", async () => {
+    const client = makeFake();
+    await enqueuePrFixItem(client, baseInput); // r1 @ aaa1, attemptHeadSha aaa1
+    dispatchStamp(client, 1);
+    // The worker publishes the candidate: sync re-observes the SAME review at
+    // the new head (known, sticky — no post-dispatch entry).
+    await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+    headShaMock.current = "bbb2";
+    // The settle runs BEFORE the reviewer's approval lands: FIXED, no record.
+    reviewWaitStateMock.current = null;
+    const fixed = settled(
+      await markPrFixItem(client, { repo: "acme/widgets", pr: 7, status: "FIXED", expectedGeneration: 1 } as any),
+    );
+    expect(fixed.reviewWaitHeadSha).toBeNull();
+
+    // The next sync re-detection BEFORE the approval: the #940 net reopens —
+    // the row is QUEUED again (fresh attempt) and dispatchable.
+    const reopened = await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+    expect(reopened.status).toBe("QUEUED");
+    expect(reopened.generation).toBe(2);
+    expect(reopened.reviewWaitHeadSha ?? null).toBeNull();
+
+    // The reviewer's approval now lands at the candidate head (green CI).
+    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: true, checkStatus: "green" };
+
+    // The next sync re-detection of the SAME known review: the acceptance
+    // proof now holds, so the dispatchable row RETIRES — FIXED + the wait
+    // record on the same guarded write; the generation and attempt count do
+    // not move, and the audit note names the retirement.
+    const retired = await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+    expect(retired.status).toBe("FIXED");
+    expect(retired.generation).toBe(2);
+    expect(retired.fixAttempts).toBe(2);
+    expect(retired.reviewWaitHeadSha).toBe("bbb2");
+    expect(client.history.at(-1).note ?? "").toContain("Retired dispatchable review-feedback row");
+
+    // The recorded wait now names the observed head: further re-detections are
+    // trusted tombstones — still FIXED, no stagnation, no hand-out.
+    for (let i = 0; i < 3; i++) {
+      const again = await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+      expect(again.status).toBe("FIXED");
+      expect(again.generation).toBe(2);
+      expect(again.stagnationCount ?? 0).toBe(0);
+    }
+  });
+
+  it("the QUEUED-side retirement fails closed when the approval is at a DIFFERENT head: the row stays dispatchable (#1871)", async () => {
+    const client = makeFake();
+    await enqueuePrFixItem(client, baseInput); // r1 @ aaa1
+    dispatchStamp(client, 1);
+    await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+    headShaMock.current = "bbb2";
+    reviewWaitStateMock.current = null;
+    settled(
+      await markPrFixItem(client, { repo: "acme/widgets", pr: 7, status: "FIXED", expectedGeneration: 1 } as any),
+    );
+    const reopened = await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+    expect(reopened.status).toBe("QUEUED");
+    expect(reopened.generation).toBe(2);
+    // The approval stands at a DIFFERENT head than the observed one: the proof
+    // cannot certify the observed head, so the row stays dispatchable.
+    reviewWaitStateMock.current = { headSha: "ccc9", approvalAtHead: true, checkStatus: "green" };
+    const replay = await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+    expect(replay.status).toBe("QUEUED");
+    expect(replay.generation).toBe(2);
+    expect(replay.reviewWaitHeadSha ?? null).toBeNull();
+  });
+
+  it("the QUEUED-side retirement retires REPLAYS only: a NEW version of the known evidence stays dispatchable even under an approval (#1871)", async () => {
+    const client = makeFake();
+    await enqueuePrFixItem(client, baseInput); // r1 @ aaa1
+    dispatchStamp(client, 1);
+    await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+    headShaMock.current = "bbb2";
+    reviewWaitStateMock.current = null;
+    settled(
+      await markPrFixItem(client, { repo: "acme/widgets", pr: 7, status: "FIXED", expectedGeneration: 1 } as any),
+    );
+    const reopened = await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+    expect(reopened.status).toBe("QUEUED");
+    expect(reopened.generation).toBe(2);
+    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: true, checkStatus: "green" };
+    // A NEW version of the same identity is new evidence, not a replay: the
+    // retirement does not touch it, and the row stays dispatchable for it.
+    const replay = await enqueuePrFixItem(
+      client,
+      { ...baseInput, ...reviewEvidence("r1", { evidenceVersion: "state=changes_requested|commit=bbb2" }), headSha: "bbb2" },
+    );
+    expect(replay.status).toBe("QUEUED");
+    expect(replay.generation).toBe(2);
+    expect(replay.reviewWaitHeadSha ?? null).toBeNull();
+  });
+
+  it("the QUEUED-side retirement is scoped to review-feedback rows: a CI row under an approval stays dispatchable (#1871)", async () => {
+    const client = makeFake();
+    await enqueuePrFixItem(client, {
+      repo: "acme/widgets",
+      pr: 7,
+      lane: "NORMAL",
+      type: "CI_FAILURE",
+      reason: "CI failed",
+      feedback: "fix the failing check",
+      headSha: "aaa1",
+      ...reviewEvidence("r1"),
+    } as any);
+    headShaMock.current = "aaa1";
+    // An approval stands — but CI and mechanical recovery stay independent of
+    // reviewer approval: the retirement probe never fires for a CI row.
+    reviewWaitStateMock.current = { headSha: "aaa1", approvalAtHead: true, checkStatus: "green" };
+    const replay = await enqueuePrFixItem(client, {
+      repo: "acme/widgets",
+      pr: 7,
+      lane: "NORMAL",
+      type: "CI_FAILURE",
+      reason: "CI failed",
+      feedback: "fix the failing check",
+      headSha: "aaa1",
+      ...reviewEvidence("r1"),
+    } as any);
+    expect(replay.status).toBe("QUEUED");
+    expect(replay.generation).toBe(1);
+    expect(replay.reviewWaitHeadSha ?? null).toBeNull();
+  });
 });

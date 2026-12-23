@@ -436,6 +436,8 @@ export function reviewWaitRecordHead(
 
 /** One recorded review-feedback ledger row as the re-derivation reads it (#1871). */
 export interface RecordedReviewEvidenceRow {
+  /** The ledger identity (the evidence key) the row records. */
+  identity: string;
   kind: string;
   /** The head the observation recorded, or null when it never recorded one. */
   headSha: string | null;
@@ -464,6 +466,7 @@ export async function readRecordedReviewEvidenceRows(
       REVIEW_OR_COMMENT_EVENT_TYPES.has(String(row.kind ?? "").trim().toLowerCase()),
     )
     .map((row: any) => ({
+      identity: String(row.identity),
       kind: String(row.kind ?? ""),
       headSha: row.headSha == null ? null : String(row.headSha),
       // Only an explicit false clears: a missing flag reads as actionable.
@@ -552,6 +555,18 @@ export function reviewWaitRederivationHead(
 export function describeReviewWaitRederivation(head: string | null): string | null {
   if (!head) return null;
   return `Re-derived review-owned wait (#1871): the re-detected review evidence is a replay of the recorded version, and the authoritative read now shows an approval at head ${head} standing as the effective disposition with proven-green CI and no recorded feedback naming it. The FIXED tombstone re-earns the wait at this head (reviewWaitHeadSha=${head}), so the addressed feedback does not re-dispatch while re-review is pending; a genuinely new finding, a failing check, a changes-request at the head, or a head move past the record reopens work.`;
+}
+
+/**
+ * #1871 review: the deterministic audit reason for an enqueue that RETIRED a
+ * dispatchable review-feedback row on the re-derivation proof — the #940 net
+ * reopened the row before the approval arrived, and the approval now stands at
+ * the observed head. Null when no retirement happened. Pure: mirrors the
+ * re-derivation proof, no reads.
+ */
+export function describeReviewWaitRetirement(head: string | null): string | null {
+  if (!head) return null;
+  return `Retired dispatchable review-feedback row (#1871): the row was reopened before the approval arrived; the authoritative read now shows an approval at head ${head} standing as the effective disposition with proven-green CI and no recorded feedback naming it. The row settles FIXED and records the wait (reviewWaitHeadSha=${head}) on the same guarded write, so the addressed feedback is never handed out again while re-review is pending; a genuinely new finding, a failing check, a changes-request at the head, or a head move past the record reopens work.`;
 }
 
 /**
