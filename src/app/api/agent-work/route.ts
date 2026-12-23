@@ -21,6 +21,7 @@ import {
   applyEscalationHandoffInvalidationPlan,
   EscalationHandoffInvalidationWriteError,
   planEscalationHandoffInvalidation,
+  reconcileEscalationHandoffInvalidation,
   stampEscalationHandoffReportRevocation,
   type EscalationHandoffClient,
   type EscalationHandoffInvalidationPlan,
@@ -922,14 +923,29 @@ async function reassignAgentWork(body: Record<string, unknown>) {
               });
             } catch (error) {
               // The region FAILED (a GitHub error, a revocation that could
-              // not be recorded, or another statement error) and rolled
-              // back — no revocation landed, no label add happened. The
-              // new owner's lease receipt was minted BEFORE the add, so it
-              // must not survive the failure: a lease with no `agent/*`
-              // label on the issue blocks every other agent's claim with a
-              // 409 until it expires, and the new owner never got the
-              // claim. The cleanup runs OUTSIDE the fenced region.
+              // not be recorded, or another statement error). The new owner's
+              // lease receipt was minted BEFORE the add, so it must not
+              // survive the failure: a lease with no `agent/*` label on the
+              // issue blocks every other agent's claim with a 409 until it
+              // expires, and the new owner never got the claim. The cleanup
+              // runs OUTSIDE the fenced region.
               await deleteMintedReceipt();
+              // #1918 review: a non-typed failure is AMBIGUOUS — the add may
+              // have landed server-side before a GitHub error or a failed
+              // COMMIT rolled the revocation back. Reconcile against the
+              // live labels: when the new owner's label is live, record the
+              // revocation durably so a keyed report replay cannot reinstall
+              // the old destination over the hand-over. The typed refusal
+              // aborted the region before the add, so it needs no
+              // reconciliation.
+              if (!(error instanceof EscalationHandoffInvalidationWriteError)) {
+                await reconcileEscalationHandoffInvalidation(
+                  prisma as unknown as EscalationHandoffClient,
+                  invalidationPlan,
+                  () => getLiveIssueLabels(repoFullName, issueNumber),
+                  newAgentLabel,
+                );
+              }
               throw error;
             }
           })();

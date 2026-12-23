@@ -922,4 +922,27 @@ describe("POST /api/issues/actions — the escalation hand-off", () => {
       }),
     );
   });
+
+  it("records the revocation when the failed label write left the assignment live", async () => {
+    // #1918 review: the region failure is AMBIGUOUS — the PUT may have
+    // landed server-side before the error. The reconciliation re-reads
+    // the live labels; the assigned label is live, so the planned
+    // revocation is recorded durably (second update call) and a keyed
+    // report replay cannot reinstall the old destination over it.
+    mocks.escalationHandoffFindUnique.mockResolvedValue({
+      id: "handoff-1",
+      issueId: "issue-1",
+      identity: "esc-identity",
+      state: "pending",
+      consumedAt: null,
+    });
+    mocks.updateIssueLabels.mockRejectedValue(new Error("github is down"));
+    mocks.getLiveIssueLabels.mockResolvedValue(["status/backlog", "type/feature", "agent/worker"]);
+
+    const res = await postRequest(makePayload({ value: "agent/worker" }));
+
+    expect(res.status).toBe(500);
+    expect(mocks.escalationHandoffUpdate).toHaveBeenCalledTimes(2);
+    expect(mocks.updateIssue).not.toHaveBeenCalled();
+  });
 });

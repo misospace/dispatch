@@ -989,7 +989,8 @@ describe("POST /api/agent-work", () => {
         // region — a failed add rolls the revocation back (the transaction's
         // contract). The route pins: 500, the revocation applied inside the
         // region before the add, no cache mirror, and the minted receipt
-        // dropped so the retry converges.
+        // dropped so the retry converges. The live labels prove the add
+        // never landed, so no reconciliation fires.
         agentWork.findUnique.mockResolvedValueOnce(reassignWorkRow());
         escalationHandoff.findUnique.mockResolvedValue({
           id: "handoff-1",
@@ -1015,6 +1016,35 @@ describe("POST /api/agent-work", () => {
         expect(lease.deleteMany).toHaveBeenCalledWith({
           where: { id: "lease-1", claimToken: "tok-1", renewedAt: new Date(0) },
         });
+      });
+
+      it("records the revocation when the failed label add left the new owner live", async () => {
+        // #1918 review: the region failure is AMBIGUOUS — the add may have
+        // landed server-side before the error. The reconciliation re-reads
+        // the live labels; the new owner's label is live, so the planned
+        // revocation is recorded durably (second update call) and a keyed
+        // report replay cannot reinstall the old destination over the
+        // hand-over.
+        agentWork.findUnique.mockResolvedValueOnce(reassignWorkRow());
+        escalationHandoff.findUnique.mockResolvedValue({
+          id: "handoff-1",
+          issueId: "issue-1",
+          identity: "esc-identity",
+          state: "pending",
+          consumedAt: null,
+        });
+        mockAddIssueLabel.mockRejectedValue(new Error("github is down"));
+        mockGetLiveIssueLabels.mockResolvedValue(["agent/new-agent", "status/in-progress"]);
+
+        const res = await makePostRequest({
+          action: "reassign",
+          workId: "work-1",
+          newAgentName: "new-agent",
+        });
+
+        expect(res.status).toBe(500);
+        expect(escalationHandoff.update).toHaveBeenCalledTimes(2);
+        expect(prisma.issue.update).not.toHaveBeenCalled();
       });
     });
 

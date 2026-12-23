@@ -24,6 +24,7 @@ import {
   markEscalationHandoffConsumed,
   planEscalationHandoffInvalidation,
   readEscalationHandoff,
+  reconcileEscalationHandoffInvalidation,
   stampEscalationHandoffReportRevocation,
   type EscalationHandoffClient,
   type EscalationHandoffInvalidationPlan,
@@ -554,11 +555,23 @@ export async function POST(request: Request) {
           return true;
         });
       } catch (error) {
-        // The region rolled back: no revocation landed and no label add
-        // happened. Refuse the claim; the hand-off is untouched for retry.
+        // The typed refusal rolled back cleanly: the region aborted before
+        // the add, so nothing landed — refuse the claim, hand-off untouched.
         if (error instanceof EscalationHandoffInvalidationWriteError) {
           return await invalidationRefused(lease);
         }
+        // #1918 review: any other region failure is AMBIGUOUS — the add may
+        // have landed server-side before a GitHub error or a failed COMMIT
+        // rolled the revocation back. Reconcile against the live labels:
+        // when the claimant's label is live, record the revocation durably
+        // so a keyed report replay cannot reinstall the old destination
+        // over the claim.
+        await reconcileEscalationHandoffInvalidation(
+          prisma as unknown as EscalationHandoffClient,
+          invalidationPlan,
+          () => getLiveIssueLabels(repoFullName, issueNumber),
+          agentLabel,
+        );
         throw error;
       }
       if (added.status === "guard-lost") {

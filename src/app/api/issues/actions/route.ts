@@ -13,6 +13,7 @@ import {
   applyEscalationHandoffInvalidationPlan,
   EscalationHandoffInvalidationWriteError,
   planEscalationHandoffInvalidation,
+  reconcileEscalationHandoffInvalidation,
   stampEscalationHandoffReportRevocation,
   type EscalationHandoffClient,
   type EscalationHandoffInvalidationPlan,
@@ -251,13 +252,25 @@ export async function POST(request: Request) {
           return true;
         });
       } catch (error) {
-        // The region rolled back: no revocation landed and no label write
-        // happened, so there is nothing to undo — refuse the assignment.
+        // The typed refusal rolled back cleanly: the region aborted before
+        // the PUT, so nothing landed — refuse the assignment.
         if (error instanceof EscalationHandoffInvalidationWriteError) {
           return await refuseInvalidation(
             "Assignment refused: the escalation hand-off invalidation could not be recorded inside the fenced write",
           );
         }
+        // #1918 review: any other region failure is AMBIGUOUS — the PUT may
+        // have landed server-side before a GitHub error or a failed COMMIT
+        // rolled the revocation back. Reconcile against the live labels:
+        // when the assigned label is live, record the revocation durably so
+        // a keyed report replay cannot reinstall the old destination over
+        // the assignment.
+        await reconcileEscalationHandoffInvalidation(
+          prisma as unknown as EscalationHandoffClient,
+          invalidationPlan,
+          () => getLiveIssueLabels(repoFullName, issueNumber),
+          payload.value,
+        );
         throw error;
       }
       if (written.status === "guard-lost") {

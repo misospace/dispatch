@@ -1954,7 +1954,36 @@ describe("POST /api/issues/claim — the escalation hand-off (#1917)", () => {
     // failed add rolls the revocation back (the transaction's contract).
     // The route pins: 5xx, no cache write, the revocation applied inside the
     // region before the add, and the minted lease kept — the resumable claim
-    // path repairs it, unlike a clean refusal.
+    // path repairs it, unlike a clean refusal. The live labels prove the add
+    // never landed, so no reconciliation fires.
+    mocks.escalationHandoffFindUnique.mockResolvedValue({
+      id: "handoff-1",
+      issueId: "issue-1",
+      identity: "esc-identity",
+      state: "pending",
+      consumedAt: null,
+      updatedAt: new Date("2026-12-01T00:00:00.000Z"),
+    });
+    mocks.addIssueLabel.mockRejectedValue(new Error("github is down"));
+    mocks.getLiveIssueLabels.mockResolvedValue(["status/ready"]);
+
+    const res = await POST(makeRequest());
+
+    expect(res.status).toBe(500);
+    expect(mocks.escalationHandoffUpdate).toHaveBeenCalledTimes(1);
+    expect(mocks.escalationHandoffUpdate.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.addIssueLabel.mock.invocationCallOrder[0],
+    );
+    expect(mocks.updateIssue).not.toHaveBeenCalled();
+    expect(mocks.leaseDeleteMany).not.toHaveBeenCalled();
+  });
+
+  it("records the revocation when the failed label add left the claimant live", async () => {
+    // #1918 review: the region failure is AMBIGUOUS — the add may have
+    // landed server-side before the error. The reconciliation re-reads the
+    // live labels; the claimant's label is live, so the planned revocation
+    // is recorded durably (second update call) and a keyed report replay
+    // cannot reinstall the old destination over the claim.
     mocks.escalationHandoffFindUnique.mockResolvedValue({
       id: "handoff-1",
       issueId: "issue-1",
@@ -1968,11 +1997,7 @@ describe("POST /api/issues/claim — the escalation hand-off (#1917)", () => {
     const res = await POST(makeRequest());
 
     expect(res.status).toBe(500);
-    expect(mocks.escalationHandoffUpdate).toHaveBeenCalledTimes(1);
-    expect(mocks.escalationHandoffUpdate.mock.invocationCallOrder[0]).toBeLessThan(
-      mocks.addIssueLabel.mock.invocationCallOrder[0],
-    );
+    expect(mocks.escalationHandoffUpdate).toHaveBeenCalledTimes(2);
     expect(mocks.updateIssue).not.toHaveBeenCalled();
-    expect(mocks.leaseDeleteMany).not.toHaveBeenCalled();
   });
 });

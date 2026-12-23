@@ -372,6 +372,41 @@ export async function stampEscalationHandoffReportRevocation(
   }
 }
 
+/**
+ * Reconciles a failed fenced ownership write whose remote effect may have
+ * landed: GitHub is not part of the region's transaction, so a failed PUT or
+ * a failed COMMIT can leave the intended assignment live on GitHub while the
+ * planned revocation rolled back. When the intended owner's label is live,
+ * record the revocation durably so a keyed report replay sees the revoked row
+ * and refuses instead of reinstalling the old destination. Best-effort by
+ * contract: every failure path leaves the operator retry to converge.
+ */
+export async function reconcileEscalationHandoffInvalidation(
+  client: EscalationHandoffClient | null | undefined,
+  plan: EscalationHandoffInvalidationPlan,
+  readLiveLabels: () => Promise<string[]>,
+  intendedOwnerLabel: string,
+): Promise<void> {
+  if (plan.kind !== "revoke") return;
+  let liveLabels: string[];
+  try {
+    liveLabels = await readLiveLabels();
+  } catch (error) {
+    console.warn(
+      `[escalation-outcome] could not reconcile the hand-off revocation for ${plan.row.issueId} after a failed ownership write: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return;
+  }
+  if (!liveLabels.includes(intendedOwnerLabel)) return;
+  const applied = await applyEscalationHandoffInvalidationPlan(client, plan);
+  if (applied === "revoked") {
+    console.warn(
+      `[escalation-outcome] recorded the hand-off revocation for ${plan.row.issueId} after a failed ownership write left the intended assignment live`,
+    );
+    await stampEscalationHandoffReportRevocation(client, plan.row);
+  }
+}
+
 export async function invalidateEscalationHandoffOnAssignmentChange(
   client: EscalationHandoffClient | null | undefined,
   input: InvalidationInput,

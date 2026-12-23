@@ -7,6 +7,7 @@ import {
   invalidateEscalationHandoffOnAssignmentChange,
   markEscalationHandoffConsumed,
   planEscalationHandoffInvalidation,
+  reconcileEscalationHandoffInvalidation,
   sameEscalationBrief,
   stampEscalationHandoffReportRevocation,
   toEscalationHandoffTransport,
@@ -408,6 +409,86 @@ describe("invalidation plan/apply split (#1918 review)", () => {
     const failingStore = client(row());
     failingStore.agentReportDedupe.updateMany.mockRejectedValue(new Error("database is down"));
     await expect(stampEscalationHandoffReportRevocation(failingStore, row())).resolves.toBeUndefined();
+    warnSpy.mockRestore();
+  });
+});
+
+describe("reconcileEscalationHandoffInvalidation (#1918 review)", () => {
+  const revokePlan = () => ({ kind: "revoke", row: row(), fenceVersion: false }) as const;
+
+  it("records the revocation when the intended owner label is live", async () => {
+    // A failed region may have landed the remote write while the revocation
+    // rolled back: the live intended assignment proves it, so the
+    // revocation is recorded durably and the report retry is stamped.
+    const current = row();
+    const store = client(current);
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await reconcileEscalationHandoffInvalidation(
+      store,
+      { kind: "revoke", row: current, fenceVersion: false },
+      async () => ["agent/gamma", "status/ready"],
+      "agent/gamma",
+    );
+
+    expect(store.escalationHandoff.update).toHaveBeenCalledWith({
+      where: { id: current.id },
+      data: { state: ESCALATION_HANDOFF_REVOKED },
+    });
+    expect(store.agentReportDedupe.updateMany).toHaveBeenCalledTimes(1);
+    expect(warnSpy).toHaveBeenCalled();
+    warnSpy.mockRestore();
+  });
+
+  it("does nothing when the intended owner label is absent", async () => {
+    // The remote write never landed (or a later writer replaced it): the
+    // hand-off stays as-is and the operator retry converges.
+    const store = client(row());
+
+    await reconcileEscalationHandoffInvalidation(
+      store,
+      revokePlan(),
+      async () => ["status/ready"],
+      "agent/gamma",
+    );
+
+    expect(store.escalationHandoff.update).not.toHaveBeenCalled();
+    expect(store.agentReportDedupe.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("skips plans that are not revocations without reading", async () => {
+    const store = client(row());
+    const readLiveLabels = vi.fn(async () => ["agent/gamma"]);
+
+    await reconcileEscalationHandoffInvalidation(store, { kind: "not-applicable" }, readLiveLabels, "agent/gamma");
+    await reconcileEscalationHandoffInvalidation(store, { kind: "failed" }, readLiveLabels, "agent/gamma");
+
+    expect(readLiveLabels).not.toHaveBeenCalled();
+    expect(store.escalationHandoff.update).not.toHaveBeenCalled();
+  });
+
+  it("tolerates a read failure and an apply failure", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const readStore = client(row());
+    await expect(
+      reconcileEscalationHandoffInvalidation(
+        readStore,
+        revokePlan(),
+        async () => {
+          throw new Error("github is down");
+        },
+        "agent/gamma",
+      ),
+    ).resolves.toBeUndefined();
+    expect(readStore.escalationHandoff.update).not.toHaveBeenCalled();
+
+    const applyStore = client(row());
+    applyStore.escalationHandoff.update.mockRejectedValue(new Error("database is down"));
+    await expect(
+      reconcileEscalationHandoffInvalidation(applyStore, revokePlan(), async () => ["agent/gamma"], "agent/gamma"),
+    ).resolves.toBeUndefined();
+    expect(applyStore.agentReportDedupe.updateMany).not.toHaveBeenCalled();
     warnSpy.mockRestore();
   });
 });
