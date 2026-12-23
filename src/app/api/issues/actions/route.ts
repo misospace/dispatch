@@ -5,10 +5,19 @@ import { updateIssueLabels } from "@/lib/github";
 import { analyzeAssignmentConflict, buildNewLabels } from "@/lib/assignment-conflicts";
 import { getLiveIssueLabels } from "@/lib/claim-gate";
 import { supersedeOwnershipReleaseIntent } from "@/lib/ownership-reconciliation";
-import { withIssueMutationGuard } from "@/lib/issue-mutation-guard";
+import { withIssueMutationGuard, type FencedRemoteWriteResult } from "@/lib/issue-mutation-guard";
 import { AGENT_PREFIX, OWNER_PREFIX } from "@/types";
 import { authorizeRequest, getAuthorizedActor, authErrorResponse } from "@/lib/auth";
 import { enforceRateLimit } from "@/lib/rate-limit";
+import {
+  applyEscalationHandoffInvalidationPlan,
+  EscalationHandoffInvalidationWriteError,
+  planEscalationHandoffInvalidation,
+  reconcileEscalationHandoffInvalidation,
+  stampEscalationHandoffReportRevocation,
+  type EscalationHandoffClient,
+  type EscalationHandoffInvalidationPlan,
+} from "@/lib/escalation-handoff";
 
 // 30 requests / 10s: this route writes live GitHub labels, so bursts stay tight
 // — the same ceiling the other agent-facing mutation routes use (status, claim).
@@ -118,12 +127,62 @@ export async function POST(request: Request) {
 
       const currentLabels = liveLabels;
 
-      // §8.7 exemption: a direct operator/pipeline agent assignment supersedes
-      // a pending reconciler release intent (audited) rather than racing its
-      // Phase-B delete — the explicit human/pipeline choice converges the
-      // label state, the abandoned reconciler's intent does not. assign_owner
-      // does not touch agent labels and must not cancel a pending release.
+      // #1918 review: the revocation and the label write are ONE unit. The
+      // plan (read + decision) runs here, before any write lands; a plan
+      // that cannot be made refuses the assignment with nothing written, and
+      // the operator retries against the untouched hand-off. The revocation
+      // itself is applied inside the fenced region below, on the region's
+      // transaction client, so it commits atomically with the label PUT: a
+      // failed PUT rolls the revocation back and a lost guard never applies
+      // it, so a failed assignment cannot silently discard the hand-off.
+      const refuseInvalidation = async (
+        errorMessage: string,
+      ): Promise<{ complete: boolean; value: Response }> => {
+        try {
+          await prisma.auditLog.create({
+            data: {
+              actor: auditActor,
+              action: payload.action,
+              repoFullName,
+              issueNumber,
+              issueId,
+              beforeLabels: currentLabels,
+              afterLabels: [],
+              success: false,
+              errorMessage,
+            },
+          });
+        } catch {
+          // Audit log failure should not mask the real error
+        }
+        return {
+          complete: true,
+          value: errorResponse(
+            "Escalation hand-off invalidation failed; the assignment was not applied — retry shortly",
+            409,
+          ),
+        };
+      };
+      let invalidationPlan: EscalationHandoffInvalidationPlan = { kind: "not-applicable" };
       if (payload.action === "assign_agent") {
+        invalidationPlan = await planEscalationHandoffInvalidation(
+          prisma as unknown as EscalationHandoffClient,
+          {
+            issueId,
+            grantedAgentName: payload.value.slice(AGENT_PREFIX.length),
+          },
+        );
+        if (invalidationPlan.kind === "failed") {
+          return await refuseInvalidation(
+            "Assignment refused: the escalation hand-off invalidation could not be read",
+          );
+        }
+        // §8.7 exemption: a direct operator/pipeline agent assignment
+        // supersedes a pending reconciler release intent (audited) rather
+        // than racing its Phase-B delete — the explicit human/pipeline
+        // choice converges the label state, the abandoned reconciler's
+        // intent does not. (assign_owner does not touch agent labels, so
+        // the gate below excludes it.)
         await supersedeOwnershipReleaseIntent({
           issueId,
           actor: auditActor,
@@ -174,13 +233,56 @@ export async function POST(request: Request) {
       // (This says nothing about GitHub's own lack of a label CAS: the fence
       // closes the "the guard was stolen under me" hole, not the "another
       // writer changed the labels concurrently" one.)
-      const written = await runFencedRemoteWrite(async () => {
-        // Update GitHub labels atomically via updateIssueLabels (replaces all)
-        await updateIssueLabels(repoFullName, issueNumber, newLabels);
-        return true;
-      });
+      //
+      // #1918 review: the planned hand-off revocation rides in the SAME
+      // region, before the PUT, on the region's transaction client — the
+      // revocation and the label write commit together or roll back together.
+      let written: FencedRemoteWriteResult<boolean>;
+      try {
+        written = await runFencedRemoteWrite(async (tx) => {
+          if (invalidationPlan.kind === "revoke") {
+            const applied = await applyEscalationHandoffInvalidationPlan(
+              tx as unknown as EscalationHandoffClient,
+              invalidationPlan,
+            );
+            if (applied !== "revoked") throw new EscalationHandoffInvalidationWriteError();
+          }
+          // Update GitHub labels atomically via updateIssueLabels (replaces all)
+          await updateIssueLabels(repoFullName, issueNumber, newLabels);
+          return true;
+        });
+      } catch (error) {
+        // The typed refusal rolled back cleanly: the region aborted before
+        // the PUT, so nothing landed — refuse the assignment.
+        if (error instanceof EscalationHandoffInvalidationWriteError) {
+          return await refuseInvalidation(
+            "Assignment refused: the escalation hand-off invalidation could not be recorded inside the fenced write",
+          );
+        }
+        // #1918 review: any other region failure is AMBIGUOUS — the PUT may
+        // have landed server-side before a GitHub error or a failed COMMIT
+        // rolled the revocation back. Reconcile against the live labels:
+        // when the assigned label is live, record the revocation durably so
+        // a keyed report replay cannot reinstall the old destination over
+        // the assignment.
+        await reconcileEscalationHandoffInvalidation(
+          prisma as unknown as EscalationHandoffClient,
+          invalidationPlan,
+          () => getLiveIssueLabels(repoFullName, issueNumber),
+          payload.value,
+        );
+        throw error;
+      }
       if (written.status === "guard-lost") {
         return await guardLost();
+      }
+      if (invalidationPlan.kind === "revoke") {
+        // Best-effort fast-path stamp for the report retry; the revoked row
+        // is authoritative either way.
+        await stampEscalationHandoffReportRevocation(
+          prisma as unknown as EscalationHandoffClient,
+          invalidationPlan.row,
+        );
       }
 
       // Update local cache

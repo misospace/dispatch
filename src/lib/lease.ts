@@ -494,3 +494,76 @@ export async function releaseAgentWorkByAgentAndIssue(agentName: string, issueId
 
   return active.length;
 }
+
+/**
+ * release ONLY the lease row an escalation transfer recorded as
+ * its original claim. The delete is CAS'd on the row id AND the claim token:
+ * a re-claimed row (fresh token, #1256) or a re-created row (fresh id) never
+ * matches, so a same-identity retry whose first attempt already released the
+ * claim can never delete a claim the destination acquired in between. A null
+ * `leaseId` (no live claim recorded) releases nothing.
+ */
+export async function releaseLeaseByRecordedClaim(
+  agentName: string,
+  issueId: string,
+  leaseId: string | null,
+  claimToken: string | null,
+): Promise<number> {
+  if (leaseId === null) return 0;
+  const now = new Date();
+  const result = await prisma.lease.deleteMany({
+    where: {
+      id: leaseId,
+      agentName,
+      issueId,
+      claimToken: claimToken ?? null,
+      expiredAt: { gt: now },
+    },
+  });
+  return result.count;
+}
+
+/**
+ * release ONLY the AgentWork rows an escalation transfer
+ * recorded as its original claim. A later claim's fresh AgentWork rows keep
+ * their own ids and survive; only the recorded ids that are still active are
+ * marked RELEASED. An empty record releases nothing.
+ */
+export async function releaseAgentWorkByRecordedIds(
+  agentName: string,
+  issueId: string,
+  workIds: string[],
+): Promise<number> {
+  if (workIds.length === 0) return 0;
+  const now = new Date();
+  const active = await prisma.agentWork.findMany({
+    where: {
+      id: { in: workIds },
+      agentName,
+      issueId,
+      state: { in: ["CLAIMED", "IN_PROGRESS", "BLOCKED"] },
+    },
+    select: { id: true },
+  });
+
+  if (active.length === 0) return 0;
+
+  await prisma.$transaction(
+    active.map((w: any) =>
+      prisma.agentWork.update({
+        where: { id: w.id },
+        data: { state: "RELEASED", leaseExpiresAt: now },
+      })
+    )
+  );
+
+  await prisma.$transaction(
+    active.map((w: any) =>
+      prisma.agentWorkHistory.create({
+        data: { workId: w.id, action: "released_by_operator", summary: "Released by escalation transfer via recorded claim" },
+      })
+    )
+  );
+
+  return active.length;
+}

@@ -9,9 +9,14 @@ vi.mock("@/lib/issue-mutation-guard", () => ({
       // #1254: the fenced remote write is ATOMIC with the guard check — a
       // stolen guard means the forge function is NEVER called. `fencedGuardLost`
       // models the steal landing between the local re-check and the write.
+      // #1918 review: the region's transaction client carries the escalation
+      // hand-off delegate, so an in-region revocation reaches the same mock.
       runFencedRemoteWrite: async (fn: any) => {
         if (guardState.fencedGuardLost || !guardState.stillHolds) return { status: "guard-lost" };
-        return { status: "written", value: await fn(undefined) };
+        return {
+          status: "written",
+          value: await fn({ escalationHandoff: { update: mocks.escalationHandoffUpdate } }),
+        };
       },
     });
     return { status: result.complete ? "completed" : "retained", value: result.value };
@@ -42,6 +47,9 @@ const { mocks } = vi.hoisted(() => ({
     noPrConclusionDelete: vi.fn().mockResolvedValue({ id: "park-1" }),
     blockedExternalParkFindUnique: vi.fn().mockResolvedValue(null),
     blockedExternalParkDelete: vi.fn().mockResolvedValue({ id: "park-1" }),
+    escalationHandoffUpdateMany: vi.fn().mockResolvedValue({ count: 0 }),
+    escalationHandoffFindUnique: vi.fn().mockResolvedValue(null),
+    escalationHandoffUpdate: vi.fn().mockResolvedValue({}),
     transaction: vi.fn((arg: any) => {
       if (typeof arg === "function") {
         return Promise.resolve(
@@ -104,6 +112,15 @@ vi.mock("@/lib/prisma", () => ({
     blockedExternalPark: {
       findUnique: mocks.blockedExternalParkFindUnique,
       delete: mocks.blockedExternalParkDelete,
+    },
+    // #1917: the claim route marks an escalation hand-off consumed when the
+    // escalation identity acquires the claim.
+    // the claim route also records an assignment change against
+    // an unconsumed hand-off whose destination the claim did not authorize.
+    escalationHandoff: {
+      updateMany: mocks.escalationHandoffUpdateMany,
+      findUnique: mocks.escalationHandoffFindUnique,
+      update: mocks.escalationHandoffUpdate,
     },
     $transaction: mocks.transaction,
   },
@@ -1685,5 +1702,302 @@ describe("POST /api/issues/claim — repeated blocked-settlement park (#1562)", 
         }),
       }),
     });
+  });
+});
+
+describe("POST /api/issues/claim — the escalation hand-off (#1917)", () => {
+  const brief = {
+    target: "design-review-lane",
+    decisionNeeded: "Which schema owns retry policy?",
+    alternativesConsidered: ["Per call", "Per batch"],
+  };
+  const appliedHandoff = () => ({
+    id: "handoff-1",
+    issueId: "issue-1",
+    identity: "test-agent",
+    state: "applied",
+    consumedAt: null,
+    target: brief.target,
+    decisionNeeded: brief.decisionNeeded,
+    alternativesConsidered: brief.alternativesConsidered,
+    evidence: null,
+    workCompleted: null,
+    updatedAt: new Date("2026-12-01T00:00:00.000Z"),
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    guardState.resuming = false;
+    guardState.stillHolds = true;
+    guardState.fencedGuardLost = false;
+    resetRateLimits();
+    mocks.findUnique.mockResolvedValue({ id: "issue-1", state: "open", number: 42, repository: { fullName: "org/repo" }, labels: [] as string[] });
+    mocks.updateIssue.mockResolvedValue(undefined);
+    mocks.createAuditLog.mockResolvedValue({ id: "log-1" });
+    mocks.addIssueLabel.mockResolvedValue(undefined);
+    mocks.removeIssueLabel.mockResolvedValue(undefined);
+    mocks.leaseFindMany.mockResolvedValue([]);
+    mocks.leaseDeleteMany.mockResolvedValue({ count: 0 });
+    mocks.getLiveIssueLabels.mockResolvedValue(["agent/test-agent", "status/ready"]);
+    mocks.escalationHandoffUpdateMany.mockResolvedValue({ count: 1 });
+    mocks.escalationHandoffFindUnique.mockResolvedValue(null);
+    mocks.escalationHandoffUpdate.mockResolvedValue({});
+    mocks.findUnique.mockResolvedValue({ id: "issue-1", state: "open", number: 42, title: "Fix login redirect", body: "Steps to reproduce", repository: { fullName: "org/repo" }, labels: [] as string[] });
+    mocks.transaction.mockImplementation((arg: any) => {
+      if (typeof arg === "function") return Promise.resolve(arg({
+        issue: { update: mocks.updateIssue },
+        issueLifecycleEvent: { create: mocks.createLifecycleEvent, upsert: mocks.upsertLifecycleEvent },
+        agentWork: { update: mocks.agentWorkUpdate },
+        agentWorkHistory: { create: vi.fn().mockResolvedValue({}) },
+      }));
+      return Promise.all(arg.map((op: any) => op));
+    });
+  });
+
+  it("marks the hand-off consumed when the destination echoes its brief", async () => {
+    const current = appliedHandoff();
+    mocks.escalationHandoffFindUnique.mockResolvedValue(current);
+
+    const res = await POST(makeRequest({ escalationBrief: brief }));
+
+    expect(res.status).toBe(200);
+    expect(mocks.escalationHandoffUpdateMany).toHaveBeenCalledWith({
+      where: {
+        id: current.id,
+        issueId: "issue-1",
+        identity: "test-agent",
+        consumedAt: null,
+        state: "applied",
+        updatedAt: current.updatedAt,
+      },
+      data: { consumedAt: expect.any(Date) },
+    });
+  });
+
+  it("refuses a destination claim without the exact brief acknowledgment", async () => {
+    mocks.escalationHandoffFindUnique.mockResolvedValue(appliedHandoff());
+
+    const res = await POST(makeRequest());
+
+    expect(res.status).toBe(409);
+    expect(mocks.leaseCreate).not.toHaveBeenCalled();
+    expect(mocks.addIssueLabel).not.toHaveBeenCalled();
+    expect(mocks.escalationHandoffUpdateMany).not.toHaveBeenCalled();
+  });
+
+  it("refuses a destination claim with a different brief", async () => {
+    mocks.escalationHandoffFindUnique.mockResolvedValue(appliedHandoff());
+
+    const res = await POST(makeRequest({ escalationBrief: { ...brief, decisionNeeded: "Another question" } }));
+
+    expect(res.status).toBe(409);
+    expect(mocks.leaseCreate).not.toHaveBeenCalled();
+    expect(mocks.addIssueLabel).not.toHaveBeenCalled();
+  });
+
+  it("never fails the claim when the mark cannot be written", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mocks.escalationHandoffFindUnique.mockResolvedValue(appliedHandoff());
+    mocks.escalationHandoffUpdateMany.mockRejectedValue(new Error("database is down"));
+
+    const res = await POST(makeRequest({ escalationBrief: brief }));
+
+    expect(res.status).toBe(200);
+    expect(warnSpy).toHaveBeenCalled();
+    warnSpy.mockRestore();
+  });
+
+  it("records a foreign claim against an unconsumed hand-off", async () => {
+    // A claim by an agent other than the hand-off's destination identity
+    // takes the item away from the escalation it was authorized for, and the
+    // label snapshot the resume fence reads cannot tell that override from
+    // the transfer's own unfinished add: the change is recorded against the
+    // hand-off, so the brief stops and the report retry refuses instead of
+    // reinstalling the destination's labels over the claim.
+    mocks.escalationHandoffFindUnique.mockResolvedValue({
+      id: "handoff-1",
+      issueId: "issue-1",
+      identity: "esc-identity",
+      state: "pending",
+      consumedAt: null,
+      updatedAt: new Date("2026-12-01T00:00:00.000Z"),
+    });
+
+    const res = await POST(makeRequest());
+
+    expect(res.status).toBe(200);
+    expect(mocks.escalationHandoffUpdate).toHaveBeenCalledWith({
+      where: { id: "handoff-1", updatedAt: new Date("2026-12-01T00:00:00.000Z") },
+      data: { state: "revoked" },
+    });
+  });
+
+  it("refuses a claim when an active hand-off has no verifiable row version", async () => {
+    mocks.escalationHandoffFindUnique.mockResolvedValue({
+      id: "handoff-1",
+      issueId: "issue-1",
+      identity: "esc-identity",
+      state: "applied",
+      consumedAt: null,
+    });
+
+    const res = await POST(makeRequest());
+
+    expect(res.status).toBe(409);
+    expect(mocks.leaseCreate).not.toHaveBeenCalled();
+    expect(mocks.addIssueLabel).not.toHaveBeenCalled();
+    expect(mocks.escalationHandoffUpdate).not.toHaveBeenCalled();
+  });
+
+  it("refuses a destination claim while its transfer is still pending", async () => {
+    mocks.escalationHandoffFindUnique.mockResolvedValue({
+      id: "handoff-1",
+      issueId: "issue-1",
+      identity: "test-agent",
+      state: "pending",
+      consumedAt: null,
+      updatedAt: new Date("2026-12-01T00:00:00.000Z"),
+    });
+
+    const res = await POST(makeRequest());
+
+    expect(res.status).toBe(409);
+    expect(mocks.leaseCreate).not.toHaveBeenCalled();
+    expect(mocks.addIssueLabel).not.toHaveBeenCalled();
+  });
+
+  it("does not record the destination's own acknowledged claim", async () => {
+    mocks.escalationHandoffFindUnique.mockResolvedValue(appliedHandoff());
+
+    const res = await POST(makeRequest({ escalationBrief: brief }));
+
+    expect(res.status).toBe(200);
+    expect(mocks.escalationHandoffUpdate).not.toHaveBeenCalled();
+  });
+
+  it("strips deliverability from an applied hand-off a foreign claim takes away", async () => {
+    mocks.escalationHandoffFindUnique.mockResolvedValue({
+      id: "handoff-1",
+      issueId: "issue-1",
+      identity: "esc-identity",
+      state: "applied",
+      consumedAt: null,
+      updatedAt: new Date("2026-12-01T00:00:00.000Z"),
+    });
+
+    const res = await POST(makeRequest());
+
+    expect(res.status).toBe(200);
+    // The completed record stays — the report retry must still replay
+    // `applied` — and only the deliverability flag is cleared.
+    expect(mocks.escalationHandoffUpdate).toHaveBeenCalledWith({
+      where: { id: "handoff-1", updatedAt: new Date("2026-12-01T00:00:00.000Z") },
+      data: { state: "revoked" },
+    });
+  });
+
+  it("leaves a consumed hand-off alone", async () => {
+    mocks.escalationHandoffFindUnique.mockResolvedValue({
+      id: "handoff-1",
+      issueId: "issue-1",
+      identity: "esc-identity",
+      state: "applied",
+      consumedAt: new Date(),
+    });
+
+    const res = await POST(makeRequest());
+
+    expect(res.status).toBe(200);
+    expect(mocks.escalationHandoffUpdate).not.toHaveBeenCalled();
+  });
+
+  it("fails the claim closed when the invalidation cannot be written", async () => {
+    // #1918 review: the foreign claim's revocation applies inside the fenced
+    // add region. When it cannot be written the region aborts before the
+    // label add: the claim is refused (409), the lease intent this attempt
+    // minted is dropped, and the hand-off is untouched for the retry — a
+    // pending row must never survive a foreign claim for a report retry to
+    // reinstall over it.
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mocks.escalationHandoffFindUnique.mockResolvedValue({
+      id: "handoff-1",
+      issueId: "issue-1",
+      identity: "esc-identity",
+      state: "applied",
+      consumedAt: null,
+      updatedAt: new Date("2026-12-01T00:00:00.000Z"),
+    });
+    mocks.escalationHandoffUpdate.mockRejectedValue(new Error("database is down"));
+    mocks.leaseCreate.mockResolvedValue({ id: "lease-1", claimToken: "tok-1", renewedAt: null });
+
+    const res = await POST(makeRequest());
+
+    expect(res.status).toBe(409);
+    expect(mocks.addIssueLabel).not.toHaveBeenCalled();
+    expect(mocks.escalationHandoffUpdate).toHaveBeenCalledWith({
+      where: { id: "handoff-1", updatedAt: new Date("2026-12-01T00:00:00.000Z") },
+      data: { state: "revoked" },
+    });
+    // The receipt this attempt minted is dropped so the retry mints fresh.
+    expect(mocks.leaseDeleteMany).toHaveBeenCalledWith({
+      where: { id: "lease-1", claimToken: "tok-1", renewedAt: null },
+    });
+    expect(mocks.createAuditLog).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ success: false }) }),
+    );
+    expect(warnSpy).toHaveBeenCalled();
+    warnSpy.mockRestore();
+  });
+
+  it("fails the claim when the label add fails after the revocation applied", async () => {
+    // #1918 review: the revocation and the add share the fenced region — a
+    // failed add rolls the revocation back (the transaction's contract).
+    // The route pins: 5xx, no cache write, the revocation applied inside the
+    // region before the add, and the minted lease kept — the resumable claim
+    // path repairs it, unlike a clean refusal. The live labels prove the add
+    // never landed, so no reconciliation fires.
+    mocks.escalationHandoffFindUnique.mockResolvedValue({
+      id: "handoff-1",
+      issueId: "issue-1",
+      identity: "esc-identity",
+      state: "pending",
+      consumedAt: null,
+      updatedAt: new Date("2026-12-01T00:00:00.000Z"),
+    });
+    mocks.addIssueLabel.mockRejectedValue(new Error("github is down"));
+    mocks.getLiveIssueLabels.mockResolvedValue(["status/ready"]);
+
+    const res = await POST(makeRequest());
+
+    expect(res.status).toBe(500);
+    expect(mocks.escalationHandoffUpdate).toHaveBeenCalledTimes(1);
+    expect(mocks.escalationHandoffUpdate.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.addIssueLabel.mock.invocationCallOrder[0],
+    );
+    expect(mocks.updateIssue).not.toHaveBeenCalled();
+    expect(mocks.leaseDeleteMany).not.toHaveBeenCalled();
+  });
+
+  it("records the revocation when the failed label add left the claimant live", async () => {
+    // #1918 review: the region failure is AMBIGUOUS — the add may have
+    // landed server-side before the error. The reconciliation re-reads the
+    // live labels; the claimant's label is live, so the planned revocation
+    // is recorded durably (second update call) and a keyed report replay
+    // cannot reinstall the old destination over the claim.
+    mocks.escalationHandoffFindUnique.mockResolvedValue({
+      id: "handoff-1",
+      issueId: "issue-1",
+      identity: "esc-identity",
+      state: "pending",
+      consumedAt: null,
+      updatedAt: new Date("2026-12-01T00:00:00.000Z"),
+    });
+    mocks.addIssueLabel.mockRejectedValue(new Error("github is down"));
+
+    const res = await POST(makeRequest());
+
+    expect(res.status).toBe(500);
+    expect(mocks.escalationHandoffUpdate).toHaveBeenCalledTimes(2);
+    expect(mocks.updateIssue).not.toHaveBeenCalled();
   });
 });

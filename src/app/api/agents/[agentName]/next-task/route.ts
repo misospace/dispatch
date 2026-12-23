@@ -7,10 +7,12 @@ import {
   createIdleTask,
   createImplementTask,
   createFollowupPrTask,
+  type EscalationHandoff,
+  type PendingEscalationRef,
   type PrFixMergeConflictFlag,
 } from "@/lib/agent-task";
 import { isBacklogLane, prFixLaneForRequest } from "@/lib/lane-config";
-import { fetchAgentQueueData } from "@/lib/agent-queue-fetch";
+import { fetchAgentQueueData, type EscalationDeferral } from "@/lib/agent-queue-fetch";
 import { agentAlreadyHanded, agentHandoutToken, approvedAdvisoryMode, approvedAdvisoryRowHold, backfillPrFixClaimant, createLinkedPrFixItem, enforcePrFixHandoutLaneExclusivity, evaluatePrFixHandoutOwnership, handoutReceipt, hasInFlightRebaseHandout, isHeadRepoOfBaseRepo, isRebaseLaneAgent, isRebaseModelLaneAgent, linkedIssueEscalationClassified, linkedIssueEscalationClassifiedForModelPhase, linkedIssueEscalationClassifiedLocked, linkedIssueRowAbsent, newHandoutToken, normalizeQueueRepo, prFixOwnershipMode, readMergeConflictFlag, rebaseModelWorkerReachable, stampPrFixDispatch, storedEscalatedParentClass, withHandoutLaneExclusivityFence, withRebaseLaneAdmission, type LinkedIssueEscalationClassification, type PrFixQueueClient } from "@/lib/pr-fix-queue";
 import { prFixOwnershipEvidence } from "@/lib/pr-fix-ownership";
 import { fetchPullRequestLabels, fetchPullRequestHeadSha, fetchPullRequestHeadRepo } from "@/lib/github";
@@ -339,7 +341,9 @@ async function rebaseModelPhaseProbeIdentity(
        dispatchReason = fresh.reason;
        dispatchFeedback = fresh.feedback ?? [];
        dispatchLane = fresh.lane ?? null;
-       dispatchIssue = typeof fresh.issue === "number" ? fresh.issue : null;
+       if ("issue" in fresh) {
+         dispatchIssue = typeof fresh.issue === "number" ? fresh.issue : null;
+       }
        dispatchAuthority = {
          rebaseEpisodeId: typeof fresh.rebaseEpisodeId === "string" ? fresh.rebaseEpisodeId : null,
          headSha: typeof fresh.headSha === "string" ? fresh.headSha : null,
@@ -617,10 +621,17 @@ export async function GET(
     }
     return true;
   };
-  const respond = (task: ReturnType<typeof createIdleTask> | ReturnType<typeof createImplementTask> | ReturnType<typeof createFollowupPrTask>) =>
-    NextResponse.json(exclusionVersion === "1"
-      ? { ...task, prFixExclusions: { version: 1, skipped: [...skipped.values()] } }
-      : task);
+  let pendingEscalationRefs: PendingEscalationRef[] = [];
+  let escalationDeferral: EscalationDeferral | null = null;
+  let escalationDeferralNote: string | null = null;
+  const respond = (task: ReturnType<typeof createIdleTask> | ReturnType<typeof createImplementTask> | ReturnType<typeof createFollowupPrTask>) => {
+    const withDeferral = escalationDeferral
+      ? { ...task, escalationDeferral: { ...escalationDeferral, note: escalationDeferralNote } }
+      : task;
+    return NextResponse.json(exclusionVersion === "1"
+      ? { ...withDeferral, prFixExclusions: { version: 1, skipped: [...skipped.values()] } }
+      : withDeferral);
+  };
 
   // External grooming is retired. Reject before any candidate or queue reads.
   if (mode === "groom") {
@@ -647,7 +658,7 @@ export async function GET(
     } catch (error) {
       console.error("next-task capacity-handoff read failed; dispatching without capacity suppression:", error);
     }
-    const { laneValid, resolvedLane, rankedQueue, fullQueue, withheldQueue, admissionMode, prFixItems, availableLanes } =
+    const { laneValid, resolvedLane, rankedQueue, fullQueue, withheldQueue, admissionMode, prFixItems, availableLanes, escalations, escalationDeferral: deferral } =
       await fetchAgentQueueData({
         agentName,
         lane,
@@ -671,6 +682,46 @@ export async function GET(
     // is holding back — bypassing a BLOCKED / needs-human verdict and
     // re-creating the loop this fix removes.
     const deferredIssues = new Set<string>();
+
+    const pendingEscalations = new Map<string, EscalationHandoff>();
+    for (const entry of escalations) {
+      pendingEscalations.set(issueKey(entry.repoFullName, entry.issueNumber), entry.escalation);
+    }
+    const escalationForIssue = (repo: string | null | undefined, number: number | null | undefined) =>
+      number == null ? undefined : pendingEscalations.get(issueKey(repo, number));
+    pendingEscalationRefs = escalations.map((entry) => ({
+      ...entry.escalation,
+      repo: entry.repoFullName,
+      issueNumber: entry.issueNumber,
+    }));
+    const undeliveredEscalation = (): EscalationHandoff | undefined =>
+      pendingEscalations.values().next().value;
+    const escalationIdleOptions = () => ({
+      escalation: undeliveredEscalation(),
+      pendingEscalations: pendingEscalationRefs,
+    });
+    const idleOptions = { intake: intakeAck, ...escalationIdleOptions() };
+    const deferredEscalationIssueKeys = new Set(
+      deferral?.scope === "issues"
+        ? deferral.issues.map((entry) => issueKey(entry.repoFullName, entry.issueNumber))
+        : [],
+    );
+    const isEscalationDeferred = (repo: string | null | undefined, issue: number | null | undefined): boolean => {
+      if (deferral === null) return false;
+      if (deferral.scope === "all") return true;
+      return issue != null && deferredEscalationIssueKeys.has(issueKey(repo, issue));
+    };
+    const escalationNote = pendingEscalationRefs.length === 0
+      ? null
+      : pendingEscalationRefs.length === 1
+        ? `escalation "${pendingEscalationRefs[0].target}" awaits this agent on ${pendingEscalationRefs[0].repo}#${pendingEscalationRefs[0].issueNumber}`
+        : `${pendingEscalationRefs.length} escalations await this agent on ${pendingEscalationRefs.map((entry) => `${entry.repo}#${entry.issueNumber}`).join(", ")}`;
+    escalationDeferral = deferral;
+    escalationDeferralNote = deferral === null
+      ? null
+      : deferral.scope === "all"
+        ? "escalation brief could not be loaded for an unknown number of issues: no issue or PR-fix work was dispatched"
+        : `${deferral.issues.length} escalation brief${deferral.issues.length === 1 ? "" : "s"} could not be loaded or are still recovering`;
 
     // #1532: how many REBASE candidates this poll could not hand out, and how
     // many of them were withheld because this client never declared the
@@ -716,6 +767,7 @@ export async function GET(
     const requestPrFixLane = prFixLaneForRequest(resolvedLane);
 
       const dispatchPrFixCandidate = async (candidate: PrFixCandidate) => {
+        if (isEscalationDeferred(candidate.repo, candidate.issue)) return null;
         // #495: an active CI park deferral suppresses the hand-out PER-ITEM and
         // GLOBALLY — any polling agent is held back while Courier's repair
         // opportunity stays open; the notice's agentName is transport identity
@@ -904,6 +956,10 @@ export async function GET(
          issuanceToRecord = null;
          const confirmed = await confirmPrFixHandOut(candidate, agentName, excluded, client);
          if (!confirmed) return null;
+         if (isEscalationDeferred(candidate.repo, confirmed.issue)) {
+           await clearRefusedDispatchStamp(client, candidate.id, confirmed.generation, confirmed.newlyDispatched);
+           return null;
+         }
 
          if (excluded(candidate.repo, candidate.pr, confirmed.generation)) {
            // #1867: confirmation already stamped this generation and pinned its
@@ -935,7 +991,7 @@ export async function GET(
               id: candidate.id,
               repo: candidate.repo,
               pr: candidate.pr,
-              issue: candidate.issue ?? null,
+              issue: confirmed.issue,
               author: confirmed.author,
               claimant: null,
               fixType: confirmed.attemptType ?? dispatchedLane ?? null,
@@ -951,7 +1007,7 @@ export async function GET(
             pr: candidate.pr,
             generation: confirmed.generation,
             lane: confirmed.lane,
-            issue: candidate.issue ?? null,
+            issue: confirmed.issue,
             author: confirmed.author,
             claimant: ownershipClaimant,
             claimantSource: ownershipClaimantSource,
@@ -1243,8 +1299,8 @@ export async function GET(
              number: candidate.pr,
              url: candidate.url ?? undefined,
            },
-           issue: candidate.issue
-             ? { repoFullName: candidate.repo, number: candidate.issue }
+           issue: confirmed.issue
+             ? { repoFullName: candidate.repo, number: confirmed.issue }
              : undefined,
             // #1327 review: ship the PERSISTED dispatched lane (the same
             // derivation settlement keys on), not the candidate's mutable
@@ -1261,6 +1317,7 @@ export async function GET(
             prFixItem: { id: candidate.id, generation: confirmed.generation, handoutToken, fixType: confirmed.attemptType ?? candidate.fixType, originalClaimant: ownershipClaimant ?? undefined, claimantSource: ownershipClaimantSource ?? undefined },
            reasons: taskReasons,
             intake: intakeAck,
+            escalation: escalationForIssue(candidate.repo, confirmed.issue),
           });
        };
 
@@ -1491,6 +1548,7 @@ export async function GET(
     // skipped or contested candidate falls through to the next one, and
     // only a fully undispatchable PR-fix queue falls through to issue work.
     for (const candidate of prFixItems) {
+      if (isEscalationDeferred(candidate.repo, candidate.issue)) continue;
       const task = await dispatchPrFixCandidate(candidate);
       if (task) return respond(task);
       // #1532: a candidate this poll could not hand out. In the rebase-only
@@ -1512,7 +1570,7 @@ export async function GET(
       if (!isRebaseLaneAgent(agentName)) {
         return respond(createIdleTask(
           `Rebase-only intake refused: agent ${agentName} is not in the rebase worker pool (DISPATCH_REBASE_AGENTS or DISPATCH_REBASE_DUAL_ROLE_AGENTS)`,
-          { intake: intakeAck },
+          idleOptions,
         ));
       }
       // A deferred candidate is not "no work": the lane held an eligible item
@@ -1527,7 +1585,7 @@ export async function GET(
       const notes = [deferredNote, modelNote].filter(Boolean).join("; ");
       return respond(createIdleTask(
         `No rebase work available (rebase-only intake${notes ? `; ${notes}` : ""})`,
-        { intake: intakeAck },
+        idleOptions,
       ));
     }
 
@@ -1543,6 +1601,10 @@ export async function GET(
       const repo = followupItem.repoFullName;
       const pr = health?.number;
       if (!pr || !repo) continue;
+      if (isEscalationDeferred(repo, followupItem.number)) {
+        deferredIssues.add(issueKey(repo, followupItem.number));
+        continue;
+      }
 
       // Queue rows own the PR identity in every state — including BLOCKED,
       // which `listQueuedPrFixItems` does not surface, so it never appears in
@@ -1699,6 +1761,7 @@ export async function GET(
         claimantSource: materialized.item.claimantSource ?? null,
         author: materialized.item.author ?? null,
       };
+      if (isEscalationDeferred(candidate.repo, candidate.issue)) continue;
       const task = await dispatchPrFixCandidate(candidate);
       if (task) {
         if (task.issue) {
@@ -1732,6 +1795,7 @@ export async function GET(
           url: first.url,
         },
         intake: intakeAck,
+        escalation: first.escalation,
       });
       return respond(task);
     }
@@ -1795,19 +1859,19 @@ export async function GET(
         .filter(Boolean)
         .join(" and ");
       return respond(
-        createIdleTask(`No work available (${[withheldNote, deferredNote, excludedNote, capacityNote, rebaseNote, rebaseModelNote].filter(Boolean).join("; ")})`, { intake: intakeAck }),
+        createIdleTask(`No work available (${[withheldNote, deferredNote, excludedNote, capacityNote, rebaseNote, rebaseModelNote, escalationNote, escalationDeferralNote].filter(Boolean).join("; ")})`, idleOptions),
       );
     }
 
-    if (deferredNote || excludedNote || capacityNote || rebaseNote || rebaseModelNote) {
-      return respond(createIdleTask(`No work available (${[deferredNote, excludedNote, capacityNote, rebaseNote, rebaseModelNote].filter(Boolean).join("; ")})`, { intake: intakeAck }));
+    if (deferredNote || excludedNote || capacityNote || rebaseNote || rebaseModelNote || escalationNote || escalationDeferralNote) {
+      return respond(createIdleTask(`No work available (${[deferredNote, excludedNote, capacityNote, rebaseNote, rebaseModelNote, escalationNote, escalationDeferralNote].filter(Boolean).join("; ")})`, idleOptions));
     }
 
     if (deferredNote || excludedNote || capacityNote) {
-      return respond(createIdleTask(`No work available (${[deferredNote, excludedNote, capacityNote].filter(Boolean).join("; ")})`, { intake: intakeAck }));
+      return respond(createIdleTask(`No work available (${[deferredNote, excludedNote, capacityNote, escalationNote, escalationDeferralNote].filter(Boolean).join("; ")})`, idleOptions));
     }
 
-    return respond(createIdleTask("No work available", { intake: intakeAck }));
+    return respond(createIdleTask("No work available", idleOptions));
   } catch (error) {
     return handleApiError("fetch next task", error);
   }

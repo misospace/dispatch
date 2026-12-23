@@ -96,6 +96,27 @@ export interface IdleTask {
    * an ordinary consumer's task stays byte-identical to the pre-#1532 shape.
    */
   intake?: IntakeAck;
+  /** Briefs for transferred issues that this poll could not hand out. */
+  escalation?: EscalationHandoff;
+  pendingEscalations?: PendingEscalationRef[];
+}
+
+export interface PendingEscalationRef extends EscalationHandoff {
+  repo: string;
+  issueNumber: number;
+}
+
+/** The bounded decision and destination carried by an escalated issue. */
+export interface EscalationHandoff {
+  target: string;
+  decisionNeeded: string;
+  alternativesConsidered: string[];
+  evidence?: string;
+  workCompleted?: string;
+  lane: string;
+  identity: string;
+  repo?: string;
+  issueNumber?: number;
 }
 
 export interface ImplementTask {
@@ -109,6 +130,7 @@ export interface ImplementTask {
   forbiddenActions: string[];
   /** #1532: the versioned intake acknowledgment (see `IdleTask.intake`). */
   intake?: IntakeAck;
+  escalation?: EscalationHandoff;
 }
 
 export interface FollowupPrTask {
@@ -165,6 +187,7 @@ export interface FollowupPrTask {
   forbiddenActions: string[];
   /** #1532: the versioned intake acknowledgment (see `IdleTask.intake`). */
   intake?: IntakeAck;
+  escalation?: EscalationHandoff;
 }
 
 export type AgentTask = IdleTask | ImplementTask | FollowupPrTask;
@@ -193,12 +216,21 @@ const FOLLOWUP_PR_FORBIDDEN = [
   "Claiming another issue while this PR is queued",
 ];
 
-export function createIdleTask(reason: string, options: { intake?: IntakeAck } = {}): IdleTask {
+export function createIdleTask(
+  reason: string,
+  options: {
+    intake?: IntakeAck;
+    escalation?: EscalationHandoff;
+    pendingEscalations?: PendingEscalationRef[];
+  } = {},
+): IdleTask {
   return {
     type: "idle",
     shouldRun: false,
     reason,
     ...(options.intake ? { intake: options.intake } : {}),
+    ...(options.escalation ? { escalation: options.escalation } : {}),
+    ...(options.pendingEscalations?.length ? { pendingEscalations: options.pendingEscalations } : {}),
   };
 }
 
@@ -211,6 +243,7 @@ export interface ImplementTaskInput {
   forbiddenActions?: string[];
   /** #1532: the versioned intake acknowledgment (see `IdleTask.intake`). */
   intake?: IntakeAck;
+  escalation?: EscalationHandoff;
 }
 
 export function createImplementTask(input: ImplementTaskInput): ImplementTask {
@@ -224,6 +257,7 @@ export function createImplementTask(input: ImplementTaskInput): ImplementTask {
     stopAfter: input.stopAfter ?? IMPLEMENT_STOP_AFTER,
     forbiddenActions: input.forbiddenActions ? [...input.forbiddenActions] : [...IMPLEMENT_FORBIDDEN],
     ...(input.intake ? { intake: input.intake } : {}),
+    ...(input.escalation ? { escalation: input.escalation } : {}),
   };
 }
 
@@ -245,6 +279,7 @@ export interface FollowupPrTaskInput {
   forbiddenActions?: string[];
   /** #1532: the versioned intake acknowledgment (see `IdleTask.intake`). */
   intake?: IntakeAck;
+  escalation?: EscalationHandoff;
 }
 
 export function createFollowupPrTask(input: FollowupPrTaskInput): FollowupPrTask {
@@ -264,6 +299,7 @@ export function createFollowupPrTask(input: FollowupPrTaskInput): FollowupPrTask
     ...(input.rebaseModel ? { rebaseModel: input.rebaseModel } : {}),
     ...(input.mergeConflict ? { mergeConflict: input.mergeConflict } : {}),
     ...(input.intake ? { intake: input.intake } : {}),
+    ...(input.escalation ? { escalation: input.escalation } : {}),
   };
 }
 

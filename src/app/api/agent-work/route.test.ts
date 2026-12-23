@@ -91,6 +91,12 @@ vi.mock("@/lib/prisma", () => ({
       // #1395: reassign moves the cached agent/* label mirror.
       update: vi.fn(),
     },
+    // the reassign path records an assignment change against
+    // an unconsumed escalation hand-off whose destination the handover took.
+    escalationHandoff: {
+      findUnique: vi.fn(),
+      update: vi.fn(),
+    },
     $transaction: vi.fn(async (arg: any) => {
       // Handle array of promises (parallel execution used in release by agentName+issueId)
       if (Array.isArray(arg)) {
@@ -209,6 +215,11 @@ const auditLog = prisma.auditLog as any;
 const agentWorkHistory = prisma.agentWorkHistory as any;
 const transaction = prisma.$transaction as any;
 const issueFindUnique = prisma.issue.findUnique as any;
+const escalationHandoff = prisma.escalationHandoff as any;
+// #1918 review: the fenced regions' transaction client carries the
+// escalation hand-off delegate, so an in-region revocation reaches the
+// same mock the assertions watch.
+(fencedTx as any).escalationHandoff = { update: escalationHandoff.update };
 
 // Access the mocked lease module functions (they are vi.fn() mocks)
 const releaseLeaseByAgentAndIssueMock = leaseModule.releaseLeaseByAgentAndIssue as any;
@@ -820,6 +831,221 @@ describe("POST /api/agent-work", () => {
       });
       lease.deleteMany.mockResolvedValue({ count: 1 });
       auditLog.create.mockResolvedValue({ id: "audit-1" });
+      // no hand-off by default; the invalidation tests below
+      // install one.
+      escalationHandoff.findUnique.mockResolvedValue(null);
+      escalationHandoff.update.mockResolvedValue({});
+    });
+
+    describe("the escalation hand-off", () => {
+      it("records a reassign to a foreign agent against an unconsumed hand-off", async () => {
+        // The handover moves the claim to an agent other than the hand-off's
+        // destination identity: the item left the escalation it was authorized
+        // for, and the change is recorded against the hand-off so the brief
+        // stops and the report retry refuses instead of reinstalling the
+        // destination's labels over the operator's reassignment.
+        agentWork.findUnique.mockResolvedValueOnce(reassignWorkRow());
+        escalationHandoff.findUnique.mockResolvedValue({
+          id: "handoff-1",
+          issueId: "issue-1",
+          identity: "esc-identity",
+          state: "pending",
+          consumedAt: null,
+        });
+
+        const res = await makePostRequest({
+          action: "reassign",
+          workId: "work-1",
+          newAgentName: "new-agent",
+        });
+
+        expect(res.status).toBe(200);
+        expect(escalationHandoff.update).toHaveBeenCalledWith({
+          where: { id: "handoff-1" },
+          data: { state: "revoked" },
+        });
+      });
+
+      it("does not record a reassign to the destination identity", async () => {
+        // The handover moves the claim TO the escalation identity: the item
+        // is where the hand-off was authorized to send it, and the hand-off
+        // is not ended.
+        agentWork.findUnique.mockResolvedValueOnce(reassignWorkRow());
+        escalationHandoff.findUnique.mockResolvedValue({
+          id: "handoff-1",
+          issueId: "issue-1",
+          identity: "new-agent",
+          state: "pending",
+          consumedAt: null,
+        });
+
+        const res = await makePostRequest({
+          action: "reassign",
+          workId: "work-1",
+          newAgentName: "new-agent",
+        });
+
+        expect(res.status).toBe(200);
+        expect(escalationHandoff.update).not.toHaveBeenCalled();
+      });
+
+      it("refuses the reassign when the invalidation cannot be read", async () => {
+        // #1918 review: the plan runs BEFORE any ownership write. A plan
+        // that cannot be made refuses the reassign (409) with nothing
+        // written — no release, no lease mint, no label add — and the
+        // operator retries against the untouched hand-off.
+        const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+        agentWork.findUnique.mockResolvedValueOnce(reassignWorkRow());
+        escalationHandoff.findUnique.mockRejectedValue(new Error("database is down"));
+
+        const res = await makePostRequest({
+          action: "reassign",
+          workId: "work-1",
+          newAgentName: "new-agent",
+        });
+
+        expect(res.status).toBe(409);
+        expect(mockReleaseIssueClaim).not.toHaveBeenCalled();
+        expect(mockUpsertLease).not.toHaveBeenCalled();
+        expect(mockAddIssueLabel).not.toHaveBeenCalled();
+        expect(escalationHandoff.update).not.toHaveBeenCalled();
+        expect(auditLog.create).toHaveBeenCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({ action: "agent_work_reassign_failed", success: false }),
+          }),
+        );
+        expect(warnSpy).toHaveBeenCalled();
+        warnSpy.mockRestore();
+      });
+
+      it("does not revoke the hand-off when the add guard is lost", async () => {
+        // #1918 review: a lost guard means the region function is NEVER
+        // called — the revocation must not have applied either, and the
+        // minted receipt is dropped for a clean retry.
+        guardState.addGuardLost = true;
+        agentWork.findUnique.mockResolvedValueOnce(reassignWorkRow());
+        escalationHandoff.findUnique.mockResolvedValue({
+          id: "handoff-1",
+          issueId: "issue-1",
+          identity: "esc-identity",
+          state: "pending",
+          consumedAt: null,
+        });
+
+        const res = await makePostRequest({
+          action: "reassign",
+          workId: "work-1",
+          newAgentName: "new-agent",
+        });
+
+        expect(res.status).toBe(409);
+        expect(escalationHandoff.update).not.toHaveBeenCalled();
+        expect(mockAddIssueLabel).not.toHaveBeenCalled();
+        expect(lease.deleteMany).toHaveBeenCalledWith({
+          where: { id: "lease-1", claimToken: "tok-1", renewedAt: new Date(0) },
+        });
+      });
+
+      it("refuses the reassign when the revocation cannot be written inside the region", async () => {
+        // #1918 review: the revocation applies inside the fenced region,
+        // before the label add. When it cannot be written the region aborts
+        // before the add: the reassign is refused (409), the minted receipt
+        // is dropped, and the hand-off is untouched for the retry.
+        agentWork.findUnique.mockResolvedValueOnce(reassignWorkRow());
+        escalationHandoff.findUnique.mockResolvedValue({
+          id: "handoff-1",
+          issueId: "issue-1",
+          identity: "esc-identity",
+          state: "pending",
+          consumedAt: null,
+        });
+        escalationHandoff.update.mockRejectedValue(new Error("database is down"));
+
+        const res = await makePostRequest({
+          action: "reassign",
+          workId: "work-1",
+          newAgentName: "new-agent",
+        });
+
+        expect(res.status).toBe(409);
+        expect(mockAddIssueLabel).not.toHaveBeenCalled();
+        expect(escalationHandoff.update).toHaveBeenCalledTimes(1);
+        expect(lease.deleteMany).toHaveBeenCalledWith({
+          where: { id: "lease-1", claimToken: "tok-1", renewedAt: new Date(0) },
+        });
+        expect(auditLog.create).toHaveBeenCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({
+              action: "agent_work_reassign_failed",
+              success: false,
+              errorMessage: expect.stringContaining("could not be recorded"),
+            }),
+          }),
+        );
+      });
+
+      it("keeps the reassign failing when the label add fails after the revocation applied", async () => {
+        // #1918 review: the revocation and the label add share the fenced
+        // region — a failed add rolls the revocation back (the transaction's
+        // contract). The route pins: 500, the revocation applied inside the
+        // region before the add, no cache mirror, and the minted receipt
+        // dropped so the retry converges. The live labels prove the add
+        // never landed, so no reconciliation fires.
+        agentWork.findUnique.mockResolvedValueOnce(reassignWorkRow());
+        escalationHandoff.findUnique.mockResolvedValue({
+          id: "handoff-1",
+          issueId: "issue-1",
+          identity: "esc-identity",
+          state: "pending",
+          consumedAt: null,
+        });
+        mockAddIssueLabel.mockRejectedValue(new Error("github is down"));
+
+        const res = await makePostRequest({
+          action: "reassign",
+          workId: "work-1",
+          newAgentName: "new-agent",
+        });
+
+        expect(res.status).toBe(500);
+        expect(escalationHandoff.update).toHaveBeenCalledTimes(1);
+        expect(escalationHandoff.update.mock.invocationCallOrder[0]).toBeLessThan(
+          mockAddIssueLabel.mock.invocationCallOrder[0],
+        );
+        expect(prisma.issue.update).not.toHaveBeenCalled();
+        expect(lease.deleteMany).toHaveBeenCalledWith({
+          where: { id: "lease-1", claimToken: "tok-1", renewedAt: new Date(0) },
+        });
+      });
+
+      it("records the revocation when the failed label add left the new owner live", async () => {
+        // #1918 review: the region failure is AMBIGUOUS — the add may have
+        // landed server-side before the error. The reconciliation re-reads
+        // the live labels; the new owner's label is live, so the planned
+        // revocation is recorded durably (second update call) and a keyed
+        // report replay cannot reinstall the old destination over the
+        // hand-over.
+        agentWork.findUnique.mockResolvedValueOnce(reassignWorkRow());
+        escalationHandoff.findUnique.mockResolvedValue({
+          id: "handoff-1",
+          issueId: "issue-1",
+          identity: "esc-identity",
+          state: "pending",
+          consumedAt: null,
+        });
+        mockAddIssueLabel.mockRejectedValue(new Error("github is down"));
+        mockGetLiveIssueLabels.mockResolvedValue(["agent/new-agent", "status/in-progress"]);
+
+        const res = await makePostRequest({
+          action: "reassign",
+          workId: "work-1",
+          newAgentName: "new-agent",
+        });
+
+        expect(res.status).toBe(500);
+        expect(escalationHandoff.update).toHaveBeenCalledTimes(2);
+        expect(prisma.issue.update).not.toHaveBeenCalled();
+      });
     });
 
     // #1406: operator-supplied reassign identifiers are canonicalized before

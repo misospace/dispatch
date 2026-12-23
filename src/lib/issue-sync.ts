@@ -761,6 +761,14 @@ export function makePrismaIssueStore(): IssueStore {
             // blocked-external park.
             tx.noPrConclusion.count({ where: { issueId: id } }),
             tx.blockedExternalPark.count({ where: { issueId: id } }),
+            // Active hand-offs retain their issue; revoked or spent rows do not.
+            tx.escalationHandoff.count({
+              where: {
+                issueId: id,
+                consumedAt: null,
+                state: { in: ["pending", "applied"] },
+              },
+            }),
           ]);
           if (dependents.some((count) => count > 0)) return false;
 

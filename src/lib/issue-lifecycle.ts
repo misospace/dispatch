@@ -58,6 +58,8 @@ export const LIFECYCLE_EVENT_KINDS = [
   "blocked_external_parked",
   /** A blocked-external park ended: operator clear, content edit, force-claim, or fresh work (#1562). */
   "blocked_external_cleared",
+  /** A worker escalated an unresolved design question and the item moved to the escalation lane (#1917). */
+  "escalated",
 ] as const;
 
 export type LifecycleEventKind = (typeof LIFECYCLE_EVENT_KINDS)[number];

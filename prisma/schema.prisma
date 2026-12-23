@@ -52,6 +52,7 @@ model Issue {
   ownershipReconcileCandidate OwnershipReconcileCandidate?
   noPrConclusion              NoPrConclusion?
   blockedExternalPark         BlockedExternalPark?
+  escalationHandoff           EscalationHandoff?
 
   // Escalated lane outcome tracking
   decomposed     Boolean   @default(false)
@@ -223,6 +224,37 @@ model BlockedExternalPark {
   updatedAt        DateTime @updatedAt
 
   @@index([lastSettledAt])
+}
+
+// One durable transfer epoch per issue. The row is written before the
+// atomic GitHub label update; a retry either finishes that update or commits
+// the local mirror after it landed. appliedAt records completion; consumedAt
+// spends the brief after the destination echoes it on a claim.
+model EscalationHandoff {
+  id                     String    @id @default(cuid())
+  issueId                String    @unique
+  issue                  Issue     @relation(fields: [issueId], references: [id], onDelete: Cascade)
+  repoFullName           String
+  issueNumber            Int
+  sourceAgentName        String
+  target                 String
+  identity               String
+  lane                   String
+  decisionNeeded         String    @db.Text
+  alternativesConsidered String[]  @default([])
+  evidence               String?   @db.Text
+  workCompleted          String?   @db.Text
+  reportKey              String?
+  state                  String    @default("pending")
+  cleanupLeaseId         String?
+  cleanupClaimToken      String?
+  cleanupAgentWorkIds    String[]  @default([])
+  appliedAt              DateTime?
+  consumedAt             DateTime?
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  @@index([identity, state])
 }
 
 enum PrFixLane {
@@ -788,6 +820,8 @@ model AgentReportDedupe {
   // digest), persisted so an idempotent retry replays the close outcome instead
   // of re-running the GitHub close.
   closeResolution Json?
+  // Terminal escalation transfer result for keyed report retries.
+  escalationTransfer Json?
   createdAt       DateTime  @default(now())
 
   @@unique([agentName, idempotencyKey])

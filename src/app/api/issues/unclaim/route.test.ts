@@ -33,6 +33,10 @@ const { guardState, mocks } = vi.hoisted(() => ({
     releaseWork: vi.fn().mockResolvedValue(0),
     releaseIssueClaim: vi.fn(),
     supersedeIntent: vi.fn().mockResolvedValue(false),
+    // the unclaim path records an assignment change against an
+    // unconsumed escalation hand-off whose destination the release took away.
+    escalationHandoffFindUnique: vi.fn().mockResolvedValue(null),
+    escalationHandoffUpdate: vi.fn().mockResolvedValue({}),
   },
 }));
 
@@ -43,6 +47,10 @@ vi.mock("@/lib/prisma", () => ({
     },
     auditLog: {
       create: mocks.createAuditLog,
+    },
+    escalationHandoff: {
+      findUnique: mocks.escalationHandoffFindUnique,
+      update: mocks.escalationHandoffUpdate,
     },
   },
 }));
@@ -677,5 +685,89 @@ describe("POST /api/issues/unclaim — operator path (basic auth)", () => {
       expect(mocks.releaseLease).not.toHaveBeenCalled();
       expect(mocks.releaseWork).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe("POST /api/issues/unclaim — the escalation hand-off", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.escalationHandoffFindUnique.mockResolvedValue(null);
+    mocks.escalationHandoffUpdate.mockResolvedValue({});
+    mocks.createAuditLog.mockResolvedValue({ id: "log-1" });
+    mocks.supersedeIntent.mockResolvedValue(false);
+  });
+
+  it("revokes a pending hand-off when the destination unclaims", async () => {
+    // The unclaimed label was the hand-off's destination: the issue lost the
+    // assignment the brief is owed to, and the transfer must not reinstall
+    // the label over this release.
+    installReleaseLabels(["status/in-progress", "agent/esc-identity"]);
+    mocks.escalationHandoffFindUnique.mockResolvedValue({
+      id: "handoff-1",
+      issueId: "issue-1",
+      identity: "esc-identity",
+      state: "pending",
+      consumedAt: null,
+    });
+
+    const res = await postRequest(makePayload({ agentName: "esc-identity" }));
+
+    expect(res.status).toBe(200);
+    expect(mocks.escalationHandoffUpdate).toHaveBeenCalledWith({
+      where: { id: "handoff-1" },
+      data: { state: "revoked" },
+    });
+  });
+
+  it("strips deliverability from an applied hand-off the destination unclaims", async () => {
+    installReleaseLabels(["status/in-progress", "agent/esc-identity"]);
+    mocks.escalationHandoffFindUnique.mockResolvedValue({
+      id: "handoff-1",
+      issueId: "issue-1",
+      identity: "esc-identity",
+      state: "applied",
+      consumedAt: null,
+    });
+
+    const res = await postRequest(makePayload({ agentName: "esc-identity" }));
+
+    expect(res.status).toBe(200);
+    // The completed record stays — the report retry must still replay
+    // `applied` — and only the deliverability flag is cleared.
+    expect(mocks.escalationHandoffUpdate).toHaveBeenCalledWith({
+      where: { id: "handoff-1" },
+      data: { state: "revoked" },
+    });
+  });
+
+  it("does not record an unclaim of another agent's label", async () => {
+    // The item still sits with the destination: another agent's label going
+    // off is not the hand-off's revocation, and the resume finishes the
+    // removal the row already owes.
+    installReleaseLabels(["status/in-progress", "agent/worker"]);
+    mocks.escalationHandoffFindUnique.mockResolvedValue({
+      id: "handoff-1",
+      issueId: "issue-1",
+      identity: "esc-identity",
+      state: "pending",
+      consumedAt: null,
+    });
+
+    const res = await postRequest();
+
+    expect(res.status).toBe(200);
+    expect(mocks.escalationHandoffUpdate).not.toHaveBeenCalled();
+  });
+
+  it("never fails the unclaim when the invalidation cannot be written", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    installReleaseLabels(["status/in-progress", "agent/worker"]);
+    mocks.escalationHandoffFindUnique.mockRejectedValue(new Error("database is down"));
+
+    const res = await postRequest();
+
+    expect(res.status).toBe(200);
+    expect(warnSpy).toHaveBeenCalled();
+    warnSpy.mockRestore();
   });
 });

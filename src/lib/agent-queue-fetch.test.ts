@@ -17,6 +17,17 @@ const { mocks } = vi.hoisted(() => ({
     // #1562: the repeated-blocked-settlement park ledger read/cleanup.
     blockedFindMany: vi.fn().mockResolvedValue([]),
     blockedDeleteMany: vi.fn().mockResolvedValue({ count: 0 }),
+    // #1917: the durable escalation hand-off read, and the claim read that
+    // can consume it.
+    escalationHandoffFindMany: vi.fn().mockResolvedValue([]),
+    escalationFindMany: vi.fn().mockResolvedValue([]),
+    // the live label read that proves the destination still
+    // holds the issue, and the assignment-change invalidation it triggers.
+    getLiveIssueLabels: vi.fn().mockResolvedValue(["agent/beta", "status/ready"]),
+    escalationHandoffFindUnique: vi.fn().mockResolvedValue(null),
+    escalationHandoffUpdate: vi.fn().mockResolvedValue({}),
+    escalationHandoffUpdateMany: vi.fn().mockResolvedValue({ count: 0 }),
+    agentReportDedupeUpdateMany: vi.fn().mockResolvedValue({ count: 0 }),
   },
 }));
 
@@ -25,9 +36,18 @@ vi.mock("@/lib/prisma", () => ({
     issue: { findMany: mocks.findMany },
     noPrConclusion: { findMany: mocks.noPrFindMany, deleteMany: mocks.noPrDeleteMany },
     blockedExternalPark: { findMany: mocks.blockedFindMany, deleteMany: mocks.blockedDeleteMany },
+    issueLifecycleEvent: { findMany: mocks.escalationFindMany },
+    escalationHandoff: {
+      findMany: mocks.escalationHandoffFindMany,
+      findUnique: mocks.escalationHandoffFindUnique,
+      update: mocks.escalationHandoffUpdate,
+      updateMany: mocks.escalationHandoffUpdateMany,
+    },
+    agentReportDedupe: { updateMany: mocks.agentReportDedupeUpdateMany },
   },
   asPrFixQueueClient: (c: unknown) => c,
 }));
+vi.mock("@/lib/claim-gate", () => ({ getLiveIssueLabels: mocks.getLiveIssueLabels }));
 vi.mock("@/lib/agent-queue", () => ({ buildAgentQueue: mocks.buildAgentQueue }));
 vi.mock("@/lib/pr-fix-queue", () => ({
   listQueuedPrFixItems: mocks.listQueuedPrFixItems,
@@ -63,6 +83,13 @@ beforeEach(() => {
   mocks.noPrDeleteMany.mockResolvedValue({ count: 0 });
   mocks.blockedFindMany.mockResolvedValue([]);
   mocks.blockedDeleteMany.mockResolvedValue({ count: 0 });
+  mocks.escalationHandoffFindMany.mockResolvedValue([]);
+  mocks.escalationFindMany.mockResolvedValue([]);
+  mocks.getLiveIssueLabels.mockResolvedValue(["agent/beta", "status/ready"]);
+  mocks.escalationHandoffFindUnique.mockResolvedValue(null);
+  mocks.escalationHandoffUpdate.mockResolvedValue({});
+  mocks.escalationHandoffUpdateMany.mockResolvedValue({ count: 0 });
+  mocks.agentReportDedupeUpdateMany.mockResolvedValue({ count: 0 });
 });
 
 describe("fetchAgentQueueData", () => {
@@ -449,5 +476,225 @@ describe("fetchAgentQueueData — repeated blocked-external settlement park (#15
     expect(listed[0].claimable).toBe(false);
     expect(listed[0].noPrConclusion).toBeDefined();
     expect(listed[0].blockedExternalPark).toBeDefined();
+  });
+});
+
+describe("fetchAgentQueueData — the escalation hand-off (#1917)", () => {
+  const brief = {
+    target: "design-review-lane",
+    decisionNeeded: "Which schema owns the retry budget?",
+    alternativesConsidered: ["Retry per call"],
+    lane: "frontier",
+    identity: "beta",
+    repo: "org/repo",
+    issueNumber: 42,
+  };
+  const appliedAt = new Date("2026-12-01T00:00:00.000Z");
+
+  function handoffRow(over: Record<string, unknown> = {}) {
+    return {
+      id: "handoff-1",
+      issueId: "escalated-issue",
+      repoFullName: "org/repo",
+      issueNumber: 42,
+      identity: "beta",
+      lane: "frontier",
+      target: "design-review-lane",
+      decisionNeeded: "Which schema owns the retry budget?",
+      alternativesConsidered: ["Retry per call"],
+      evidence: null,
+      workCompleted: null,
+      state: "applied",
+      consumedAt: null,
+      appliedAt,
+      createdAt: appliedAt,
+      updatedAt: appliedAt,
+      ...over,
+    };
+  }
+
+  function escalationQueue() {
+    mocks.findMany.mockResolvedValue([issue("escalated-issue")]);
+    mocks.buildAgentQueue.mockReturnValue([{ issueId: "escalated-issue", title: "#x", labels: [] }]);
+  }
+
+  it("attaches an applied brief only to its destination", async () => {
+    escalationQueue();
+    mocks.escalationHandoffFindMany.mockResolvedValue([handoffRow()]);
+
+    const result = await fetchAgentQueueData(params({ agentName: "beta" }));
+
+    expect(result.rankedQueue[0].escalation).toEqual(brief);
+    expect(result.escalations).toEqual([
+      { issueId: "escalated-issue", repoFullName: "org/repo", issueNumber: 42, escalation: brief },
+    ]);
+    expect(mocks.escalationHandoffFindMany.mock.calls[0][0].where).toMatchObject({
+      consumedAt: null,
+      state: { in: ["pending", "applied"] },
+    });
+    expect(mocks.escalationHandoffFindMany.mock.calls[0][0].where.identity).toBeUndefined();
+  });
+
+  it("does not attach the brief to another identity", async () => {
+    escalationQueue();
+    mocks.escalationHandoffFindMany.mockResolvedValue([handoffRow()]);
+
+    const result = await fetchAgentQueueData(params({ agentName: "gamma" }));
+
+    expect(result.rankedQueue[0].escalation).toBeUndefined();
+    expect(result.escalations).toEqual([]);
+  });
+
+  it("defers a pending transfer and ignores a consumed row", async () => {
+    escalationQueue();
+    mocks.escalationHandoffFindMany.mockResolvedValue([
+      handoffRow({ state: "pending" }),
+      handoffRow({ id: "consumed", consumedAt: new Date() }),
+    ]);
+
+    const result = await fetchAgentQueueData(params({ agentName: "beta" }));
+
+    expect(result.escalations).toEqual([]);
+    expect(result.rankedQueue).toEqual([]);
+    expect(result.escalationDeferral).toEqual({
+      scope: "issues",
+      issues: [{ issueId: "escalated-issue", repoFullName: "org/repo", issueNumber: 42 }],
+    });
+  });
+
+  it("defers a pending transfer before the destination label lands", async () => {
+    escalationQueue();
+    mocks.escalationHandoffFindMany.mockResolvedValue([handoffRow({ state: "pending" })]);
+    mocks.getLiveIssueLabels.mockResolvedValue(["agent/alpha", "status/ready"]);
+
+    const result = await fetchAgentQueueData(params({ agentName: "beta" }));
+
+    expect(result.escalations).toEqual([]);
+    expect(result.rankedQueue).toEqual([]);
+    expect(result.escalationDeferral?.scope).toBe("issues");
+  });
+
+  it("defers a pending transfer for the source poller without delivering its brief", async () => {
+    escalationQueue();
+    mocks.escalationHandoffFindMany.mockResolvedValue([handoffRow({ state: "pending" })]);
+    mocks.getLiveIssueLabels.mockResolvedValue(["agent/alpha", "status/ready"]);
+
+    const result = await fetchAgentQueueData(params({ agentName: "alpha" }));
+
+    expect(result.escalations).toEqual([]);
+    expect(result.rankedQueue).toEqual([]);
+    expect(result.escalationDeferral).toEqual({
+      scope: "issues",
+      issues: [{ issueId: "escalated-issue", repoFullName: "org/repo", issueNumber: 42 }],
+    });
+    expect(mocks.getLiveIssueLabels).not.toHaveBeenCalled();
+  });
+
+  it("defers linked PR-fix work for a pending transfer from every poller", async () => {
+    escalationQueue();
+    mocks.listQueuedPrFixItems.mockResolvedValue([
+      { id: "linked", repo: "org/repo", issue: 42, type: "OTHER" },
+      { id: "other", repo: "org/repo", issue: 7, type: "OTHER" },
+    ]);
+    mocks.escalationHandoffFindMany.mockResolvedValue([handoffRow({ state: "pending" })]);
+
+    const result = await fetchAgentQueueData(params({ agentName: "alpha" }));
+
+    expect(result.prFixItems.map((item) => item.id)).toEqual(["other"]);
+    expect(result.rankedQueue).toEqual([]);
+  });
+
+  it("defers rebase-only PR-fix work for a pending hand-off", async () => {
+    mocks.listQueuedPrFixItems.mockResolvedValue([
+      { id: "rebase", repo: "org/repo", issue: 42, type: "REBASE", attemptType: null },
+    ]);
+    mocks.escalationHandoffFindMany.mockResolvedValue([handoffRow({ state: "pending" })]);
+
+    const result = await fetchAgentQueueData({ ...params({ agentName: "alpha" }), rebaseOnly: true });
+
+    expect(result.prFixItems).toEqual([]);
+    expect(result.escalationDeferral?.scope).toBe("issues");
+  });
+
+  it("defers a malformed stored brief instead of consuming it", async () => {
+    escalationQueue();
+    mocks.escalationHandoffFindMany.mockResolvedValue([handoffRow({ decisionNeeded: "" })]);
+
+    const result = await fetchAgentQueueData(params({ agentName: "beta" }));
+
+    expect(result.escalations).toEqual([]);
+    expect(result.rankedQueue).toEqual([]);
+    expect(result.escalationDeferral?.scope).toBe("issues");
+  });
+
+  it("stops delivery when the destination label is gone", async () => {
+    escalationQueue();
+    const row = handoffRow();
+    mocks.escalationHandoffFindMany.mockResolvedValue([row]);
+    mocks.escalationHandoffFindUnique.mockResolvedValue(row);
+    mocks.getLiveIssueLabels.mockResolvedValue(["status/ready"]);
+
+    const result = await fetchAgentQueueData(params({ agentName: "beta" }));
+
+    expect(result.escalations).toEqual([]);
+    expect(mocks.escalationHandoffUpdate).toHaveBeenCalledWith({
+      where: { id: "handoff-1", updatedAt: appliedAt },
+      data: { state: "revoked" },
+    });
+  });
+
+  it("revokes delivery when the issue has a human hold", async () => {
+    escalationQueue();
+    const row = handoffRow();
+    mocks.escalationHandoffFindMany.mockResolvedValue([row]);
+    mocks.escalationHandoffFindUnique.mockResolvedValue(row);
+    mocks.getLiveIssueLabels.mockResolvedValue(["agent/beta", "status/blocked"]);
+
+    const result = await fetchAgentQueueData(params({ agentName: "beta" }));
+
+    expect(result.escalations).toEqual([]);
+    expect(mocks.escalationHandoffUpdate).toHaveBeenCalledWith({
+      where: { id: "handoff-1", updatedAt: appliedAt },
+      data: { state: "revoked" },
+    });
+  });
+
+  it("defers only the issue whose live assignment cannot be read", async () => {
+    mocks.findMany.mockResolvedValue([issue("escalated-issue"), issue("other")]);
+    mocks.buildAgentQueue.mockReturnValue([
+      { issueId: "escalated-issue", title: "#x", labels: [] },
+      { issueId: "other", title: "#y", labels: [] },
+    ]);
+    mocks.escalationHandoffFindMany.mockResolvedValue([handoffRow()]);
+    mocks.getLiveIssueLabels.mockRejectedValue(new Error("github is down"));
+
+    const result = await fetchAgentQueueData(params({ agentName: "beta" }));
+
+    expect(result.escalations).toEqual([]);
+    expect(result.escalationDeferral).toEqual({
+      scope: "issues",
+      issues: [{ issueId: "escalated-issue", repoFullName: "org/repo", issueNumber: 42 }],
+    });
+    expect(result.rankedQueue.map((item) => item.issueId)).toEqual(["other"]);
+  });
+
+  it("fails closed when the hand-off read fails", async () => {
+    escalationQueue();
+    mocks.escalationHandoffFindMany.mockRejectedValue(new Error("connection reset"));
+
+    const result = await fetchAgentQueueData(params({ agentName: "beta" }));
+
+    expect(result.rankedQueue).toEqual([]);
+    expect(result.fullQueue).toEqual([]);
+    expect(result.escalationDeferral).toEqual({ scope: "all", issues: [] });
+  });
+
+  it("loads the destination brief for a rebase-only poll", async () => {
+    mocks.escalationHandoffFindMany.mockResolvedValue([handoffRow()]);
+
+    const result = await fetchAgentQueueData({ ...params({ agentName: "beta" }), rebaseOnly: true });
+
+    expect(result.rankedQueue).toEqual([]);
+    expect(result.escalations).toHaveLength(1);
   });
 });
