@@ -956,7 +956,9 @@ function evidenceFieldsFor(event: PrFollowupEvent) {
     evidenceContentSignature,
     evidenceObservedAt,
     evidenceActionable,
-    evidenceHeadSha: event.headSha ?? null,
+    evidenceHeadSha: kind === "review" || kind === "review_comment"
+      ? event.commitId ?? null
+      : event.headSha ?? null,
     evidenceSource: event.source ?? null,
     evidenceKey,
   };

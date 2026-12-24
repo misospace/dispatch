@@ -252,10 +252,11 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
   ) {
     const waitProbe = await client.prFixQueueItem.findUnique({
       where: { repo_pr: { repo: input.repo, pr: input.pr } },
-      select: { status: true, reviewWaitHeadSha: true, type: true },
+      select: { status: true, reviewWaitHeadSha: true, type: true, completedReviewHeadSha: true },
     });
     if (
       waitProbe &&
+      waitProbe.completedReviewHeadSha === reobservedHead &&
       (waitProbe.status === "FIXED" ||
         (waitProbe.status === "QUEUED" && waitProbe.type === "REVIEW_FEEDBACK")) &&
       waitProbe.reviewWaitHeadSha !== reobservedHead
@@ -428,12 +429,20 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // mutable last-observed head (see the #940 note above).
         const attemptBaseline = snapshot.attemptHeadSha ?? snapshot.headSha;
         const observedHead = typeof input.headSha === "string" ? input.headSha : null;
+        const completedReview = {
+          headSha: snapshot.completedReviewHeadSha ?? null,
+          watermark: snapshot.completedReviewWatermark ?? null,
+        };
         const headMovedPastBaseline =
           !!attemptBaseline && observedHead !== null && attemptBaseline !== observedHead;
         // #1871 review: the tombstone is trusted ONLY while the
         // settlement-recorded review-owned wait names the observed head —
         // head movement alone is never proof the findings were addressed.
         const waitRecordedAtObservedHead =
+          completedReview.headSha === observedHead &&
+          completedReview.watermark !== null &&
+          !!ledgerView?.prior && versionUnchanged &&
+          ledgerView.prior.sequence > 0 && ledgerView.prior.sequence <= completedReview.watermark &&
           typeof snapshot.reviewWaitHeadSha === "string" &&
           snapshot.reviewWaitHeadSha.length > 0 &&
           observedHead !== null &&
@@ -485,7 +494,7 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         const reviewWaitRederivedHead =
           reopenFixStale &&
           isReviewEvidence &&
-          versionUnchanged &&
+          versionUnchanged && ledgerView?.prior &&
           observedHead !== null &&
           reviewWaitRows !== null
             ? reviewWaitRederivationHead(
@@ -493,6 +502,7 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
                 reviewWaitRows,
                 snapshot.postDispatchEvidenceKeys ?? [],
                 reviewWaitRederivationState,
+                completedReview,
               )
             : null;
 
@@ -510,20 +520,7 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // independent of reviewer approval. Every unproven fact keeps the #25
         // sticky decision exactly as before.
         //
-        // The retirement must not strand an open finding: when the ledger
-        // carries ANOTHER actionable review finding besides the replayed
-        // evidence, that finding is standing work the approval (which may
-        // predate it) has not proven addressed — the row stays dispatchable
-        // for it. The clean retirement is the replayed evidence being the SOLE
-        // actionable finding: the one the candidate was built for, now
-        // approved at the observed head.
-        const strandsAnotherOpenFinding =
-          reviewWaitRows !== null &&
-          reviewWaitRows.some(
-            (row) => row.actionable && row.identity !== (input.evidenceKey ?? ""),
-          );
         const reviewWaitRetiredHead =
-          !strandsAnotherOpenFinding &&
           snapshot.status === "QUEUED" &&
           snapshot.type === "REVIEW_FEEDBACK" &&
           // #1871 review: retire only a positively undispatched generation — a
@@ -532,14 +529,7 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           // hand-out bumps neither the generation nor the status, so the stamp
           // pin in the write is what fences the read→write race).
           !dispatchedThisGeneration &&
-          // #1871 review: retirement requires a completed attempt cycle — a
-          // brand-new never-dispatched row sits at the schema-default
-          // fixAttempts=1, and only a row whose attempt settled, was
-          // reclaimed, or cycled re-enters dispatch at 2+. The issue retires
-          // an attempt that published a candidate (or equivalent evidence a
-          // completed attempt awaits re-review); evidence no worker ever held
-          // never retires on a later head's approval alone.
-          snapshot.fixAttempts >= 2 &&
+          ledgerView?.prior &&
           isReviewEvidence &&
           versionUnchanged &&
           observedHead !== null &&
@@ -549,6 +539,7 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
                 reviewWaitRows,
                 snapshot.postDispatchEvidenceKeys ?? [],
                 reviewWaitRederivationState,
+                completedReview,
               )
             : null;
 
@@ -1009,6 +1000,9 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           ...(isFreshAttempt
             ? {
                 ...freshAttemptGeneration(),
+                ...(reopenFixStale && versionUnchanged && completedReview.headSha === observedHead
+                  ? { completedReviewHeadSha: completedReview.headSha, completedReviewWatermark: completedReview.watermark }
+                  : {}),
                 fixAttempts: { increment: 1 },
                 // #1543: the consumed attempt's progress classification —
                 // 0 after proven head advancement, the incremented
@@ -1192,7 +1186,7 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           // generation/status/stamp, so an unpinned retirement CAS still
           // matches and writes FIXED on a stale evidence set.
           pinnedEvidenceSequence:
-            isNewLedgerTransition || reviewWaitRetiredHead !== null
+            isNewLedgerTransition || reviewWaitRetiredHead !== null || reviewWaitRederivedHead !== null
               ? (snapshot.evidenceSequence ?? 0)
               : null,
           // #1253: a decision computed from a NON-QUEUED snapshot (a sticky
@@ -1228,7 +1222,7 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           // the generation — pin the status too (the generation pin above
           // catches the writers that DO bump it), so a stale retirement misses
           // and the bounded loop re-decides from the fresh row.
-          pinnedReviewRetireStatus: reviewWaitRetiredHead !== null ? snapshot.status : null,
+          pinnedReviewRetireStatus: reviewWaitRetiredHead !== null || reviewWaitRederivedHead !== null ? snapshot.status : null,
           // #1871 review: the retirement also pins the dispatch stamp it read.
           // The hand-out stamp writes `dispatchedGeneration` WITHOUT bumping
           // the generation or flipping the status, so the pins above cannot
@@ -1271,7 +1265,7 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // re-derives, and the null fails the proof closed instead of deciding
         // against an unread set.
         const reviewWaitRows =
-          reviewWaitRederivationState !== null &&
+          tx.prFixEvidence && reviewWaitRederivationState !== null &&
           reobservedHead !== null &&
           (rowSnapshot.status === "FIXED" ||
             (rowSnapshot.status === "QUEUED" && rowSnapshot.type === "REVIEW_FEEDBACK")) &&
@@ -1397,6 +1391,7 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           pinnedDispatchedGeneration = decided.pinnedDispatchedGeneration;
         }
         if (updated === undefined) {
+          if (!loopRowDeleted && (decided.reviewWaitRetiredHead || decided.reviewWaitRederivedHead)) return snapshot;
           // #1675 review: a REBASE conflict decision that would WRITE the
           // mechanical lane (`type: REBASE` plus its instruction wall — one
           // computed WITHOUT the transferred-episode marker) never falls back
@@ -1468,6 +1463,7 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           input,
           decided.assignedEvidenceSequence,
           ledgerView.repeatedSignature,
+          input.feedback,
         );
       }
 
@@ -1586,7 +1582,7 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
       },
     });
     if (createsEvidenceLedger) {
-      await recordEvidenceTransition(tx, created.id, input, 1);
+      await recordEvidenceTransition(tx, created.id, input, 1, false, input.feedback);
     }
     await tx.prFixHistory.create({
       data: {

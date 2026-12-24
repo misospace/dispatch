@@ -13,13 +13,14 @@ import {
   dropLedgerSupersededEntries,
   hasActionablePostDispatchEvidence,
   listDurablePostDispatchEntries,
-  reviewWaitRecordHead,
+  readRecordedReviewEvidenceRows,
+  reviewWaitRederivationHead,
   type PostDispatchReopenContext,
 } from "./evidence";
 import { attemptHeadAdvanced, externalWaitCooldownMs, maxPrFixStagnation } from "./external-wait";
 import { retractNeedsHuman } from "./enqueue";
 import { assertPrHeadMovedForFix } from "./queue-read";
-import { freshAttemptGeneration, parseAgentHandoutToken } from "./handout";
+import { findHandoutReceipt, freshAttemptGeneration, parseAgentHandoutToken } from "./handout";
 
 /**
  * Result of `markPrFixItem` (#1074). A mark either mutated the row
@@ -69,6 +70,12 @@ export async function markPrFixItem(
   // write below revalidates at commit time.
   const existing = await client.prFixQueueItem.findUnique({ where: { repo_pr: { repo: input.repo, pr: input.pr } } });
   if (!existing) return { mutated: false, reason: "not-found" };
+  const publication = input.publication;
+  const receipt = publication && expectedGeneration !== undefined
+    ? findHandoutReceipt(existing.handoutReceipts ?? [], { ...publication, generation: expectedGeneration })
+    : null;
+  if (publication && !receipt) return { mutated: false, reason: "not-handed" };
+  const publicationFence = receipt ? { handoutReceipts: { has: receipt } } : {};
 
   // #1430: a WAITING_EXTERNAL transition clears agentHandouts, so its
   // same-generation idempotent replay can only be scoped by the waiter
@@ -357,6 +364,7 @@ export async function markPrFixItem(
         id: row.id,
         ...(expectedGeneration !== undefined ? { generation: expectedGeneration } : {}),
         ...stickySettlementStatusFilter,
+        ...publicationFence,
         postDispatchEvidenceKeys: { equals: row.postDispatchEvidenceKeys ?? [] },
       },
       data: reopenData,
@@ -429,30 +437,28 @@ export async function markPrFixItem(
         Array.from(new Set([...(existing.postDispatchEvidenceKeys ?? []), ...durablePostDispatchEntries])),
       )
     : [];
-  // #1871: the review-owned wait context. The authoritative read runs
-  // OUTSIDE any transaction (like the gate's own head fetch) and only when it
-  // can decide anything: a FIXED settlement whose row observed head movement
-  // past the attempt baseline (without observed movement the attempt published
-  // no candidate, the proof can never hold, and no forge call is made). The
-  // read feeds BOTH decisions: the reopen gate's suppression proof AND the
-  // `reviewWaitHeadSha` record the settled row writes — the record is the
-  // durable identity the enqueue #940 tombstone net reads, so it is evaluated
-  // even when the evidence set carries no review/comment entries (the #1866
-  // shape: the standing request predates the hand-out, and the wait retires
-  // the WORK, not the request). Fail closed: an unreadable state is no proof
-  // and no record — an unreadable forge never suppresses work and never mints
-  // a trusted tombstone.
+  // Verify the reported publication outside the transaction. Approval can follow
+  // settlement, so persist the verified candidate and handout watermark separately.
   const buildWaitContext = async (row: any): Promise<PostDispatchReopenContext | undefined> => {
-    if (!reopenEligible) return undefined;
-    const baseline = row.attemptHeadSha ?? row.headSha;
-    if (!attemptHeadAdvanced(row.headSha, baseline)) {
-      return { candidatePublished: false, authoritative: null };
-    }
+    if (!reopenEligible || !publication || row.publicationReceipt !== receipt || input.alreadyAddressed || row.attemptType !== "REVIEW_FEEDBACK" ||
+      row.dispatchedGeneration !== expectedGeneration || !Number.isInteger(row.attemptEvidenceWatermark) ||
+      row.attemptEvidenceWatermark < 1 || !attemptHeadAdvanced(publication.headSha, row.attemptHeadSha)) return undefined;
     const authoritative = await fetchPullRequestReviewWaitState(input.repo, input.pr);
-    return {
-      candidatePublished: attemptHeadAdvanced(authoritative?.headSha ?? null, baseline),
-      authoritative,
-    };
+    return { candidatePublished: authoritative?.headSha === publication.headSha, authoritative };
+  };
+  const completedCandidate = (row: any, context: PostDispatchReopenContext | undefined) => ({
+    completedReviewHeadSha: context?.candidatePublished ? context.authoritative?.headSha ?? null : null,
+    completedReviewWatermark: context?.candidatePublished ? Number(row.attemptEvidenceWatermark) : null,
+  });
+  const waitRecord = async (row: any, entries: string[], context: PostDispatchReopenContext | undefined) => {
+    const candidate = completedCandidate(row, context);
+    const head = candidate.completedReviewHeadSha;
+    if (!head || !client.prFixEvidence) return null;
+    const rows = await readRecordedReviewEvidenceRows(client, row.id);
+    return reviewWaitRederivationHead(head, rows, entries, context?.authoritative ?? null, {
+      headSha: head,
+      watermark: candidate.completedReviewWatermark,
+    });
   };
   const initialWaitContext = await buildWaitContext(existing);
   // #1871: the settled row records the review-owned wait on the SAME guarded
@@ -460,9 +466,11 @@ export async function markPrFixItem(
   // A FIXED settle whose proof does not hold records nothing (null), so a
   // re-settle never carries an unproven wait forward.
   const initialWaitRecordHead =
-    nextStatus === "FIXED" ? reviewWaitRecordHead(settleEvidenceEntries, initialWaitContext) : null;
+    nextStatus === "FIXED" ? await waitRecord(existing, settleEvidenceEntries, initialWaitContext) : null;
   if (nextStatus === "FIXED") {
     data.reviewWaitHeadSha = initialWaitRecordHead;
+    data.publicationReceipt = null;
+    Object.assign(data, completedCandidate(existing, initialWaitContext));
   }
   const reopenOnPostDispatch =
     reopenEligible &&
@@ -699,6 +707,7 @@ export async function markPrFixItem(
             id: existing.id,
             ...(expectedGeneration !== undefined ? { generation: expectedGeneration } : {}),
             ...stickySettlementStatusFilter,
+            ...publicationFence,
           },
           data: refusalData,
         });
@@ -800,6 +809,8 @@ export async function markPrFixItem(
         ...(expectedGeneration !== undefined ? { generation: expectedGeneration } : {}),
         ...(settlesAttempt ? { postDispatchEvidenceKeys: { equals: [] } } : {}),
         ...stickySettlementStatusFilter,
+        ...publicationFence,
+        ...(publication ? { attemptEvidenceWatermark: existing.attemptEvidenceWatermark, evidenceSequence: existing.evidenceSequence } : {}),
       };
       const { count } = await tx.prFixQueueItem.updateMany({ where: settleWhere, data });
       if (count !== 1) return null;
@@ -815,7 +826,7 @@ export async function markPrFixItem(
             input.alreadyAddressed ? alreadyAddressedHistoryNote(input) : input.note,
             // #1871: a settle that recorded the review-owned wait says WHY in
             // its own history row; every other shape keeps the caller's note.
-            describeReviewWaitSuppression(settleEvidenceEntries, initialWaitContext),
+            initialWaitRecordHead ? describeReviewWaitSuppression(settleEvidenceEntries, initialWaitContext) : null,
           ]
             .filter(Boolean)
             .join(" ") || undefined,
@@ -892,6 +903,7 @@ export async function markPrFixItem(
     // `status: QUEUED` for a worker-tier terminal settle so a row that
     // already flipped into a recorded settlement during the gap cannot be
     // overwritten by a stale settle.
+    const freshWaitHead = nextStatus === "FIXED" ? await waitRecord(fresh, freshEntries, freshReopenContext) : null;
     const clearedRow = await client.$transaction(async (tx) => {
       const { count } = await tx.prFixQueueItem.updateMany({
         where: {
@@ -899,6 +911,8 @@ export async function markPrFixItem(
           ...(expectedGeneration !== undefined ? { generation: expectedGeneration } : {}),
           postDispatchEvidenceKeys: { equals: freshCacheKeys },
           ...stickySettlementStatusFilter,
+          ...publicationFence,
+          ...(publication ? { attemptEvidenceWatermark: fresh.attemptEvidenceWatermark, evidenceSequence: fresh.evidenceSequence } : {}),
         },
         data: {
           ...data,
@@ -908,7 +922,7 @@ export async function markPrFixItem(
           // writes no record, and one that newly holds writes its candidate
           // head. Non-FIXED settles never touch the column.
           ...(nextStatus === "FIXED"
-            ? { reviewWaitHeadSha: reviewWaitRecordHead(freshEntries, freshReopenContext) }
+            ? { ...completedCandidate(fresh, freshReopenContext), reviewWaitHeadSha: freshWaitHead }
             : {}),
         },
       });
@@ -926,7 +940,7 @@ export async function markPrFixItem(
             // #1871: a review-owned wait settle says WHY the recorded entries
             // did not reopen; the #1119 canned note stands for every other
             // no-reopen shape (stale check entries, empty set).
-            describeReviewWaitSuppression(freshEntries, freshReopenContext) ??
+            (freshWaitHead ? describeReviewWaitSuppression(freshEntries, freshReopenContext) : null) ??
               "Recorded post-dispatch evidence no longer applies (intermediate head); cleared (#1119).",
           ]
             .filter(Boolean)
@@ -1040,6 +1054,7 @@ export async function markPrFixItem(
         id: existing.id,
         ...(expectedGeneration !== undefined ? { generation: expectedGeneration } : {}),
         ...stickySettlementStatusFilter,
+        ...publicationFence,
       },
       data: forceData,
     });

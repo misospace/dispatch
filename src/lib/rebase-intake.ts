@@ -179,6 +179,7 @@ export interface IntakeNegotiation {
  * behavior is pinned by the same code path (`negotiateCapabilityAgainst`).
  */
 const KNOWN_CAPABILITIES: Record<string, number> = {
+  "pr-fix-publication": 1,
   [REBASE_EXECUTOR_CAPABILITY]: REBASE_EXECUTOR_CAPABILITY_VERSION,
   [PR_OWNERSHIP_EVIDENCE_CAPABILITY]: PR_OWNERSHIP_EVIDENCE_CAPABILITY_VERSION,
   [REBASE_MODEL_EXECUTOR_CAPABILITY]: REBASE_MODEL_EXECUTOR_CAPABILITY_VERSION,

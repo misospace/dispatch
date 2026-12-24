@@ -355,6 +355,9 @@ model PrFixQueueItem {
   // (`freshAttemptGeneration`) and terminal dispositions, so a reopened row
   // re-earns the wait on fresh proof.
   reviewWaitHeadSha        String?
+  completedReviewHeadSha  String?
+  completedReviewWatermark Int?
+  publicationReceipt       String?
   // The PR-fix lane this attempt was handed out as (#1327): stamped with the
   // first hand-out of each generation. The row's `type` is mutable — every
   // re-enqueue overwrites it, mid-attempt included — so the terminal rebase
@@ -701,6 +704,7 @@ model PrFixEvidence {
   kind             String
   version          String
   contentSignature String?
+  deliveredFeedback String? @db.Text
   // Forge-side event timestamp (review submitted_at, comment updated_at,
   // check completed_at). AUDIT ONLY — never a freshness predicate: late
   // discovery stays fresh and replays stay inert via transition position.

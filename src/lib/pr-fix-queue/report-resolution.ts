@@ -52,6 +52,7 @@ export interface PrFixReportAttempt {
 }
 
 export interface ResolvePrFixFromAgentReportInput {
+  publishedHeadSha?: string;
   repoFullName?: string | null;
   pullRequestNumber?: number | null;
   pullRequestUrl?: string | null;
@@ -864,6 +865,9 @@ reason: deferred.parked
     repo,
     pr,
     status: "FIXED",
+    ...(input.outcome === "pr_updated" && input.publishedHeadSha && input.agentName && attempt?.handoutToken
+      ? { publication: { headSha: input.publishedHeadSha, agentName: input.agentName, token: attempt.handoutToken } }
+      : {}),
     note: input.summary ?? null,
     expectedGeneration,
     ...(alreadyAddressed ? { alreadyAddressed: true } : {}),

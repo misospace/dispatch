@@ -130,6 +130,7 @@ export async function recordEvidenceTransition(
   input: EvidenceObservation,
   sequence: number,
   repeatedSignature = false,
+  deliveredFeedback: string | null = null,
 ): Promise<void> {
   if (!tx.prFixEvidence || !input.evidenceKey || !isPrFixEvidenceKind(input.evidenceKind)) return;
   const row = {
@@ -158,6 +159,7 @@ export async function recordEvidenceTransition(
     // prevent. Replay inertness is upstream of this function: a stored
     // (identity, version) never reaches it.
     sequence,
+    deliveredFeedback,
   };
   await tx.prFixEvidence.upsert({
     where: { itemId_identity: { itemId, identity: input.evidenceKey } },
@@ -443,6 +445,7 @@ export interface RecordedReviewEvidenceRow {
   headSha: string | null;
   /** The ledger's stored actionability for the CURRENT version. */
   actionable: boolean;
+  sequence: number;
 }
 
 /**
@@ -471,6 +474,7 @@ export async function readRecordedReviewEvidenceRows(
       headSha: row.headSha == null ? null : String(row.headSha),
       // Only an explicit false clears: a missing flag reads as actionable.
       actionable: row.actionable !== false,
+      sequence: Number(row.sequence),
     }));
 }
 
@@ -508,36 +512,34 @@ export async function readRecordedReviewEvidenceRows(
  *   actionable post-dispatch entry reopens its row at settlement or on
  *   arrival, so a settled FIXED row carries none.
  *
- * The re-derivation deliberately does NOT require the settlement proof's
- * candidate publication (`candidatePublished`): trust here comes from the
- * forge's authoritative acceptance at the observed head, never from which
- * attempt published — a row whose attempt pushed nothing and settled
- * already-addressed earns the same wait when its head is approved, and any
- * head move past the record invalidates it on the next observation. The caller
- * additionally restricts it to REPLAYS of a stored evidence version: a NEW
- * version of any identity is new evidence and reopens as before.
+ * Publication must match the candidate head, and each actionable version must
+ * have been recorded by the time the completed attempt received its handout.
  */
 export function reviewWaitRederivationHead(
   observedHead: string,
   recordedRows: readonly RecordedReviewEvidenceRow[],
   postDispatchEntries: readonly string[],
   authoritative: PullRequestReviewWaitState | null,
+  completed: { headSha: string | null; watermark: number | null },
 ): string | null {
   if (!authoritative) return null;
   const head = authoritative.headSha.trim().toLowerCase();
   if (!head || head !== observedHead.trim().toLowerCase()) return null;
+  if (completed.headSha !== head || completed.watermark == null || !Number.isInteger(completed.watermark)) return null;
   if (authoritative.approvalAtHead !== true) return null;
   if (authoritative.checkStatus !== "green") return null;
+  const liveReviews = authoritative.reviews?.map(toLiveReview);
   for (const row of recordedRows) {
     if (!row.actionable) continue;
     const rowHead = row.headSha == null ? "" : row.headSha.trim().toLowerCase();
     if (!rowHead || rowHead === head) return null;
+    if (Number.isInteger(row.sequence) && row.sequence >= 1 && row.sequence <= completed.watermark) continue;
+    if (!liveReviews || !entryReviewConsumed({ eventType: row.kind, key: row.identity }, liveReviews, head)) return null;
   }
   const parsed = postDispatchEntries.map((entry) => parsePostDispatchEvidenceEntry(entry));
   if (parsed.some((entry) => entry.head === "unknown" || entry.head.toLowerCase() === head)) return null;
   const reviewEntries = parsed.filter((entry) => REVIEW_OR_COMMENT_EVENT_TYPES.has(entry.eventType));
   if (reviewEntries.length > 0) {
-    const liveReviews = authoritative.reviews ? authoritative.reviews.map(toLiveReview) : null;
     if (!liveReviews) return null;
     if (!reviewEntries.every((entry) => entryReviewConsumed(entry, liveReviews, authoritative.headSha))) {
       return null;
