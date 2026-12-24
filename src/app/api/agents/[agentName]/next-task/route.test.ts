@@ -2047,8 +2047,9 @@ describe("GET /api/agents/[agentName]/next-task", () => {
     // The #1933 stranding shape: sibling hand-outs to different agents at the
     // SAME generation leave more than one receipt on the row, and the
     // conflict transfer skips a generation with concurrent writers. The
-    // append's first-hand-out pin makes the second and third pollers of a
-    // generation defer (count 0) instead of becoming sibling writers.
+    // append's first-hand-out pin (agentHandouts IS EMPTY) is an atomic
+    // conditional write: three pollers racing the same initially-empty
+    // generation must produce exactly one grant and one receipt.
     const row: any = {
       id: "prfix-1",
       repo: "org/repo",
@@ -2073,6 +2074,11 @@ describe("GET /api/agents/[agentName]/next-task", () => {
       handoutReceipts: [],
     };
     mocks.prFixFindMany.mockResolvedValue([row]);
+    // The stateful fake row honors the first-hand-out pin atomically: the
+    // check-and-apply runs synchronously inside the mock, so whichever
+    // poller's append executes first wins and the others see a non-empty
+    // list and are refused (count 0) — mirroring PostgreSQL's conditional
+    // UPDATE semantics under a genuine race.
     mocks.prFixUpdateMany.mockImplementation(async ({ where, data }: any) => {
       if (!matchesFirstHandOut(row, where)) return { count: 0 };
       applyUpdate(row, data);
@@ -2088,31 +2094,39 @@ describe("GET /api/agents/[agentName]/next-task", () => {
       agentHandouts: row.agentHandouts,
     }));
 
-    // Poller 1 wins the generation: stamp + hand-out append + receipt.
-    const first = await GET(
-      request("/api/agents/example-agent/next-task?lane=local"),
-      { params: Promise.resolve({ agentName: "example-agent" }) },
-    );
-    expect((await first.json()).type).toBe("followup-pr");
-    expect(row.agentHandouts).toEqual(["example-agent@2"]);
-    expect(row.handoutReceipts).toHaveLength(1);
+    // Fire all three pollers concurrently against the same initially-empty
+    // generation. The mock's synchronous check-and-apply serializes each
+    // conditional write, so exactly one append lands.
+    const responses = await Promise.all([
+      GET(request("/api/agents/example-agent/next-task?lane=local"), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      }),
+      GET(request("/api/agents/other-agent/next-task?lane=local"), {
+        params: Promise.resolve({ agentName: "other-agent" }),
+      }),
+      GET(request("/api/agents/third-agent/next-task?lane=local"), {
+        params: Promise.resolve({ agentName: "third-agent" }),
+      }),
+    ]);
+    const bodies = await Promise.all(responses.map((res) => res.json()));
 
-    // Pollers 2 and 3 race the same generation: the append's first-hand-out
-    // pin refuses both, so neither becomes a sibling writer.
-    for (const agentName of ["other-agent", "third-agent"]) {
-      const res = await GET(
-        request(`/api/agents/${agentName}/next-task?lane=local`),
-        { params: Promise.resolve({ agentName }) },
-      );
-      const body = await res.json();
-      expect(body.type).toBe("idle");
+    // Exactly one grant; the other two pollers defer.
+    const granted = bodies.filter((body) => body.type === "followup-pr");
+    const deferred = bodies.filter((body) => body.type === "idle");
+    expect(granted).toHaveLength(1);
+    expect(deferred).toHaveLength(2);
+    for (const body of deferred) {
       expect(body.prFixItem).toBeUndefined();
     }
 
-    // Exactly one live hand-out at the generation, with its single receipt.
-    expect(row.agentHandouts).toEqual(["example-agent@2"]);
+    // The row carries exactly one live hand-out at the generation, with its
+    // single receipt — no sibling writer was created.
+    expect(row.agentHandouts).toHaveLength(1);
     expect(row.handoutReceipts).toHaveLength(1);
     expect(row.dispatchedGeneration).toBe(2);
+
+    // The granted agent matches the hand-out record on the row.
+    expect(row.agentHandouts[0]).toBe(`${granted[0].agentName}@2`);
   });
 
   it("hands independent pr-fix rows out in parallel and re-opens a released generation (#1933)", async () => {
