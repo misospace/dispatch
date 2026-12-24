@@ -13,7 +13,8 @@ import { dependencyKey } from "@/lib/issue-dependencies";
 import type { HostedGroomerConfig } from "../config";
 import { buildIssueContext } from "../context";
 import { collectGroomingEvidenceSnapshot, type RelatedWorkObservation } from "../evidence-snapshot";
-import type { ExploreResult } from "../explore";
+import type { ExploreResult, exploreRepository } from "../explore";
+import type { callGroomerLLM } from "../llm";
 import type { CommitComparison } from "@/lib/github-code-search";
 import {
   DEFAULT_FRESHNESS_BUDGET,
@@ -156,6 +157,21 @@ export interface RunCandidateOptions {
   childClaims?: ChildClaimRows;
   /** Distinguishes GroomingRun ids when one case is run more than once. */
   runId?: string;
+  /**
+   * The hosted-groomer config the run reads (dispatch#1791). Absent: the
+   * offline corpus config, so the corpus stays byte-for-byte unchanged.
+   */
+  config?: HostedGroomerConfig;
+  /**
+   * The plan/repair model call (dispatch#1791). Absent: the candidate output
+   * is the model's answer, exactly as before.
+   */
+  callLLM?: typeof callGroomerLLM;
+  /**
+   * The repository exploration loop (dispatch#1791). Absent: the fixture's
+   * recorded exploration, exactly as before.
+   */
+  exploreRepository?: typeof exploreRepository;
 }
 
 export async function runCandidate(
@@ -382,6 +398,7 @@ export async function runCandidate(
     callLLM: async (args) => {
       modelCalled = true;
       catalog = args.evidenceCatalog ?? null;
+      if (options.callLLM) return options.callLLM(args);
       if (args.repair && candidate.repair !== undefined) return candidate.repair as Record<string, unknown>;
       return candidate.output as Record<string, unknown>;
     },
@@ -389,7 +406,7 @@ export async function runCandidate(
       validation = validateGroomingPlan(raw, ctx);
       return validation;
     },
-    getConfig: () => RUN_CONFIG,
+    getConfig: () => options.config ?? RUN_CONFIG,
     updateLabels: async (_repo, _n, labels) => {
       writes.labels.push([...labels]);
     },
@@ -421,8 +438,9 @@ export async function runCandidate(
       repositoryContextCalled = true;
       return { text: "", sources: [], warnings: [], bytes: 0, queries: [], emptyQueries: [] };
     },
-    exploreRepository: async () => {
+    exploreRepository: async (args) => {
       explorationCalled = true;
+      if (options.exploreRepository) return options.exploreRepository(args);
       return exploration;
     },
     collectEvidence: (input) =>

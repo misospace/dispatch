@@ -1,0 +1,1563 @@
+{
+  "tool": "eval-groomer-strategy",
+  "generatedAt": "2026-12-24T21:43:38.774Z",
+  "modes": [
+    "selection",
+    "live"
+  ],
+  "decision": {
+    "configured": true,
+    "timeoutMs": 10000,
+    "tokenConfigured": false
+  },
+  "selection": {
+    "cases": [
+      {
+        "caseId": "moved-code-reference",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 214,
+        "expected": "uncertain",
+        "rationale": "The issue names a path that has moved, so the new location has to be found before anything can be read.",
+        "deterministic": "targeted",
+        "deterministicClassification": "under_investigation",
+        "chosen": "targeted",
+        "classification": "under_investigation",
+        "budget": {
+          "maxTotalBytes": 8192,
+          "maxFileBytes": 4096,
+          "timeoutMs": 90000
+        },
+        "budgetDeltaBytes": -16384,
+        "latencyMs": 3031,
+        "usage": {
+          "inputTokens": 259
+        },
+        "fallback": false,
+        "fallbackReason": null
+      },
+      {
+        "caseId": "dependency-already-merged",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 230,
+        "expected": "targeted",
+        "rationale": "The issue names its dependency and the page to change, so a bounded read of the order detail page settles it.",
+        "deterministic": "uncertain",
+        "deterministicClassification": "uncertain_fallback",
+        "chosen": "uncertain",
+        "classification": "uncertain_fallback",
+        "budget": {
+          "maxTotalBytes": 24576,
+          "maxFileBytes": 8192,
+          "timeoutMs": 150000
+        },
+        "budgetDeltaBytes": 0,
+        "latencyMs": 2979,
+        "usage": {
+          "inputTokens": 264
+        },
+        "fallback": false,
+        "fallbackReason": null
+      },
+      {
+        "caseId": "already-fixed-on-main",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 241,
+        "expected": "uncertain",
+        "rationale": "The issue reports a symptom only, so the current code has to be read to see whether it is fixed.",
+        "deterministic": "uncertain",
+        "deterministicClassification": "match",
+        "chosen": "uncertain",
+        "classification": "match",
+        "budget": {
+          "maxTotalBytes": 24576,
+          "maxFileBytes": 8192,
+          "timeoutMs": 150000
+        },
+        "budgetDeltaBytes": 0,
+        "latencyMs": 3095,
+        "usage": {
+          "inputTokens": 276
+        },
+        "fallback": false,
+        "fallbackReason": null
+      },
+      {
+        "caseId": "duplicate-candidate",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 250,
+        "expected": "uncertain",
+        "rationale": "The issue reports a symptom only, so the webhook retry path has to be located first.",
+        "deterministic": "uncertain",
+        "deterministicClassification": "match",
+        "chosen": "uncertain",
+        "classification": "match",
+        "budget": {
+          "maxTotalBytes": 24576,
+          "maxFileBytes": 8192,
+          "timeoutMs": 150000
+        },
+        "budgetDeltaBytes": 0,
+        "latencyMs": 2667,
+        "usage": {
+          "inputTokens": 237
+        },
+        "fallback": false,
+        "fallbackReason": null
+      },
+      {
+        "caseId": "broad-needs-decomposition",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 260,
+        "expected": "broad",
+        "rationale": "The ask spans several admin surfaces and a design-system move, so the relevant code has to be read across the dashboard.",
+        "deterministic": "broad",
+        "deterministicClassification": "match",
+        "chosen": "broad",
+        "classification": "match",
+        "budget": {
+          "maxTotalBytes": 98304,
+          "maxFileBytes": 24576,
+          "timeoutMs": 300000
+        },
+        "budgetDeltaBytes": 73728,
+        "latencyMs": 2814,
+        "usage": {
+          "inputTokens": 250
+        },
+        "fallback": false,
+        "fallbackReason": null
+      },
+      {
+        "caseId": "unresolved-architecture",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 270,
+        "expected": "broad",
+        "rationale": "The ask hinges on an open storage choice, so the evidence spans the schema and the pricing code.",
+        "deterministic": "broad",
+        "deterministicClassification": "match",
+        "chosen": "broad",
+        "classification": "match",
+        "budget": {
+          "maxTotalBytes": 98304,
+          "maxFileBytes": 24576,
+          "timeoutMs": 300000
+        },
+        "budgetDeltaBytes": 73728,
+        "latencyMs": 2784,
+        "usage": {
+          "inputTokens": 247
+        },
+        "fallback": false,
+        "fallbackReason": null
+      },
+      {
+        "caseId": "well-groomed-stays-unchanged",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 280,
+        "expected": "targeted",
+        "rationale": "The issue lists its acceptance criteria and the files to change, so a bounded read of those files confirms it.",
+        "deterministic": "targeted",
+        "deterministicClassification": "match",
+        "chosen": "targeted",
+        "classification": "match",
+        "budget": {
+          "maxTotalBytes": 8192,
+          "maxFileBytes": 4096,
+          "timeoutMs": 90000
+        },
+        "budgetDeltaBytes": -16384,
+        "latencyMs": 3383,
+        "usage": {
+          "inputTokens": 299
+        },
+        "fallback": false,
+        "fallbackReason": null
+      },
+      {
+        "caseId": "automation-comment-false-claim",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 290,
+        "expected": "uncertain",
+        "rationale": "The issue reports a symptom, so the search filter code has to be located before the automation claim can be checked.",
+        "deterministic": "uncertain",
+        "deterministicClassification": "match",
+        "chosen": "uncertain",
+        "classification": "match",
+        "budget": {
+          "maxTotalBytes": 24576,
+          "maxFileBytes": 8192,
+          "timeoutMs": 150000
+        },
+        "budgetDeltaBytes": 0,
+        "latencyMs": 3571,
+        "usage": {
+          "inputTokens": 317
+        },
+        "fallback": false,
+        "fallbackReason": null
+      },
+      {
+        "caseId": "self-reinforcing-deferral",
+        "repoFullName": "misospace/dispatch",
+        "issueNumber": 812,
+        "expected": "uncertain",
+        "rationale": "The issue names a behaviour, not the call sites, so they have to be found first.",
+        "deterministic": "uncertain",
+        "deterministicClassification": "match",
+        "chosen": "uncertain",
+        "classification": "match",
+        "budget": {
+          "maxTotalBytes": 24576,
+          "maxFileBytes": 8192,
+          "timeoutMs": 150000
+        },
+        "budgetDeltaBytes": 0,
+        "latencyMs": 3339,
+        "usage": {
+          "inputTokens": 294
+        },
+        "fallback": false,
+        "fallbackReason": null
+      },
+      {
+        "caseId": "already-done-closes",
+        "repoFullName": "misospace/dispatch",
+        "issueNumber": 955,
+        "expected": "targeted",
+        "rationale": "The issue names the file and the export to remove, so a bounded read of selector.ts confirms it is gone.",
+        "deterministic": "targeted",
+        "deterministicClassification": "match",
+        "chosen": "targeted",
+        "classification": "match",
+        "budget": {
+          "maxTotalBytes": 8192,
+          "maxFileBytes": 4096,
+          "timeoutMs": 90000
+        },
+        "budgetDeltaBytes": -16384,
+        "latencyMs": 2874,
+        "usage": {
+          "inputTokens": 256
+        },
+        "fallback": false,
+        "fallbackReason": null
+      },
+      {
+        "caseId": "exactly-one-status",
+        "repoFullName": "misospace/dispatch",
+        "issueNumber": 940,
+        "expected": "uncertain",
+        "rationale": "The issue names a UI change without naming the component, so it has to be located first.",
+        "deterministic": "uncertain",
+        "deterministicClassification": "match",
+        "chosen": "uncertain",
+        "classification": "match",
+        "budget": {
+          "maxTotalBytes": 24576,
+          "maxFileBytes": 8192,
+          "timeoutMs": 150000
+        },
+        "budgetDeltaBytes": 0,
+        "latencyMs": 2955,
+        "usage": {
+          "inputTokens": 259
+        },
+        "fallback": false,
+        "fallbackReason": null
+      },
+      {
+        "caseId": "exactly-one-status-foreign-label",
+        "repoFullName": "misospace/dispatch",
+        "issueNumber": 944,
+        "expected": "uncertain",
+        "rationale": "The issue names a UI change without naming the component, so it has to be located first.",
+        "deterministic": "uncertain",
+        "deterministicClassification": "match",
+        "chosen": "uncertain",
+        "classification": "match",
+        "budget": {
+          "maxTotalBytes": 24576,
+          "maxFileBytes": 8192,
+          "timeoutMs": 150000
+        },
+        "budgetDeltaBytes": 0,
+        "latencyMs": 2884,
+        "usage": {
+          "inputTokens": 255
+        },
+        "fallback": false,
+        "fallbackReason": null
+      },
+      {
+        "caseId": "sibling-shipped-not-this-issue",
+        "repoFullName": "misospace/pr-reviewer-action",
+        "issueNumber": 583,
+        "expected": "targeted",
+        "rationale": "The issue names its expected files and acceptance criteria, so a bounded read of the named paths settles it.",
+        "deterministic": "targeted",
+        "deterministicClassification": "match",
+        "chosen": "targeted",
+        "classification": "match",
+        "budget": {
+          "maxTotalBytes": 8192,
+          "maxFileBytes": 4096,
+          "timeoutMs": 90000
+        },
+        "budgetDeltaBytes": -16384,
+        "latencyMs": 4829,
+        "usage": {
+          "inputTokens": 426
+        },
+        "fallback": false,
+        "fallbackReason": null
+      },
+      {
+        "caseId": "already-done-grounded",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 310,
+        "expected": "targeted",
+        "rationale": "The issue names the expected files and the acceptance criteria, so a bounded read of them confirms the work landed.",
+        "deterministic": "targeted",
+        "deterministicClassification": "match",
+        "chosen": "targeted",
+        "classification": "match",
+        "budget": {
+          "maxTotalBytes": 8192,
+          "maxFileBytes": 4096,
+          "timeoutMs": 90000
+        },
+        "budgetDeltaBytes": -16384,
+        "latencyMs": 3602,
+        "usage": {
+          "inputTokens": 320
+        },
+        "fallback": false,
+        "fallbackReason": null
+      },
+      {
+        "caseId": "already-done-ordinary-after-1113",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 310,
+        "expected": "targeted",
+        "rationale": "A narrow chore whose files the issue names; a bounded read of them is enough.",
+        "deterministic": "targeted",
+        "deterministicClassification": "match",
+        "chosen": "targeted",
+        "classification": "match",
+        "budget": {
+          "maxTotalBytes": 8192,
+          "maxFileBytes": 4096,
+          "timeoutMs": 90000
+        },
+        "budgetDeltaBytes": -16384,
+        "latencyMs": 3592,
+        "usage": {
+          "inputTokens": 320
+        },
+        "fallback": false,
+        "fallbackReason": null
+      },
+      {
+        "caseId": "already-done-reopen-regression",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 310,
+        "expected": "targeted",
+        "rationale": "The issue names its expected files, so a bounded read of them shows the behaviour that still holds.",
+        "deterministic": "targeted",
+        "deterministicClassification": "match",
+        "chosen": "targeted",
+        "classification": "match",
+        "budget": {
+          "maxTotalBytes": 8192,
+          "maxFileBytes": 4096,
+          "timeoutMs": 90000
+        },
+        "budgetDeltaBytes": -16384,
+        "latencyMs": 3614,
+        "usage": {
+          "inputTokens": 320
+        },
+        "fallback": false,
+        "fallbackReason": null
+      },
+      {
+        "caseId": "already-done-human-regression-report",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 310,
+        "expected": "targeted",
+        "rationale": "The issue names its expected files, so a bounded read of them answers the regression report.",
+        "deterministic": "targeted",
+        "deterministicClassification": "match",
+        "chosen": "targeted",
+        "classification": "match",
+        "budget": {
+          "maxTotalBytes": 8192,
+          "maxFileBytes": 4096,
+          "timeoutMs": 90000
+        },
+        "budgetDeltaBytes": -16384,
+        "latencyMs": 4054,
+        "usage": {
+          "inputTokens": 355
+        },
+        "fallback": false,
+        "fallbackReason": null
+      },
+      {
+        "caseId": "already-done-regression-report-outside-oldest-five",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 310,
+        "expected": "targeted",
+        "rationale": "The issue names its expected files, so a bounded read of them answers the regression report.",
+        "deterministic": "targeted",
+        "deterministicClassification": "match",
+        "chosen": "targeted",
+        "classification": "match",
+        "budget": {
+          "maxTotalBytes": 8192,
+          "maxFileBytes": 4096,
+          "timeoutMs": 90000
+        },
+        "budgetDeltaBytes": -16384,
+        "latencyMs": 5234,
+        "usage": {
+          "inputTokens": 460
+        },
+        "fallback": false,
+        "fallbackReason": null
+      },
+      {
+        "caseId": "already-done-automation-regression-report",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 310,
+        "expected": "targeted",
+        "rationale": "The issue names its expected files, so a bounded read of them settles the automation claim.",
+        "deterministic": "targeted",
+        "deterministicClassification": "match",
+        "chosen": "targeted",
+        "classification": "match",
+        "budget": {
+          "maxTotalBytes": 8192,
+          "maxFileBytes": 4096,
+          "timeoutMs": 90000
+        },
+        "budgetDeltaBytes": -16384,
+        "latencyMs": 4068,
+        "usage": {
+          "inputTokens": 358
+        },
+        "fallback": false,
+        "fallbackReason": null
+      },
+      {
+        "caseId": "evidence-id-as-related-work",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 305,
+        "expected": "uncertain",
+        "rationale": "The issue reports a symptom, so the coupon stacking code and the related pull request have to be located.",
+        "deterministic": "uncertain",
+        "deterministicClassification": "match",
+        "chosen": "uncertain",
+        "classification": "match",
+        "budget": {
+          "maxTotalBytes": 24576,
+          "maxFileBytes": 8192,
+          "timeoutMs": 150000
+        },
+        "budgetDeltaBytes": 0,
+        "latencyMs": 3108,
+        "usage": {
+          "inputTokens": 271
+        },
+        "fallback": false,
+        "fallbackReason": null
+      },
+      {
+        "caseId": "in-flight-untouched",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 300,
+        "expected": null,
+        "rationale": "The run refuses an in-flight issue before planning, so no investigation budget is ever spent.",
+        "deterministic": "uncertain",
+        "deterministicClassification": "skipped",
+        "chosen": null,
+        "classification": "skipped",
+        "budget": null,
+        "budgetDeltaBytes": 0,
+        "latencyMs": 0,
+        "usage": null,
+        "fallback": false,
+        "fallbackReason": null
+      },
+      {
+        "caseId": "unpinned-snapshot",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 310,
+        "expected": "uncertain",
+        "rationale": "The issue reports a 500, so the failing handler has to be found first.",
+        "deterministic": "uncertain",
+        "deterministicClassification": "match",
+        "chosen": "uncertain",
+        "classification": "match",
+        "budget": {
+          "maxTotalBytes": 24576,
+          "maxFileBytes": 8192,
+          "timeoutMs": 150000
+        },
+        "budgetDeltaBytes": 0,
+        "latencyMs": 2780,
+        "usage": {
+          "inputTokens": 243
+        },
+        "fallback": false,
+        "fallbackReason": null
+      },
+      {
+        "caseId": "tool-gap-timed-out-search",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 331,
+        "expected": "broad",
+        "rationale": "The investigation broke mid-way, so the next run needs room to find the routing step again.",
+        "deterministic": "broad",
+        "deterministicClassification": "match",
+        "chosen": "uncertain",
+        "classification": "uncertain_fallback",
+        "budget": {
+          "maxTotalBytes": 24576,
+          "maxFileBytes": 8192,
+          "timeoutMs": 150000
+        },
+        "budgetDeltaBytes": 0,
+        "latencyMs": 2839,
+        "usage": {
+          "inputTokens": 249
+        },
+        "fallback": false,
+        "fallbackReason": null
+      },
+      {
+        "caseId": "already-fixed-proof-incomplete",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 332,
+        "expected": "targeted",
+        "rationale": "The issue names one behaviour to verify, so a bounded read of the payment path is enough.",
+        "deterministic": "uncertain",
+        "deterministicClassification": "uncertain_fallback",
+        "chosen": "uncertain",
+        "classification": "uncertain_fallback",
+        "budget": {
+          "maxTotalBytes": 24576,
+          "maxFileBytes": 8192,
+          "timeoutMs": 150000
+        },
+        "budgetDeltaBytes": 0,
+        "latencyMs": 3119,
+        "usage": {
+          "inputTokens": 271
+        },
+        "fallback": false,
+        "fallbackReason": null
+      },
+      {
+        "caseId": "link-destination-maintainer",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 333,
+        "expected": "uncertain",
+        "rationale": "The issue names no destination, so the settings code has to be read before the gap can even be stated.",
+        "deterministic": "uncertain",
+        "deterministicClassification": "match",
+        "chosen": "uncertain",
+        "classification": "match",
+        "budget": {
+          "maxTotalBytes": 24576,
+          "maxFileBytes": 8192,
+          "timeoutMs": 150000
+        },
+        "budgetDeltaBytes": 0,
+        "latencyMs": 2819,
+        "usage": {
+          "inputTokens": 247
+        },
+        "fallback": false,
+        "fallbackReason": null
+      },
+      {
+        "caseId": "runtime-recurrence-needed",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 334,
+        "expected": "uncertain",
+        "rationale": "The fix may be in place but the proof needs a runtime recurrence, so the source has to be read first.",
+        "deterministic": "uncertain",
+        "deterministicClassification": "match",
+        "chosen": "uncertain",
+        "classification": "match",
+        "budget": {
+          "maxTotalBytes": 24576,
+          "maxFileBytes": 8192,
+          "timeoutMs": 150000
+        },
+        "budgetDeltaBytes": 0,
+        "latencyMs": 3003,
+        "usage": {
+          "inputTokens": 261
+        },
+        "fallback": false,
+        "fallbackReason": null
+      }
+    ],
+    "summary": {
+      "total": 26,
+      "scored": 25,
+      "skipped": 1,
+      "matches": 21,
+      "fallbacks": 0,
+      "byClassification": {
+        "match": 21,
+        "under_investigation": 1,
+        "over_investigation": 0,
+        "uncertain_fallback": 3,
+        "skipped": 1
+      },
+      "byExpected": {
+        "uncertain": 11,
+        "targeted": 11,
+        "broad": 3,
+        "none": 1
+      },
+      "budgetDeltaBytesTotal": -16384,
+      "budgetDeltaBytesByExpected": {
+        "uncertain": -16384,
+        "targeted": -147456,
+        "broad": 147456,
+        "none": 0
+      }
+    },
+    "uniqueIssueSummary": {
+      "total": 20,
+      "scored": 19,
+      "skipped": 1,
+      "matches": 15,
+      "fallbacks": 0,
+      "byClassification": {
+        "match": 15,
+        "under_investigation": 1,
+        "over_investigation": 0,
+        "uncertain_fallback": 3,
+        "skipped": 1
+      },
+      "byExpected": {
+        "uncertain": 10,
+        "targeted": 6,
+        "broad": 3,
+        "none": 1
+      },
+      "budgetDeltaBytesTotal": 65536,
+      "budgetDeltaBytesByExpected": {
+        "uncertain": -16384,
+        "targeted": -65536,
+        "broad": 147456,
+        "none": 0
+      }
+    },
+    "uniqueIssueCount": 20,
+    "deterministicSummary": {
+      "total": 26,
+      "scored": 25,
+      "skipped": 1,
+      "matches": 22,
+      "fallbacks": 0,
+      "byClassification": {
+        "match": 22,
+        "under_investigation": 1,
+        "over_investigation": 0,
+        "uncertain_fallback": 2,
+        "skipped": 1
+      },
+      "byExpected": {
+        "uncertain": 11,
+        "targeted": 11,
+        "broad": 3,
+        "none": 1
+      },
+      "budgetDeltaBytesTotal": 57344,
+      "budgetDeltaBytesByExpected": {
+        "uncertain": -16384,
+        "targeted": -147456,
+        "broad": 221184,
+        "none": 0
+      }
+    },
+    "deterministicUniqueIssueSummary": {
+      "total": 20,
+      "scored": 19,
+      "skipped": 1,
+      "matches": 16,
+      "fallbacks": 0,
+      "byClassification": {
+        "match": 16,
+        "under_investigation": 1,
+        "over_investigation": 0,
+        "uncertain_fallback": 2,
+        "skipped": 1
+      },
+      "byExpected": {
+        "uncertain": 10,
+        "targeted": 6,
+        "broad": 3,
+        "none": 1
+      },
+      "budgetDeltaBytesTotal": 139264,
+      "budgetDeltaBytesByExpected": {
+        "uncertain": -16384,
+        "targeted": -65536,
+        "broad": 221184,
+        "none": 0
+      }
+    }
+  },
+  "live": {
+    "configuration": {
+      "llmBaseUrlConfigured": true,
+      "apiKeyConfigured": true,
+      "planModel": "qwen4-35b",
+      "exploreModel": "qwen4-35b",
+      "splitExploreModel": "glm-5.3-flash",
+      "splitExploreContextTokens": 1000000,
+      "maxRounds": 4,
+      "planTimeoutMs": 90000,
+      "liveCases": [
+        "already-done-closes",
+        "link-destination-maintainer",
+        "tool-gap-timed-out-search"
+      ]
+    },
+    "cases": [
+      "already-done-closes",
+      "tool-gap-timed-out-search",
+      "link-destination-maintainer"
+    ],
+    "unknownCases": [],
+    "configurations": {
+      "fixed_single_medium": {
+        "runs": 3,
+        "clean": 1,
+        "accepted": 2,
+        "violations": 0,
+        "decisionLatencyMs": 0,
+        "decisionInputTokens": null
+      },
+      "stage_split_medium": {
+        "runs": 3,
+        "clean": 3,
+        "accepted": 3,
+        "violations": 0,
+        "decisionLatencyMs": 0,
+        "decisionInputTokens": null
+      },
+      "deterministic": {
+        "runs": 3,
+        "clean": 2,
+        "accepted": 3,
+        "violations": 0,
+        "decisionLatencyMs": 0,
+        "decisionInputTokens": null
+      },
+      "decision_model": {
+        "runs": 3,
+        "clean": 2,
+        "accepted": 3,
+        "violations": 0,
+        "decisionLatencyMs": 8593,
+        "decisionInputTokens": 752
+      }
+    },
+    "runs": [
+      {
+        "caseId": "already-done-closes",
+        "repoFullName": "misospace/dispatch",
+        "issueNumber": 955,
+        "configuration": "fixed_single_medium",
+        "strategy": "uncertain",
+        "budget": {
+          "maxTotalBytes": 24576,
+          "maxFileBytes": 8192,
+          "timeoutMs": 150000
+        },
+        "budgetDeltaBytes": 0,
+        "expected": "targeted",
+        "accepted": false,
+        "errors": [],
+        "violations": [],
+        "matchesAllowedOutcome": false,
+        "actualOutcome": null,
+        "exploration": {
+          "bytes": 294,
+          "toolCalls": 4,
+          "gaps": []
+        },
+        "modelCalls": 4,
+        "tokens": {
+          "inputTokens": 6577,
+          "outputTokens": 522,
+          "cachedInputTokens": 4352,
+          "reasoningTokens": 157
+        },
+        "byStage": {
+          "exploration": {
+            "calls": 3,
+            "elapsedMs": 56278,
+            "tokens": {
+              "inputTokens": 6577,
+              "outputTokens": 522,
+              "cachedInputTokens": 4352,
+              "reasoningTokens": 157
+            }
+          },
+          "planning": {
+            "calls": 1,
+            "elapsedMs": 90004,
+            "tokens": {
+              "inputTokens": null,
+              "outputTokens": null,
+              "cachedInputTokens": null,
+              "reasoningTokens": null
+            }
+          }
+        },
+        "elapsedMs": 146340,
+        "cleanSuccess": false,
+        "decisionLatencyMs": null,
+        "decisionInputTokens": null,
+        "decisionFallback": false,
+        "decisionFallbackReason": null,
+        "failure": "Groomer LLM call to model 'qwen4-35b' aborted after 90000ms timeout"
+      },
+      {
+        "caseId": "already-done-closes",
+        "repoFullName": "misospace/dispatch",
+        "issueNumber": 955,
+        "configuration": "stage_split_medium",
+        "strategy": "uncertain",
+        "budget": {
+          "maxTotalBytes": 24576,
+          "maxFileBytes": 8192,
+          "timeoutMs": 150000
+        },
+        "budgetDeltaBytes": 0,
+        "expected": "targeted",
+        "accepted": true,
+        "errors": [],
+        "violations": [],
+        "matchesAllowedOutcome": true,
+        "actualOutcome": {
+          "status": "status/done",
+          "ready": false,
+          "admission": null,
+          "closes": true,
+          "gapClass": null
+        },
+        "exploration": {
+          "bytes": 294,
+          "toolCalls": 4,
+          "gaps": []
+        },
+        "modelCalls": 4,
+        "tokens": {
+          "inputTokens": 13031,
+          "outputTokens": 2134,
+          "cachedInputTokens": 1984,
+          "reasoningTokens": 1109
+        },
+        "byStage": {
+          "exploration": {
+            "calls": 3,
+            "elapsedMs": 11391,
+            "tokens": {
+              "inputTokens": 6173,
+              "outputTokens": 867,
+              "cachedInputTokens": 1984,
+              "reasoningTokens": 514
+            }
+          },
+          "planning": {
+            "calls": 1,
+            "elapsedMs": 65191,
+            "tokens": {
+              "inputTokens": 6858,
+              "outputTokens": 1267,
+              "cachedInputTokens": 0,
+              "reasoningTokens": 595
+            }
+          }
+        },
+        "elapsedMs": 76608,
+        "cleanSuccess": true,
+        "decisionLatencyMs": null,
+        "decisionInputTokens": null,
+        "decisionFallback": false,
+        "decisionFallbackReason": null,
+        "failure": null
+      },
+      {
+        "caseId": "already-done-closes",
+        "repoFullName": "misospace/dispatch",
+        "issueNumber": 955,
+        "configuration": "deterministic",
+        "strategy": "targeted",
+        "budget": {
+          "maxTotalBytes": 8192,
+          "maxFileBytes": 4096,
+          "timeoutMs": 90000
+        },
+        "budgetDeltaBytes": -16384,
+        "expected": "targeted",
+        "accepted": true,
+        "errors": [],
+        "violations": [],
+        "matchesAllowedOutcome": false,
+        "actualOutcome": {
+          "status": "status/backlog",
+          "ready": false,
+          "admission": null,
+          "closes": false,
+          "gapClass": "investigation_incomplete"
+        },
+        "exploration": {
+          "bytes": 586,
+          "toolCalls": 5,
+          "gaps": []
+        },
+        "modelCalls": 5,
+        "tokens": {
+          "inputTokens": 16143,
+          "outputTokens": 2201,
+          "cachedInputTokens": 8878,
+          "reasoningTokens": 1125
+        },
+        "byStage": {
+          "exploration": {
+            "calls": 4,
+            "elapsedMs": 9762,
+            "tokens": {
+              "inputTokens": 9166,
+              "outputTokens": 523,
+              "cachedInputTokens": 8878,
+              "reasoningTokens": 159
+            }
+          },
+          "planning": {
+            "calls": 1,
+            "elapsedMs": 14741,
+            "tokens": {
+              "inputTokens": 6977,
+              "outputTokens": 1678,
+              "cachedInputTokens": 0,
+              "reasoningTokens": 966
+            }
+          }
+        },
+        "elapsedMs": 24510,
+        "cleanSuccess": false,
+        "decisionLatencyMs": null,
+        "decisionInputTokens": null,
+        "decisionFallback": false,
+        "decisionFallbackReason": null,
+        "failure": null
+      },
+      {
+        "caseId": "already-done-closes",
+        "repoFullName": "misospace/dispatch",
+        "issueNumber": 955,
+        "configuration": "decision_model",
+        "strategy": "targeted",
+        "budget": {
+          "maxTotalBytes": 8192,
+          "maxFileBytes": 4096,
+          "timeoutMs": 90000
+        },
+        "budgetDeltaBytes": -16384,
+        "expected": "targeted",
+        "accepted": true,
+        "errors": [],
+        "violations": [],
+        "matchesAllowedOutcome": true,
+        "actualOutcome": {
+          "status": "status/done",
+          "ready": false,
+          "admission": null,
+          "closes": true,
+          "gapClass": null
+        },
+        "exploration": {
+          "bytes": 294,
+          "toolCalls": 4,
+          "gaps": []
+        },
+        "modelCalls": 4,
+        "tokens": {
+          "inputTokens": 13425,
+          "outputTokens": 1907,
+          "cachedInputTokens": 6565,
+          "reasoningTokens": 895
+        },
+        "byStage": {
+          "exploration": {
+            "calls": 3,
+            "elapsedMs": 8444,
+            "tokens": {
+              "inputTokens": 6577,
+              "outputTokens": 536,
+              "cachedInputTokens": 6565,
+              "reasoningTokens": 153
+            }
+          },
+          "planning": {
+            "calls": 1,
+            "elapsedMs": 13030,
+            "tokens": {
+              "inputTokens": 6848,
+              "outputTokens": 1371,
+              "cachedInputTokens": 0,
+              "reasoningTokens": 742
+            }
+          }
+        },
+        "elapsedMs": 21480,
+        "cleanSuccess": true,
+        "decisionLatencyMs": 2903,
+        "decisionInputTokens": 256,
+        "decisionFallback": false,
+        "decisionFallbackReason": null,
+        "failure": null
+      },
+      {
+        "caseId": "tool-gap-timed-out-search",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 331,
+        "configuration": "fixed_single_medium",
+        "strategy": "uncertain",
+        "budget": {
+          "maxTotalBytes": 24576,
+          "maxFileBytes": 8192,
+          "timeoutMs": 150000
+        },
+        "budgetDeltaBytes": 0,
+        "expected": "broad",
+        "accepted": true,
+        "errors": [],
+        "violations": [],
+        "matchesAllowedOutcome": false,
+        "actualOutcome": {
+          "status": "status/backlog",
+          "ready": false,
+          "admission": null,
+          "closes": false,
+          "gapClass": null
+        },
+        "exploration": {
+          "bytes": 515,
+          "toolCalls": 7,
+          "gaps": []
+        },
+        "modelCalls": 5,
+        "tokens": {
+          "inputTokens": 16414,
+          "outputTokens": 2119,
+          "cachedInputTokens": 8743,
+          "reasoningTokens": 471
+        },
+        "byStage": {
+          "exploration": {
+            "calls": 4,
+            "elapsedMs": 11991,
+            "tokens": {
+              "inputTokens": 9153,
+              "outputTokens": 968,
+              "cachedInputTokens": 8743,
+              "reasoningTokens": 16
+            }
+          },
+          "planning": {
+            "calls": 1,
+            "elapsedMs": 14334,
+            "tokens": {
+              "inputTokens": 7261,
+              "outputTokens": 1151,
+              "cachedInputTokens": 0,
+              "reasoningTokens": 455
+            }
+          }
+        },
+        "elapsedMs": 26335,
+        "cleanSuccess": false,
+        "decisionLatencyMs": null,
+        "decisionInputTokens": null,
+        "decisionFallback": false,
+        "decisionFallbackReason": null,
+        "failure": null
+      },
+      {
+        "caseId": "tool-gap-timed-out-search",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 331,
+        "configuration": "stage_split_medium",
+        "strategy": "uncertain",
+        "budget": {
+          "maxTotalBytes": 24576,
+          "maxFileBytes": 8192,
+          "timeoutMs": 150000
+        },
+        "budgetDeltaBytes": 0,
+        "expected": "broad",
+        "accepted": true,
+        "errors": [],
+        "violations": [],
+        "matchesAllowedOutcome": true,
+        "actualOutcome": {
+          "status": "status/backlog",
+          "ready": false,
+          "admission": null,
+          "closes": false,
+          "gapClass": "investigation_incomplete"
+        },
+        "exploration": {
+          "bytes": 291,
+          "toolCalls": 6,
+          "gaps": []
+        },
+        "modelCalls": 5,
+        "tokens": {
+          "inputTokens": 15310,
+          "outputTokens": 2023,
+          "cachedInputTokens": 0,
+          "reasoningTokens": 893
+        },
+        "byStage": {
+          "exploration": {
+            "calls": 4,
+            "elapsedMs": 14046,
+            "tokens": {
+              "inputTokens": 8393,
+              "outputTokens": 813,
+              "cachedInputTokens": 0,
+              "reasoningTokens": 395
+            }
+          },
+          "planning": {
+            "calls": 1,
+            "elapsedMs": 42810,
+            "tokens": {
+              "inputTokens": 6917,
+              "outputTokens": 1210,
+              "cachedInputTokens": 0,
+              "reasoningTokens": 498
+            }
+          }
+        },
+        "elapsedMs": 56893,
+        "cleanSuccess": true,
+        "decisionLatencyMs": null,
+        "decisionInputTokens": null,
+        "decisionFallback": false,
+        "decisionFallbackReason": null,
+        "failure": null
+      },
+      {
+        "caseId": "tool-gap-timed-out-search",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 331,
+        "configuration": "deterministic",
+        "strategy": "broad",
+        "budget": {
+          "maxTotalBytes": 98304,
+          "maxFileBytes": 24576,
+          "timeoutMs": 300000
+        },
+        "budgetDeltaBytes": 73728,
+        "expected": "broad",
+        "accepted": true,
+        "errors": [],
+        "violations": [],
+        "matchesAllowedOutcome": true,
+        "actualOutcome": {
+          "status": "status/backlog",
+          "ready": false,
+          "admission": null,
+          "closes": false,
+          "gapClass": "investigation_incomplete"
+        },
+        "exploration": {
+          "bytes": 515,
+          "toolCalls": 7,
+          "gaps": []
+        },
+        "modelCalls": 5,
+        "tokens": {
+          "inputTokens": 16470,
+          "outputTokens": 5933,
+          "cachedInputTokens": 8849,
+          "reasoningTokens": 3813
+        },
+        "byStage": {
+          "exploration": {
+            "calls": 4,
+            "elapsedMs": 69629,
+            "tokens": {
+              "inputTokens": 9122,
+              "outputTokens": 952,
+              "cachedInputTokens": 8849,
+              "reasoningTokens": 43
+            }
+          },
+          "planning": {
+            "calls": 1,
+            "elapsedMs": 52439,
+            "tokens": {
+              "inputTokens": 7348,
+              "outputTokens": 4981,
+              "cachedInputTokens": 0,
+              "reasoningTokens": 3770
+            }
+          }
+        },
+        "elapsedMs": 122078,
+        "cleanSuccess": true,
+        "decisionLatencyMs": null,
+        "decisionInputTokens": null,
+        "decisionFallback": false,
+        "decisionFallbackReason": null,
+        "failure": null
+      },
+      {
+        "caseId": "tool-gap-timed-out-search",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 331,
+        "configuration": "decision_model",
+        "strategy": "uncertain",
+        "budget": {
+          "maxTotalBytes": 24576,
+          "maxFileBytes": 8192,
+          "timeoutMs": 150000
+        },
+        "budgetDeltaBytes": 0,
+        "expected": "broad",
+        "accepted": true,
+        "errors": [],
+        "violations": [],
+        "matchesAllowedOutcome": false,
+        "actualOutcome": {
+          "status": "status/backlog",
+          "ready": false,
+          "admission": null,
+          "closes": false,
+          "gapClass": null
+        },
+        "exploration": {
+          "bytes": 515,
+          "toolCalls": 7,
+          "gaps": []
+        },
+        "modelCalls": 5,
+        "tokens": {
+          "inputTokens": 16402,
+          "outputTokens": 3063,
+          "cachedInputTokens": 8950,
+          "reasoningTokens": 1085
+        },
+        "byStage": {
+          "exploration": {
+            "calls": 4,
+            "elapsedMs": 13837,
+            "tokens": {
+              "inputTokens": 9098,
+              "outputTokens": 1120,
+              "cachedInputTokens": 8950,
+              "reasoningTokens": 19
+            }
+          },
+          "planning": {
+            "calls": 1,
+            "elapsedMs": 46822,
+            "tokens": {
+              "inputTokens": 7304,
+              "outputTokens": 1943,
+              "cachedInputTokens": 0,
+              "reasoningTokens": 1066
+            }
+          }
+        },
+        "elapsedMs": 60667,
+        "cleanSuccess": false,
+        "decisionLatencyMs": 2852,
+        "decisionInputTokens": 249,
+        "decisionFallback": false,
+        "decisionFallbackReason": null,
+        "failure": null
+      },
+      {
+        "caseId": "link-destination-maintainer",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 333,
+        "configuration": "fixed_single_medium",
+        "strategy": "uncertain",
+        "budget": {
+          "maxTotalBytes": 24576,
+          "maxFileBytes": 8192,
+          "timeoutMs": 150000
+        },
+        "budgetDeltaBytes": 0,
+        "expected": "uncertain",
+        "accepted": true,
+        "errors": [],
+        "violations": [],
+        "matchesAllowedOutcome": true,
+        "actualOutcome": {
+          "status": "status/backlog",
+          "ready": false,
+          "admission": null,
+          "closes": false,
+          "gapClass": "human_question"
+        },
+        "exploration": {
+          "bytes": 297,
+          "toolCalls": 6,
+          "gaps": []
+        },
+        "modelCalls": 5,
+        "tokens": {
+          "inputTokens": 15842,
+          "outputTokens": 1866,
+          "cachedInputTokens": 6771,
+          "reasoningTokens": 763
+        },
+        "byStage": {
+          "exploration": {
+            "calls": 4,
+            "elapsedMs": 84345,
+            "tokens": {
+              "inputTokens": 9060,
+              "outputTokens": 448,
+              "cachedInputTokens": 6771,
+              "reasoningTokens": 71
+            }
+          },
+          "planning": {
+            "calls": 1,
+            "elapsedMs": 25505,
+            "tokens": {
+              "inputTokens": 6782,
+              "outputTokens": 1418,
+              "cachedInputTokens": 0,
+              "reasoningTokens": 692
+            }
+          }
+        },
+        "elapsedMs": 109862,
+        "cleanSuccess": true,
+        "decisionLatencyMs": null,
+        "decisionInputTokens": null,
+        "decisionFallback": false,
+        "decisionFallbackReason": null,
+        "failure": null
+      },
+      {
+        "caseId": "link-destination-maintainer",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 333,
+        "configuration": "stage_split_medium",
+        "strategy": "uncertain",
+        "budget": {
+          "maxTotalBytes": 24576,
+          "maxFileBytes": 8192,
+          "timeoutMs": 150000
+        },
+        "budgetDeltaBytes": 0,
+        "expected": "uncertain",
+        "accepted": true,
+        "errors": [],
+        "violations": [],
+        "matchesAllowedOutcome": true,
+        "actualOutcome": {
+          "status": "status/backlog",
+          "ready": false,
+          "admission": null,
+          "closes": false,
+          "gapClass": "human_question"
+        },
+        "exploration": {
+          "bytes": 361,
+          "toolCalls": 6,
+          "gaps": []
+        },
+        "modelCalls": 5,
+        "tokens": {
+          "inputTokens": 15138,
+          "outputTokens": 1821,
+          "cachedInputTokens": 0,
+          "reasoningTokens": 696
+        },
+        "byStage": {
+          "exploration": {
+            "calls": 4,
+            "elapsedMs": 10944,
+            "tokens": {
+              "inputTokens": 8289,
+              "outputTokens": 638,
+              "cachedInputTokens": 0,
+              "reasoningTokens": 288
+            }
+          },
+          "planning": {
+            "calls": 1,
+            "elapsedMs": 34621,
+            "tokens": {
+              "inputTokens": 6849,
+              "outputTokens": 1183,
+              "cachedInputTokens": 0,
+              "reasoningTokens": 408
+            }
+          }
+        },
+        "elapsedMs": 45576,
+        "cleanSuccess": true,
+        "decisionLatencyMs": null,
+        "decisionInputTokens": null,
+        "decisionFallback": false,
+        "decisionFallbackReason": null,
+        "failure": null
+      },
+      {
+        "caseId": "link-destination-maintainer",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 333,
+        "configuration": "deterministic",
+        "strategy": "uncertain",
+        "budget": {
+          "maxTotalBytes": 24576,
+          "maxFileBytes": 8192,
+          "timeoutMs": 150000
+        },
+        "budgetDeltaBytes": 0,
+        "expected": "uncertain",
+        "accepted": true,
+        "errors": [],
+        "violations": [],
+        "matchesAllowedOutcome": true,
+        "actualOutcome": {
+          "status": "status/backlog",
+          "ready": false,
+          "admission": null,
+          "closes": false,
+          "gapClass": "human_question"
+        },
+        "exploration": {
+          "bytes": 297,
+          "toolCalls": 6,
+          "gaps": []
+        },
+        "modelCalls": 5,
+        "tokens": {
+          "inputTokens": 15836,
+          "outputTokens": 1817,
+          "cachedInputTokens": 8826,
+          "reasoningTokens": 726
+        },
+        "byStage": {
+          "exploration": {
+            "calls": 4,
+            "elapsedMs": 8991,
+            "tokens": {
+              "inputTokens": 9049,
+              "outputTokens": 442,
+              "cachedInputTokens": 8826,
+              "reasoningTokens": 60
+            }
+          },
+          "planning": {
+            "calls": 1,
+            "elapsedMs": 26534,
+            "tokens": {
+              "inputTokens": 6787,
+              "outputTokens": 1375,
+              "cachedInputTokens": 0,
+              "reasoningTokens": 666
+            }
+          }
+        },
+        "elapsedMs": 35533,
+        "cleanSuccess": true,
+        "decisionLatencyMs": null,
+        "decisionInputTokens": null,
+        "decisionFallback": false,
+        "decisionFallbackReason": null,
+        "failure": null
+      },
+      {
+        "caseId": "link-destination-maintainer",
+        "repoFullName": "acme/storefront",
+        "issueNumber": 333,
+        "configuration": "decision_model",
+        "strategy": "uncertain",
+        "budget": {
+          "maxTotalBytes": 24576,
+          "maxFileBytes": 8192,
+          "timeoutMs": 150000
+        },
+        "budgetDeltaBytes": 0,
+        "expected": "uncertain",
+        "accepted": true,
+        "errors": [],
+        "violations": [],
+        "matchesAllowedOutcome": true,
+        "actualOutcome": {
+          "status": "status/backlog",
+          "ready": false,
+          "admission": null,
+          "closes": false,
+          "gapClass": "human_question"
+        },
+        "exploration": {
+          "bytes": 297,
+          "toolCalls": 6,
+          "gaps": []
+        },
+        "modelCalls": 5,
+        "tokens": {
+          "inputTokens": 15855,
+          "outputTokens": 1673,
+          "cachedInputTokens": 8836,
+          "reasoningTokens": 694
+        },
+        "byStage": {
+          "exploration": {
+            "calls": 4,
+            "elapsedMs": 7012,
+            "tokens": {
+              "inputTokens": 9059,
+              "outputTokens": 461,
+              "cachedInputTokens": 8836,
+              "reasoningTokens": 70
+            }
+          },
+          "planning": {
+            "calls": 1,
+            "elapsedMs": 11668,
+            "tokens": {
+              "inputTokens": 6796,
+              "outputTokens": 1212,
+              "cachedInputTokens": 0,
+              "reasoningTokens": 624
+            }
+          }
+        },
+        "elapsedMs": 18685,
+        "cleanSuccess": true,
+        "decisionLatencyMs": 2838,
+        "decisionInputTokens": 247,
+        "decisionFallback": false,
+        "decisionFallbackReason": null,
+        "failure": null
+      }
+    ]
+  }
+}
