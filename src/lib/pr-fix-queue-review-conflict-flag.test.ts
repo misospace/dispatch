@@ -34,7 +34,8 @@ import { readMergeConflictFlag } from "./pr-fix-queue/handout";
 import { reviewFeedbackRebaseInstruction, rebaseWorkItem } from "./pr-fix-rebase";
 import { createFollowupPrTask } from "./agent-task";
 import { conditionEvidenceKey, computeEvidenceVersion, isActionableEvidenceVersion } from "./pr-fix-evidence";
-// #1865: the review-lane refusal settlement arms the #1817 flip's guard.
+// #1865: the review-lane refusal settlement routes the row onto the #1817
+// prerequisite state (the mechanical REBASE lane) itself.
 import { NONMECHANICAL_CONFLICT_KIND, parseRebaseRefusal, transferRebaseEpisodeToFix } from "./pr-fix-queue/rebase-transfer";
 
 // ─── Fake client (extends the #1575 reopen-test fake) ────────────────────────
@@ -1110,19 +1111,20 @@ describe("prerequisite rebase routing for a conflicted review row (#1817)", () =
   });
 });
 
-// ─── Review-lane conflict refusal arms the flip (#1865) ───────────────────────
+// ─── Review-lane conflict refusal routes the prerequisite (#1865) ─────────────
 //
-// The #1817 flip needs PROOF the ordinary review attempt could not proceed:
-// the findings still stand AND the row already burned a settled attempt
-// without proven progress (#1543 stagnation). A review-fix attempt whose
-// pre-flight refuses the conflict as non-mechanical is exactly such a settled
-// no-progress attempt — and before #1865 its settlement declined to a human
-// BLOCKED hold without counting, so the flip's guard was never armed and the
-// conflicted review row stranded. The settlement now consumes one unit of the
-// budget; the next CONFLICTING observation arms the flip and routes the
-// conflict to the mechanical lane.
+// The #1817 prerequisite routing needs PROOF the ordinary review attempt could
+// not proceed: the findings still stand AND the row already burned a settled
+// attempt without proven progress (#1543 stagnation). A review-fix attempt
+// whose pre-flight refuses the conflict as non-mechanical is exactly such a
+// settled no-progress attempt — and before #1865 its settlement declined to a
+// human BLOCKED hold without counting, so the conflicted review row stranded.
+// The settlement now consumes one unit of the budget AND routes the row onto
+// the mechanical REBASE lane itself (the #1817 prerequisite state), so a later
+// CONFLICTING observation keeps the row there instead of re-dispatching review
+// work that would refuse again.
 
-describe("review-lane conflict refusal arms the #1817 flip (#1865)", () => {
+describe("review-lane conflict refusal routes the #1817 prerequisite (#1865)", () => {
   const AGENT = "smurf";
   const TOKEN = "hnd_1865cafe";
   const REFUSAL = (() => {
@@ -1159,7 +1161,7 @@ describe("review-lane conflict refusal arms the #1817 flip (#1865)", () => {
     githubPrsMocks.fetchPullRequestHeadSha.mockReset();
   });
 
-  it("the refusal settlement arms the guard: the next CONFLICTING observation routes the row onto the REBASE lane", async () => {
+  it("the refusal settlement routes the row onto the REBASE lane itself, and the next CONFLICTING observation keeps it there", async () => {
     const client = makeClient();
     seedDispatchedReviewRow(client);
     seedReviewEvidence(client, { kind: "review", actionable: true });
@@ -1178,21 +1180,21 @@ describe("review-lane conflict refusal arms the #1817 flip (#1865)", () => {
     expect(client.items[0].stagnationCount, "the refusal counts toward #1543 stagnation").toBe(1);
     expect(client.items[0].status).toBe("QUEUED");
     expect(client.items[0].dispatchedGeneration).toBeNull();
+    expect(client.items[0].type, "the settlement itself routes the row onto the mechanical lane").toBe("REBASE");
 
-    // The next sync sweep re-observes the conflict: the findings still stand
-    // and the row now carries a settled no-progress attempt, so the #1817
-    // prerequisite flip arms and routes the conflict to the mechanical lane —
+    // The next sync sweep re-observes the conflict: the row already carries the
+    // prerequisite state, so the observation keeps it on the mechanical lane —
     // the review work's reason/feedback stay on the row and become eligible
     // again once the conflict clears.
     await enqueuePrFixItem(client, conflictEnqueueInput(HEAD) as any);
 
     const after = client.items[0];
-    expect(after.type, "the flip routes the row onto the mechanical REBASE lane").toBe("REBASE");
+    expect(after.type, "the prerequisite keeps the row on the mechanical REBASE lane").toBe("REBASE");
     expect(after.status).toBe("QUEUED");
     expect(after.reason, "the review work's reason is preserved").toBe("Review feedback needs fixes");
     expect(after.feedback, "the review feedback is preserved").toEqual(["rename the helper"]);
     expect(after.conflictState).toBe("CONFLICTING");
-    expect(after.stagnationCount, "the flip is routing-only; the counters stay").toBe(1);
+    expect(after.stagnationCount, "the observation is routing-neutral; the counters stay").toBe(1);
     expect(after.generation, "no fresh attempt is minted").toBe(2);
   });
 

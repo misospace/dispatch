@@ -553,10 +553,10 @@ export async function resolvePrFixFromAgentReport(
         return {
           matched: true,
           // #1865: not "blocked" — the review-lane refusal settled as a bounded
-          // no-progress attempt and the review work re-opened as a fresh
-          // attempt, so the report re-queued the work rather than holding it
-          // for a human. The #1817 prerequisite flip routes the conflict on the
-          // next CONFLICTING observation.
+          // no-progress attempt, and the settlement itself routed the row onto
+          // the mechanical REBASE lane (the #1817 prerequisite state, review
+          // evidence preserved), so the report re-queued the work rather than
+          // holding it for a human.
           action: "requeued",
           itemId: existing.id ?? null,
           reason: transfer.reason,
