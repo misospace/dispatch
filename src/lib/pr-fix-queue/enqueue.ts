@@ -1186,7 +1186,15 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           // misses the pin (the atomic increment moved the counter) and the
           // re-decide loop recomputes both the decision and the sequence from
           // the fresh row instead of double-issuing or skipping a sequence.
-          pinnedEvidenceSequence: isNewLedgerTransition ? (snapshot.evidenceSequence ?? 0) : null,
+          // #1871 review: QUEUED-side retirement replays known evidence (no
+          // increment) but still pins the counter it read — a concurrent
+          // evidence append bumps evidenceSequence WITHOUT touching
+          // generation/status/stamp, so an unpinned retirement CAS still
+          // matches and writes FIXED on a stale evidence set.
+          pinnedEvidenceSequence:
+            isNewLedgerTransition || reviewWaitRetiredHead !== null
+              ? (snapshot.evidenceSequence ?? 0)
+              : null,
           // #1253: a decision computed from a NON-QUEUED snapshot (a sticky
           // hold, a recovery reactivation, FIXED tombstone handling) is also
           // pinned on the generation it decided from — a concurrent

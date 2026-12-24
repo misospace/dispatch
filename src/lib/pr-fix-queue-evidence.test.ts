@@ -1711,6 +1711,53 @@ describe("addressed review feedback and the review-owned wait (#1871)", () => {
     }
   });
 
+  it("the QUEUED-side retirement pins evidenceSequence: a concurrent actionable append in the read→write gap misses the CAS and re-decides from the fresh ledger (#1871)", async () => {
+    const client = makeFake();
+    await enqueuePrFixItem(client, baseInput); // r1 @ aaa1, gen 1
+    dispatchStamp(client, 1);
+    await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+    headShaMock.current = "bbb2";
+    reviewWaitStateMock.current = null;
+    settled(
+      await markPrFixItem(client, { repo: "acme/widgets", pr: 7, status: "FIXED", expectedGeneration: 1 } as any),
+    );
+    const reopened = await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+    expect(reopened.status).toBe("QUEUED");
+    expect(reopened.generation).toBe(2);
+    // The approval now stands at the candidate head with green CI: the
+    // acceptance proof holds for the next replay of the known review.
+    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: true, checkStatus: "green" };
+
+    // A CONCURRENT enqueue appends fresh actionable evidence naming the
+    // observed head in the retirement's read→write gap. That append bumps
+    // evidenceSequence WITHOUT touching generation/status/dispatch stamp, so
+    // the counter pin is the only fence: the retirement's CAS must miss and
+    // the bounded loop re-decides from the fresh ledger — which now carries an
+    // actionable row at the observed head and so fails the proof — instead of
+    // writing FIXED on the stale set and dropping the new finding.
+    let injected = false;
+    client.hooks.beforeUpdateMany = () => {
+      if (injected) return;
+      injected = true;
+      const row = client.items[0];
+      row.evidenceSequence += 1;
+      client.ledger.push({
+        itemId: row.id,
+        identity: "review:acme/widgets#7:r2",
+        kind: "review",
+        version: "state=changes_requested|commit=bbb2",
+        headSha: "bbb2",
+        actionable: true,
+        sequence: 2,
+      });
+    };
+
+    const replay = await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+    expect(replay.status).toBe("QUEUED"); // refused: never retired on the stale set
+    expect(replay.generation).toBe(2);
+    expect(replay.reviewWaitHeadSha ?? null).toBeNull();
+  });
+
   it("the QUEUED-side retirement fails closed when the approval is at a DIFFERENT head: the row stays dispatchable (#1871)", async () => {
     const client = makeFake();
     await enqueuePrFixItem(client, baseInput); // r1 @ aaa1
