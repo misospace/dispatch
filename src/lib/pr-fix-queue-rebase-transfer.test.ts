@@ -1353,6 +1353,10 @@ describe("review-lane conflict refusal settlement (#1865)", () => {
     expect(row.type, "the park never retypes the review row").toBe("REVIEW_FEEDBACK");
     expect(row.generation, "a park never mints a fresh attempt").toBe(GENERATION);
     expect(row.handoutReceipts).toEqual([]);
+    expect(
+      row.dispatchedGeneration,
+      "the park leaves the dispatch stamp naming the consumed generation — settled-attempt residue the #1953 recovery gate distinguishes from a live writer",
+    ).toBe(GENERATION);
     expect(row.disposedAt).toBeInstanceOf(Date);
     const refusals = client.history.filter((h: any) => h.action === "rebase_refusal");
     expect(refusals).toHaveLength(1);

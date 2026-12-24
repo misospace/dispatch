@@ -1149,6 +1149,18 @@ describe("parked-row recovery for a conflicted review row (#1953)", () => {
       outcome: "no_progress",
       stagnationCount: maxPrFixStagnation(),
       disposedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+      // #1953 review: the PRODUCTION park shape — the capped refusal
+      // settlement parks the row WITHOUT bumping the generation or clearing
+      // the dispatch stamp, even though it clears the hand-out records. The
+      // stamp naming the consumed generation is settled-attempt residue,
+      // not a live writer, so the routing must recover it.
+      generation: 1,
+      dispatchedGeneration: 1,
+      dispatchedAt: new Date(Date.UTC(2026, 10, 8, 12, 30, 0)),
+      agentHandouts: [],
+      handoutReceipts: [],
+      handoutAcks: [],
+      handoutAckTimes: [],
       // A stale transferred-episode marker from a superseded episode (a
       // different id than the observed one) must not survive the routing:
       // the routed row's OWN rebase refusal could be swallowed by the
@@ -1169,6 +1181,7 @@ describe("parked-row recovery for a conflicted review row (#1953)", () => {
     expect(after.conflictHeadSha).toBe("b".repeat(40));
     expect(after.stagnationCount, "the mechanical lane starts a fresh bounded budget").toBe(0);
     expect(after.generation, "the routing mints a fresh attempt").toBe(2);
+    expect(after.dispatchedGeneration, "the fresh attempt clears the residue stamp").toBeNull();
     expect(after.outcome, "the park's exhausted outcome dies with the hold").toBeNull();
     expect(after.staleDisposition, "the routing decision addresses the fresh evidence — no stale flag").toBe(false);
     expect(after.rebaseEpisodeTransferred, "the stale episode marker dies with the routing").toBe(false);
@@ -1181,6 +1194,91 @@ describe("parked-row recovery for a conflicted review row (#1953)", () => {
       client.history.some((h: any) => String(h.note).includes("#1953")),
       "the routing is audited in history",
     ).toBe(true);
+  });
+
+  it("never re-routes a parked row whose hand-out evidence still names the current generation", async () => {
+    const client = makeClient();
+    // #1953 review: the writer fence is NOT the dispatch stamp alone —
+    // hand-out evidence AT the current generation is. A row still carrying
+    // a hand-out token or receipt at its generation may have a writer
+    // holding the attempt; the routing defers on it and the row keeps its
+    // hold (the operator requeue stays the escape).
+    seedReviewRow(client, {
+      status: "PARKED",
+      outcome: "no_progress",
+      stagnationCount: maxPrFixStagnation(),
+      disposedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+      generation: 1,
+      dispatchedGeneration: 1,
+      dispatchedAt: new Date(Date.UTC(2026, 10, 8, 12, 30, 0)),
+      agentHandouts: ["alpha@1"],
+      handoutReceipts: ["receipt-1"],
+    });
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "the writer fence defers the routing").toBe("REVIEW_FEEDBACK");
+    expect(after.status, "the row keeps its hold").toBe("PARKED");
+    expect(after.generation, "no fresh attempt is minted").toBe(1);
+    expect(
+      after.staleDisposition,
+      "the fresh evidence surfaces as a stale disposition on the held row (row 9)",
+    ).toBe(true);
+  });
+
+  it("routes a park whose hand-out token names an OLDER generation (the token arm is generation-scoped)", async () => {
+    const client = makeClient();
+    // #1953 review coverage: a prior-generation hand-out token is not
+    // evidence of a LIVE writer at the current generation — the token arm
+    // parses the token's generation, so stale residue routes.
+    seedReviewRow(client, {
+      status: "PARKED",
+      outcome: "no_progress",
+      stagnationCount: maxPrFixStagnation(),
+      disposedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+      generation: 2,
+      dispatchedGeneration: 2,
+      dispatchedAt: new Date(Date.UTC(2026, 10, 8, 12, 30, 0)),
+      agentHandouts: ["alpha@1"],
+    });
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "the stale token does not hold the row").toBe("REBASE");
+    expect(after.status).toBe("QUEUED");
+    expect(after.generation).toBe(3);
+    expect(after.agentHandouts, "the fresh attempt clears the residue token").toEqual([]);
+  });
+
+  it("defers on an ack-only hand-out record at the current generation", async () => {
+    const client = makeClient();
+    // The ack arm defers on its own: no token, no receipt — but the
+    // acknowledgement still names the current generation.
+    seedReviewRow(client, {
+      status: "PARKED",
+      outcome: "no_progress",
+      stagnationCount: maxPrFixStagnation(),
+      disposedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+      generation: 1,
+      dispatchedGeneration: 1,
+      dispatchedAt: new Date(Date.UTC(2026, 10, 8, 12, 30, 0)),
+      handoutAcks: ["alpha@1"],
+    });
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "the ack arm defers the routing").toBe("REVIEW_FEEDBACK");
+    expect(after.status).toBe("PARKED");
+    expect(after.generation).toBe(1);
   });
 
   it("routes a reclaim-exhausted park and restarts both bounded budgets", async () => {
@@ -1403,5 +1501,45 @@ describe("review-lane conflict refusal routes the #1817 prerequisite (#1865)", (
     const after = client.items[0];
     expect(after.type, "the collapse keeps the review lane while the guard is unarmed").toBe("REVIEW_FEEDBACK");
     expect(after.conflictState).toBe("CONFLICTING");
+  });
+
+  it("the capped refusal park is recovered by the next CONFLICTING observation (#1953 review)", async () => {
+    const client = makeClient();
+    // One unit short of the cap: the refusal settles by PARKING the row.
+    seedDispatchedReviewRow(client, { stagnationCount: maxPrFixStagnation() - 1 });
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestHeadSha.mockResolvedValue(HEAD);
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    const settled = await transferRebaseEpisodeToFix(client as any, {
+      itemId: "item-review",
+      generation: 1,
+      agentName: AGENT,
+      handoutToken: TOKEN,
+      refusal: REFUSAL,
+    });
+    expect(settled.action).toBe("parked");
+    // The PRODUCTION park shape: the settlement clears the hand-out records
+    // but parks WITHOUT bumping the generation or clearing the dispatch
+    // stamp, so the stamp naming the consumed generation is residue.
+    expect(client.items[0].status).toBe("PARKED");
+    expect(client.items[0].dispatchedGeneration, "the park leaves the stamp as residue").toBe(1);
+    expect(client.items[0].handoutReceipts).toEqual([]);
+    expect(client.items[0].agentHandouts).toEqual([]);
+
+    // The next verified CONFLICTING observation recovers the parked row:
+    // the stamp alone is settled-attempt residue, so the routing arms.
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "the stranded row leaves for the mechanical lane").toBe("REBASE");
+    expect(after.status).toBe("QUEUED");
+    expect(after.generation, "the routing mints a fresh attempt").toBe(2);
+    expect(after.dispatchedGeneration, "the fresh attempt clears the residue stamp").toBeNull();
+    expect(after.stagnationCount, "the mechanical lane starts a fresh bounded budget").toBe(0);
+    expect(after.conflictState).toBe("CONFLICTING");
+    expect(after.conflictHeadSha).toBe("b".repeat(40));
+    expect(after.reason, "the review work's reason is preserved").toBe("Review feedback needs fixes");
+    expect(after.feedback, "the review feedback is preserved").toEqual(["rename the helper"]);
   });
 });

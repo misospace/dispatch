@@ -476,7 +476,8 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // A dispatch stamp naming the CURRENT generation means a writer holds
         // the attempt right now: no routing arm retypes a row under a live
         // writer — the flip below, the collapse lift, and the #1871 review-wait
-        // retirement all defer on it.
+        // retirement all defer on it. (On a PARKED row the stamp can instead be
+        // a settled attempt's residue — the #1953 routing fence distinguishes.)
         const dispatchedThisGeneration =
           snapshot.dispatchedGeneration != null && snapshot.dispatchedGeneration === snapshot.generation;
 
@@ -704,6 +705,25 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // the mechanical lane is the designed remedy for a conflict the review
         // lane provably cannot run. BLOCKED human holds (status gate) and
         // fail-closed parks (budget class gate) are never re-routed.
+        //
+        // #1953 review: the writer fence must distinguish a SETTLED parked attempt
+        // from a LIVE writer. The settlements that park a spent attempt (the
+        // #1865 review-lane refusal park included) clear the hand-out records but
+        // leave the dispatch stamp naming the consumed generation, so on a PARKED
+        // row the stamp alone is residue — deferring on it stranded exactly the
+        // rows this routing exists to recover. A live writer leaves its hand-out
+        // evidence behind (a hand-out token, a receipt, or an ack at the current
+        // generation); a settled park leaves the stamp as its only trace. The
+        // fence defers only on that hand-out evidence.
+        const liveWriterHoldsParkedAttempt =
+          dispatchedThisGeneration &&
+          ((snapshot.agentHandouts ?? []).some((entry: unknown) => {
+            const parsed = parseAgentHandoutToken(entry);
+            return parsed !== null && parsed.generation === snapshot.generation;
+          }) ||
+            (snapshot.handoutReceipts ?? []).length > 0 ||
+            (snapshot.handoutAcks ?? []).length > 0);
+
         const reviewParkedConflictRouting =
           type === "REBASE" &&
           !transferredEpisodeReobserved &&
@@ -711,7 +731,7 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           snapshot.status === "PARKED" &&
           reviewReconciliation?.verdict === "actionable" &&
           classifyParkedBudget(snapshot, maxPrFixStagnation(), maxPrFixReclaims()) === "exhausted" &&
-          !dispatchedThisGeneration &&
+          !liveWriterHoldsParkedAttempt &&
           input.evidenceActionable !== false;
 
         // #1253: fresh actionable evidence = a NEW ledger transition that is
