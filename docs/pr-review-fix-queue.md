@@ -481,6 +481,31 @@ The loop stop is a consecutive-stagnation budget, not a lifetime attempt count (
 
 `BLOCKED` is for genuine human decisions; `PARKED` is for bounded exhaustion and fail-closed operational/security failures. See [PR-fix outcome policy](pr-fix-outcome-policy.md) for the classification, surfacing, budgets, and operator recovery contract.
 
+## First-hand-out-only at issuance (#1933)
+
+A PR-fix generation carries exactly one live hand-out. The conditional append in
+`next-task`'s `issueHandout` pins `agentHandouts` to empty, so a poll by a
+different agent at the same generation is refused (the `updateMany` returns
+count 0 and the candidate defers) instead of creating a sibling writer. A
+sibling hand-out leaves more than one receipt on the row, and the conflict
+transfer in `rebase-transfer.ts` skips a generation with `receipts.length > 1`
+(the "concurrent writer" guard, kept for genuinely concurrent writers) — which
+stranded the row when the sibling never settled. The guard is per row and per
+generation: independent PRs still dispatch in parallel, and a released hand-out
+(settlement, reclaim, or requeue clears the list with the attempt) re-opens its
+row for the next poll.
+
+**Recovery for existing stranded generations** (rows that already carry more
+than one receipt from before #1933): the generation-fenced recovery paths are
+unchanged — the reclaim sweep (`POST /api/pr-fix-queue/sweep`, or the scheduled
+`pr-fix-sweep` job) reclaims an unacknowledged hand-out past
+`PR_FIX_HANDOUT_TIMEOUT_MS` or a dead-owner acked hand-out past
+`PR_FIX_ACK_LIVENESS_MS` with a generation bump that clears all hand-out
+records; an operator can release a handed-out row with
+`POST /api/pr-fix-queue/requeue` (maintainer tier, `confirmWriterDead`).
+Neither path infers writer death from age or a missing pod alone — the
+dead-owner ladder requires both an aged ack and no liveness evidence.
+
 ## Hand-out acknowledgement and reclamation (#1211)
 
 A hand-out is stamped when `next-task` issues a `followup-pr` task (the item's
