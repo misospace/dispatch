@@ -28,10 +28,25 @@ vi.mock("./github-prs", async (importOriginal) => ({
   fetchPullRequestHeadSha: githubPrsMocks.fetchPullRequestHeadSha,
 }));
 
+// The post-transaction surfacing (needs-human label/comment folding) never
+// runs against the fake client: the #1953 routing transitions a PARKED row to
+// QUEUED, which retracts the needs-human marker.
+vi.mock("./pr-fix-surfacing", () => ({
+  surfacePrFixBlocked: vi.fn(async () => null),
+  surfacePrFixParked: vi.fn(async () => null),
+  surfacePrFixRequeued: vi.fn(async () => null),
+  surfacePrFixUnblocked: vi.fn(async () => null),
+  extractUrlsFromText: vi.fn(() => []),
+  PARKED_COMMENT_MARKER: "<!-- dispatch-pr-fix-parked -->",
+  DISPATCH_FIX_REPLY_MARKER: "<!-- dispatch-fix-reply -->",
+}));
+
 import { enqueuePrFixItem, type PrFixQueueClient } from "./pr-fix-queue";
+import { maxPrFixStagnation } from "./pr-fix-queue/external-wait";
+import { maxPrFixReclaims } from "./pr-fix-queue/shared";
 import { clearResolvedConflictItems } from "./pr-followup-ingestion";
 import { readMergeConflictFlag } from "./pr-fix-queue/handout";
-import { reviewFeedbackRebaseInstruction, rebaseWorkItem } from "./pr-fix-rebase";
+import { reviewFeedbackRebaseInstruction, rebaseWorkItem, rebaseEpisodeIdentity } from "./pr-fix-rebase";
 import { createFollowupPrTask } from "./agent-task";
 import { conditionEvidenceKey, computeEvidenceVersion, isActionableEvidenceVersion } from "./pr-fix-evidence";
 // #1865: the review-lane refusal settlement routes the row onto the #1817
@@ -1108,6 +1123,182 @@ describe("prerequisite rebase routing for a conflicted review row (#1817)", () =
     expect(after.reason, "the review work's reason survives the repeat").toBe(first.reason);
     expect(after.feedback, "the conflict instruction wall is not appended on the repeat").toEqual(first.feedback);
     expect(after.conflictHeadSha, "the marker still tracks the conflict").toBe("c".repeat(40));
+  });
+});
+
+// ─── Parked-row recovery for a conflicted review row (#1953) ─────────────────
+//
+// A budget-exhausted PARKED review row with standing findings is stranded:
+// recovery row 9 holds budget-exhausted parks forever, and the operator
+// requeue — the only previous escape — re-opened review work on the same
+// conflicting head. A verified CONFLICTING observation now routes the row
+// onto the mechanical REBASE lane (QUEUED + REBASE + the live marker) with
+// both bounded budgets restarted, in the same pinned write. BLOCKED human holds and
+// fail-closed parks are never re-routed.
+
+describe("parked-row recovery for a conflicted review row (#1953)", () => {
+  beforeEach(() => {
+    githubPrsMocks.fetchPullRequestReviews.mockReset();
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue(null);
+  });
+
+  it("routes a budget-exhausted PARKED review row onto the mechanical REBASE lane", async () => {
+    const client = makeClient();
+    seedReviewRow(client, {
+      status: "PARKED",
+      outcome: "no_progress",
+      stagnationCount: maxPrFixStagnation(),
+      disposedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+      // A stale transferred-episode marker from a superseded episode (a
+      // different id than the observed one) must not survive the routing:
+      // the routed row's OWN rebase refusal could be swallowed by the
+      // duplicate gate.
+      rebaseEpisodeTransferred: true,
+      rebaseEpisodeTransferredAt: new Date(Date.UTC(2026, 10, 8, 12, 0, 0)),
+      rebaseEpisodeId: "episode-superseded",
+    });
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "the mechanical lane takes the stranded row").toBe("REBASE");
+    expect(after.status).toBe("QUEUED");
+    expect(after.conflictState).toBe("CONFLICTING");
+    expect(after.conflictHeadSha).toBe("b".repeat(40));
+    expect(after.stagnationCount, "the mechanical lane starts a fresh bounded budget").toBe(0);
+    expect(after.generation, "the routing mints a fresh attempt").toBe(2);
+    expect(after.outcome, "the park's exhausted outcome dies with the hold").toBeNull();
+    expect(after.staleDisposition, "the routing decision addresses the fresh evidence — no stale flag").toBe(false);
+    expect(after.rebaseEpisodeTransferred, "the stale episode marker dies with the routing").toBe(false);
+    expect(after.rebaseEpisodeTransferredAt).toBeNull();
+    expect(after.reason, "the review work's reason is preserved").toBe("Review feedback needs fixes");
+    expect(after.feedback, "the review feedback is preserved").toEqual(["rename the helper"]);
+    expect(after.lane, "routing never re-classifies the stored lane").toBe("NORMAL");
+    expect(after.claimant, "the claimant is preserved").toBe("pr-author-bot");
+    expect(
+      client.history.some((h: any) => String(h.note).includes("#1953")),
+      "the routing is audited in history",
+    ).toBe(true);
+  });
+
+  it("routes a reclaim-exhausted park and restarts both bounded budgets", async () => {
+    const client = makeClient();
+    seedReviewRow(client, {
+      status: "PARKED",
+      outcome: "no_progress",
+      stagnationCount: 0,
+      handoutReclaims: maxPrFixReclaims(),
+      disposedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+    });
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "the reclaim cap is an exhaustion too").toBe("REBASE");
+    expect(after.status).toBe("QUEUED");
+    expect(after.stagnationCount).toBe(0);
+    expect(after.handoutReclaims, "the fresh generation restarts the reclaim budget too").toBe(0);
+  });
+
+  it("never re-routes an already-transferred episode reobservation", async () => {
+    const client = makeClient();
+    const observedHead = "b".repeat(40);
+    seedReviewRow(client, {
+      status: "PARKED",
+      outcome: "no_progress",
+      stagnationCount: maxPrFixStagnation(),
+      disposedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+      rebaseEpisodeTransferred: true,
+      rebaseEpisodeId: rebaseEpisodeIdentity(REPO, PR, null, observedHead),
+    });
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput(observedHead) as any);
+
+    const after = client.items[0];
+    expect(after.type, "the transferred episode keeps its own treatment (#1675)").toBe("REVIEW_FEEDBACK");
+    expect(after.status).toBe("PARKED");
+  });
+
+  it("never re-routes a parked row that is not review-typed", async () => {
+    const client = makeClient();
+    seedReviewRow(client, {
+      status: "PARKED",
+      outcome: "no_progress",
+      stagnationCount: maxPrFixStagnation(),
+      disposedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+      type: "REBASE",
+      conflictState: "CONFLICTING",
+      conflictHeadSha: "b".repeat(40),
+      conflictFlaggedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+    });
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "only a REVIEW_FEEDBACK row is a routing candidate").toBe("REBASE");
+    expect(after.status).toBe("PARKED");
+  });
+
+  it("keeps a budget-available PARKED review row held", async () => {
+    const client = makeClient();
+    seedReviewRow(client, {
+      status: "PARKED",
+      outcome: "no_progress",
+      stagnationCount: 0,
+      disposedAt: new Date(),
+    });
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "budget available — the row stays on the review lane").toBe("REVIEW_FEEDBACK");
+    expect(after.status).toBe("PARKED");
+  });
+
+  it("does not route when the review evidence is not standing", async () => {
+    const client = makeClient();
+    seedReviewRow(client, {
+      status: "PARKED",
+      outcome: "no_progress",
+      stagnationCount: maxPrFixStagnation(),
+      disposedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+    });
+    seedReviewEvidence(client, { kind: "review", actionable: false });
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "no standing findings — no routing").toBe("REVIEW_FEEDBACK");
+    expect(after.status).toBe("PARKED");
+  });
+
+  it("never re-routes a fail-closed park, even with an exhausted budget", async () => {
+    const client = makeClient();
+    seedReviewRow(client, {
+      status: "PARKED",
+      outcome: "security_failure",
+      stagnationCount: maxPrFixStagnation(),
+      disposedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+    });
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "a fail-closed park is never re-routed").toBe("REVIEW_FEEDBACK");
+    expect(after.status).toBe("PARKED");
+    expect(after.outcome).toBe("security_failure");
   });
 });
 

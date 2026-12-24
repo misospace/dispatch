@@ -4,7 +4,7 @@ import { type PrFixUnblockOutcome, surfacePrFixBlocked, surfacePrFixParked, surf
 import { bodylessChangeRequestFeedback, isPrFixEvidenceKind, normalizeEvidenceContentSignature, type PrFixEvidenceKind } from "../pr-fix-evidence";
 import { fetchPullRequestReviews, fetchPullRequestReviewWaitState, type PullRequestReviewWaitState } from "../github-prs";
 import { parseStoredExternalWait } from "../pr-fix-external-wait";
-import { evaluateRecovery, recoveryCooldownMs, type RecoveryDecision } from "../pr-fix-recovery";
+import { classifyParkedBudget, evaluateRecovery, recoveryCooldownMs, type RecoveryDecision } from "../pr-fix-recovery";
 import { ingestionClaimantPatch, resolveIngestionClaimant, claimantMayBeHumanOwned, prFixOwnershipEvidence } from "../pr-fix-ownership";
 import { prFixWorkerAgentIdentitySet } from "./handout-ownership";
 import { type PrFixQueueClient } from "./client";
@@ -694,6 +694,26 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         // is still a conflicted PR.
         const reviewPrerequisiteConflictObservation = type === "REBASE" && reviewPrerequisiteState;
 
+        // #1953: THE PARKED-PREREQUISITE ROUTING. A budget-exhausted PARKED review
+        // row with standing findings is stranded: recovery row 9 holds it forever
+        // (auto-reopen would only re-park — the cap guard re-parks any exhausted
+        // transition) and the operator requeue is the only previous escape, which
+        // re-opened review work on the same conflicting head. A verified CONFLICTING
+        // observation routes the row onto the mechanical REBASE lane instead:
+        // QUEUED + REBASE + the live marker, with both bounded budgets restarted —
+        // the mechanical lane is the designed remedy for a conflict the review
+        // lane provably cannot run. BLOCKED human holds (status gate) and
+        // fail-closed parks (budget class gate) are never re-routed.
+        const reviewParkedConflictRouting =
+          type === "REBASE" &&
+          !transferredEpisodeReobserved &&
+          snapshot.type === "REVIEW_FEEDBACK" &&
+          snapshot.status === "PARKED" &&
+          reviewReconciliation?.verdict === "actionable" &&
+          classifyParkedBudget(snapshot, maxPrFixStagnation(), maxPrFixReclaims()) === "exhausted" &&
+          !dispatchedThisGeneration &&
+          input.evidenceActionable !== false;
+
         // #1253: fresh actionable evidence = a NEW ledger transition that is
         // actionable by kind. `isKnownEvidence` already covers
         // version-unchanged replays, repeated review text, and
@@ -769,6 +789,12 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           resolvedStatus = "QUEUED";
           resolvedLane = snapshot.lane === "NEEDS_HUMAN" ? "NORMAL" : (snapshot.lane ?? "NORMAL");
           recoveryNote = recovery.reason;
+        } else if (reviewParkedConflictRouting) {
+          // #1953: the parked row leaves its hold for the mechanical lane; the
+          // stored lane is preserved (routing never re-classifies it). The
+          // history note arm carries the audit rationale.
+          resolvedStatus = "QUEUED";
+          resolvedLane = snapshot.lane === "NEEDS_HUMAN" ? "NORMAL" : (snapshot.lane ?? "NORMAL");
         } else if (recovery) {
           // #1253 hold rows (16/9/10/11/15/19-via-inline): the disposition
           // stands. `setStaleDisposition` surfaces fresh evidence without
@@ -812,7 +838,12 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         let capParked = false;
         let stagnationCountWrite: number | undefined;
         if (resolvedStatus === "QUEUED" && snapshot.status !== "QUEUED") {
-          if (attemptHeadAdvanced(input.headSha, snapshot.attemptHeadSha ?? snapshot.headSha)) {
+          if (reviewParkedConflictRouting) {
+            // #1953: the routing IS the recovery decision — the mechanical
+            // lane starts a fresh bounded budget, and without the reset the
+            // cap guard below would instantly re-park the routed row.
+            stagnationCountWrite = 0;
+          } else if (attemptHeadAdvanced(input.headSha, snapshot.attemptHeadSha ?? snapshot.headSha)) {
             stagnationCountWrite = 0; // proven progress resets the budget (#1543)
           } else {
             const nextStagnation = (snapshot.stagnationCount ?? 0) + 1;
@@ -950,7 +981,7 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           // REVIEW_FEEDBACK observation re-reads the review that is still
           // standing.
           ...(transferredEpisodeReobserved ||
-          (reviewFeedbackConflictCollapse && !reviewPrerequisiteFlip) ||
+          (reviewFeedbackConflictCollapse && !reviewPrerequisiteFlip && !reviewParkedConflictRouting) ||
           reviewPrerequisiteFlipBack
             ? {}
             : { type }),
@@ -1061,11 +1092,34 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
                 ...(isFreshAttempt ? { outcome: null, decisionDetail: null } : {}),
               }
             : {}),
+          // #1953: the routed row sheds its park — the exhausted outcome and
+          // the disposition payload die with the hold, and the routing
+          // decision is stamped as the recovery that reopened the row. Both
+          // bounded budgets restart with the fresh generation (the operator
+          // requeue resets them the same way, requeue.ts), and a stale
+          // transferred-episode marker dies with the routing so the routed
+          // row's OWN rebase refusal cannot be swallowed by the duplicate
+          // gate (rebase-transfer.ts) — the same rule the #1865 settlement
+          // and the requeue routing writes follow.
+          ...(reviewParkedConflictRouting
+            ? {
+                outcome: null,
+                decisionDetail: null,
+                recoveryAppliedAt: now,
+                handoutReclaims: 0,
+                rebaseEpisodeTransferred: false,
+                rebaseEpisodeTransferredAt: null,
+              }
+            : {}),
           // #1253: a hold whose fresh evidence must be surfaced writes the
           // stale-disposition flag without touching status; a cap park (row
           // 9 semantics — the fresh evidence that forced the reopen is still
-          // unaddressed) flags too.
-          ...(recovery?.action === "hold" && recovery.setStaleDisposition ? { staleDisposition: true } : {}),
+          // unaddressed) flags too. The #1953 routing is the exception: its
+          // fresh CONFLICTING evidence IS the routing decision, so the routed
+          // row keeps the fresh-attempt reset (staleDisposition: false).
+          ...(recovery?.action === "hold" && recovery.setStaleDisposition && !reviewParkedConflictRouting
+            ? { staleDisposition: true }
+            : {}),
           ...(capParked ? { staleDisposition: true } : {}),
           // #1543: the stagnation-exhaustion park records the exhausted
           // count so queue/observability show how the budget was spent.
@@ -1161,6 +1215,9 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           // #1817: audit-only — a repeat CONFLICTING observation on a row
           // already routed through the rebase lane.
           reviewPrerequisiteConflictObservation,
+          // #1953: audit-only — a budget-exhausted PARKED review row routed
+          // onto the mechanical lane by a verified CONFLICTING observation.
+          reviewParkedConflictRouting,
           reviewReconciliation,
           // #1134: the append above is computed from THIS snapshot's key list,
           // so the write must be pinned on exactly that list. The
@@ -1502,6 +1559,8 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
         historyData.note = `Observation kept the row on the mechanical REBASE lane (#1817): the row is waiting on its conflict prerequisite and the review findings still stand.`;
       } else if (decided.reviewPrerequisiteConflictObservation) {
         historyData.note = `Repeat CONFLICTING observation kept the row on the mechanical REBASE lane (#1817): the row's review work waits on this conflict prerequisite, and the conflict marker records head ${input.headSha ?? "unknown"}.`;
+      } else if (decided.reviewParkedConflictRouting) {
+        historyData.note = `CONFLICTING observation routed the budget-exhausted PARKED review row onto the mechanical REBASE lane (#1953): recovery row 9 holds budget-exhausted parks and the operator requeue was the only previous escape, which re-opened review work on the same conflicting head. The row is QUEUED on the mechanical lane with a fresh stagnation budget; the review reason/feedback stay on the row for the restore.`;
       } else if (decided.reviewFeedbackConflictCollapse) {
         historyData.note = `CONFLICTING observation collapsed into the live REVIEW_FEEDBACK row (#1689): the row keeps its review type and instruction wall, and the conflict marker records head ${input.headSha ?? "unknown"}.`;
       } else if (decided.reviewFeedbackCollapseLifted) {

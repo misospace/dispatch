@@ -237,6 +237,8 @@ export async function requeuePrFixItem(client: PrFixQueueClient, rawInput: Reque
     // Baseline the attempt from the last observed head: a null baseline
     // made the guard fall back to the mutable headSha, which the next sync
     // overwrites with the worker's own push (#1074, #1104).
+    const reviewConflictRouting =
+      existing.type === "REVIEW_FEEDBACK" && existing.conflictState === "CONFLICTING";
     const releaseData = {
       status: "QUEUED",
       lane: requeueLane,
@@ -274,6 +276,27 @@ export async function requeuePrFixItem(client: PrFixQueueClient, rawInput: Reque
       // dispatch stamp is released with it by `freshAttemptGeneration()`
       // (#1864), so the fresh generation is undispatched until a worker picks
       // it up.
+      // #1953: a review row under a live conflict marker is requeued onto the
+      // mechanical REBASE lane in the SAME write — keeping it REVIEW_FEEDBACK
+      // let a fast poll re-dispatch review work on the same conflicting head
+      // (recovery row 9 holds budget-exhausted parks, and this requeue was
+      // the only previous escape). The marker columns stay exactly as the
+      // last verified conflict observation recorded them — the requeue does
+      // not verify the remote head — and the operator reset above already
+      // zeroes stagnationCount, giving the mechanical lane a fresh bounded
+      // budget. reason/feedback/claimant are never written here, so the
+      // review work stays on the row. The stale transferred-episode marker
+      // dies with the routing: a superseded episode's marker must not
+      // swallow the routed row's OWN rebase refusal via the duplicate gate
+      // (rebase-transfer.ts), the same rationale as the #1865 settlement
+      // write.
+      ...(reviewConflictRouting
+        ? {
+            type: "REBASE" as const,
+            rebaseEpisodeTransferred: false,
+            rebaseEpisodeTransferredAt: null,
+          }
+        : {}),
     };
     // #1840: the release of a QUEUED handed-out row is pinned on the
     // generation, the dispatch stamp AND the exact hand-out arrays it read, so
@@ -325,7 +348,10 @@ export async function requeuePrFixItem(client: PrFixQueueClient, rawInput: Reque
                 ? ` — operator release of the generation ${existing.generation} hand-out${
                     agentHandouts.length > 0 ? ` (${agentHandouts.join(", ")})` : ""
                   }, writer death explicitly confirmed (#1840)`
-                : ""),
+                : "") +
+          (reviewConflictRouting
+            ? " — routed onto the mechanical REBASE lane (live conflict marker, #1953)"
+            : ""),
       },
     });
     return updated;
