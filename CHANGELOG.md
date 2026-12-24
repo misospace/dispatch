@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.5.80](https://github.com/misospace/dispatch/compare/v0.5.79...v0.5.80) (2026-12-24)
+
+
+### Features
+
+* **deps:** update dependency @vitejs/plugin-react (6.3.1 → 6.4.0) ([#1927](https://github.com/misospace/dispatch/issues/1927)) ([9df6f31](https://github.com/misospace/dispatch/commit/9df6f31e55211d36ba8d6f9543471b0d95d5b4e5))
+* **deps:** update dependency lucide-react (1.94.0 → 1.95.0) ([#1926](https://github.com/misospace/dispatch/issues/1926)) ([47a2935](https://github.com/misospace/dispatch/commit/47a293569d507faa550a678dea36dc8e6b2172c8))
+* **deps:** update dependency lucide-react (1.95.0 → 1.96.0) ([#1930](https://github.com/misospace/dispatch/issues/1930)) ([abcc9eb](https://github.com/misospace/dispatch/commit/abcc9eb6ca7af2f230f3df755dade9761a60e579))
+* **escalation:** accept the escalated task-report outcome and transfer the lane ([#1917](https://github.com/misospace/dispatch/issues/1917)) ([#1918](https://github.com/misospace/dispatch/issues/1918)) ([b158fbe](https://github.com/misospace/dispatch/commit/b158fbe805c34baf9c2abc34de0669f9017aa927))
+
+
+### Bug Fixes
+
+* **deps:** override css-select to clear site audit ([#1928](https://github.com/misospace/dispatch/issues/1928)) ([985d639](https://github.com/misospace/dispatch/commit/985d6392b7ae0393207c2711a63d3d826038ceae))
+* **deps:** update dependency astro (7.5.2 → 7.5.3) ([#1924](https://github.com/misospace/dispatch/issues/1924)) ([57a7932](https://github.com/misospace/dispatch/commit/57a79324ac2d98b2c4514cf2974c671dc1aa29af))
+* **mcp:** report a possibly-committed claim when the claim_work POST response is lost ([#1883](https://github.com/misospace/dispatch/issues/1883)) ([99ff8dc](https://github.com/misospace/dispatch/commit/99ff8dc839d40982b070cf4e7b7889a2142b34d4))
+* **pr-fix:** prevent sibling handouts from stranding review conflict recovery ([#1933](https://github.com/misospace/dispatch/issues/1933)) ([#1934](https://github.com/misospace/dispatch/issues/1934)) ([7052894](https://github.com/misospace/dispatch/commit/70528947de214ae8958a9c30771abf5064567522))
+* **pr-fix:** stop re-dispatching addressed review feedback while awaiting human re-review ([#1871](https://github.com/misospace/dispatch/issues/1871)) ([#1887](https://github.com/misospace/dispatch/issues/1887)) ([fd7ee94](https://github.com/misospace/dispatch/commit/fd7ee94aed12e3072f98dec47bda6d98bdd58a23))
+
+
+### Chores
+
+* **deps:** lock file maintenance ([#1919](https://github.com/misospace/dispatch/issues/1919)) ([cc1a61a](https://github.com/misospace/dispatch/commit/cc1a61a1b6aa3cff5dc51db2b0663de0f4dd3a08))
+
+
+### Refactors
+
+* **config:** consolidate bounded-timeout env parsing into parseBoundedTimeoutMs ([#1932](https://github.com/misospace/dispatch/issues/1932)) ([9ff95ea](https://github.com/misospace/dispatch/commit/9ff95eadf68fbaad7bf51223fd7e2429734eb25b))
+
 ## [0.5.79](https://github.com/misospace/dispatch/compare/v0.5.78...v0.5.79) (2026-12-20)
 
 
