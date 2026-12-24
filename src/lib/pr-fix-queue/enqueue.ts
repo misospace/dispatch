@@ -1,7 +1,7 @@
 import { Prisma } from "@prisma/client";
 import { normalizePrFixLane, normalizePrFixOutcome, normalizePrFixType, PrFixDecisionContext, PrFixLane, PrFixOutcome, PrFixStatus } from "@/types";
 import { type PrFixUnblockOutcome, surfacePrFixBlocked, surfacePrFixParked, surfacePrFixUnblocked } from "../pr-fix-surfacing";
-import { isPrFixEvidenceKind, type PrFixEvidenceKind } from "../pr-fix-evidence";
+import { isPrFixEvidenceKind, normalizeEvidenceContentSignature, type PrFixEvidenceKind } from "../pr-fix-evidence";
 import { fetchPullRequestReviews, fetchPullRequestReviewWaitState, type PullRequestReviewWaitState } from "../github-prs";
 import { parseStoredExternalWait } from "../pr-fix-external-wait";
 import { evaluateRecovery, recoveryCooldownMs, type RecoveryDecision } from "../pr-fix-recovery";
@@ -1465,6 +1465,23 @@ export async function enqueuePrFixItem(client: PrFixQueueClient, rawInput: Enque
           ledgerView.repeatedSignature,
           input.feedback,
         );
+      } else if (!unpinnedLedgerWrite &&
+        input.evidenceActionable !== false && input.feedback && updated.feedback?.includes(input.feedback) &&
+        ledgerView.prior?.version === input.evidenceVersion && ledgerView.prior?.deliveredFeedback === null &&
+        ledgerView.prior.contentSignature &&
+        ledgerView.prior.contentSignature === normalizeEvidenceContentSignature(input.evidenceContentSignature)) {
+        // Recover migrated text on an exact replay; only a future handout can prove delivery.
+        await tx.prFixEvidence?.updateMany?.({
+          where: {
+            itemId: existing.id,
+            identity: input.evidenceKey,
+            version: input.evidenceVersion,
+            contentSignature: ledgerView.prior.contentSignature,
+            deliveredFeedback: null,
+            actionable: true,
+          },
+          data: { deliveredFeedback: input.feedback },
+        });
       }
 
       const historyData: Record<string, unknown> = {

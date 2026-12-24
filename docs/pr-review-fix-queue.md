@@ -287,6 +287,8 @@ evidence as work; the #1866 incident had the same shape here.
   matches the broker-confirmed commit to the live PR head. It saves the commit
   and the handout's evidence watermark on the same write. Earlier clients and
   rows without this proof keep normal recovery behavior.
+  An exact replay can recover missing feedback text on an older evidence row.
+  Only a subsequent handout that includes that text can prove delivery.
 - **Approval can arrive after settlement.** When the verified candidate has an
   authoritative approval and green CI, a replay can retire covered work. Each
   actionable review finding must predate the completed handout or have been

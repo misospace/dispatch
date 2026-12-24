@@ -212,6 +212,11 @@ function makeFake(
         ledger.push(row);
         return row;
       },
+      updateMany: async ({ where, data }: any) => {
+        const found = ledger.filter((row) => matches(row, where));
+        for (const row of found) Object.assign(row, data);
+        return { count: found.length };
+      },
     };
   }
   return client;
@@ -305,6 +310,21 @@ describe("durable evidence ledger on enqueue (#1249)", () => {
     expect(row.postDispatchEvidenceKeys).toEqual([]);
     expect(row.status).toBe("QUEUED");
     expect(client.ledger).toHaveLength(1);
+  });
+
+  it("recovers migrated feedback only on an exact actionable replay without restamping evidence", async () => {
+    const client = makeFake();
+    const signature = "a".repeat(32);
+    await seedReviewItem(client, { evidenceContentSignature: signature });
+    const evidence = client.ledger[0];
+    evidence.deliveredFeedback = null;
+    await seedReviewItem(client, { evidenceContentSignature: "b".repeat(32), feedback: "different body" });
+    expect(evidence.deliveredFeedback).toBeNull();
+    await seedReviewItem(client, { evidenceContentSignature: signature });
+    expect(evidence.deliveredFeedback).toBe("please fix");
+    expect(evidence.sequence).toBe(1);
+    expect(client.items[0].evidenceSequence).toBe(1);
+    expect(client.items[0].publicationReceipt ?? null).toBeNull();
   });
 
   it("a new version of a known identity IS a transition and appends post-dispatch evidence", async () => {
@@ -1357,6 +1377,22 @@ describe("addressed review feedback and the review-owned wait (#1871)", () => {
     const reopened = await enqueuePrFixItem(client, baseInput);
     expect(reopened.status).toBe("QUEUED");
     expect(reopened.generation).toBe(2);
+  });
+
+  it.each(["missing report", "different live receipt"])("does not certify publication with %s", async (scenario) => {
+    const client = makeFake();
+    await enqueuePrFixItem(client, baseInput);
+    dispatchStamp(client, 1);
+    const otherToken = "hnd_87654321";
+    client.items[0].handoutReceipts.push(`${otherToken}@worker@1`);
+    headShaMock.current = "bbb2";
+    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: true, checkStatus: "green" };
+    const fixed = settled(await markPrFixItem(client, {
+      repo: "acme/widgets", pr: 7, status: "FIXED", expectedGeneration: 1,
+      ...(scenario === "different live receipt" ? { publication: { ...publication, token: otherToken } } : {}),
+    }));
+    expect(fixed.completedReviewHeadSha).toBeNull();
+    expect(fixed.reviewWaitHeadSha).toBeNull();
   });
 
   it("does not certify an unrelated head even when it has green CI and approval", async () => {

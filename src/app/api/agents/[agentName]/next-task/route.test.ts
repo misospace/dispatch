@@ -29,6 +29,7 @@ const { mocks } = vi.hoisted(() => ({
     prFixFindUnique: vi.fn(),
     prFixFindUniqueByRepo: vi.fn(),
     prFixUpdateMany: vi.fn(),
+    prFixEvidenceFindMany: vi.fn().mockResolvedValue([]),
     findLeasedIssueIds: vi.fn(),
     linkedRows: [] as any[],
     fetchPullRequestLabels: vi.fn().mockResolvedValue([]),
@@ -156,6 +157,7 @@ vi.mock("@/lib/prisma", () => {
         }
         return fn({
           prFixQueueItem: txPrFixQueueItem,
+          prFixEvidence: { findMany: mocks.prFixEvidenceFindMany },
           prFixHistory: { create: mocks.prFixHistoryCreate },
           // #1503 review: the hand-out fence re-runs the escalation gate
           // INSIDE the transaction, which reads the linked issue's
@@ -5013,6 +5015,29 @@ describe("GET next-task PR-fix ownership evidence (#1569)", () => {
       return { count: 1 };
     });
   }
+
+  it.each([
+    { capability: "pr-fix-publication:1", feedback: "fix this", covered: true },
+    { capability: "pr-fix-publication:1", feedback: "evicted finding", covered: false },
+    { capability: "pr-fix-publication:1", feedback: null, covered: false },
+    { capability: "", feedback: "fix this", covered: false },
+  ])("pins publication only to a negotiated handout covering the ledger ($feedback, $capability)", async ({ capability, feedback, covered }) => {
+    const row = stampedOwnershipRow(61, { type: "REVIEW_FEEDBACK", feedback: ["fix this"] });
+    mocks.prFixFindMany.mockResolvedValue([row]);
+    mocks.prFixEvidenceFindMany.mockResolvedValueOnce([{ deliveredFeedback: feedback }]);
+    scriptConfirmed(row);
+    statefulQueueWrites(row);
+
+    const response = await GET(request(`/api/agents/example-agent/next-task?lane=local&capabilities=${capability}`), {
+      params: Promise.resolve({ agentName: "example-agent" }),
+    });
+    const task = await response.json();
+    expect(task.type).toBe("followup-pr");
+    expect(task.reasons).toContain("fix this");
+    const claim = handoutWrites().find((args) => args.data?.handoutReceipts?.push);
+    expect(claim.data.publicationReceipt).toBe(covered ? `${task.prFixItem.handoutToken}@example-agent@1` : undefined);
+    if (covered) expect(claim.where.evidenceSequence).toBe(5);
+  });
 
   it("rolls back the dispatch stamp and evidence watermark when the confirmed-row ownership gate refuses (#1867)", async () => {
     // The queue-read snapshot names a claimant so the cheap early arm passes;

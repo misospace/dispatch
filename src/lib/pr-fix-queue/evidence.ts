@@ -18,7 +18,7 @@ export interface EvidenceLedgerView {
    * exposes the ledger table. False keeps pre-#1249 cache semantics. */
   records: boolean;
   /** The CURRENTLY stored row for this identity, if any. */
-  prior: { version: string; sequence: number } | null;
+  prior: { version: string; sequence: number; contentSignature?: string | null; deliveredFeedback?: string | null } | null;
   /** Another identity already holds this observation's content signature. */
   repeatedSignature: boolean;
 }
@@ -69,7 +69,7 @@ export async function readEvidenceLedgerView(
   }
   const prior = (await tx.prFixEvidence.findFirst({
     where: { itemId, identity: input.evidenceKey },
-  })) as { version: string; sequence: number } | null;
+  })) as EvidenceLedgerView["prior"];
   let repeatedSignature = false;
   const signature = normalizeEvidenceContentSignature(input.evidenceContentSignature);
   if (signature) {

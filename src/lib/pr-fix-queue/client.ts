@@ -99,6 +99,7 @@ findFirst: (args: any) => Promise<any>;
     findFirst: (args: any) => Promise<any>;
     findMany: (args: any) => Promise<any[]>;
     upsert: (args: any) => Promise<any>;
+    updateMany?: (args: any) => Promise<{ count: number }>;
   };
   // #1569: LIVE-LEASE read for ORIGINAL CLAIMANT resolution (a live Lease on
   // the linked issue is the strongest ownership record). Optional like the
