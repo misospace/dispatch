@@ -327,6 +327,20 @@ describe("durable evidence ledger on enqueue (#1249)", () => {
     expect(client.items[0].publicationReceipt ?? null).toBeNull();
   });
 
+  it("recovers a bodyless change request only with its identity-specific handout instruction", async () => {
+    const client = makeFake();
+    await seedReviewItem(client, { evidenceContentSignature: null, feedback: "" });
+    const evidence = client.ledger[0];
+    evidence.deliveredFeedback = null;
+    await seedReviewItem(client, { evidenceContentSignature: null, feedback: "unrelated feedback" });
+    expect(evidence.deliveredFeedback).toBeNull();
+    const feedback = `Changes requested without a review body (${evidence.identity}). Inspect the review's inline comments for findings.`;
+    await seedReviewItem(client, { evidenceContentSignature: null, feedback });
+    expect(client.items[0].feedback).toContain(feedback);
+    expect(evidence.deliveredFeedback).toBe(feedback);
+    expect(evidence.sequence).toBe(1);
+  });
+
   it("a new version of a known identity IS a transition and appends post-dispatch evidence", async () => {
     const client = makeFake();
     await seedReviewItem(client);
