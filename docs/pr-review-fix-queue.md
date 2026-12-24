@@ -289,14 +289,16 @@ evidence as work; the #1866 incident had the same shape here.
   rows without this proof keep normal recovery behavior.
   An exact replay can recover missing feedback text on an older evidence row.
   Only a subsequent handout that includes that text can prove delivery.
-- **Approval can arrive after settlement.** When the verified candidate has an
-  authoritative approval and green CI, a replay can retire covered work. Each
+- **Approval can arrive after settlement.** A replay of covered feedback keeps
+  the completed attempt out of the queue while approval or checks are pending.
+  Dispatch records the review wait once authoritative approval and green CI
+  apply to the verified candidate. Each
   actionable review finding must predate the completed handout or have been
   superseded by its own reviewer. New or unknown-head feedback blocks the wait.
   An older human change request retains its merge veto. The wait can also
   retire a row reopened by #940 before approval if no worker holds the new
   generation. The write checks the evidence sequence and dispatch stamp.
-- **Recovery remains available.** Without verified publication or approval,
+- **Recovery remains available.** Without verified publication or a readable review state,
   #940 can still reopen the row. An unrelated push or a delayed, unhandled
   finding cannot borrow proof from a completed attempt. Check failures and
   conflicts keep their independent routing.

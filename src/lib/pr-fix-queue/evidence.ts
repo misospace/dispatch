@@ -522,12 +522,21 @@ export function reviewWaitRederivationHead(
   authoritative: PullRequestReviewWaitState | null,
   completed: { headSha: string | null; watermark: number | null },
 ): string | null {
+  if (authoritative?.approvalAtHead !== true || authoritative.checkStatus !== "green") return null;
+  return coveredReviewCandidateHead(observedHead, recordedRows, postDispatchEntries, authoritative, completed);
+}
+
+export function coveredReviewCandidateHead(
+  observedHead: string,
+  recordedRows: readonly RecordedReviewEvidenceRow[],
+  postDispatchEntries: readonly string[],
+  authoritative: PullRequestReviewWaitState | null,
+  completed: { headSha: string | null; watermark: number | null },
+): string | null {
   if (!authoritative) return null;
   const head = authoritative.headSha.trim().toLowerCase();
   if (!head || head !== observedHead.trim().toLowerCase()) return null;
   if (completed.headSha !== head || completed.watermark == null || !Number.isInteger(completed.watermark)) return null;
-  if (authoritative.approvalAtHead !== true) return null;
-  if (authoritative.checkStatus !== "green") return null;
   const liveReviews = authoritative.reviews?.map(toLiveReview);
   for (const row of recordedRows) {
     if (!row.actionable) continue;

@@ -1345,7 +1345,7 @@ describe("addressed review feedback and the review-owned wait (#1871)", () => {
     headShaMock.current = "bbb2";
     reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: false, checkStatus: "green" };
     const fixed = settled(
-      await markPrFixItem(client, { repo: "acme/widgets", pr: 7, status: "FIXED", expectedGeneration: 1, publication } as any),
+      await markPrFixItem(client, { repo: "acme/widgets", pr: 7, status: "FIXED", expectedGeneration: 1 } as any),
     );
     expect(fixed.status).toBe("FIXED");
     expect(fixed.reviewWaitHeadSha).toBeNull();
@@ -1747,57 +1747,25 @@ describe("addressed review feedback and the review-owned wait (#1871)", () => {
     expect(reopened.generation).toBe(2);
   });
 
-  // The QUEUED-side gap: the #940 net can reopen a FIXED row BEFORE the
-  // approval arrives. The reopened row is dispatchable, and a later approval
-  // had no path back to it — the #940 net and the FIXED-side re-derivation
-  // both key on FIXED, and repeat known evidence on a QUEUED row is #25-
-  // sticky. The next re-observation after the approval RETIRES the row on the
-  // same guarded write (settle FIXED + record the wait) instead of handing the
-  // addressed feedback out again.
-  it("the #940 net reopened the row BEFORE the approval arrived: the next re-observation RETIRES the dispatchable row instead of handing it out again (#1871)", async () => {
+  it("keeps the completed handout non-dispatchable until approval and green checks arrive", async () => {
     const client = makeFake();
-    await enqueuePrFixItem(client, baseInput); // r1 @ aaa1, attemptHeadSha aaa1
+    await enqueuePrFixItem(client, baseInput);
     dispatchStamp(client, 1);
-    // The worker publishes the candidate: sync re-observes the SAME review at
-    // the new head (known, sticky — no post-dispatch entry).
-    await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
     headShaMock.current = "bbb2";
-    // The settle runs BEFORE the reviewer's approval lands: FIXED, no record.
-    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: false, checkStatus: "green" };
-    const fixed = settled(
-      await markPrFixItem(client, { repo: "acme/widgets", pr: 7, status: "FIXED", expectedGeneration: 1, publication } as any),
-    );
+    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: false, checkStatus: "unknown" };
+    const fixed = settled(await markPrFixItem(client, {
+      repo: "acme/widgets", pr: 7, status: "FIXED", expectedGeneration: 1, publication,
+    }));
     expect(fixed.reviewWaitHeadSha).toBeNull();
 
-    // The next sync re-detection BEFORE the approval: the #940 net reopens —
-    // the row is QUEUED again (fresh attempt) and dispatchable.
-    const reopened = await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
-    expect(reopened.status).toBe("QUEUED");
-    expect(reopened.generation).toBe(2);
-    expect(reopened.reviewWaitHeadSha ?? null).toBeNull();
-
-    // The reviewer's approval now lands at the candidate head (green CI).
-    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: true, checkStatus: "green" };
-
-    // The next sync re-detection of the SAME known review: the acceptance
-    // proof now holds, so the dispatchable row RETIRES — FIXED + the wait
-    // record on the same guarded write; the generation and attempt count do
-    // not move, and the audit note names the retirement.
-    const retired = await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
-    expect(retired.status).toBe("FIXED");
-    expect(retired.generation).toBe(2);
-    expect(retired.fixAttempts).toBe(2);
-    expect(retired.reviewWaitHeadSha).toBe("bbb2");
-    expect(client.history.at(-1).note ?? "").toContain("Retired dispatchable review-feedback row");
-
-    // The recorded wait now names the observed head: further re-detections are
-    // trusted tombstones — still FIXED, no stagnation, no hand-out.
     for (let i = 0; i < 3; i++) {
-      const again = await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
-      expect(again.status).toBe("FIXED");
-      expect(again.generation).toBe(2);
-      expect(again.stagnationCount ?? 0).toBe(0);
+      const replay = await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+      expect(replay).toMatchObject({ status: "FIXED", generation: 1, fixAttempts: 1, reviewWaitHeadSha: null });
     }
+
+    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: true, checkStatus: "green" };
+    const approved = await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
+    expect(approved).toMatchObject({ status: "FIXED", generation: 1, fixAttempts: 1, reviewWaitHeadSha: "bbb2" });
   });
 
   it("the QUEUED-side retirement pins evidenceSequence: a concurrent actionable append in the read→write gap misses the CAS and re-decides from the fresh ledger (#1871)", async () => {
@@ -1806,7 +1774,7 @@ describe("addressed review feedback and the review-owned wait (#1871)", () => {
     dispatchStamp(client, 1);
     await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
     headShaMock.current = "bbb2";
-    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: false, checkStatus: "green" };
+    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: null, checkStatus: "green" };
     settled(
       await markPrFixItem(client, { repo: "acme/widgets", pr: 7, status: "FIXED", expectedGeneration: 1, publication } as any),
     );
@@ -1853,7 +1821,7 @@ describe("addressed review feedback and the review-owned wait (#1871)", () => {
     dispatchStamp(client, 1);
     await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
     headShaMock.current = "bbb2";
-    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: false, checkStatus: "green" };
+    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: null, checkStatus: "green" };
     settled(
       await markPrFixItem(client, { repo: "acme/widgets", pr: 7, status: "FIXED", expectedGeneration: 1, publication } as any),
     );
@@ -1875,7 +1843,7 @@ describe("addressed review feedback and the review-owned wait (#1871)", () => {
     dispatchStamp(client, 1);
     await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
     headShaMock.current = "bbb2";
-    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: false, checkStatus: "green" };
+    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: null, checkStatus: "green" };
     settled(
       await markPrFixItem(client, { repo: "acme/widgets", pr: 7, status: "FIXED", expectedGeneration: 1, publication } as any),
     );
@@ -1951,7 +1919,7 @@ describe("addressed review feedback and the review-owned wait (#1871)", () => {
     dispatchStamp(client, 1);
     await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
     headShaMock.current = "bbb2";
-    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: false, checkStatus: "green" };
+    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: null, checkStatus: "green" };
     settled(
       await markPrFixItem(client, { repo: "acme/widgets", pr: 7, status: "FIXED", expectedGeneration: 1, publication } as any),
     );
@@ -1985,7 +1953,7 @@ describe("addressed review feedback and the review-owned wait (#1871)", () => {
     dispatchStamp(client, 1);
     await enqueuePrFixItem(client, { ...baseInput, headSha: "bbb2" });
     headShaMock.current = "bbb2";
-    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: false, checkStatus: "green" };
+    reviewWaitStateMock.current = { headSha: "bbb2", approvalAtHead: null, checkStatus: "green" };
     settled(
       await markPrFixItem(client, { repo: "acme/widgets", pr: 7, status: "FIXED", expectedGeneration: 1, publication } as any),
     );
