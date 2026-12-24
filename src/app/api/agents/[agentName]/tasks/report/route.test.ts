@@ -1286,6 +1286,22 @@ describe("POST /api/agents/[agentName]/tasks/report — idempotencyKey", () => {
     idempotencyKey: "worker-run-1:report",
   };
 
+  it.each([1, 2, undefined])("forwards only supported publication reports (%s)", async (version) => {
+    const headSha = "a".repeat(40);
+    const prFixItem = { id: "fix-1", generation: 3, handoutToken: "hnd_0123456789abcdef" };
+    const response = await postRequest({
+      ...keyedBody,
+      prFixItem,
+      ...(version === undefined ? {} : { prFixPublication: { version, headSha } }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(prFixResolveMock).toHaveBeenCalledWith(expect.objectContaining({
+      attempt: { itemId: prFixItem.id, generation: prFixItem.generation, handoutToken: prFixItem.handoutToken },
+      publishedHeadSha: version === 1 ? headSha : undefined,
+    }));
+  });
+
   function p2002(): Error {
     return new Prisma.PrismaClientKnownRequestError("Unique constraint failed", {
       code: "P2002",

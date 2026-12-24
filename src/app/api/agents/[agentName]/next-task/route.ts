@@ -219,7 +219,7 @@ async function rebaseModelPhaseProbeIdentity(
    agentName: string,
    excluded: (repo: string, pr: number, generation: number) => boolean,
    client: PrFixQueueClient = asPrFixQueueClient(prisma),
-    ): Promise<{ generation: number; reason: string; feedback: string[]; lane: string | null; attemptType: PrFixType | undefined; type: PrFixType | null; mergeConflict: PrFixMergeConflictFlag | null; semanticConflict: RebaseSemanticConflictContext | null; claimant: string | null; claimantSource: string | null; author: string | null; newlyDispatched: boolean; issue: number | null; authority: { rebaseEpisodeId: string | null; headSha: string | null; attemptHeadSha: string | null } | null } | null> {
+    ): Promise<{ generation: number; evidenceSequence: number | null; reason: string; feedback: string[]; lane: string | null; attemptType: PrFixType | undefined; type: PrFixType | null; mergeConflict: PrFixMergeConflictFlag | null; semanticConflict: RebaseSemanticConflictContext | null; claimant: string | null; claimantSource: string | null; author: string | null; newlyDispatched: boolean; issue: number | null; authority: { rebaseEpisodeId: string | null; headSha: string | null; attemptHeadSha: string | null } | null } | null> {
    let dispatchReason = candidate.reason;
    let dispatchFeedback = candidate.feedback;
    let dispatchLane = candidate.lane ?? null;
@@ -415,7 +415,7 @@ async function rebaseModelPhaseProbeIdentity(
    if (newlyDispatched) {
      await stampAttemptEvidenceWatermark(candidate.id, confirmedGeneration, dispatchEvidenceSequence, client);
    }
-    return { generation: confirmedGeneration, reason: dispatchReason, feedback: dispatchFeedback, lane: dispatchLane, attemptType: dispatchAttemptType, type: dispatchType, mergeConflict: dispatchMergeConflict, semanticConflict: dispatchSemanticConflict, claimant: dispatchClaimant, claimantSource: dispatchClaimantSource, author: dispatchAuthor, newlyDispatched, issue: dispatchIssue, authority: dispatchAuthority };
+    return { generation: confirmedGeneration, evidenceSequence: dispatchEvidenceSequence, reason: dispatchReason, feedback: dispatchFeedback, lane: dispatchLane, attemptType: dispatchAttemptType, type: dispatchType, mergeConflict: dispatchMergeConflict, semanticConflict: dispatchSemanticConflict, claimant: dispatchClaimant, claimantSource: dispatchClaimantSource, author: dispatchAuthor, newlyDispatched, issue: dispatchIssue, authority: dispatchAuthority };
 }
 
 /**
@@ -1127,6 +1127,21 @@ export async function GET(
            // apply and the candidate defers — the next poll re-derives the lane from
            // the flipped row (a flip to REBASE then walks the worker-pool and
            // serialized-admission gates) instead of issuing under the stale one.
+           const receipt = handoutReceipt(handoutToken, agentName, confirmed.generation);
+           const coverage = confirmed.newlyDispatched && dispatchedLane === "REVIEW_FEEDBACK" &&
+             confirmed.evidenceSequence !== null && negotiation.capabilities.some(
+               (capability) => capability.name === "pr-fix-publication" && capability.granted,
+             ) && client.prFixEvidence
+             ? await client.prFixEvidence.findMany({
+                 where: { itemId: candidate.id, actionable: true, kind: { in: ["review", "review_comment", "comment"] } },
+                 select: { deliveredFeedback: true },
+               })
+             : null;
+           // The ledger includes older findings that can fall out of the bounded payload.
+           const publicationCovered = coverage !== null && coverage.length > 0 && coverage.every(
+             (row) => typeof row.deliveredFeedback === "string" && !!row.deliveredFeedback &&
+               confirmed.feedback.includes(row.deliveredFeedback),
+           );
            const claimed = await client.prFixQueueItem.updateMany({
              where: {
                id: candidate.id,
@@ -1151,10 +1166,12 @@ export async function GET(
                 // already-stamped path this transaction holds no row lock, so
                 // the CAS pin, not the lock, closes the snapshot→append window.
                 ...(modelPhasePin ?? {}),
+                ...(publicationCovered ? { evidenceSequence: confirmed.evidenceSequence, attemptEvidenceWatermark: confirmed.evidenceSequence } : {}),
               },
              data: {
                agentHandouts: { push: [agentHandoutToken(agentName, confirmed.generation)] },
-               handoutReceipts: { push: [handoutReceipt(handoutToken, agentName, confirmed.generation)] },
+               handoutReceipts: { push: [receipt] },
+               ...(publicationCovered ? { publicationReceipt: receipt } : {}),
                // The lane stamp IS the issuance: written atomically with the
                // hand-out record, never before it, so a failed append can never
                // leave a stale same-generation lane stamp for the next poll's
@@ -1169,7 +1186,7 @@ export async function GET(
               // refused issuance — undo its stamp like the gate-refusal path,
               // so a watermark bounding a payload no worker received cannot
               // bind the next hand-out of this generation.
-              if (modelPhasePin) {
+              if (modelPhasePin || publicationCovered) {
                 await clearRefusedDispatchStamp(client, candidate.id, confirmed.generation, confirmed.newlyDispatched);
               }
               return null;

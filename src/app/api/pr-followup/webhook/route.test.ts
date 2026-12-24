@@ -649,7 +649,15 @@ describe("POST /api/pr-followup/webhook — event dispatch", () => {
       "@/lib/pr-followup-ingestion",
     );
     mocks.processPrFollowupEvents.mockImplementation(actual.processPrFollowupEvents);
-    const client = { $transaction: vi.fn(), issue: { findFirst: vi.fn() } };
+    // #1871: the enqueue #940 net's review-wait re-derivation probe reads the
+    // row before the transaction. Stub it to "no existing row" so a review
+    // enqueue skips the forge read and still reaches `$transaction` (the
+    // positive control's assertion); the negative controls never enqueue.
+    const client = {
+      $transaction: vi.fn(),
+      issue: { findFirst: vi.fn() },
+      prFixQueueItem: { findUnique: vi.fn(async () => null) },
+    };
     mocks.prFixQueueClient.mockReturnValue(client);
     return client;
   }

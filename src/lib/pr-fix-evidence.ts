@@ -251,6 +251,10 @@ export function normalizeEvidenceContentSignature(value: unknown): string | null
   return CONTENT_SIGNATURE_PATTERN.test(trimmed) ? trimmed : null;
 }
 
+export function bodylessChangeRequestFeedback(evidenceKey: string): string {
+  return `Changes requested without a review body (${evidenceKey}). Inspect the review's inline comments for findings.`;
+}
+
 export type EvidenceFreshnessReason =
   /** The ledger transition for this observation postdates the settling
    * attempt's snapshot watermark and the version demands work. */

@@ -133,6 +133,8 @@ export interface CreateLinkedPrFixInput {
 }
 
 export interface MarkPrFixInput {
+  /** Internal only: parsed from a PR update report and fenced by its live receipt. */
+  publication?: { headSha: string; agentName: string; token: string };
   repo: string;
   pr: number;
   status: string;

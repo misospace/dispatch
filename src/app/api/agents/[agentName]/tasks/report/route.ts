@@ -764,6 +764,13 @@ export async function POST(
         }
       : undefined;
 
+  const publication = (raw as { prFixPublication?: { version?: unknown; headSha?: unknown } }).prFixPublication;
+  const publishedHeadSha = raw.outcome === "pr_updated" && raw.taskType === "followup-pr" &&
+    publication?.version === 1 && typeof publication.headSha === "string" &&
+    /^[0-9a-f]{40}$/.test(publication.headSha) && prFixItem?.handoutToken
+    ? publication.headSha
+    : undefined;
+
   // #1120: computed once before the report so the same instant is used for
   // startedAt validation and finishedAt.
   const now = new Date();
@@ -931,6 +938,7 @@ export async function POST(
         pullRequestNumber: report.pullRequestNumber,
         pullRequestUrl: report.pullRequestUrl,
         outcome: report.outcome,
+        publishedHeadSha,
         summary: report.summary,
         error: report.error,
         evidence: report.evidence,

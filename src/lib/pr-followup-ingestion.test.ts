@@ -2457,7 +2457,7 @@ describe("durable evidence fields (#1249)", () => {
     expect(input.evidenceContentSignature).toMatch(/^[0-9a-f]{32}$/);
     expect(input.evidenceObservedAt).toBe("2026-10-01T10:00:00Z");
     expect(input.evidenceActionable).toBe(true);
-    expect(input.evidenceHeadSha).toBe("head-review");
+    expect(input.evidenceHeadSha).toBe("abc123");
     expect(input.evidenceSource).toBe("webhook");
   });
 

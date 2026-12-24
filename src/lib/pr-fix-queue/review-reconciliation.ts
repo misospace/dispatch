@@ -100,9 +100,10 @@ function parseSubmittedAt(value: string | null | undefined): number {
 /**
  * The forge object id an evidence identity names: its trailing segment
  * (`review:<repo>#<pr>:<reviewId>` → `<reviewId>`). Empty when the identity
- * carries no id at all.
+ * carries no id at all. Exported (#1871): the review-owned wait proof binds a
+ * recorded entry to its live review to decide supersession.
  */
-function identityObjectId(identity: string): string {
+export function identityObjectId(identity: string): string {
   const separator = identity.lastIndexOf(":");
   if (separator < 0) return "";
   return identity.slice(separator + 1).trim();
@@ -151,8 +152,12 @@ export function isNewerReview(
  * move all leave the standing request alone — Dispatch must not drop a
  * reviewer's outstanding finding on an inference, nor clear it on a state
  * that is not an affirmative disposition (#1817 review).
+ *
+ * Exported (#1871): the review-owned wait proof reuses this exact convention
+ * to decide which recorded review identities are authoritatively superseded,
+ * so the wait never treats head inequality as proof of consumption.
  */
-function supersededByOwnersLaterReview(
+export function supersededByOwnersLaterReview(
   live: ReviewEvidenceLiveReview,
   liveReviews: readonly ReviewEvidenceLiveReview[],
   headSha: string | null,

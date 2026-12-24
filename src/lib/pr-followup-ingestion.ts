@@ -23,6 +23,7 @@ import {
   isActionableEvidenceVersion,
   type EvidenceVersionFields,
   type PrFixEvidenceKind,
+  bodylessChangeRequestFeedback,
 } from "@/lib/pr-fix-evidence";
 import {
   classifyReviewerObservation,
@@ -956,7 +957,9 @@ function evidenceFieldsFor(event: PrFollowupEvent) {
     evidenceContentSignature,
     evidenceObservedAt,
     evidenceActionable,
-    evidenceHeadSha: event.headSha ?? null,
+    evidenceHeadSha: kind === "review" || kind === "review_comment"
+      ? event.commitId ?? null
+      : event.headSha ?? null,
     evidenceSource: event.source ?? null,
     evidenceKey,
   };
@@ -1075,6 +1078,9 @@ async function ingestEvent(client: PrFixQueueClient, event: PrFollowupEvent): Pr
   }
 
   let { lane, type, reason, feedback } = descriptor.workItem(event);
+  if (event.eventType === "review" && event.state?.trim().toUpperCase() === "CHANGES_REQUESTED" && !feedback.trim()) {
+    feedback = bodylessChangeRequestFeedback(computeEvidenceKey("review", event.id, event.repoFullName, event.prNumber));
+  }
   // #1713: true only when the branch below hard-supplies `lane = "ESCALATED"`
   // from the issue's out-of-transaction `currentLane` read. Enqueue re-derives a
   // parent-derived lane under the Issue lock and lowers it if a concurrent
