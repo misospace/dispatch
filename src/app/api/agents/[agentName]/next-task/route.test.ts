@@ -300,7 +300,8 @@ function makeQueueStore() {
  * Mirrors the route's first-hand-out-only stamp `where` against a stateful
  * fake row: match id + generation, then every composed AND group of the pin —
  * (dispatchedGeneration IS NULL OR != the stamped generation) and (ciParkState
- * IS NULL OR != "active", #495). Both inequality forms are evaluated, so a
+ * IS NULL OR != "active", #495), plus the #1933 first-hand-out append pin
+ * (agentHandouts IS EMPTY). Both inequality forms are evaluated, so a
  * predicate rejected by an advanced counter misses while the `gte` lower bound
  * applies. The hand-out flow's other writes (the evidence watermark stamp,
  * the per-agent hand-out record) defer to `matchesFirstHandOut` / their own
@@ -338,6 +339,9 @@ function matchesFirstHandOut(row: any, where: any): boolean {
   // at least one arm that the row satisfies.
   for (const group of where.AND ?? []) {
     if (Array.isArray(group.OR) && !group.OR.some((cond: any) => matchesNullableColumnCondition(row, cond))) return false;
+    // #1933: the first-hand-out append pin — a live sibling hand-out (a
+    // non-empty list) refuses the append. The group carries no OR arms.
+    if (group.agentHandouts?.isEmpty === true && (row.agentHandouts ?? []).length > 0) return false;
   }
   // #1327: the issuance pin — the top-level OR arms anchor the lane being
   // issued (`type` / `attemptType`).
@@ -1636,7 +1640,7 @@ describe("GET /api/agents/[agentName]/next-task", () => {
     });
   });
 
-  it("another agent's hand-out of a stamped generation preserves post-dispatch evidence (#1119, #1133)", async () => {
+  it("another agent's hand-out of a stamped generation is refused and leaves the row untouched (#1119, #1933)", async () => {
     // Stateful fake row: the updateMany mock honors the first-hand-out-only
     // where clause, so a hand-out of an already-stamped generation genuinely
     // no-ops instead of re-stamping and clearing the post-dispatch keys.
@@ -1694,25 +1698,24 @@ describe("GET /api/agents/[agentName]/next-task", () => {
     // (b) New evidence enqueues mid-run, after the dispatch.
     row.postDispatchEvidenceKeys = ["review:o/r#7:r2@H1"];
 
-    // (c) Agent B's FIRST hand-out of the same still-QUEUED generation: the
-    // stamp no-ops (dispatchedGeneration already == 2), so the post-dispatch
-    // keys survive, and B receives the item (per-agent records, #1133).
+    // (c) Agent B polls the same still-QUEUED generation: the stamp no-ops
+    // (dispatchedGeneration already == 2) and the hand-out append is refused
+    // by the #1933 first-hand-out pin — the row already carries a live
+    // hand-out. B defers (no second writer), so the post-dispatch keys, the
+    // stamp, and A's hand-out record all survive exactly as the in-flight
+    // worker needs them (#1119).
     const second = await GET(
       request("/api/agents/other-agent/next-task?lane=local"),
       { params: Promise.resolve({ agentName: "other-agent" }) },
     );
     const secondBody = await second.json();
-    expect(secondBody.type).toBe("followup-pr");
-    expect(secondBody.prFixItem).toMatchObject({ id: "prfix-1", generation: 2 });
-    expect(typeof secondBody.prFixItem.handoutToken).toBe("string");
-    // The token rotates per hand-out: B's receipt is a distinct entry from A's.
-    expect(row.handoutReceipts).toHaveLength(2);
-    expect(row.handoutReceipts[1]).toBe(`${secondBody.prFixItem.handoutToken}@other-agent@2`);
-    expect(row.handoutReceipts[0]).not.toBe(row.handoutReceipts[1]);
+    expect(secondBody.type).toBe("idle");
+    expect(secondBody.prFixItem).toBeUndefined();
+    expect(row.handoutReceipts).toHaveLength(1);
     expect(row.postDispatchEvidenceKeys).toEqual(["review:o/r#7:r2@H1"]);
     expect(row.dispatchedGeneration).toBe(2);
     expect(row.dispatchedAt).toBe(stampedAt);
-    expect(row.agentHandouts).toEqual(["example-agent@2", "other-agent@2"]);
+    expect(row.agentHandouts).toEqual(["example-agent@2"]);
 
     // (d) Agent A re-polling at the same generation is SKIPPED (#1133): it
     // already has a run for this work identity, so re-handing would only
@@ -1740,7 +1743,7 @@ describe("GET /api/agents/[agentName]/next-task", () => {
     // exactly as the in-flight worker needs them.
     expect(row.postDispatchEvidenceKeys).toEqual(["review:o/r#7:r2@H1"]);
     expect(row.dispatchedGeneration).toBe(2);
-    expect(row.agentHandouts).toEqual(["example-agent@2", "other-agent@2"]);
+    expect(row.agentHandouts).toEqual(["example-agent@2"]);
   });
 
   it("serves the next pr-fix item when the first was already handed to this agent (#1133)", async () => {
@@ -1983,9 +1986,13 @@ describe("GET /api/agents/[agentName]/next-task", () => {
     expect(row.agentHandouts).toEqual(["example-agent@3"]);
   });
 
-  it("still hands out a pr-fix item to an agent with no recorded hand-out (#1133)", async () => {
-    // An item handed to another agent is still dispatchable to this one:
-    // the records are per-agent, keyed by the receiving agent's name.
+  it("does not hand a pr-fix item to a second agent while a sibling hand-out is live (#1133, #1933)", async () => {
+    // The #1133 per-agent records keyed the receiving agent's name, so an
+    // item handed to another agent stayed dispatchable to this one. #1933
+    // supersedes that at issuance: a generation carries ONE live hand-out,
+    // and a poll by a different agent defers instead of creating a sibling
+    // writer — whose extra receipt would strand the conflict transfer
+    // (rebase-transfer skips generations with more than one receipt).
     const row: any = {
       id: "prfix-1",
       repo: "org/repo",
@@ -2007,6 +2014,7 @@ describe("GET /api/agents/[agentName]/next-task", () => {
       dispatchedGeneration: 2,
       postDispatchEvidenceKeys: [],
       agentHandouts: ["some-other-agent@2"],
+      handoutReceipts: [],
     };
     mocks.prFixFindMany.mockResolvedValue([row]);
     mocks.prFixUpdateMany.mockImplementation(async ({ where, data }: any) => {
@@ -2027,9 +2035,173 @@ describe("GET /api/agents/[agentName]/next-task", () => {
     );
 
     const body = await res.json();
-    expect(body.type).toBe("followup-pr");
-    expect(body.prFixItem).toMatchObject({ id: "prfix-1", generation: 2 });
-    expect(row.agentHandouts).toEqual(["some-other-agent@2", "example-agent@2"]);
+    // The sibling live hand-out refuses the append: the item is not served to
+    // the second agent, and the row keeps exactly the one hand-out it has.
+    expect(body.type).toBe("idle");
+    expect(body.prFixItem).toBeUndefined();
+    expect(row.agentHandouts).toEqual(["some-other-agent@2"]);
+    expect(row.handoutReceipts).toEqual([]);
+  });
+
+  it("races three pollers for one generation: exactly one hand-out, the rest defer (#1933)", async () => {
+    // The #1933 stranding shape: sibling hand-outs to different agents at the
+    // SAME generation leave more than one receipt on the row, and the
+    // conflict transfer skips a generation with concurrent writers. The
+    // append's first-hand-out pin (agentHandouts IS EMPTY) is an atomic
+    // conditional write: three pollers racing the same initially-empty
+    // generation must produce exactly one grant and one receipt.
+    const row: any = {
+      id: "prfix-1",
+      repo: "org/repo",
+      pr: 7,
+      issue: null,
+      branch: "fix/x",
+      url: "https://github.com/org/repo/pull/7",
+      title: "Fix something",
+      lane: "NORMAL",
+      status: "QUEUED",
+      reason: "CI failure on main",
+      feedback: ["update tests"],
+      evidenceKeys: ["ci:1"],
+      author: "bot",
+      generation: 2,
+      queuedAt: new Date("2026-01-01T00:00:00Z"),
+      updatedAt: new Date("2026-01-01T00:00:00Z"),
+      dispatchedAt: null,
+      dispatchedGeneration: null,
+      postDispatchEvidenceKeys: [],
+      agentHandouts: [],
+      handoutReceipts: [],
+    };
+    mocks.prFixFindMany.mockResolvedValue([row]);
+    // The stateful fake row honors the first-hand-out pin atomically: the
+    // check-and-apply runs synchronously inside the mock, so whichever
+    // poller's append executes first wins and the others see a non-empty
+    // list and are refused (count 0) — mirroring PostgreSQL's conditional
+    // UPDATE semantics under a genuine race.
+    mocks.prFixUpdateMany.mockImplementation(async ({ where, data }: any) => {
+      if (!matchesFirstHandOut(row, where)) return { count: 0 };
+      applyUpdate(row, data);
+      return { count: 1 };
+    });
+    // The confirming re-read mirrors the live row (as production does), so
+    // the per-agent skip sees the hand-out the winner just pushed.
+    mocks.prFixFindUnique.mockImplementation(async () => ({
+      id: row.id,
+      reason: row.reason,
+      feedback: row.feedback,
+      generation: row.generation,
+      agentHandouts: row.agentHandouts,
+    }));
+
+    // Fire all three pollers concurrently against the same initially-empty
+    // generation. The mock's synchronous check-and-apply serializes each
+    // conditional write, so exactly one append lands.
+    const responses = await Promise.all([
+      GET(request("/api/agents/example-agent/next-task?lane=local"), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      }),
+      GET(request("/api/agents/other-agent/next-task?lane=local"), {
+        params: Promise.resolve({ agentName: "other-agent" }),
+      }),
+      GET(request("/api/agents/third-agent/next-task?lane=local"), {
+        params: Promise.resolve({ agentName: "third-agent" }),
+      }),
+    ]);
+    const bodies = await Promise.all(responses.map((res) => res.json()));
+
+    // Exactly one grant; the other two pollers defer.
+    const granted = bodies.filter((body) => body.type === "followup-pr");
+    const deferred = bodies.filter((body) => body.type === "idle");
+    expect(granted).toHaveLength(1);
+    expect(deferred).toHaveLength(2);
+    for (const body of deferred) {
+      expect(body.prFixItem).toBeUndefined();
+    }
+
+    // The row carries exactly one live hand-out at the generation, with its
+    // single receipt — no sibling writer was created.
+    expect(row.agentHandouts).toHaveLength(1);
+    expect(row.handoutReceipts).toHaveLength(1);
+    expect(row.dispatchedGeneration).toBe(2);
+
+    // The granted agent matches the hand-out record on the row.
+    expect(row.agentHandouts[0]).toBe(`${granted[0].agentName}@2`);
+  });
+
+  it("hands independent pr-fix rows out in parallel and re-opens a released generation (#1933)", async () => {
+    // The guard is per row and per generation, never global: a second agent
+    // deferred by a live hand-out still takes an INDEPENDENT item, and a
+    // released hand-out (settlement/reclaim clears the list with the attempt)
+    // re-opens its row for the next poll.
+    const rowA: any = {
+      ...prFixRow(12, 2),
+      dispatchedAt: null,
+      dispatchedGeneration: null,
+      postDispatchEvidenceKeys: [],
+      handoutReceipts: [],
+    };
+    const rowB: any = {
+      ...prFixRow(13, 1),
+      dispatchedAt: null,
+      dispatchedGeneration: null,
+      postDispatchEvidenceKeys: [],
+      handoutReceipts: [],
+    };
+    mocks.prFixFindMany.mockResolvedValue([rowA, rowB]);
+    mocks.prFixUpdateMany.mockImplementation(async ({ where, data }: any) => {
+      const target = [rowA, rowB].find((r) => r.id === where.id);
+      if (!target || !matchesFirstHandOut(target, where)) return { count: 0 };
+      applyUpdate(target, data);
+      return { count: 1 };
+    });
+    mocks.prFixFindUnique.mockImplementation(async ({ where }: any) => {
+      const target = [rowA, rowB].find((r) => r.id === where.id);
+      return target
+        ? {
+            id: target.id,
+            reason: target.reason,
+            feedback: target.feedback,
+            generation: target.generation,
+            agentHandouts: target.agentHandouts,
+          }
+        : null;
+    });
+
+    // Agent A takes the first row; the independent row is untouched by it.
+    const first = await GET(
+      request("/api/agents/example-agent/next-task?lane=local"),
+      { params: Promise.resolve({ agentName: "example-agent" }) },
+    );
+    expect((await first.json()).prFixItem).toMatchObject({ id: rowA.id });
+    expect(rowB.agentHandouts).toEqual([]);
+
+    // Agent B's poll defers on the held rowA but hands out on rowB.
+    const second = await GET(
+      request("/api/agents/other-agent/next-task?lane=local"),
+      { params: Promise.resolve({ agentName: "other-agent" }) },
+    );
+    const secondBody = await second.json();
+    expect(secondBody.type).toBe("followup-pr");
+    expect(secondBody.prFixItem).toMatchObject({ id: rowB.id });
+    expect(rowA.agentHandouts).toEqual(["example-agent@2"]);
+    expect(rowB.agentHandouts).toEqual(["other-agent@1"]);
+
+    // The released shape: the last hand-out's release clears the list, its
+    // receipts, and the dispatch stamps with the attempt.
+    rowA.agentHandouts = [];
+    rowA.handoutReceipts = [];
+    rowA.dispatchedGeneration = null;
+    rowA.dispatchedAt = null;
+    const third = await GET(
+      request("/api/agents/third-agent/next-task?lane=local"),
+      { params: Promise.resolve({ agentName: "third-agent" }) },
+    );
+    const thirdBody = await third.json();
+    expect(thirdBody.type).toBe("followup-pr");
+    expect(thirdBody.prFixItem).toMatchObject({ id: rowA.id });
+    expect(rowA.agentHandouts).toEqual(["third-agent@2"]);
+    expect(rowB.agentHandouts).toEqual(["other-agent@1"]);
   });
 
   it("first hand-out of a new generation re-stamps and clears stale evidence keys", async () => {

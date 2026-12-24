@@ -1159,6 +1159,14 @@ export async function GET(
                   // settled rows pass; active rows fail (count 0 → no
                   // hand-out).
                   { OR: [{ ciParkState: null }, { ciParkState: { not: "active" } }] },
+                  // #1933: first-hand-out-only at the append — within a
+                  // generation this list's only writer is the hand-out push
+                  // (release/reclaim/settlement all clear it), so a non-empty
+                  // list means a sibling hand-out is already live: refuse
+                  // (count 0 → defer) instead of creating a second writer,
+                  // whose extra receipt strands the conflict transfer
+                  // (rebase-transfer skips generations with receipts > 1).
+                  { agentHandouts: { isEmpty: true } },
                 ],
                 // #1676 re-review: a model-phase append additionally pins the
                 // authority read-set the gate decided on (linked issue + the
