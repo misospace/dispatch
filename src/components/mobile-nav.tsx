@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from "react";
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 import { getClientVersionLabel } from "@/lib/version-client";
 import { ThemeToggle } from "./theme-toggle";
 import { AuthControls } from "./auth-controls";
@@ -11,14 +12,21 @@ const navLinks = [
   { href: "/board", label: "Board" },
   { href: "/projects", label: "Projects" },
   { href: "/agents", label: "Agents" },
+  { href: "/attention", label: "Attention" },
   { href: "/automation", label: "Automation" },
   { href: "/groomer", label: "Groomer" },
   { href: "/delivery", label: "Delivery" },
   { href: "/contributions", label: "Contributions" },
 ];
 
+function isActive(pathname: string, href: string): boolean {
+  if (href === "/") return pathname === "/";
+  return pathname === href || pathname.startsWith(`${href}/`);
+}
+
 export function MobileNav() {
   const [open, setOpen] = useState(false);
+  const pathname = usePathname();
 
   useEffect(() => {
     if (!open) return;
@@ -65,16 +73,24 @@ export function MobileNav() {
       />
       {open && (
         <nav className="border-t py-3 px-4 flex flex-col gap-2 text-sm bg-card">
-          {navLinks.map((link) => (
-            <Link
-              key={link.href}
-              href={link.href}
-              onClick={close}
-              className="text-muted-foreground hover:text-foreground py-1"
-            >
-              {link.label}
-            </Link>
-          ))}
+          {navLinks.map((link) => {
+            const active = isActive(pathname, link.href);
+            return (
+              <Link
+                key={link.href}
+                href={link.href}
+                onClick={close}
+                aria-current={active ? "page" : undefined}
+                className={
+                  active
+                    ? "bg-accent text-accent-foreground font-medium rounded-md px-2 py-1"
+                    : "text-muted-foreground hover:text-foreground hover:bg-accent rounded-md px-2 py-1"
+                }
+              >
+                {link.label}
+              </Link>
+            );
+          })}
           <div className="pt-2 flex items-center justify-between border-t mt-1">
             <span className="text-xs text-muted-foreground/60">{getClientVersionLabel()}</span>
             <div className="flex items-center gap-2">

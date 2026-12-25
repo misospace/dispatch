@@ -8,6 +8,10 @@ vi.mock("@/lib/version-client", () => ({
   getClientVersionLabel: () => "v0.0.0-test",
 }));
 
+vi.mock("next/navigation", () => ({
+  usePathname: () => "/",
+}));
+
 // AuthControls is an async server component; stub it for client rendering.
 vi.mock("./auth-controls", () => ({
   AuthControls: () => <div data-testid="auth-controls" />,
@@ -38,8 +42,11 @@ describe("MobileNav", () => {
       ["Board", "/board"],
       ["Projects", "/projects"],
       ["Agents", "/agents"],
+      ["Attention", "/attention"],
       ["Automation", "/automation"],
       ["Groomer", "/groomer"],
+      ["Delivery", "/delivery"],
+      ["Contributions", "/contributions"],
     ];
     for (const [label, href] of expected) {
       expect(screen.getByRole("link", { name: label })).toHaveAttribute("href", href);
@@ -47,6 +54,17 @@ describe("MobileNav", () => {
     expect(screen.getByText("v0.0.0-test")).toBeInTheDocument();
     expect(screen.getByTestId("auth-controls")).toBeInTheDocument();
     expect(screen.getByTestId("theme-toggle")).toBeInTheDocument();
+  });
+
+  it("marks the current route with aria-current in the open menu", async () => {
+    const user = userEvent.setup();
+    render(<MobileNav />);
+
+    await user.click(await screen.findByLabelText("Toggle navigation menu"));
+
+    const currentLinks = screen.getAllByRole("link", { current: "page" });
+    expect(currentLinks).toHaveLength(1);
+    expect(currentLinks[0]).toHaveAttribute("href", "/");
   });
 
   it("closes the menu when the toggle is clicked again", async () => {

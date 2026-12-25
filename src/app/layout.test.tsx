@@ -46,6 +46,10 @@ vi.mock("next/link", () => ({
   },
 }));
 
+vi.mock("next/navigation", () => ({
+  usePathname: () => "/",
+}));
+
 import RootLayout from "./layout";
 import { resetCaches } from "@/lib/dispatch-env";
 
@@ -74,6 +78,18 @@ describe("RootLayout app shell", () => {
     expect(desktopNav?.querySelectorAll("a").length).toBe(9);
   });
 
+  it("marks the current route with aria-current on desktop nav", () => {
+    const { container } = render(
+      <RootLayout>
+        <span />
+      </RootLayout>,
+    );
+    const desktopNav = container.querySelector('nav[class*="sm:flex"]');
+    const currentLinks = desktopNav?.querySelectorAll('a[aria-current="page"]');
+    expect(currentLinks?.length).toBe(1);
+    expect(currentLinks?.[0]?.getAttribute("href")).toBe("/");
+  });
+
   it("renders children in the main content area", () => {
     render(
       <RootLayout>
@@ -83,7 +99,7 @@ describe("RootLayout app shell", () => {
     expect(screen.getByText("Page content")).toBeInTheDocument();
   });
 
-  it("applies responsive padding classes to header container", () => {
+  it("applies responsive padding classes to header container without width cap", () => {
     const { container } = render(
       <RootLayout>
         <span />
@@ -91,11 +107,13 @@ describe("RootLayout app shell", () => {
     );
     const headerDiv = container.querySelector("header > div");
     expect(headerDiv).toBeTruthy();
-    expect(headerDiv?.className).toContain("max-w-screen-2xl");
+    expect(headerDiv?.className).not.toContain("max-w-screen-2xl");
     expect(headerDiv?.className).toContain("px-4");
+    expect(headerDiv?.className).toContain("sm:px-6");
+    expect(headerDiv?.className).toContain("lg:px-8");
   });
 
-  it("applies responsive padding classes to main content", () => {
+  it("applies responsive padding classes to main content without width cap", () => {
     const { container } = render(
       <RootLayout>
         <span />
@@ -103,8 +121,10 @@ describe("RootLayout app shell", () => {
     );
     const mainEl = container.querySelector("main");
     expect(mainEl).toBeTruthy();
-    expect(mainEl?.className).toContain("max-w-screen-2xl");
+    expect(mainEl?.className).not.toContain("max-w-screen-2xl");
     expect(mainEl?.className).toContain("px-4");
+    expect(mainEl?.className).toContain("sm:px-6");
+    expect(mainEl?.className).toContain("lg:px-8");
   });
 
   it("renders mobile nav toggle button", () => {
