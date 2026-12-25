@@ -30,6 +30,21 @@ describe("MobileNav", () => {
     expect(screen.queryByRole("link", { name: "Overview" })).not.toBeInTheDocument();
   });
 
+  it("opens the menu with the keyboard (Tab to the toggle, then Enter)", async () => {
+    const user = userEvent.setup();
+    render(<MobileNav />);
+
+    await user.tab();
+    expect(await screen.findByLabelText("Toggle navigation menu")).toHaveFocus();
+    await user.keyboard("{Enter}");
+
+    expect(await screen.findByRole("navigation")).toBeInTheDocument();
+    expect(screen.getByLabelText("Toggle navigation menu")).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+  });
+
   it("opens the menu and renders all nav links with their hrefs", async () => {
     const user = userEvent.setup();
     render(<MobileNav />);

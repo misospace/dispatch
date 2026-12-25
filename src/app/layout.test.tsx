@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, within } from "@testing-library/react";
 import { renderToString } from "react-dom/server";
 import React from "react";
 
@@ -133,7 +133,7 @@ describe("RootLayout app shell", () => {
         <span />
       </RootLayout>,
     );
-    const mobileToggle = container.querySelector('label[aria-label="Toggle navigation menu"]');
+    const mobileToggle = container.querySelector('button[aria-label="Toggle navigation menu"]');
     expect(mobileToggle).toBeTruthy();
   });
 
@@ -153,15 +153,13 @@ describe("RootLayout app shell", () => {
         <span />
       </RootLayout>,
     );
-    const checkbox = container.querySelector<HTMLInputElement>("#mobile-nav-toggle")!;
-    fireEvent.change(checkbox, { target: { checked: true } });
-    expect(screen.getByText("Overview")).toBeInTheDocument();
-    expect(screen.getByText("Board")).toBeInTheDocument();
-    expect(screen.getByText("Projects")).toBeInTheDocument();
-    expect(screen.getByText("Agents")).toBeInTheDocument();
-    expect(screen.getByText("Attention")).toBeInTheDocument();
-    expect(screen.getByText("Automation")).toBeInTheDocument();
-    expect(screen.getByText("Contributions")).toBeInTheDocument();
+    const toggle = container.querySelector('button[aria-label="Toggle navigation menu"]')!;
+    fireEvent.click(toggle);
+    const mobileNav = container.querySelector<HTMLElement>("nav.border-t")!;
+    expect(mobileNav).toBeTruthy();
+    for (const label of ["Overview", "Board", "Projects", "Agents", "Attention", "Automation", "Contributions"]) {
+      expect(within(mobileNav).getByText(label)).toBeInTheDocument();
+    }
   });
 
   it("mobile nav contains theme toggle and version label when open", () => {
@@ -170,8 +168,8 @@ describe("RootLayout app shell", () => {
         <span />
       </RootLayout>,
     );
-    const checkbox = container.querySelector<HTMLInputElement>("#mobile-nav-toggle")!;
-    fireEvent.click(checkbox);
+    const toggle = container.querySelector('button[aria-label="Toggle navigation menu"]')!;
+    fireEvent.click(toggle);
     const mobileNav = container.querySelector("nav.border-t");
     expect(mobileNav?.querySelector("button[aria-label='Switch to dark mode']")).toBeTruthy();
     expect(mobileNav?.querySelector("span")).toBeTruthy();

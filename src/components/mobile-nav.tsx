@@ -4,6 +4,7 @@ import { useState, useEffect } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { getClientVersionLabel } from "@/lib/version-client";
+import { Button } from "@/components/ui/button";
 import { ThemeToggle } from "./theme-toggle";
 import { AuthControls } from "./auth-controls";
 
@@ -43,10 +44,15 @@ export function MobileNav() {
 
   return (
     <div className="xl:hidden">
-      <label
-        htmlFor="mobile-nav-toggle"
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon"
         aria-label="Toggle navigation menu"
-        className="flex items-center gap-1 text-muted-foreground hover:text-foreground cursor-pointer"
+        aria-expanded={open}
+        aria-controls="mobile-nav-menu"
+        onClick={() => setOpen((value) => !value)}
+        className="text-muted-foreground hover:text-foreground shrink-0"
       >
         <svg
           xmlns="http://www.w3.org/2000/svg"
@@ -58,21 +64,18 @@ export function MobileNav() {
           strokeWidth="2"
           strokeLinecap="round"
           strokeLinejoin="round"
+          aria-hidden="true"
         >
           <line x1="4" x2="20" y1="12" y2="12" />
           <line x1="4" x2="20" y1="6" y2="6" />
           <line x1="4" x2="20" y1="18" y2="18" />
         </svg>
-      </label>
-      <input
-        type="checkbox"
-        id="mobile-nav-toggle"
-        className="peer hidden"
-        checked={open}
-        onChange={(e) => setOpen(e.target.checked)}
-      />
+      </Button>
       {open && (
-        <nav className="border-t py-3 px-4 flex flex-col gap-2 text-sm bg-card">
+        <nav
+          id="mobile-nav-menu"
+          className="border-t py-3 px-4 flex flex-col gap-2 text-sm bg-card"
+        >
           {navLinks.map((link) => {
             const active = isActive(pathname, link.href);
             return (
