@@ -88,8 +88,8 @@ export default function RootLayout({
               {/* Desktop navigation */}
               <NavLinks />
 
-              {/* Mobile menu button */}
-              <MobileNav />
+              {/* Mobile menu button; the menu renders server-provided auth controls because client code cannot read the server-only auth mode (#1961). */}
+              <MobileNav authControls={<AuthControls />} />
 
               {/* The mobile menu footer duplicates these controls; hiding them below sm keeps the no-wrap header row within 390px viewports (#1961). */}
               <span className="hidden text-xs text-muted-foreground/60 shrink-0 sm:inline">{getVersionLabel()}</span>

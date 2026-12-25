@@ -12,18 +12,19 @@ vi.mock("next/navigation", () => ({
   usePathname: () => "/",
 }));
 
-// AuthControls is an async server component; stub it for client rendering.
-vi.mock("./auth-controls", () => ({
-  AuthControls: () => <div data-testid="auth-controls" />,
-}));
-
 vi.mock("./theme-toggle", () => ({
   ThemeToggle: () => <div data-testid="theme-toggle" />,
 }));
 
+// The menu renders the server-provided auth controls slot (#1961: the
+// client bundle cannot resolve the server-only auth mode itself).
+function renderMobileNav() {
+  return render(<MobileNav authControls={<div data-testid="auth-controls" />} />);
+}
+
 describe("MobileNav", () => {
   it("keeps the menu closed initially", async () => {
-    render(<MobileNav />);
+    renderMobileNav();
 
     expect(await screen.findByLabelText("Toggle navigation menu")).toBeInTheDocument();
     expect(screen.queryByRole("navigation")).not.toBeInTheDocument();
@@ -32,7 +33,7 @@ describe("MobileNav", () => {
 
   it("opens the menu with the keyboard (Tab to the toggle, then Enter)", async () => {
     const user = userEvent.setup();
-    render(<MobileNav />);
+    renderMobileNav();
 
     await user.tab();
     expect(await screen.findByLabelText("Toggle navigation menu")).toHaveFocus();
@@ -47,7 +48,7 @@ describe("MobileNav", () => {
 
   it("opens the menu and renders all nav links with their hrefs", async () => {
     const user = userEvent.setup();
-    render(<MobileNav />);
+    renderMobileNav();
 
     await user.click(await screen.findByLabelText("Toggle navigation menu"));
 
@@ -75,7 +76,7 @@ describe("MobileNav", () => {
     // Below sm the header hides its control cluster, so the menu is the only
     // place the GitHub link can live on narrow viewports (#1961 round-4).
     const user = userEvent.setup();
-    render(<MobileNav />);
+    renderMobileNav();
 
     await user.click(await screen.findByLabelText("Toggle navigation menu"));
 
@@ -87,7 +88,7 @@ describe("MobileNav", () => {
 
   it("marks the current route with aria-current in the open menu", async () => {
     const user = userEvent.setup();
-    render(<MobileNav />);
+    renderMobileNav();
 
     await user.click(await screen.findByLabelText("Toggle navigation menu"));
 
@@ -98,7 +99,7 @@ describe("MobileNav", () => {
 
   it("closes the menu when the toggle is clicked again", async () => {
     const user = userEvent.setup();
-    render(<MobileNav />);
+    renderMobileNav();
 
     const toggle = await screen.findByLabelText("Toggle navigation menu");
     await user.click(toggle);
@@ -110,7 +111,7 @@ describe("MobileNav", () => {
 
   it("closes the menu when a nav link is clicked", async () => {
     const user = userEvent.setup();
-    render(<MobileNav />);
+    renderMobileNav();
 
     await user.click(await screen.findByLabelText("Toggle navigation menu"));
     await user.click(await screen.findByRole("link", { name: "Board" }));

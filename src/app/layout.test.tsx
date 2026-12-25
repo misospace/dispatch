@@ -32,7 +32,9 @@ vi.mock("@/components/theme-toggle", () => ({
 
 vi.mock("@/components/auth-controls", () => ({
   AuthControls: function AuthControls() {
-    return null;
+    // Observable stub: the shell hands a server-rendered instance to both the
+    // header cluster and the mobile menu, so tests can prove each slot got it.
+    return React.createElement("div", { "data-testid": "auth-controls" });
   },
 }));
 
@@ -173,6 +175,21 @@ describe("RootLayout app shell", () => {
     const mobileNav = container.querySelector("nav.border-t");
     expect(mobileNav?.querySelector("button[aria-label='Switch to dark mode']")).toBeTruthy();
     expect(mobileNav?.querySelector("span")).toBeTruthy();
+  });
+
+  it("mobile menu renders the auth controls the shell hands it", () => {
+    // The menu is a client component: the browser bundle cannot resolve the
+    // server-only auth mode, so the shell must pass the server-rendered
+    // AuthControls instance in as a prop (#1961 round-5 review).
+    const { container } = render(
+      <RootLayout>
+        <span />
+      </RootLayout>,
+    );
+    const toggle = container.querySelector('button[aria-label="Toggle navigation menu"]')!;
+    fireEvent.click(toggle);
+    const mobileNav = container.querySelector<HTMLElement>("nav.border-t")!;
+    expect(within(mobileNav).getByTestId("auth-controls")).toBeInTheDocument();
   });
 
   it("renders theme toggle in desktop header", () => {

@@ -1,12 +1,11 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, type ReactNode } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { getClientVersionLabel } from "@/lib/version-client";
 import { Button } from "@/components/ui/button";
 import { ThemeToggle } from "./theme-toggle";
-import { AuthControls } from "./auth-controls";
 import { GitHubLink } from "./github-link";
 
 const navLinks = [
@@ -26,7 +25,7 @@ function isActive(pathname: string, href: string): boolean {
   return pathname === href || pathname.startsWith(`${href}/`);
 }
 
-export function MobileNav() {
+export function MobileNav({ authControls }: { authControls: ReactNode }) {
   const [open, setOpen] = useState(false);
   const pathname = usePathname();
 
@@ -99,7 +98,7 @@ export function MobileNav() {
             <span className="text-xs text-muted-foreground/60">{getClientVersionLabel()}</span>
             <div className="flex items-center gap-2">
               <GitHubLink />
-              <AuthControls />
+              {authControls}
               <ThemeToggle />
             </div>
           </div>
