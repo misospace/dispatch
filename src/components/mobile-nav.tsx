@@ -74,7 +74,7 @@ export function MobileNav() {
       {open && (
         <nav
           id="mobile-nav-menu"
-          className="border-t py-3 px-4 flex flex-col gap-2 text-sm bg-card"
+          className="absolute left-0 right-0 top-full z-50 border-t py-3 px-4 flex flex-col gap-2 text-sm bg-card shadow-md"
         >
           {navLinks.map((link) => {
             const active = isActive(pathname, link.href);

@@ -70,7 +70,7 @@ export default function RootLayout({
       </head>
       <body className={`${inter.className} bg-background text-foreground`}>
         <div className="min-h-screen flex flex-col bg-background">
-          <header className="border-b bg-card">
+          <header className="relative border-b bg-card">
             <div className="mx-auto w-full px-4 sm:px-6 lg:px-8 flex items-center gap-6 py-4">
               <Link href="/" className="flex items-center gap-3 shrink-0">
                 {/* eslint-disable-next-line @next/next/no-img-element */}
