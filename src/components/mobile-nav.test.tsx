@@ -71,6 +71,20 @@ describe("MobileNav", () => {
     expect(screen.getByTestId("theme-toggle")).toBeInTheDocument();
   });
 
+  it("carries the GitHub link in the open menu for narrow viewports", async () => {
+    // Below sm the header hides its control cluster, so the menu is the only
+    // place the GitHub link can live on narrow viewports (#1961 round-4).
+    const user = userEvent.setup();
+    render(<MobileNav />);
+
+    await user.click(await screen.findByLabelText("Toggle navigation menu"));
+
+    const link = await screen.findByRole("link", { name: "Dispatch on GitHub" });
+    expect(link).toHaveAttribute("href", "https://github.com/misospace/dispatch");
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  });
+
   it("marks the current route with aria-current in the open menu", async () => {
     const user = userEvent.setup();
     render(<MobileNav />);

@@ -91,8 +91,9 @@ export default function RootLayout({
               {/* Mobile menu button */}
               <MobileNav />
 
-              <span className="text-xs text-muted-foreground/60 shrink-0">{getVersionLabel()}</span>
-              <div className="ml-auto shrink-0 flex items-center gap-2">
+              {/* The mobile menu footer duplicates these controls; hiding them below sm keeps the no-wrap header row within 390px viewports (#1961). */}
+              <span className="hidden text-xs text-muted-foreground/60 shrink-0 sm:inline">{getVersionLabel()}</span>
+              <div className="ml-auto hidden shrink-0 items-center gap-2 sm:flex">
                 <AuthControls />
                 <GitHubLink />
                 <ThemeToggle />

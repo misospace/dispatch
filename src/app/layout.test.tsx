@@ -214,6 +214,23 @@ describe("RootLayout app shell", () => {
     );
     expect(screen.getByText(versionLabel)).toBeInTheDocument();
   });
+
+  it("hides version label and control cluster below sm so the header row fits narrow viewports", () => {
+    // The mobile menu footer duplicates the version label, AuthControls, and
+    // ThemeToggle; below sm the no-wrap header row must drop them or the row's
+    // min-content width exceeds a 390px viewport (#1961 round-4 review).
+    const { container } = render(
+      <RootLayout>
+        <span />
+      </RootLayout>,
+    );
+    const version = container.querySelector("header > div > span");
+    expect(version?.className).toContain("hidden");
+    expect(version?.className).toContain("sm:inline");
+    const cluster = container.querySelector(".ml-auto");
+    expect(cluster?.className).toContain("hidden");
+    expect(cluster?.className).toContain("sm:flex");
+  });
 });
 
 describe("AGPL §13 source-offer footer link (dispatch#1721)", () => {

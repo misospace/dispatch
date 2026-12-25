@@ -7,6 +7,7 @@ import { getClientVersionLabel } from "@/lib/version-client";
 import { Button } from "@/components/ui/button";
 import { ThemeToggle } from "./theme-toggle";
 import { AuthControls } from "./auth-controls";
+import { GitHubLink } from "./github-link";
 
 const navLinks = [
   { href: "/", label: "Overview" },
@@ -97,6 +98,7 @@ export function MobileNav() {
           <div className="pt-2 flex items-center justify-between border-t mt-1">
             <span className="text-xs text-muted-foreground/60">{getClientVersionLabel()}</span>
             <div className="flex items-center gap-2">
+              <GitHubLink />
               <AuthControls />
               <ThemeToggle />
             </div>
