@@ -23,7 +23,7 @@ function isActive(pathname: string, href: string): boolean {
 export function NavLinks() {
   const pathname = usePathname();
   return (
-    <nav className="hidden sm:flex gap-0 text-sm" aria-label="Main navigation">
+    <nav className="hidden xl:flex gap-0 text-sm" aria-label="Main navigation">
       {navLinks.map((link) => {
         const active = isActive(pathname, link.href);
         return (

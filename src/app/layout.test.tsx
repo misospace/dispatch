@@ -73,7 +73,7 @@ describe("RootLayout app shell", () => {
         <span />
       </RootLayout>,
     );
-    const desktopNav = container.querySelector('nav[class*="sm:flex"]');
+    const desktopNav = container.querySelector('nav[class*="xl:flex"]');
     expect(desktopNav).toBeTruthy();
     expect(desktopNav?.querySelectorAll("a").length).toBe(9);
   });
@@ -84,7 +84,7 @@ describe("RootLayout app shell", () => {
         <span />
       </RootLayout>,
     );
-    const desktopNav = container.querySelector('nav[class*="sm:flex"]');
+    const desktopNav = container.querySelector('nav[class*="xl:flex"]');
     const currentLinks = desktopNav?.querySelectorAll('a[aria-current="page"]');
     expect(currentLinks?.length).toBe(1);
     expect(currentLinks?.[0]?.getAttribute("href")).toBe("/");
@@ -137,13 +137,13 @@ describe("RootLayout app shell", () => {
     expect(mobileToggle).toBeTruthy();
   });
 
-  it("mobile nav toggle is inside a sm:hidden container", () => {
+  it("mobile nav toggle is inside a xl:hidden container", () => {
     const { container } = render(
       <RootLayout>
         <span />
       </RootLayout>,
     );
-    const mobileContainer = container.querySelector('div[class*="sm:hidden"]');
+    const mobileContainer = container.querySelector('div[class*="xl:hidden"]');
     expect(mobileContainer).toBeTruthy();
   });
 

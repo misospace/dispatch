@@ -47,6 +47,7 @@ vi.mock("@/components/ui/badge", () => ({
 
 import ProjectsPage from "./page";
 import { buildExcludedLabelWhere } from "@/lib/issue-filters";
+import { BOARD_COLUMNS } from "@/types";
 
 function mockIssue(overrides: Record<string, unknown> = {}): unknown {
   return {
@@ -124,28 +125,31 @@ describe("ProjectsPage five-column layout", () => {
     expect(hasOverflowWrapper).toBe(true);
   });
 
-  it("lays the status columns out as one scrollable row, not a fixed-count grid", async () => {
+  it("lays the status columns out as a responsive grid that distributes available width", async () => {
     mocks.findManyIssues.mockResolvedValue([mockIssue({ labels: ["status/ready"] })]);
 
     const page = await ProjectsPage({ searchParams: Promise.resolve({}) });
 
-    let hasScrollRow = false;
+    let hasResponsiveGrid = false;
 
     function walk(node: React.ReactNode) {
       if (typeof node !== "object" || !React.isValidElement(node)) return;
       const props = node.props as { className?: string };
-      if (typeof props.className === "string"
-          && props.className.includes("lg:flex")
-          && props.className.includes("lg:min-w-max")
-          && !/lg:grid-cols-\d/.test(props.className)) {
-        hasScrollRow = true;
+      if (
+        typeof props.className === "string" &&
+        props.className.includes("grid") &&
+        props.className.includes("md:grid-cols-2") &&
+        props.className.includes("lg:grid-cols-3") &&
+        props.className.includes(`xl:grid-cols-${BOARD_COLUMNS.length}`)
+      ) {
+        hasResponsiveGrid = true;
       }
       const children = React.Children.toArray((node.props as { children?: React.ReactNode }).children);
       children.forEach(walk);
     }
 
     walk(page);
-    expect(hasScrollRow).toBe(true);
+    expect(hasResponsiveGrid).toBe(true);
   });
 
   it("no longer pins the grid with an inline minWidth", async () => {

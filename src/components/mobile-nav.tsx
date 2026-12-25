@@ -42,7 +42,7 @@ export function MobileNav() {
   }
 
   return (
-    <div className="sm:hidden">
+    <div className="xl:hidden">
       <label
         htmlFor="mobile-nav-toggle"
         aria-label="Toggle navigation menu"
