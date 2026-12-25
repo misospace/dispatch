@@ -78,13 +78,16 @@ import { rebaseExecutorAgentNames, rebaseExecutorClaimantExclusion, rebaseModelW
  *    DISPATCHED as REVIEW_FEEDBACK (the fix-pr pre-flight refused the conflict
  *    before pushing) does NOT decline to the ordinary blocked treatment: the
  *    attempt provably made no progress, and a human hold would strand the row
- *    the #1817 prerequisite flip exists to route. Behind the same fence (exact
+ *    the #1817 prerequisite routing exists to move. Behind the same fence (exact
  *    live receipt, no concurrent writer, remote head verified unchanged) it
  *    settles as a bounded no-progress settlement: one unit of the #1543
- *    consecutive-stagnation budget, a park when the budget is exhausted, and a
- *    fresh review attempt with room — arming the #1817 flip's guard so the next
- *    CONFLICTING observation routes the conflict to the mechanical lane. Every
- *    OTHER non-REBASE lane keeps the decline (a transferred fix attempt's
+ *    consecutive-stagnation budget, a park when the budget is exhausted, and —
+ *    with room — the row is routed IMMEDIATELY onto the mechanical REBASE lane
+ *    in the same CAS write (#1817's prerequisite state: REBASE type + the live
+ *    CONFLICTING marker), with the review evidence (reason, feedback, claimant)
+ *    preserved untouched, so the next poll hands the conflict to a rebase
+ *    executor instead of re-dispatching review work that would refuse again.
+ *    Every OTHER non-REBASE lane keeps the decline (a transferred fix attempt's
  *    second semantic refusal settles ordinarily, #1675).
  * 9. PHASES (#1676) — an accepted episode has two repair stages ahead of any
  *    human, and a deterministic refusal alone never skips the first:
@@ -272,9 +275,10 @@ export type RebaseTransferResult =
   | { action: "model_repair"; item: Record<string, unknown>; reason: string }
   // #1865: a review-lane hand-out's structured refusal settled as a bounded
   // no-progress attempt settlement — the consumed attempt paid one unit of the
-  // #1543 budget and the review work re-opened as a fresh attempt (the #1817
-  // flip's guard is armed). The caller reports the work as re-queued, not
-  // blocked.
+  // #1543 budget and the row is routed onto the mechanical REBASE lane (the
+  // #1817 prerequisite state) with the review evidence preserved, so the next
+  // hand-out reaches a rebase executor. The caller reports the work as
+  // re-queued, not blocked.
   | { action: "refusal_settled"; item: Record<string, unknown>; reason: string }
   | { action: "parked"; item: Record<string, unknown>; reason: string }
   // The report must NOT mutate the row (a concurrent writer owns it, or the
@@ -382,11 +386,12 @@ export async function transferRebaseEpisodeToFix(
     // #1865: a REVIEW-lane hand-out's structured refusal is the one exception
     // to the decline: the review attempt settled without progress (the
     // pre-flight refused before pushing), and a human hold would strand the
-    // row the #1817 prerequisite flip exists to route. It settles as a bounded
-    // no-progress settlement below (after the receipt and head fences), armed
-    // by the same verification the transfer requires. Every OTHER non-REBASE
-    // lane keeps the decline: a transferred fix attempt's second semantic
-    // refusal settles ordinarily (#1675).
+    // row the #1817 prerequisite routing exists to move. It settles as a
+    // bounded no-progress settlement below (after the receipt and head fences)
+    // that routes the row onto the mechanical REBASE lane, armed by the same
+    // verification the transfer requires. Every OTHER non-REBASE lane keeps the
+    // decline: a transferred fix attempt's second semantic refusal settles
+    // ordinarily (#1675).
     const dispatchedLane = normalizePrFixType(row.attemptType ?? row.type);
     const reviewLaneRefusal = dispatchedLane === "REVIEW_FEEDBACK";
     if (dispatchedLane !== "REBASE" && !reviewLaneRefusal) {
@@ -459,12 +464,13 @@ export async function transferRebaseEpisodeToFix(
     // against the attempt baseline — the refusal provably made no progress.
     // The attempt consumes one unit of the #1543 consecutive-stagnation budget:
     // an exhausted budget parks the row (bounded exhaustion, the same ladder
-    // every no-progress settlement uses), and a budget with room re-opens the
-    // review work as a fresh attempt with the review reason, feedback, lane and
-    // claimant untouched — so the #1817 prerequisite flip's guard arms on the
-    // next CONFLICTING observation instead of the row stranding on a human
-    // hold. The review lane's type/reason/feedback are NOT touched: the review
-    // work still stands; only the conflict waits for its prerequisite.
+    // every no-progress settlement uses). A budget with room routes the row
+    // IMMEDIATELY onto the mechanical REBASE lane in the same CAS write — the
+    // #1817 prerequisite state (REBASE type + the live CONFLICTING marker) —
+    // instead of re-opening it as review work the next poll would hand out and
+    // refuse again: the review reason, feedback and claimant stay untouched on
+    // the row, and the next hand-out reaches a rebase executor for the
+    // prerequisite conflict.
     if (reviewLaneRefusal) {
       const nextStagnation = (row.stagnationCount ?? 0) + 1;
       const capped = nextStagnation >= maxPrFixStagnation();
@@ -473,7 +479,7 @@ export async function transferRebaseEpisodeToFix(
         : "none reported";
       const historyNote = capped
         ? `The review-lane attempt refused the merge conflict as non-mechanical and the consecutive-stagnation budget is exhausted at ${nextStagnation} (PR_FIX_MAX_STAGNATION=${maxPrFixStagnation()}), so the row parks instead of re-opening (#1865, #1543). Receipt settled: ${owned}. Conflicting files: ${filesReported}.`
-        : `The review-lane attempt refused the merge conflict as non-mechanical before pushing (the remote head is verified unchanged), so the attempt settles as a bounded no-progress settlement (#1543) at ${nextStagnation} and re-opens as a fresh review attempt: the #1817 prerequisite flip's guard is armed, and the next CONFLICTING observation routes the conflict to the mechanical REBASE lane while the review findings stay on the row (#1865). Receipt settled: ${owned}. Conflicting files: ${filesReported}.`;
+        : `The review-lane attempt refused the merge conflict as non-mechanical before pushing (the remote head is verified unchanged), so the attempt settles as a bounded no-progress settlement (#1543) at ${nextStagnation} and the row is routed onto the mechanical REBASE lane immediately — the #1817 prerequisite state — while the review findings stay on the row, so the next hand-out reaches a rebase executor instead of re-dispatching review work (#1865). Receipt settled: ${owned}. Conflicting files: ${filesReported}.`;
       // The CAS pins the FULL decision-input read set, like every other write
       // in this module: a concurrent hand-out, ack, reclaim, requeue,
       // re-observation, or settlement landing in the read→write gap no-ops the
@@ -522,7 +528,23 @@ export async function transferRebaseEpisodeToFix(
           }
         : {
             status: "QUEUED",
-            // #1503: the fresh review attempt keeps the exclusive lane.
+            // #1865/#1817: route the row onto the mechanical REBASE lane in the
+            // SAME write — the prerequisite state — so the next poll hands the
+            // conflict to a rebase executor instead of re-dispatching review
+            // work. The review evidence (reason/feedback/claimant) stays
+            // untouched; the marker records the verified, unchanged head.
+            type: "REBASE",
+            conflictState: "CONFLICTING",
+            conflictHeadSha: remoteHead,
+            conflictFlaggedAt: new Date(),
+            // #1953 review: a stale transferred marker from a superseded REBASE
+            // episode must not swallow this row's OWN rebase refusal — the
+            // duplicate gate (above) would skip it and strand the live receipt,
+            // the exact failure the model-phase write avoids by clearing the
+            // flag it names. The routed row starts a fresh mechanical episode.
+            rebaseEpisodeTransferred: false,
+            rebaseEpisodeTransferredAt: null,
+            // #1503: routing never demotes the exclusive lane.
             lane: preserveEscalationLane(row.lane),
             // The consumed attempt's generation, dispatch stamp, hand-out
             // records and deferral baseline die with it (#1044, #1864, #495).
@@ -534,6 +556,7 @@ export async function transferRebaseEpisodeToFix(
             // The fresh attempt's baseline is the verified, unchanged remote
             // head — the next settlement measures progress against it.
             attemptHeadSha: remoteHead,
+            headSha: remoteHead,
             outcome: null,
             decisionDetail: null,
             staleDisposition: false,
@@ -575,7 +598,7 @@ export async function transferRebaseEpisodeToFix(
       return {
         action: "refusal_settled",
         item: (settledRow ?? row) as Record<string, unknown>,
-        reason: `the review-lane conflict refusal settled as a bounded no-progress attempt (#1865): generation ${input.generation} consumed at stagnation ${nextStagnation}, the review work re-opens as a fresh attempt, and the #1817 prerequisite flip can route the conflict on the next CONFLICTING observation`,
+        reason: `the review-lane conflict refusal settled as a bounded no-progress attempt (#1865): generation ${input.generation} consumed at stagnation ${nextStagnation}, and the row is routed onto the mechanical REBASE lane (the #1817 prerequisite state) with the review evidence preserved, so the next hand-out reaches a rebase executor`,
       };
     }
     // #1676 phase routing. The persisted context, scoped to THIS episode, is the

@@ -28,13 +28,29 @@ vi.mock("./github-prs", async (importOriginal) => ({
   fetchPullRequestHeadSha: githubPrsMocks.fetchPullRequestHeadSha,
 }));
 
+// The post-transaction surfacing (needs-human label/comment folding) never
+// runs against the fake client: the #1953 routing transitions a PARKED row to
+// QUEUED, which retracts the needs-human marker.
+vi.mock("./pr-fix-surfacing", () => ({
+  surfacePrFixBlocked: vi.fn(async () => null),
+  surfacePrFixParked: vi.fn(async () => null),
+  surfacePrFixRequeued: vi.fn(async () => null),
+  surfacePrFixUnblocked: vi.fn(async () => null),
+  extractUrlsFromText: vi.fn(() => []),
+  PARKED_COMMENT_MARKER: "<!-- dispatch-pr-fix-parked -->",
+  DISPATCH_FIX_REPLY_MARKER: "<!-- dispatch-fix-reply -->",
+}));
+
 import { enqueuePrFixItem, type PrFixQueueClient } from "./pr-fix-queue";
+import { maxPrFixStagnation } from "./pr-fix-queue/external-wait";
+import { maxPrFixReclaims } from "./pr-fix-queue/shared";
 import { clearResolvedConflictItems } from "./pr-followup-ingestion";
 import { readMergeConflictFlag } from "./pr-fix-queue/handout";
-import { reviewFeedbackRebaseInstruction, rebaseWorkItem } from "./pr-fix-rebase";
+import { reviewFeedbackRebaseInstruction, rebaseWorkItem, rebaseEpisodeIdentity } from "./pr-fix-rebase";
 import { createFollowupPrTask } from "./agent-task";
 import { conditionEvidenceKey, computeEvidenceVersion, isActionableEvidenceVersion } from "./pr-fix-evidence";
-// #1865: the review-lane refusal settlement arms the #1817 flip's guard.
+// #1865: the review-lane refusal settlement routes the row onto the #1817
+// prerequisite state (the mechanical REBASE lane) itself.
 import { NONMECHANICAL_CONFLICT_KIND, parseRebaseRefusal, transferRebaseEpisodeToFix } from "./pr-fix-queue/rebase-transfer";
 
 // ─── Fake client (extends the #1575 reopen-test fake) ────────────────────────
@@ -1110,19 +1126,294 @@ describe("prerequisite rebase routing for a conflicted review row (#1817)", () =
   });
 });
 
-// ─── Review-lane conflict refusal arms the flip (#1865) ───────────────────────
+// ─── Parked-row recovery for a conflicted review row (#1953) ─────────────────
 //
-// The #1817 flip needs PROOF the ordinary review attempt could not proceed:
-// the findings still stand AND the row already burned a settled attempt
-// without proven progress (#1543 stagnation). A review-fix attempt whose
-// pre-flight refuses the conflict as non-mechanical is exactly such a settled
-// no-progress attempt — and before #1865 its settlement declined to a human
-// BLOCKED hold without counting, so the flip's guard was never armed and the
-// conflicted review row stranded. The settlement now consumes one unit of the
-// budget; the next CONFLICTING observation arms the flip and routes the
-// conflict to the mechanical lane.
+// A budget-exhausted PARKED review row with standing findings is stranded:
+// recovery row 9 holds budget-exhausted parks forever, and the operator
+// requeue — the only previous escape — re-opened review work on the same
+// conflicting head. A verified CONFLICTING observation now routes the row
+// onto the mechanical REBASE lane (QUEUED + REBASE + the live marker) with
+// both bounded budgets restarted, in the same pinned write. BLOCKED human holds and
+// fail-closed parks are never re-routed.
 
-describe("review-lane conflict refusal arms the #1817 flip (#1865)", () => {
+describe("parked-row recovery for a conflicted review row (#1953)", () => {
+  beforeEach(() => {
+    githubPrsMocks.fetchPullRequestReviews.mockReset();
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue(null);
+  });
+
+  it("routes a budget-exhausted PARKED review row onto the mechanical REBASE lane", async () => {
+    const client = makeClient();
+    seedReviewRow(client, {
+      status: "PARKED",
+      outcome: "no_progress",
+      stagnationCount: maxPrFixStagnation(),
+      disposedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+      // #1953 review: the PRODUCTION park shape — the capped refusal
+      // settlement parks the row WITHOUT bumping the generation or clearing
+      // the dispatch stamp, even though it clears the hand-out records. The
+      // stamp naming the consumed generation is settled-attempt residue,
+      // not a live writer, so the routing must recover it.
+      generation: 1,
+      dispatchedGeneration: 1,
+      dispatchedAt: new Date(Date.UTC(2026, 10, 8, 12, 30, 0)),
+      agentHandouts: [],
+      handoutReceipts: [],
+      handoutAcks: [],
+      handoutAckTimes: [],
+      // A stale transferred-episode marker from a superseded episode (a
+      // different id than the observed one) must not survive the routing:
+      // the routed row's OWN rebase refusal could be swallowed by the
+      // duplicate gate.
+      rebaseEpisodeTransferred: true,
+      rebaseEpisodeTransferredAt: new Date(Date.UTC(2026, 10, 8, 12, 0, 0)),
+      rebaseEpisodeId: "episode-superseded",
+    });
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "the mechanical lane takes the stranded row").toBe("REBASE");
+    expect(after.status).toBe("QUEUED");
+    expect(after.conflictState).toBe("CONFLICTING");
+    expect(after.conflictHeadSha).toBe("b".repeat(40));
+    expect(after.stagnationCount, "the mechanical lane starts a fresh bounded budget").toBe(0);
+    expect(after.generation, "the routing mints a fresh attempt").toBe(2);
+    expect(after.dispatchedGeneration, "the fresh attempt clears the residue stamp").toBeNull();
+    expect(after.outcome, "the park's exhausted outcome dies with the hold").toBeNull();
+    expect(after.staleDisposition, "the routing decision addresses the fresh evidence — no stale flag").toBe(false);
+    expect(after.rebaseEpisodeTransferred, "the stale episode marker dies with the routing").toBe(false);
+    expect(after.rebaseEpisodeTransferredAt).toBeNull();
+    expect(after.reason, "the review work's reason is preserved").toBe("Review feedback needs fixes");
+    expect(after.feedback, "the review feedback is preserved").toEqual(["rename the helper"]);
+    expect(after.lane, "routing never re-classifies the stored lane").toBe("NORMAL");
+    expect(after.claimant, "the claimant is preserved").toBe("pr-author-bot");
+    expect(
+      client.history.some((h: any) => String(h.note).includes("#1953")),
+      "the routing is audited in history",
+    ).toBe(true);
+  });
+
+  it("never re-routes a parked row whose hand-out evidence still names the current generation", async () => {
+    const client = makeClient();
+    // #1953 review: the writer fence is NOT the dispatch stamp alone —
+    // hand-out evidence AT the current generation is. A row still carrying
+    // a hand-out token or receipt at its generation may have a writer
+    // holding the attempt; the routing defers on it and the row keeps its
+    // hold (the operator requeue stays the escape).
+    seedReviewRow(client, {
+      status: "PARKED",
+      outcome: "no_progress",
+      stagnationCount: maxPrFixStagnation(),
+      disposedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+      generation: 1,
+      dispatchedGeneration: 1,
+      dispatchedAt: new Date(Date.UTC(2026, 10, 8, 12, 30, 0)),
+      agentHandouts: ["alpha@1"],
+      handoutReceipts: ["receipt-1"],
+    });
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "the writer fence defers the routing").toBe("REVIEW_FEEDBACK");
+    expect(after.status, "the row keeps its hold").toBe("PARKED");
+    expect(after.generation, "no fresh attempt is minted").toBe(1);
+    expect(
+      after.staleDisposition,
+      "the fresh evidence surfaces as a stale disposition on the held row (row 9)",
+    ).toBe(true);
+  });
+
+  it("routes a park whose hand-out token names an OLDER generation (the token arm is generation-scoped)", async () => {
+    const client = makeClient();
+    // #1953 review coverage: a prior-generation hand-out token is not
+    // evidence of a LIVE writer at the current generation — the token arm
+    // parses the token's generation, so stale residue routes.
+    seedReviewRow(client, {
+      status: "PARKED",
+      outcome: "no_progress",
+      stagnationCount: maxPrFixStagnation(),
+      disposedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+      generation: 2,
+      dispatchedGeneration: 2,
+      dispatchedAt: new Date(Date.UTC(2026, 10, 8, 12, 30, 0)),
+      agentHandouts: ["alpha@1"],
+    });
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "the stale token does not hold the row").toBe("REBASE");
+    expect(after.status).toBe("QUEUED");
+    expect(after.generation).toBe(3);
+    expect(after.agentHandouts, "the fresh attempt clears the residue token").toEqual([]);
+  });
+
+  it("defers on an ack-only hand-out record at the current generation", async () => {
+    const client = makeClient();
+    // The ack arm defers on its own: no token, no receipt — but the
+    // acknowledgement still names the current generation.
+    seedReviewRow(client, {
+      status: "PARKED",
+      outcome: "no_progress",
+      stagnationCount: maxPrFixStagnation(),
+      disposedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+      generation: 1,
+      dispatchedGeneration: 1,
+      dispatchedAt: new Date(Date.UTC(2026, 10, 8, 12, 30, 0)),
+      handoutAcks: ["alpha@1"],
+    });
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "the ack arm defers the routing").toBe("REVIEW_FEEDBACK");
+    expect(after.status).toBe("PARKED");
+    expect(after.generation).toBe(1);
+  });
+
+  it("routes a reclaim-exhausted park and restarts both bounded budgets", async () => {
+    const client = makeClient();
+    seedReviewRow(client, {
+      status: "PARKED",
+      outcome: "no_progress",
+      stagnationCount: 0,
+      handoutReclaims: maxPrFixReclaims(),
+      disposedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+    });
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "the reclaim cap is an exhaustion too").toBe("REBASE");
+    expect(after.status).toBe("QUEUED");
+    expect(after.stagnationCount).toBe(0);
+    expect(after.handoutReclaims, "the fresh generation restarts the reclaim budget too").toBe(0);
+  });
+
+  it("never re-routes an already-transferred episode reobservation", async () => {
+    const client = makeClient();
+    const observedHead = "b".repeat(40);
+    seedReviewRow(client, {
+      status: "PARKED",
+      outcome: "no_progress",
+      stagnationCount: maxPrFixStagnation(),
+      disposedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+      rebaseEpisodeTransferred: true,
+      rebaseEpisodeId: rebaseEpisodeIdentity(REPO, PR, null, observedHead),
+    });
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput(observedHead) as any);
+
+    const after = client.items[0];
+    expect(after.type, "the transferred episode keeps its own treatment (#1675)").toBe("REVIEW_FEEDBACK");
+    expect(after.status).toBe("PARKED");
+  });
+
+  it("never re-routes a parked row that is not review-typed", async () => {
+    const client = makeClient();
+    seedReviewRow(client, {
+      status: "PARKED",
+      outcome: "no_progress",
+      stagnationCount: maxPrFixStagnation(),
+      disposedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+      type: "REBASE",
+      conflictState: "CONFLICTING",
+      conflictHeadSha: "b".repeat(40),
+      conflictFlaggedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+    });
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "only a REVIEW_FEEDBACK row is a routing candidate").toBe("REBASE");
+    expect(after.status).toBe("PARKED");
+  });
+
+  it("keeps a budget-available PARKED review row held", async () => {
+    const client = makeClient();
+    seedReviewRow(client, {
+      status: "PARKED",
+      outcome: "no_progress",
+      stagnationCount: 0,
+      disposedAt: new Date(),
+    });
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "budget available — the row stays on the review lane").toBe("REVIEW_FEEDBACK");
+    expect(after.status).toBe("PARKED");
+  });
+
+  it("does not route when the review evidence is not standing", async () => {
+    const client = makeClient();
+    seedReviewRow(client, {
+      status: "PARKED",
+      outcome: "no_progress",
+      stagnationCount: maxPrFixStagnation(),
+      disposedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+    });
+    seedReviewEvidence(client, { kind: "review", actionable: false });
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "no standing findings — no routing").toBe("REVIEW_FEEDBACK");
+    expect(after.status).toBe("PARKED");
+  });
+
+  it("never re-routes a fail-closed park, even with an exhausted budget", async () => {
+    const client = makeClient();
+    seedReviewRow(client, {
+      status: "PARKED",
+      outcome: "security_failure",
+      stagnationCount: maxPrFixStagnation(),
+      disposedAt: new Date(Date.UTC(2026, 10, 8, 13, 0, 0)),
+    });
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "a fail-closed park is never re-routed").toBe("REVIEW_FEEDBACK");
+    expect(after.status).toBe("PARKED");
+    expect(after.outcome).toBe("security_failure");
+  });
+});
+
+// ─── Review-lane conflict refusal routes the prerequisite (#1865) ─────────────
+//
+// The #1817 prerequisite routing needs PROOF the ordinary review attempt could
+// not proceed: the findings still stand AND the row already burned a settled
+// attempt without proven progress (#1543 stagnation). A review-fix attempt
+// whose pre-flight refuses the conflict as non-mechanical is exactly such a
+// settled no-progress attempt — and before #1865 its settlement declined to a
+// human BLOCKED hold without counting, so the conflicted review row stranded.
+// The settlement now consumes one unit of the budget AND routes the row onto
+// the mechanical REBASE lane itself (the #1817 prerequisite state), so a later
+// CONFLICTING observation keeps the row there instead of re-dispatching review
+// work that would refuse again.
+
+describe("review-lane conflict refusal routes the #1817 prerequisite (#1865)", () => {
   const AGENT = "smurf";
   const TOKEN = "hnd_1865cafe";
   const REFUSAL = (() => {
@@ -1159,7 +1450,7 @@ describe("review-lane conflict refusal arms the #1817 flip (#1865)", () => {
     githubPrsMocks.fetchPullRequestHeadSha.mockReset();
   });
 
-  it("the refusal settlement arms the guard: the next CONFLICTING observation routes the row onto the REBASE lane", async () => {
+  it("the refusal settlement routes the row onto the REBASE lane itself, and the next CONFLICTING observation keeps it there", async () => {
     const client = makeClient();
     seedDispatchedReviewRow(client);
     seedReviewEvidence(client, { kind: "review", actionable: true });
@@ -1178,21 +1469,21 @@ describe("review-lane conflict refusal arms the #1817 flip (#1865)", () => {
     expect(client.items[0].stagnationCount, "the refusal counts toward #1543 stagnation").toBe(1);
     expect(client.items[0].status).toBe("QUEUED");
     expect(client.items[0].dispatchedGeneration).toBeNull();
+    expect(client.items[0].type, "the settlement itself routes the row onto the mechanical lane").toBe("REBASE");
 
-    // The next sync sweep re-observes the conflict: the findings still stand
-    // and the row now carries a settled no-progress attempt, so the #1817
-    // prerequisite flip arms and routes the conflict to the mechanical lane —
+    // The next sync sweep re-observes the conflict: the row already carries the
+    // prerequisite state, so the observation keeps it on the mechanical lane —
     // the review work's reason/feedback stay on the row and become eligible
     // again once the conflict clears.
     await enqueuePrFixItem(client, conflictEnqueueInput(HEAD) as any);
 
     const after = client.items[0];
-    expect(after.type, "the flip routes the row onto the mechanical REBASE lane").toBe("REBASE");
+    expect(after.type, "the prerequisite keeps the row on the mechanical REBASE lane").toBe("REBASE");
     expect(after.status).toBe("QUEUED");
     expect(after.reason, "the review work's reason is preserved").toBe("Review feedback needs fixes");
     expect(after.feedback, "the review feedback is preserved").toEqual(["rename the helper"]);
     expect(after.conflictState).toBe("CONFLICTING");
-    expect(after.stagnationCount, "the flip is routing-only; the counters stay").toBe(1);
+    expect(after.stagnationCount, "the observation is routing-neutral; the counters stay").toBe(1);
     expect(after.generation, "no fresh attempt is minted").toBe(2);
   });
 
@@ -1210,5 +1501,45 @@ describe("review-lane conflict refusal arms the #1817 flip (#1865)", () => {
     const after = client.items[0];
     expect(after.type, "the collapse keeps the review lane while the guard is unarmed").toBe("REVIEW_FEEDBACK");
     expect(after.conflictState).toBe("CONFLICTING");
+  });
+
+  it("the capped refusal park is recovered by the next CONFLICTING observation (#1953 review)", async () => {
+    const client = makeClient();
+    // One unit short of the cap: the refusal settles by PARKING the row.
+    seedDispatchedReviewRow(client, { stagnationCount: maxPrFixStagnation() - 1 });
+    seedReviewEvidence(client, { kind: "review", actionable: true });
+    githubPrsMocks.fetchPullRequestHeadSha.mockResolvedValue(HEAD);
+    githubPrsMocks.fetchPullRequestReviews.mockResolvedValue([liveReview()]);
+
+    const settled = await transferRebaseEpisodeToFix(client as any, {
+      itemId: "item-review",
+      generation: 1,
+      agentName: AGENT,
+      handoutToken: TOKEN,
+      refusal: REFUSAL,
+    });
+    expect(settled.action).toBe("parked");
+    // The PRODUCTION park shape: the settlement clears the hand-out records
+    // but parks WITHOUT bumping the generation or clearing the dispatch
+    // stamp, so the stamp naming the consumed generation is residue.
+    expect(client.items[0].status).toBe("PARKED");
+    expect(client.items[0].dispatchedGeneration, "the park leaves the stamp as residue").toBe(1);
+    expect(client.items[0].handoutReceipts).toEqual([]);
+    expect(client.items[0].agentHandouts).toEqual([]);
+
+    // The next verified CONFLICTING observation recovers the parked row:
+    // the stamp alone is settled-attempt residue, so the routing arms.
+    await enqueuePrFixItem(client, conflictEnqueueInput("b".repeat(40)) as any);
+
+    const after = client.items[0];
+    expect(after.type, "the stranded row leaves for the mechanical lane").toBe("REBASE");
+    expect(after.status).toBe("QUEUED");
+    expect(after.generation, "the routing mints a fresh attempt").toBe(2);
+    expect(after.dispatchedGeneration, "the fresh attempt clears the residue stamp").toBeNull();
+    expect(after.stagnationCount, "the mechanical lane starts a fresh bounded budget").toBe(0);
+    expect(after.conflictState).toBe("CONFLICTING");
+    expect(after.conflictHeadSha).toBe("b".repeat(40));
+    expect(after.reason, "the review work's reason is preserved").toBe("Review feedback needs fixes");
+    expect(after.feedback, "the review feedback is preserved").toEqual(["rename the helper"]);
   });
 });

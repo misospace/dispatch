@@ -1193,12 +1193,14 @@ describe("resolvePrFixFromAgentReport: REBASE→fix transfer (#1675)", () => {
 // A REVIEW-lane hand-out's structured nonmechanical-conflict refusal is the
 // one refusal that does NOT decline to the ordinary blocked treatment: the
 // review attempt settled without progress (the pre-flight refused before
-// pushing), and a human hold would strand the row the #1817 prerequisite flip
-// exists to route. Behind the same fence (exact live receipt, no concurrent
-// writer, remote head verified unchanged) the refusal settles as a bounded
-// no-progress settlement: one unit of the #1543 budget, a park when exhausted,
-// and a fresh review attempt with room — arming the #1817 flip's guard. Every
-// OTHER non-REBASE lane keeps the decline, and the fence still fails closed.
+// pushing), and a human hold would strand the row the #1817 prerequisite
+// routing exists to move. Behind the same fence (exact live receipt, no
+// concurrent writer, remote head verified unchanged) the refusal settles as a
+// bounded no-progress settlement: one unit of the #1543 budget, a park when
+// exhausted, and with room the row is routed IMMEDIATELY onto the mechanical
+// REBASE lane (the #1817 prerequisite state) with the review evidence
+// preserved. Every OTHER non-REBASE lane keeps the decline, and the fence
+// still fails closed.
 
 /** Seed a REVIEW-lane row dispatched to AGENT at GENERATION with the live receipt. */
 function seedReviewLaneRow(client: ReturnType<typeof makeClient>, overrides: Record<string, unknown> = {}) {
@@ -1245,7 +1247,7 @@ function reviewReportInput(client: any, overrides: Record<string, unknown> = {})
 }
 
 describe("review-lane conflict refusal settlement (#1865)", () => {
-  it("settles the refusal as a bounded no-progress attempt and re-opens the review work", async () => {
+  it("settles the refusal as a bounded no-progress attempt and routes the row onto the REBASE lane", async () => {
     const client = makeClient();
     seedReviewLaneRow(client);
 
@@ -1253,10 +1255,10 @@ describe("review-lane conflict refusal settlement (#1865)", () => {
     expect(result.action).toBe("refusal_settled");
 
     const row = client.items[0];
-    // The consumed attempt paid one unit of the #1543 budget and the review
-    // work re-opened as a fresh attempt.
+    // The consumed attempt paid one unit of the #1543 budget and the row is
+    // routed onto the mechanical REBASE lane (the #1817 prerequisite state).
     expect(row.status).toBe("QUEUED");
-    expect(row.type, "the review lane is not retyped by the settlement").toBe("REVIEW_FEEDBACK");
+    expect(row.type, "the settlement routes the row onto the mechanical lane").toBe("REBASE");
     expect(row.generation).toBe(GENERATION + 1);
     expect(row.attemptType, "the dispatched lane resets with the fresh attempt").toBeNull();
     expect(row.dispatchedGeneration).toBeNull();
@@ -1264,20 +1266,23 @@ describe("review-lane conflict refusal settlement (#1865)", () => {
     expect(row.fixAttempts).toBe(2);
     expect(row.stagnationCount, "the refusal counts toward #1543 stagnation").toBe(1);
     expect(row.attemptHeadSha, "the fresh attempt baselines on the verified head").toBe(HEAD);
-    expect(row.headSha, "the mutable head column is untouched").toBe(HEAD);
-    // The review work still stands: reason, feedback, marker and claimant
-    // survive the settlement.
-    expect(row.reason).toBe("Review feedback needs fixes");
-    expect(row.feedback).toEqual(["rename the helper"]);
+    expect(row.headSha, "the mutable head column rides the verified head").toBe(HEAD);
+    // The conflict marker is the prerequisite state: live, at the verified head.
     expect(row.conflictState).toBe("CONFLICTING");
     expect(row.conflictHeadSha).toBe(HEAD);
+    expect(row.conflictFlaggedAt).toBeInstanceOf(Date);
+    // The review work still stands: reason, feedback and claimant survive the
+    // settlement untouched.
+    expect(row.reason).toBe("Review feedback needs fixes");
+    expect(row.feedback).toEqual(["rename the helper"]);
     expect(row.claimant).toBe("itsmiso-ai");
     // The consumed attempt's hand-out records die with it.
     expect(row.agentHandouts).toEqual([]);
     expect(row.handoutReceipts).toEqual([]);
     expect(row.handoutAcks).toEqual([]);
     expect(row.handoutAckTimes).toEqual([]);
-    // No episode record: the review row never transferred onto the fix lane.
+    // No episode record: the review-lane settlement never consults or writes
+    // the episode record.
     expect(row.rebaseEpisodeTransferred).toBe(false);
     // One audit row, and the report is re-queued rather than blocked.
     const refusals = client.history.filter((h: any) => h.action === "rebase_refusal");
@@ -1285,6 +1290,53 @@ describe("review-lane conflict refusal settlement (#1865)", () => {
     expect(refusals[0].status).toBe("QUEUED");
     expect(refusals[0].note).toContain("#1865");
     expect(refusals[0].note).toContain("package-lock.json");
+    expect(refusals[0].note).toContain("REBASE lane");
+  });
+
+  it("a subsequent CONFLICTING observation keeps the routed row on the REBASE lane (the prerequisite state)", async () => {
+    const client = makeClient();
+    seedReviewLaneRow(client);
+    // The review finding's durable ledger baseline: the prerequisite state's
+    // premise is standing review evidence on the row.
+    client.ledger.push({
+      itemId: "item-review",
+      identity: "review:misospace/miso-gallery#661:901",
+      kind: "review",
+      version: "state=changes_requested|commit=abc123",
+      sequence: 1,
+      actionable: true,
+    });
+
+    const settled = await transferRebaseEpisodeToFix(client, reviewTransferInput(client));
+    expect(settled.action).toBe("refusal_settled");
+    expect(client.items[0].type).toBe("REBASE");
+
+    // The next sync sweep re-observes the same conflict: the row already
+    // carries the prerequisite state, so the observation keeps it on the
+    // mechanical lane — no flip-back to review, no fresh attempt, review
+    // evidence preserved, marker refreshed.
+    const key = await ingestMergeConflict(client as any, {
+      repoFullName: REPO,
+      prNumber: PR,
+      branch: BRANCH,
+      headRepoFullName: REPO,
+      url: `https://github.com/${REPO}/pull/${PR}`,
+      title: "feat: add retry",
+      author: "itsmiso-ai",
+      mergeable: "CONFLICTING",
+      headSha: HEAD,
+      source: "sync",
+    });
+    expect(key).toBe(conflictKey());
+    const row = client.items[0];
+    expect(row.type, "the row waits on its prerequisite — no lane bounce").toBe("REBASE");
+    expect(row.status).toBe("QUEUED");
+    expect(row.generation, "no fresh attempt is minted").toBe(GENERATION + 1);
+    expect(row.stagnationCount, "the observation is routing-neutral").toBe(1);
+    expect(row.reason, "the review work's reason survives").toBe("Review feedback needs fixes");
+    expect(row.feedback, "the review feedback survives").toEqual(["rename the helper"]);
+    expect(row.conflictState).toBe("CONFLICTING");
+    expect(row.conflictHeadSha).toBe(HEAD);
   });
 
   it("parks the row when the refusal exhausts the stagnation budget", async () => {
@@ -1301,6 +1353,10 @@ describe("review-lane conflict refusal settlement (#1865)", () => {
     expect(row.type, "the park never retypes the review row").toBe("REVIEW_FEEDBACK");
     expect(row.generation, "a park never mints a fresh attempt").toBe(GENERATION);
     expect(row.handoutReceipts).toEqual([]);
+    expect(
+      row.dispatchedGeneration,
+      "the park leaves the dispatch stamp naming the consumed generation — settled-attempt residue the #1953 recovery gate distinguishes from a live writer",
+    ).toBe(GENERATION);
     expect(row.disposedAt).toBeInstanceOf(Date);
     const refusals = client.history.filter((h: any) => h.action === "rebase_refusal");
     expect(refusals).toHaveLength(1);
@@ -1372,11 +1428,16 @@ describe("review-lane conflict refusal settlement (#1865)", () => {
     seedReviewLaneRow(client, {
       rebaseEpisodeId: rebaseEpisodeIdentity(REPO, PR, BRANCH, HEAD),
       rebaseEpisodeTransferred: true,
-      rebaseEpisodeTransferredAt: new Date(Date.UTC(2026, 10, 19, 0, 0, 0)),
+      rebaseEpisodeTransferredAt: new Date(Date.UTC(2026, 11, 20, 0, 0, 0)),
     });
     const result = await transferRebaseEpisodeToFix(client, reviewTransferInput(client));
     expect(result.action).toBe("refusal_settled");
     expect(client.items[0].stagnationCount).toBe(1);
+    // #1953 review: the routing write clears the transferred flag it would
+    // otherwise leave behind, so the row's OWN rebase refusal is not swallowed
+    // by the duplicate gate (which requires rebaseEpisodeTransferred === true).
+    expect(client.items[0].rebaseEpisodeTransferred).toBe(false);
+    expect(client.items[0].rebaseEpisodeTransferredAt).toBeNull();
   });
 
   it("the report route maps the settlement to a requeued report, and a duplicate replay is inert", async () => {
@@ -1387,7 +1448,7 @@ describe("review-lane conflict refusal settlement (#1865)", () => {
     expect(result.action, "the report re-queued the work rather than holding it").toBe("requeued");
     const row = client.items[0];
     expect(row.status).toBe("QUEUED");
-    expect(row.type).toBe("REVIEW_FEEDBACK");
+    expect(row.type, "the settlement routed the row onto the mechanical lane").toBe("REBASE");
     expect(row.generation).toBe(GENERATION + 1);
     expect(row.stagnationCount).toBe(1);
     expect(surfacingMocks.surfacePrFixBlocked).not.toHaveBeenCalled();

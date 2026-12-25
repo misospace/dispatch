@@ -246,7 +246,7 @@ by fresh evidence depends on **hold class** and **remaining budget**, not on
 | `QUEUED` | — | active | n/a |
 | `FIXED` | — (resolved tombstone) | resolved | **Yes**, bounded by the stagnation budget |
 | `PARKED` | `no_progress`, budget available | operational | **Yes**, after cooldown, bounded |
-| `PARKED` | `no_progress`, budget exhausted | operational (budget-exhausted) | **No**; sets stale-disposition flag (**Proposed**); operator requeue resets budget |
+| `PARKED` | `no_progress`, budget exhausted | operational (budget-exhausted) | **No**; sets stale-disposition flag (**Proposed**); operator requeue resets budget. #1953 carve-out: a review row with standing findings and a verified conflict is routed onto the mechanical REBASE lane instead of holding |
 | `PARKED` | `infra_failure` | operational (fail-closed) | **No**; needs a recovery trigger or operator |
 | `PARKED` | `security_failure` | operational (fail-closed) | **No**; operator only |
 | `WAITING_EXTERNAL` | `external_wait` (structured) | operational | **Yes** (cooldown today; trigger / fresh feedback **Proposed**, rows 12–13) |
@@ -365,7 +365,7 @@ cooldown is named.
 | 6 | `FIXED` | known evidence, head unchanged | `QUEUED` fresh attempt | +1 | +1 | cap → `PARKED` + stale flag (row 9) | `#940`; FIXED tombstone is untrusted (`src/lib/pr-fix-queue/enqueue.ts:183`). |
 | 7 | **P** `FIXED` | duplicate/repeated text | no-op | — | — | — | Content signature (proposed); today only the same-identity `#25` path no-ops, and never at `FIXED`/unchanged head (row 6 `#940` runs first). |
 | 8 | **P** `PARKED`/`no_progress`, **budget available** | fresh actionable evidence, cooldown elapsed | `QUEUED` fresh attempt; clear `retryAt`/stale flag | +1 | +1 | cap → `PARKED` | **Gap today:** `PARKED` is sticky to enqueue (`src/lib/pr-fix-queue/enqueue.ts:278`). |
-| 9 | **P** `PARKED`/`no_progress`, **budget exhausted** | fresh actionable evidence | stays `PARKED`; set stale-disposition flag; record evidence | — | — | — | Operator requeue resets budget. Prevents livelock. |
+| 9 | **P** `PARKED`/`no_progress`, **budget exhausted** | fresh actionable evidence | stays `PARKED`; set stale-disposition flag; record evidence | — | — | — | Operator requeue resets budget. Prevents livelock. #1953 carve-out: a budget-exhausted review row with standing findings and a live/verified merge conflict is routed onto the mechanical REBASE lane by a `CONFLICTING` observation (`enqueue.ts` `reviewParkedConflictRouting`) or by an operator requeue instead of holding; every other budget-exhausted park still holds. |
 | 10 | `PARKED`/`infra_failure` | PR feedback | stays `PARKED`; recorded; stale flag | — | — | — | Infra recovery is not PR evidence; needs health signal/operator. |
 | 11 | `PARKED`/`security_failure` | PR feedback | stays `PARKED`; recorded | — | — | — | Operator only (fail-closed). |
 | 12 | **P** `WAITING_EXTERNAL` | recorded recovery trigger fires | `QUEUED` recheck; clear `retryAt` | +1 | — | — | Recheck of the dependency; uncharged (matches current cooldown). |
@@ -515,7 +515,14 @@ reaping closed PRs.
   and consumes stagnation budget when the reactivating evidence does not
   advance the head, so a park→reopen→park cycle with no head movement
   terminates at the stagnation cap; a budget-exhausted park is not
-  reactivated at all (row 9).
+  reactivated at all (row 9). The one carve-out (#1953): a budget-exhausted
+  review row with standing findings and a live/verified merge conflict is
+  routed onto the mechanical REBASE lane by a `CONFLICTING` observation
+  (`src/lib/pr-fix-queue/enqueue.ts`, `reviewParkedConflictRouting`) or by an
+  operator requeue (`src/lib/pr-fix-queue/requeue.ts`) instead of holding;
+  the routing restarts both bounded budgets (stagnation and reclaim counts)
+  with the fresh generation, and every other budget-exhausted park still
+  holds.
 - **Generation bump** gives each reactivation a new `(id, generation)`, so
   already-consumed worker identities cannot suppress or double-run it.
 

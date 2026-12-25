@@ -684,3 +684,122 @@ describe("parseRequeuePrFixInput confirmation (#1840)", () => {
     });
   });
 });
+
+// ─── Requeue routing of a conflicting review row (#1953) ──────────────────────
+//
+// The operator requeue was the only escape from a stranded review row, and it
+// re-opened REVIEW work on the same conflicting head. A requeue of a row
+// carrying a live conflict marker now routes onto the mechanical REBASE lane
+// in the release write itself, clearing a stale transferred-episode marker so
+// the routed row's own rebase refusal cannot be swallowed by the duplicate
+// gate. The marker columns stay as the last verified observation recorded
+// them — the requeue does not verify the remote head.
+
+describe("requeue routing of a conflicting review row onto the REBASE lane (#1953)", () => {
+  /** A PARKED review row under a live conflict marker: the stranded shape. */
+  function parkedConflictReviewRow(overrides: Record<string, any> = {}): any {
+    return {
+      id: "item-1",
+      repo: REPO,
+      pr: PR,
+      issue: null,
+      branch: "feature",
+      lane: "NORMAL",
+      type: "REVIEW_FEEDBACK",
+      reason: "review requested changes",
+      feedback: ["rename the helper"],
+      evidenceKeys: [],
+      status: "PARKED",
+      outcome: "no_progress",
+      decisionDetail: null,
+      generation: 3,
+      queuedAt: new Date("2026-01-01T00:00:00Z"),
+      updatedAt: new Date("2026-01-01T00:00:00Z"),
+      url: null,
+      title: "a pull request",
+      headSha: "aaaaaaa",
+      attemptHeadSha: "aaaaaaa",
+      attemptType: null,
+      fixAttempts: 2,
+      stagnationCount: 5,
+      conflictState: "CONFLICTING",
+      conflictHeadSha: "aaaaaaa",
+      conflictFlaggedAt: new Date("2026-01-01T00:30:00Z"),
+      rebaseEpisodeTransferred: true,
+      rebaseEpisodeTransferredAt: new Date("2026-01-01T00:30:00Z"),
+      rebaseEpisodeId: "episode-stale",
+      dispatchedGeneration: null,
+      dispatchedAt: null,
+      handoutReceipts: [],
+      postDispatchEvidenceKeys: [],
+      agentHandouts: [],
+      handoutAcks: [],
+      handoutAckTimes: [],
+      handoutReclaims: 0,
+      retryAt: null,
+      evidenceSequence: 4,
+      attemptEvidenceWatermark: 3,
+      externalWait: null,
+      externalWaitBy: null,
+      staleDisposition: true,
+      disposedAt: new Date("2026-01-01T01:00:00Z"),
+      disposedEvidence: null,
+      recoveryAppliedAt: null,
+      claimant: AGENT,
+      claimantSource: "label",
+      ...overrides,
+    };
+  }
+
+  it("requeue routes a conflicting review row onto the REBASE lane", async () => {
+    const row = parkedConflictReviewRow();
+    const client = makeClient({ items: [row] });
+
+    const updated = await requeuePrFixItem(client as any, { repo: REPO, pr: PR, note: null, isPrMergedOrClosed: false });
+
+    expect(updated).not.toBeNull();
+    expect(row.type, "the release routes the row onto the mechanical lane").toBe("REBASE");
+    expect(row.status).toBe("QUEUED");
+    expect(row.stagnationCount, "the mechanical lane gets a fresh bounded budget").toBe(0);
+    expect(row.conflictState, "the marker stays as the last verified observation recorded it").toBe("CONFLICTING");
+    expect(
+      row.rebaseEpisodeTransferred,
+      "a stale episode marker cannot swallow the routed row's own rebase refusal",
+    ).toBe(false);
+    expect(row.rebaseEpisodeTransferredAt).toBeNull();
+    expect(row.reason, "the review work's reason is preserved").toBe("review requested changes");
+    expect(row.feedback, "the review feedback is preserved").toEqual(["rename the helper"]);
+    expect(client.history.at(-1)).toMatchObject({ action: "requeue", status: "QUEUED" });
+    expect(client.history.at(-1).note).toContain("#1953");
+  });
+
+  it("requeue keeps an unmarked review row on the review lane", async () => {
+    const row = parkedConflictReviewRow({
+      conflictState: null,
+      conflictHeadSha: null,
+      conflictFlaggedAt: null,
+      rebaseEpisodeTransferred: false,
+      rebaseEpisodeTransferredAt: null,
+      rebaseEpisodeId: null,
+    });
+    const client = makeClient({ items: [row] });
+
+    const updated = await requeuePrFixItem(client as any, { repo: REPO, pr: PR, note: null, isPrMergedOrClosed: false });
+
+    expect(updated).not.toBeNull();
+    expect(row.type, "no live conflict marker — the row keeps the review lane").toBe("REVIEW_FEEDBACK");
+    expect(row.status).toBe("QUEUED");
+  });
+
+  it("requeue routes a FIXED review row under a live marker too (operator release is the authority)", async () => {
+    const row = parkedConflictReviewRow({ status: "FIXED", outcome: null });
+    const client = makeClient({ items: [row] });
+
+    const updated = await requeuePrFixItem(client as any, { repo: REPO, pr: PR, note: null, isPrMergedOrClosed: false });
+
+    expect(updated).not.toBeNull();
+    expect(row.type, "a conflicting review row is routed whatever held status it releases from").toBe("REBASE");
+    expect(row.status).toBe("QUEUED");
+    expect(row.conflictState).toBe("CONFLICTING");
+  });
+});
