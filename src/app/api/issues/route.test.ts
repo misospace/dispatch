@@ -289,7 +289,7 @@ describe("GET /api/issues — visible issue filtering", () => {
 
     expect(res.status).toBe(200);
     expect(body).toEqual(
-      expectedIssues.map((issue) => ({ ...issue, dependencyBlockReason: null, unroutableLane: null })),
+      expectedIssues.map((issue) => ({ ...issue, dependencyBlockReason: null, unroutableLane: null, laneRouting: null })),
     );
   });
 

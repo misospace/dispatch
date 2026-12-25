@@ -1,3 +1,24 @@
+export interface LaneRoutingAnnotation {
+  configuredLane: string | null;
+  effectiveLane: string | null;
+  state: "available" | "disabled" | "unserved" | "temporarily_busy" | "unknown";
+  policy: "wait" | "fallback" | "backlog";
+  reason: string;
+  held: boolean;
+  fallbackAuthorized: boolean;
+  escalationOnlyFallbackAuthorized: boolean;
+  affectedCount: number;
+  lastEvidence: {
+    source: "config" | "consumer-signal";
+    state?: string;
+    agentName?: string;
+    observedAt?: string;
+    retryAfter?: string | null;
+    detail?: string;
+    stale?: boolean;
+  } | null;
+}
+
 export interface GitHubIssue {
   number: number;
   title: string;
@@ -50,6 +71,14 @@ export interface Issue {
    * and does not change the issue's actual lane or status labels.
    */
   unroutableLane?: { rawId: string } | null;
+  /**
+   * Display/routing annotation (#1955): the effective lane decision for this
+   * issue — configured lane, effective destination, availability state,
+   * policy, reason, affected count and last evidence. Computed at read time
+   * by `withLaneRoutingAnnotations`; never persisted and never rewrites
+   * `currentLane`.
+   */
+  laneRouting?: LaneRoutingAnnotation | null;
   repository: {
     fullName: string;
   };

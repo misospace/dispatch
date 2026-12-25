@@ -2,6 +2,7 @@ import type { PrFixType } from "@/types";
 import type { IntakeAck } from "@/lib/rebase-intake";
 import type { PrFixOwnershipEvidence } from "@/lib/pr-fix-ownership";
 import type { RebaseModelAssist } from "@/lib/pr-fix-rebase";
+import type { LaneRoutingDecision } from "@/lib/lane-routing";
 
 export interface IssueRef {
   id?: string;
@@ -124,6 +125,10 @@ export interface ImplementTask {
   shouldRun: true;
   agentName: string;
   lane?: string;
+  /** Stored/configured lane before availability-policy routing (#1955). */
+  configuredLane?: string;
+  /** Availability-policy routing decision when it changed the destination (#1955). */
+  laneRouting?: LaneRoutingDecision;
   issue: IssueRef;
   instructions: string;
   stopAfter: string;
@@ -237,6 +242,8 @@ export function createIdleTask(
 export interface ImplementTaskInput {
   agentName: string;
   lane?: string;
+  configuredLane?: string;
+  laneRouting?: LaneRoutingDecision;
   issue: IssueRef;
   instructions?: string;
   stopAfter?: string;
@@ -252,6 +259,8 @@ export function createImplementTask(input: ImplementTaskInput): ImplementTask {
     shouldRun: true,
     agentName: input.agentName,
     lane: input.lane,
+    ...(input.configuredLane !== undefined ? { configuredLane: input.configuredLane } : {}),
+    ...(input.laneRouting ? { laneRouting: input.laneRouting } : {}),
     issue: input.issue,
     instructions: input.instructions ?? IMPLEMENT_INSTRUCTIONS,
     stopAfter: input.stopAfter ?? IMPLEMENT_STOP_AFTER,

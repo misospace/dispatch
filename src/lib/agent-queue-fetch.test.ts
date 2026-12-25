@@ -55,7 +55,15 @@ vi.mock("@/lib/pr-fix-queue", () => ({
 }));
 vi.mock("@/lib/lease", () => ({ findLeasedIssueIds: mocks.findLeasedIssueIds }));
 vi.mock("@/lib/config", () => ({ parseExcludedLabels: mocks.parseExcludedLabels }));
-vi.mock("@/lib/lane-config", () => ({ resolveRequestLane: mocks.resolveRequestLane, getLaneIds: mocks.getLaneIds, prFixLaneForRequest: mocks.prFixLaneForRequest }));
+vi.mock("@/lib/lane-config", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/lane-config")>();
+  return {
+    ...actual,
+    resolveRequestLane: mocks.resolveRequestLane,
+    getLaneIds: mocks.getLaneIds,
+    prFixLaneForRequest: mocks.prFixLaneForRequest,
+  };
+});
 
 import { fetchAgentQueueData } from "./agent-queue-fetch";
 import { computeConclusionContentFingerprint } from "@/lib/no-pr-conclusion";

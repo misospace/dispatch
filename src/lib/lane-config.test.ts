@@ -828,3 +828,208 @@ describe("assertValidLaneForWrite", () => {
     expect(() => assertValidLaneForWrite("")).toThrow(/unknown lane id ""/);
   });
 });
+
+describe("lane-config availability and fallback policy (#1955)", () => {
+  afterEach(() => {
+    resetLaneConfig();
+  });
+
+  describe("availability", () => {
+    it("accepts the declared availability values", () => {
+      expect(() =>
+        setLaneConfig({
+          lanes: [
+            { id: "a", title: "A", claimable: true, availability: "available" },
+            { id: "b", title: "B", claimable: true, availability: "disabled" },
+            { id: "backlog", title: "Backlog", claimable: false },
+          ],
+        }),
+      ).not.toThrow();
+    });
+
+    it("rejects an unknown availability value", () => {
+      expect(() =>
+        setLaneConfig({
+          lanes: [
+            { id: "a", title: "A", claimable: true, availability: "paused" as never },
+          ],
+        }),
+      ).toThrow('Lane "a" availability must be "available" or "disabled"');
+    });
+  });
+
+  describe("fallbackPolicy", () => {
+    it("accepts the declared policies", () => {
+      expect(() =>
+        setLaneConfig({
+          lanes: [
+            { id: "a", title: "A", claimable: true, fallbackPolicy: "wait" },
+            { id: "b", title: "B", claimable: true, fallbackPolicy: "backlog" },
+            { id: "c", title: "C", claimable: true, fallbackPolicy: "fallback", fallbackLane: "a" },
+            { id: "backlog", title: "Backlog", claimable: false },
+          ],
+        }),
+      ).not.toThrow();
+    });
+
+    it("rejects an unknown policy", () => {
+      expect(() =>
+        setLaneConfig({
+          lanes: [
+            { id: "a", title: "A", claimable: true, fallbackPolicy: "reroute" as never },
+          ],
+        }),
+      ).toThrow('Lane "a" fallbackPolicy must be "wait", "fallback" or "backlog"');
+    });
+
+    it("rejects a non-boolean allowEscalationOnlyFallback", () => {
+      expect(() =>
+        setLaneConfig({
+          lanes: [
+            {
+              id: "a",
+              title: "A",
+              claimable: true,
+              allowEscalationOnlyFallback: "yes" as never,
+            },
+          ],
+        }),
+      ).toThrow('Lane "a" allowEscalationOnlyFallback must be a boolean');
+    });
+
+    it("accepts a boolean allowEscalationOnlyFallback", () => {
+      expect(() =>
+        setLaneConfig({
+          lanes: [
+            { id: "a", title: "A", claimable: true, allowEscalationOnlyFallback: true },
+            { id: "a2", title: "A2", claimable: true, allowEscalationOnlyFallback: false },
+          ],
+        }),
+      ).not.toThrow();
+    });
+  });
+
+  describe("fallbackLane", () => {
+    it("rejects an empty fallbackLane", () => {
+      expect(() =>
+        setLaneConfig({
+          lanes: [
+            { id: "a", title: "A", claimable: true, fallbackPolicy: "fallback", fallbackLane: "  " },
+          ],
+        }),
+      ).toThrow('Lane "a" fallbackLane must be a non-empty string');
+    });
+
+    it("rejects a fallbackLane that names an unconfigured lane", () => {
+      expect(() =>
+        setLaneConfig({
+          lanes: [
+            { id: "a", title: "A", claimable: true, fallbackPolicy: "fallback", fallbackLane: "nope" },
+          ],
+        }),
+      ).toThrow('Lane "a" fallbackLane "nope" must name a configured claimable lane');
+    });
+
+    it("rejects a fallbackLane that names a non-claimable lane", () => {
+      expect(() =>
+        setLaneConfig({
+          lanes: [
+            { id: "a", title: "A", claimable: true, fallbackPolicy: "fallback", fallbackLane: "backlog" },
+            { id: "backlog", title: "Backlog", claimable: false },
+          ],
+        }),
+      ).toThrow('Lane "a" fallbackLane "backlog" must name a configured claimable lane');
+    });
+
+    it("rejects a fallbackLane that names the lane itself", () => {
+      expect(() =>
+        setLaneConfig({
+          lanes: [
+            { id: "a", title: "A", claimable: true, fallbackPolicy: "fallback", fallbackLane: "a" },
+          ],
+        }),
+      ).toThrow("Lane fallback cycle detected: a -> a");
+    });
+
+    it("rejects a fallbackLane set without the fallback policy", () => {
+      expect(() =>
+        setLaneConfig({
+          lanes: [
+            { id: "a", title: "A", claimable: true, fallbackPolicy: "wait", fallbackLane: "b" },
+            { id: "b", title: "B", claimable: true },
+          ],
+        }),
+      ).toThrow('Lane "a" may only set fallbackLane when fallbackPolicy is "fallback"');
+    });
+
+    it("rejects the fallback policy without a fallbackLane", () => {
+      expect(() =>
+        setLaneConfig({
+          lanes: [
+            { id: "a", title: "A", claimable: true, fallbackPolicy: "fallback" },
+          ],
+        }),
+      ).toThrow('Lane "a" with fallbackPolicy "fallback" requires a fallbackLane');
+    });
+
+    it("rejects the backlog policy without a configured non-claimable lane", () => {
+      expect(() =>
+        setLaneConfig({
+          lanes: [
+            { id: "a", title: "A", claimable: true, fallbackPolicy: "backlog" },
+          ],
+        }),
+      ).toThrow('Lane "a" with fallbackPolicy "backlog" requires a configured non-claimable lane');
+    });
+  });
+
+  describe("fallback cycles", () => {
+    it("accepts an acyclic fallback chain", () => {
+      expect(() =>
+        setLaneConfig({
+          lanes: [
+            { id: "a", title: "A", claimable: true, fallbackPolicy: "fallback", fallbackLane: "b" },
+            { id: "b", title: "B", claimable: true, fallbackPolicy: "fallback", fallbackLane: "c" },
+            { id: "c", title: "C", claimable: true },
+            { id: "backlog", title: "Backlog", claimable: false },
+          ],
+        }),
+      ).not.toThrow();
+    });
+
+    it("rejects a two-lane fallback cycle and names the chain", () => {
+      expect(() =>
+        setLaneConfig({
+          lanes: [
+            { id: "a", title: "A", claimable: true, fallbackPolicy: "fallback", fallbackLane: "b" },
+            { id: "b", title: "B", claimable: true, fallbackPolicy: "fallback", fallbackLane: "a" },
+          ],
+        }),
+      ).toThrow("Lane fallback cycle detected: a -> b -> a");
+    });
+
+    it("rejects a three-lane fallback cycle and names the chain", () => {
+      expect(() =>
+        setLaneConfig({
+          lanes: [
+            { id: "a", title: "A", claimable: true, fallbackPolicy: "fallback", fallbackLane: "b" },
+            { id: "b", title: "B", claimable: true, fallbackPolicy: "fallback", fallbackLane: "c" },
+            { id: "c", title: "C", claimable: true, fallbackPolicy: "fallback", fallbackLane: "a" },
+          ],
+        }),
+      ).toThrow("Lane fallback cycle detected: a -> b -> c -> a");
+    });
+
+    it("rejects a cycle reached through a longer chain", () => {
+      expect(() =>
+        setLaneConfig({
+          lanes: [
+            { id: "a", title: "A", claimable: true, fallbackPolicy: "fallback", fallbackLane: "b" },
+            { id: "b", title: "B", claimable: true, fallbackPolicy: "fallback", fallbackLane: "c" },
+            { id: "c", title: "C", claimable: true, fallbackPolicy: "fallback", fallbackLane: "b" },
+          ],
+        }),
+      ).toThrow("Lane fallback cycle detected: b -> c -> b");
+    });
+  });
+});

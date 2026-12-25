@@ -48,7 +48,7 @@ See [docs/rebase-only-intake.md](rebase-only-intake.md) for the full client-faci
 
 Dispatch bearer tokens have two tiers. A **worker** token may call exactly:
 
-- `GET /api/agents/{agentName}/next-task`, `POST /api/agents/{agentName}/tasks/report`, `POST /api/agents/{agentName}/heartbeat`, `GET /api/agents/{agentName}/active-work`, `GET /api/agents/{agentName}/queue`, `GET /api/agents/{agentName}/work-summary`
+- `GET /api/agents/{agentName}/next-task`, `POST /api/agents/{agentName}/tasks/report`, `POST /api/agents/{agentName}/heartbeat`, `POST /api/agents/{agentName}/lane-signal`, `GET /api/agents/{agentName}/active-work`, `GET /api/agents/{agentName}/queue`, `GET /api/agents/{agentName}/work-summary`
 - `GET /api/agent-work` (scoped to the caller's own agent), `POST /api/agent-work/start`, `POST /api/agent-work/checkpoint`, `POST /api/agent-work/finish`
 - `POST /api/issues/claim` (without `force`) and `POST /api/issues/unclaim` (for the caller's own agent)
 - `GET /api/issues/state`, `POST /api/issues/status` (status only for issues assigned to the caller's own agent)
@@ -63,12 +63,12 @@ The **maintainer** token (`DISPATCH_AGENT_TOKEN`, or the `DISPATCH_MAINTAINER_TO
 Worker credentials are **bound to an agent name** so the caller's identity is derived from the token, never from a self-reported `x-agent-name` header or a request-body `agentName`:
 
 - Configure bound credentials with `DISPATCH_WORKER_TOKENS`, a comma- or newline-separated list of `agentName:token` pairs, e.g. `alpha:<token-a>,bravo:<token-b>`. Multiple tokens may map to the same agent for rotation.
-- A bound worker may only act for its own agent. It cannot read another agent's task state (`next-task`, `active-work`, `queue`, `work-summary`), report another agent's task, start/checkpoint/finish another agent's work, claim/unclaim for another agent, list another agent's work (`GET /api/agent-work` is forced to the bound agent), or set status on an issue not assigned to it.
+- A bound worker may only act for its own agent. It cannot read another agent's task state (`next-task`, `active-work`, `queue`, `work-summary`), report another agent's task, report another agent's lane availability signal (`lane-signal`), start/checkpoint/finish another agent's work, claim/unclaim for another agent, list another agent's work (`GET /api/agent-work` is forced to the bound agent), or set status on an issue not assigned to it.
 - A token bound to two different agents is ambiguous and is rejected everywhere (fail-closed). A bound token whose value duplicates a maintainer token resolves to the lower worker tier with its binding intact. Misconfigurations log a one-time warning naming the env vars but never the token value.
 
 ### Legacy migration window
 
-The single `DISPATCH_WORKER_TOKEN` is a **legacy, unbound** credential. It carries no agent identity, so it cannot satisfy the identity-scoped routes above: `next-task`, `tasks/report`, `heartbeat`, `active-work`, `queue`, `work-summary`, `agent-work` start/checkpoint/finish, `issues/claim`, `issues/unclaim`, and `issues/status` return **403** for it. It remains accepted, as a migration-window fallback, only for the identity-free worker routes (`GET /api/issues`, the PR-fix queue reads, and PR-fix `mark`), and a deprecation warning is logged at boot. Migrate every worker deployment to `DISPATCH_WORKER_TOKENS` (or a maintainer token) before removing the legacy variable.
+The single `DISPATCH_WORKER_TOKEN` is a **legacy, unbound** credential. It carries no agent identity, so it cannot satisfy the identity-scoped routes above: `next-task`, `tasks/report`, `heartbeat`, `lane-signal`, `active-work`, `queue`, `work-summary`, `agent-work` start/checkpoint/finish, `issues/claim`, `issues/unclaim`, and `issues/status` return **403** for it. It remains accepted, as a migration-window fallback, only for the identity-free worker routes (`GET /api/issues`, the PR-fix queue reads, and PR-fix `mark`), and a deprecation warning is logged at boot. Migrate every worker deployment to `DISPATCH_WORKER_TOKENS` (or a maintainer token) before removing the legacy variable.
 
 ## Hand-out acknowledgement (#1211)
 

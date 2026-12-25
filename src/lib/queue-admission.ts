@@ -21,7 +21,7 @@
  */
 import { prisma } from "@/lib/prisma";
 import { getStatusFromLabels } from "@/types";
-import { getEscalationLane, resolveLaneId } from "@/lib/lane-config";
+import { getEscalationLane, isClaimableLane, isValidLane, resolveLaneId } from "@/lib/lane-config";
 import { computeGroomingIssueFingerprint } from "@/lib/groomer/freshness";
 
 export type QueueAdmissionMode = "off" | "audit" | "enforce";
@@ -92,6 +92,8 @@ export interface AdmissionIssueState {
   body: string | null;
   state?: string | null;
   currentLane?: string | null;
+  /** Lane routing decision annotation (#1955), read for effective destination. */
+  laneRouting?: { effectiveLane?: string | null; escalationOnlyFallbackAuthorized?: boolean } | null;
   groomedRunId?: string | null;
   groomedIssueFingerprint?: string | null;
   groomedEvidenceDigest?: string | null;
@@ -292,12 +294,25 @@ export function evaluateQueueAdmission(issue: AdmissionIssueState, options: Eval
   }
   if (readiness.ready && readiness.admission === "escalation") {
     const escalation = getEscalationLane()?.id ?? null;
-    const current = resolveLaneId(issue.currentLane?.toLowerCase() ?? null);
-    if (!escalation || current !== escalation) {
+    const configured = resolveLaneId(issue.currentLane?.toLowerCase() ?? null);
+    const effective = resolveLaneId(
+      (issue.laneRouting?.effectiveLane ?? issue.currentLane)?.toLowerCase() ?? null,
+    );
+    // An explicit fallback from the escalation lane is honored only when the
+    // operator authorized it and the destination is a configured claimable lane.
+    const explicitFallback =
+      issue.laneRouting?.escalationOnlyFallbackAuthorized === true &&
+      escalation !== null &&
+      configured === escalation &&
+      effective !== null &&
+      effective !== escalation &&
+      isValidLane(effective) &&
+      isClaimableLane(effective);
+    if (!escalation || (effective !== escalation && !explicitFallback)) {
       reasons.push(
         reason(
           "escalation_lane_mismatch",
-          `Grooming admitted this for escalation only, but it is on lane "${issue.currentLane ?? "none"}"`,
+          `Grooming admitted this for escalation only, but it is on lane "${effective ?? issue.currentLane ?? "none"}"`,
         ),
       );
     }

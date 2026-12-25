@@ -313,6 +313,99 @@ This behavior ensures no issues are silently lost when deploying a new lane conf
 
 ---
 
+## Lane Availability and Fallback Policies (#1955)
+
+A configured lane can be unavailable even when its ID is valid. For example, the operator can disable an expensive execution profile while issues still carry that lane. Dispatch shows the lane state and applies only the configured policy. By default, Dispatch keeps the existing routing and permissions.
+
+### Configuration Fields
+
+Each lane accepts these optional fields:
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `availability` | `"available"` \| `"disabled"` | `"available"` | Operator availability declaration. `"disabled"` outranks consumer signals. |
+| `fallbackPolicy` | `"wait"` \| `"fallback"` \| `"backlog"` | `"wait"` | Policy for unclaimed work when the lane is unavailable. |
+| `fallbackLane` | string | none | Destination lane for `"fallback"`. It must be a configured claimable lane and must not equal the source lane. |
+| `allowEscalationOnlyFallback` | boolean | `false` | Explicit authorization to move escalation-only work from an escalation-role source lane to a non-escalation fallback lane. |
+
+Dispatch rejects invalid targets and fallback cycles at startup. A `"fallback"` policy requires `fallbackLane`. A `"backlog"` policy requires a configured non-claimable lane. A lane may only set `fallbackLane` when its policy is `"fallback"`.
+
+Example: disable `frontier` and explicitly allow suitable unclaimed work on `local`.
+
+```json
+{
+  "lanes": [
+    { "id": "local", "title": "Local", "claimable": true, "role": "default" },
+    {
+      "id": "frontier",
+      "title": "Frontier",
+      "claimable": true,
+      "role": "escalation",
+      "availability": "disabled",
+      "fallbackPolicy": "fallback",
+      "fallbackLane": "local",
+      "allowEscalationOnlyFallback": true
+    },
+    { "id": "backlog", "title": "Backlog", "claimable": false }
+  ]
+}
+```
+
+The stored issue lane does not change. The original design classification stays in `Issue.currentLane`. Dispatch computes the effective destination at read and hand-out time, so normal routing returns when the lane is available again.
+
+### Policies
+
+- `wait` keeps the work on its configured lane and holds unclaimed work. The reason explains the hold.
+- `fallback` offers eligible unclaimed work only to the configured `fallbackLane`. The fallback chain is transitive and must be acyclic.
+- `backlog` returns eligible unclaimed work to the configured non-claimable lane for grooming. The reason names the backlog destination.
+
+A lane can fall back only to an explicitly configured destination. Escalation-role lanes keep escalation-only requirements unless the operator sets `allowEscalationOnlyFallback: true` and the destination is a configured claimable lane. Grooming admission still enforces escalation-only plans unless that explicit fallback authorization exists.
+
+### Availability States
+
+| State | Meaning |
+|-------|---------|
+| `available` | A serving consumer reported availability, or no availability signal exists and configured routing is preserved. |
+| `disabled` | The operator set `availability: "disabled"` in lane configuration. |
+| `unserved` | Active consumer signals report no available consumer. |
+| `temporarily_busy` | Active consumer signals report busy, for example during temporary quota exhaustion. A future `retryAfter` marks the retry window. |
+| `unknown` | The issue lane is not configured or aliased, or all consumer signals are stale. Unknown and stale evidence never authorize a reassignment. |
+
+One available consumer keeps a shared lane served, even when another consumer reports unavailable or busy. Dispatch does not use a heartbeat or an AgentRun as availability evidence. A missing heartbeat alone cannot mark a lane unserved and cannot authorize a reassignment.
+
+### Consumer Signals
+
+A compatible worker can report lane availability through `POST /api/agents/{agentName}/lane-signal`. The route is worker-tier and identity-scoped. A bound worker credential can report only for its own agent. The legacy unbound worker token is refused with `403`. Maintainer credentials can report for any agent. The route accepts one signal object or a `signals` array of 1 to 32 objects.
+
+```json
+{
+  "lane": "frontier",
+  "availability": "busy",
+  "reason": "temporary model quota exhaustion",
+  "retryAfter": "2026-12-25T12:30:00Z"
+}
+```
+
+`availability` is `available`, `busy`, or `unavailable`. `reason` is optional text up to 500 characters. `retryAfter` is optional. It accepts an ISO date string or positive epoch milliseconds. Dispatch stores the server time as `observedAt`.
+
+Signals persist in the `LaneConsumerSignal` table, so they survive a restart. The freshness window is `DISPATCH_LANE_SIGNAL_TTL_MS` (default 900000 ms, clamped to 1 minute through 24 hours). When a signal ages out, the lane becomes `unknown` and normal configured routing resumes without a fallback. A busy signal also becomes inactive when its `retryAfter` time passes.
+
+### Routing and Safety Rules
+
+- Dispatch applies the policy to new and existing unclaimed open issues.
+- Queue listings, grooming admission, and actual hand-outs use the same effective destination.
+- Dispatch never moves an issue with a live writer. A live lease or non-terminal `AgentWork` row preserves the configured lane.
+- PR-fix work keeps its own lane exclusivity, ownership gate, and active attempts. Lane availability policies do not reroute PR-fix queue items.
+- Closed issues and issues without a lane are not routed.
+
+### Visibility
+
+The board shows a lane availability summary with the configured lane, effective destination, state, policy, reason, affected count, and last evidence. Each issue card shows the configured lane and, when routing changed, the effective destination and reason.
+
+The queue API includes the routing decision on each issue item. The fields are `configuredLane`, effective `lane`, and `laneRouting` with `configuredLane`, `effectiveLane`, `state`, `policy`, `reason`, `held`, `fallbackAuthorized`, `escalationOnlyFallbackAuthorized`, `affectedCount`, and `lastEvidence`. `GET /api/issues` adds the same `laneRouting` annotation to issue rows. `GET /api/lanes` continues to return the configured lane set.
+
+---
+
 ## Configuring via Environment Variable
 
 Custom lane configurations are set via the `DISPATCH_LANE_CONFIG_JSON` environment variable:
@@ -327,6 +420,7 @@ The value must be a valid JSON string matching the `LaneConfigSet` interface. Di
 - All lane IDs must be unique and non-empty
 - At least one claimable lane is required
 - Aliases must point to configured lane IDs
+- Availability, fallback policy, fallback target, and fallback cycle rules must pass validation
 
 If `DISPATCH_LANE_CONFIG_JSON` is not set, Dispatch uses the [default lane setup](#default-lane-setup).
 
