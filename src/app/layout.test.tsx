@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, within } from "@testing-library/react";
 import { renderToString } from "react-dom/server";
 import React from "react";
 
@@ -32,7 +32,9 @@ vi.mock("@/components/theme-toggle", () => ({
 
 vi.mock("@/components/auth-controls", () => ({
   AuthControls: function AuthControls() {
-    return null;
+    // Observable stub: the shell hands a server-rendered instance to both the
+    // header cluster and the mobile menu, so tests can prove each slot got it.
+    return React.createElement("div", { "data-testid": "auth-controls" });
   },
 }));
 
@@ -44,6 +46,10 @@ vi.mock("next/link", () => ({
   }: React.AnchorHTMLAttributes<HTMLAnchorElement> & { href: string; children: React.ReactNode }) {
     return React.createElement("a", { href, "data-nav": "true", ...rest }, children);
   },
+}));
+
+vi.mock("next/navigation", () => ({
+  usePathname: () => "/",
 }));
 
 import RootLayout from "./layout";
@@ -69,9 +75,21 @@ describe("RootLayout app shell", () => {
         <span />
       </RootLayout>,
     );
-    const desktopNav = container.querySelector('nav[class*="sm:flex"]');
+    const desktopNav = container.querySelector('nav[class*="xl:flex"]');
     expect(desktopNav).toBeTruthy();
     expect(desktopNav?.querySelectorAll("a").length).toBe(9);
+  });
+
+  it("marks the current route with aria-current on desktop nav", () => {
+    const { container } = render(
+      <RootLayout>
+        <span />
+      </RootLayout>,
+    );
+    const desktopNav = container.querySelector('nav[class*="xl:flex"]');
+    const currentLinks = desktopNav?.querySelectorAll('a[aria-current="page"]');
+    expect(currentLinks?.length).toBe(1);
+    expect(currentLinks?.[0]?.getAttribute("href")).toBe("/");
   });
 
   it("renders children in the main content area", () => {
@@ -83,7 +101,7 @@ describe("RootLayout app shell", () => {
     expect(screen.getByText("Page content")).toBeInTheDocument();
   });
 
-  it("applies responsive padding classes to header container", () => {
+  it("applies responsive padding classes to header container without width cap", () => {
     const { container } = render(
       <RootLayout>
         <span />
@@ -91,11 +109,13 @@ describe("RootLayout app shell", () => {
     );
     const headerDiv = container.querySelector("header > div");
     expect(headerDiv).toBeTruthy();
-    expect(headerDiv?.className).toContain("max-w-screen-2xl");
+    expect(headerDiv?.className).not.toContain("max-w-screen-2xl");
     expect(headerDiv?.className).toContain("px-4");
+    expect(headerDiv?.className).toContain("sm:px-6");
+    expect(headerDiv?.className).toContain("lg:px-8");
   });
 
-  it("applies responsive padding classes to main content", () => {
+  it("applies responsive padding classes to main content without width cap", () => {
     const { container } = render(
       <RootLayout>
         <span />
@@ -103,8 +123,10 @@ describe("RootLayout app shell", () => {
     );
     const mainEl = container.querySelector("main");
     expect(mainEl).toBeTruthy();
-    expect(mainEl?.className).toContain("max-w-screen-2xl");
+    expect(mainEl?.className).not.toContain("max-w-screen-2xl");
     expect(mainEl?.className).toContain("px-4");
+    expect(mainEl?.className).toContain("sm:px-6");
+    expect(mainEl?.className).toContain("lg:px-8");
   });
 
   it("renders mobile nav toggle button", () => {
@@ -113,17 +135,17 @@ describe("RootLayout app shell", () => {
         <span />
       </RootLayout>,
     );
-    const mobileToggle = container.querySelector('label[aria-label="Toggle navigation menu"]');
+    const mobileToggle = container.querySelector('button[aria-label="Toggle navigation menu"]');
     expect(mobileToggle).toBeTruthy();
   });
 
-  it("mobile nav toggle is inside a sm:hidden container", () => {
+  it("mobile nav toggle is inside a xl:hidden container", () => {
     const { container } = render(
       <RootLayout>
         <span />
       </RootLayout>,
     );
-    const mobileContainer = container.querySelector('div[class*="sm:hidden"]');
+    const mobileContainer = container.querySelector('div[class*="xl:hidden"]');
     expect(mobileContainer).toBeTruthy();
   });
 
@@ -133,15 +155,13 @@ describe("RootLayout app shell", () => {
         <span />
       </RootLayout>,
     );
-    const checkbox = container.querySelector<HTMLInputElement>("#mobile-nav-toggle")!;
-    fireEvent.change(checkbox, { target: { checked: true } });
-    expect(screen.getByText("Overview")).toBeInTheDocument();
-    expect(screen.getByText("Board")).toBeInTheDocument();
-    expect(screen.getByText("Projects")).toBeInTheDocument();
-    expect(screen.getByText("Agents")).toBeInTheDocument();
-    expect(screen.getByText("Attention")).toBeInTheDocument();
-    expect(screen.getByText("Automation")).toBeInTheDocument();
-    expect(screen.getByText("Contributions")).toBeInTheDocument();
+    const toggle = container.querySelector('button[aria-label="Toggle navigation menu"]')!;
+    fireEvent.click(toggle);
+    const mobileNav = container.querySelector<HTMLElement>("nav.border-t")!;
+    expect(mobileNav).toBeTruthy();
+    for (const label of ["Overview", "Board", "Projects", "Agents", "Attention", "Automation", "Contributions"]) {
+      expect(within(mobileNav).getByText(label)).toBeInTheDocument();
+    }
   });
 
   it("mobile nav contains theme toggle and version label when open", () => {
@@ -150,11 +170,26 @@ describe("RootLayout app shell", () => {
         <span />
       </RootLayout>,
     );
-    const checkbox = container.querySelector<HTMLInputElement>("#mobile-nav-toggle")!;
-    fireEvent.click(checkbox);
+    const toggle = container.querySelector('button[aria-label="Toggle navigation menu"]')!;
+    fireEvent.click(toggle);
     const mobileNav = container.querySelector("nav.border-t");
     expect(mobileNav?.querySelector("button[aria-label='Switch to dark mode']")).toBeTruthy();
     expect(mobileNav?.querySelector("span")).toBeTruthy();
+  });
+
+  it("mobile menu renders the auth controls the shell hands it", () => {
+    // The menu is a client component: the browser bundle cannot resolve the
+    // server-only auth mode, so the shell must pass the server-rendered
+    // AuthControls instance in as a prop (#1961 round-5 review).
+    const { container } = render(
+      <RootLayout>
+        <span />
+      </RootLayout>,
+    );
+    const toggle = container.querySelector('button[aria-label="Toggle navigation menu"]')!;
+    fireEvent.click(toggle);
+    const mobileNav = container.querySelector<HTMLElement>("nav.border-t")!;
+    expect(within(mobileNav).getByTestId("auth-controls")).toBeInTheDocument();
   });
 
   it("renders theme toggle in desktop header", () => {
@@ -195,6 +230,23 @@ describe("RootLayout app shell", () => {
       </RootLayout>,
     );
     expect(screen.getByText(versionLabel)).toBeInTheDocument();
+  });
+
+  it("hides version label and control cluster below sm so the header row fits narrow viewports", () => {
+    // The mobile menu footer duplicates the version label, AuthControls, and
+    // ThemeToggle; below sm the no-wrap header row must drop them or the row's
+    // min-content width exceeds a 390px viewport (#1961 round-4 review).
+    const { container } = render(
+      <RootLayout>
+        <span />
+      </RootLayout>,
+    );
+    const version = container.querySelector("header > div > span");
+    expect(version?.className).toContain("hidden");
+    expect(version?.className).toContain("sm:inline");
+    const cluster = container.querySelector(".ml-auto");
+    expect(cluster?.className).toContain("hidden");
+    expect(cluster?.className).toContain("sm:flex");
   });
 });
 
