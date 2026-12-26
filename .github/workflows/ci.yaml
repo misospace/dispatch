@@ -138,365 +138,157 @@ jobs:
           npm run db:deploy
           npx prisma db execute --file scripts/verify-current-lane-indexes.sql
           npx prisma db execute --file scripts/verify-audit-undo-receipt-index.sql
-      # The #1459 rotation migration against a COPY OF THE PRODUCTION SCHEMA:
-      # a database that already carries the production schema and
-      # production-shaped rows, rewound to the pre-migration state, so the
-      # migration is exercised the way a production instance would run it —
-      # with real rows in the table, not an empty database. The verification
-      # proves the additive column and the rotation index landed, that the
-      # pre-existing rows survived with their values intact, and that the
-      # audit-only column back-fills nothing.
-      - name: Create the production copy for the rotation migration
-        run: echo 'CREATE DATABASE dispatch_production_copy;' | npx prisma db execute --stdin
-      - name: Verify the rotation migration on a copy of the production schema
-        env:
-          DATABASE_URL: "postgresql://test:test@localhost:5432/dispatch_production_copy"
-        run: |
-          npm run db:deploy
-          npx prisma db execute --file scripts/seed-production-copy-issues.sql
-          npx prisma db execute --file scripts/revert-blocked-reconciliation-migration.sql
-          npm run db:deploy
-          npx prisma db execute --file scripts/verify-blocked-reconciliation-migration.sql
-      # The #1542 observe-mode migration against a COPY OF THE PRODUCTION
-      # SCHEMA: a database that already carries the production schema and
-      # legacy GroomingRun rows, rewound to the pre-migration state, so the
-      # migration is exercised the way a production instance would run it —
-      # with real rows in the table, not an empty database. The verification
-      # proves both nullable columns and the rollup index landed, that the
-      # legacy rows survived with their values intact (still readable through
-      # the dryRun boolean), and that mode back-fills nothing.
-      - name: Create the production copy for the observe-mode migration
-        run: echo 'CREATE DATABASE dispatch_production_copy_groomer;' | npx prisma db execute --stdin
-      - name: Verify the observe-mode migration on a copy of the production schema
-        env:
-          DATABASE_URL: "postgresql://test:test@localhost:5432/dispatch_production_copy_groomer"
-        run: |
-          npm run db:deploy
-          npx prisma db execute --file scripts/seed-production-copy-grooming-runs.sql
-          npx prisma db execute --file scripts/revert-add-groomer-observe-mode-migration.sql
-          npm run db:deploy
-          npx prisma db execute --file scripts/verify-add-groomer-observe-mode-migration.sql
-      # The #1569 claimant migration against a COPY OF THE PRODUCTION
-      # SCHEMA: a database that already carries the production schema and
-      # legacy PrFixQueueItem rows, so the migration is exercised the way a
-      # production instance would run it — with real rows in the table, not an
-      # empty database. The verification proves both nullable columns landed,
-      # that the legacy rows survived with their values intact, and that the
-      # migration back-fills nothing: a pre-existing row keeps a NULL
-      # claimant, so no ownership is guessed at deploy time and the PR author
-      # and the per-generation hand-out recipients are never promoted into
-      # the claimant column.
+      # The production-copy exercises below each run
+      # scripts/migration-copy-exercise.sh (#1931): rewind the target migration
+      # on a fresh database seeded with production-shaped rows, so it runs for
+      # the FIRST time against real rows. Each verify-*.sql header documents the
+      # guarantee that exercise proves (objects land, pre-existing rows survive
+      # with values intact, nothing back-fills, the table keeps every structure
+      # the migration does not own). The script header documents the sequence and
+      # the --resolve-marker semantics. A migration needing NO exercise is a
+      # decision recorded in docs/migration-exercise-criteria.md, not an omission.
       #
-      # Scope: the migration touches PrFixQueueItem only, so the structural
-      # comparison covers that table only.
-      - name: Create the production copy for the claimant migration
-        run: echo 'CREATE DATABASE dispatch_production_copy_prfix;' | npx prisma db execute --stdin
-      - name: Verify the claimant migration on a copy of the production schema
-        env:
-          DATABASE_URL: "postgresql://test:test@localhost:5432/dispatch_production_copy_prfix"
+      # #1459 rotation: the additive column and rotation index land, rows survive
+      # with values intact, the audit-only column back-fills nothing.
+      - name: Exercise the blocked-reconciliation rotation migration (#1459)
         run: |
-          # Mark the claimant migration as applied WITHOUT running it: the
-          # deploy below then applies every OTHER migration and leaves
-          # PrFixQueueItem in its true pre-migration shape. The migration
-          # itself runs later, for the FIRST time, against the seeded
-          # production-shaped rows. A migration that damaged the table would
-          # otherwise do its damage before the "before" picture was taken.
-          #
-          # This requires the claimant migration to be the LAST migration
-          # that touches PrFixQueueItem: a later migration that reads or
-          # indexes the claimant columns would fail here, because the marker
-          # says the migration ran while its columns do not exist yet. Such a
-          # migration must move this exercise's marker to include it.
-          npx prisma migrate resolve --applied 20261106000000_add_pr_fix_claimant_ownership
-          npm run db:deploy
-          npx prisma db execute --file scripts/seed-production-copy-pr-fix-queue.sql
-          # Record the table's structure BEFORE the migration runs, so the
-          # verification can prove the migration changed nothing beyond
-          # adding its two columns.
-          npx prisma db execute --file scripts/snapshot-pr-fix-queue-item-structure.sql
-          # Remove the migration record so the next deploy runs the migration.
-          npx prisma db execute --file scripts/revert-add-pr-fix-claimant-ownership-migration.sql
-          npm run db:deploy
-          npx prisma db execute --file scripts/verify-add-pr-fix-claimant-ownership-migration.sql
-          # The verification above inspects the two columns the migration adds
-          # and the rows it must not touch. It cannot see a migration that
-          # damaged anything ELSE on the table, so the live table is also
-          # compared against the structure snapshot taken before the
-          # migration ran.
-          npx prisma db execute --file scripts/verify-pr-fix-queue-item-structure.sql
-      # #1641 deleted-PR rotation-stamp migration against COPY OF THE
-      # PRODUCTION SCHEMA: the database already carries the production
-      # schema and production-shaped PrFixQueueItem rows, rewound to
-      # pre-migration state, so the migration is exercised the way a
-      # production instance would run it — real rows in the table, not an
-      # empty database. The verification proves the additive column and the
-      # rotation index landed, the pre-existing rows survived with their
-      # values intact, and the audit-only column back-fills nothing: a
-      # pre-existing row keeps a NULL stamp, so no row claims to have been
-      # considered by the deleted-PR reap before the deploy.
+          bash scripts/migration-copy-exercise.sh \
+            --database dispatch_production_copy \
+            --seed scripts/seed-production-copy-issues.sql \
+            --revert scripts/revert-blocked-reconciliation-migration.sql \
+            --verify scripts/verify-blocked-reconciliation-migration.sql
       #
-      # Scope: the migration touches PrFixQueueItem only, so the structural
-      # comparison covers that table only.
-      - name: Create the production copy for the deleted-PR stamp migration
-        run: echo 'CREATE DATABASE dispatch_production_copy_prfix_stamp;' | npx prisma db execute --stdin
-      - name: Verify the deleted-PR stamp migration on a copy of the production schema
-        env:
-          DATABASE_URL: "postgresql://test:test@localhost:5432/dispatch_production_copy_prfix_stamp"
+      # #1542 observe-mode: both nullable columns and the rollup index land,
+      # legacy rows survive (readable through dryRun), mode back-fills nothing.
+      - name: Exercise the observe-mode migration (#1542)
         run: |
-          # Mark the stamp migration as applied WITHOUT running it: the
-          # deploy below then applies every OTHER migration and leaves
-          # PrFixQueueItem in its true pre-migration shape. The migration
-          # itself runs later, for the FIRST time, against the seeded
-          # production-shaped rows. A migration that damaged the table would
-          # otherwise do its damage before the "before" picture was taken.
-          #
-          # This requires the stamp migration to be the LAST migration that
-          # touches PrFixQueueItem: a later migration that reads or indexes
-          # the stamp column would fail here, because the marker says the
-          # migration ran while its column does not exist yet. Such a
-          # migration must move this exercise's marker to include it.
-          npx prisma migrate resolve --applied 20261116000000_add_pr_fix_presence_probe_stamp
-          npm run db:deploy
-          npx prisma db execute --file scripts/seed-production-copy-pr-fix-queue.sql
-          # Record the table's structure BEFORE the migration runs, so the
-          # verification can prove the migration changed nothing beyond
-          # adding its column and its index.
-          npx prisma db execute --file scripts/snapshot-pr-fix-queue-item-structure-presence-stamp.sql
-          # Remove the migration record so the next deploy runs the migration.
-          npx prisma db execute --file scripts/revert-add-pr-fix-presence-stamp-migration.sql
-          npm run db:deploy
-          npx prisma db execute --file scripts/verify-add-pr-fix-presence-stamp-migration.sql
-          # The verification above inspects the column and index the
-          # migration adds and the rows it must not touch. It cannot see a
-          # migration that damaged anything ELSE on the table, so the live
-          # table is also compared against the structure snapshot taken
-          # before the migration ran.
-          npx prisma db execute --file scripts/verify-pr-fix-queue-item-structure-presence-stamp.sql
-      # The #1689 review-conflict flag migration against a COPY OF THE
-      # PRODUCTION SCHEMA: the database already carries the production schema
-      # and production-shaped PrFixQueueItem rows, rewound to the
-      # pre-migration state, so the migration is exercised the way a
-      # production instance would run it — real rows in the table, not an
-      # empty database. The verification proves the three additive columns
-      # landed, the pre-existing rows survived with their values intact, and
-      # the marker back-fills nothing: a pre-existing row keeps a NULL
-      # conflictState/conflictHeadSha/conflictFlaggedAt, because the marker
-      # records an OBSERVED CONFLICTING observation and a back-filled value
-      # would hand every legacy review row a conflict that was never seen.
+          bash scripts/migration-copy-exercise.sh \
+            --database dispatch_production_copy_groomer \
+            --seed scripts/seed-production-copy-grooming-runs.sql \
+            --revert scripts/revert-add-groomer-observe-mode-migration.sql \
+            --verify scripts/verify-add-groomer-observe-mode-migration.sql
       #
-      # Scope: the migration touches PrFixQueueItem only, so the structural
-      # comparison covers that table only.
-      - name: Create the production copy for the review-conflict flag migration
-        run: echo 'CREATE DATABASE dispatch_production_copy_prfix_conflict;' | npx prisma db execute --stdin
-      - name: Verify the review-conflict flag migration on a copy of the production schema
-        env:
-          DATABASE_URL: "postgresql://test:test@localhost:5432/dispatch_production_copy_prfix_conflict"
+      # #1569 claimant: marker constraint — the claimant migration must stay the
+      # LAST migration touching PrFixQueueItem; a later migration reading or
+      # indexing the claimant columns must move this marker to include it.
+      - name: Exercise the claimant migration (#1569)
         run: |
-          # Mark the flag migration as applied WITHOUT running it: the deploy
-          # below then applies every OTHER migration and leaves PrFixQueueItem
-          # in its true pre-migration shape. The migration itself runs later,
-          # for the FIRST time, against the seeded production-shaped rows. A
-          # migration that damaged the table would otherwise do its damage
-          # before the "before" picture was taken.
-          #
-          # This requires the flag migration to be the LAST migration that
-          # touches PrFixQueueItem: a later migration that reads or indexes
-          # the marker columns would fail here, because the marker says the
-          # migration ran while its columns do not exist yet. Such a
-          # migration must move this exercise's marker to include it.
-          npx prisma migrate resolve --applied 20261129000000_add_pr_fix_review_conflict_flag
-          npm run db:deploy
-          npx prisma db execute --file scripts/seed-production-copy-pr-fix-queue.sql
-          # Record the table's structure BEFORE the migration runs, so the
-          # verification can prove the migration changed nothing beyond
-          # adding its three columns.
-          npx prisma db execute --file scripts/snapshot-pr-fix-queue-item-structure-review-conflict.sql
-          # Remove the migration record so the next deploy runs the migration.
-          npx prisma db execute --file scripts/revert-add-pr-fix-review-conflict-flag-migration.sql
-          npm run db:deploy
-          npx prisma db execute --file scripts/verify-add-pr-fix-review-conflict-flag-migration.sql
-          # The verification above inspects the columns the migration adds and
-          # the rows it must not touch. It cannot see a migration that damaged
-          # anything ELSE on the table, so the live table is also compared
-          # against the structure snapshot taken before the migration ran.
-          npx prisma db execute --file scripts/verify-pr-fix-queue-item-structure-review-conflict.sql
-      # The #1676 semantic-conflict context migration against a COPY OF THE
-      # PRODUCTION SCHEMA, same exercise as the #1689 block above. The
-      # verification proves the one additive column landed, the pre-existing
-      # rows survived with their values intact, and the marker back-fills
-      # nothing: a pre-existing row keeps a NULL semanticConflict, because a
-      # back-filled context would claim a semantic-conflict episode that was
-      # never accepted.
+          bash scripts/migration-copy-exercise.sh \
+            --database dispatch_production_copy_prfix \
+            --resolve-marker 20261106000000_add_pr_fix_claimant_ownership \
+            --seed scripts/seed-production-copy-pr-fix-queue.sql \
+            --snapshot scripts/snapshot-pr-fix-queue-item-structure.sql \
+            --revert scripts/revert-add-pr-fix-claimant-ownership-migration.sql \
+            --verify scripts/verify-add-pr-fix-claimant-ownership-migration.sql \
+            --verify scripts/verify-pr-fix-queue-item-structure.sql
       #
-      # Ordering: the marked migration is NOT the last one touching
-      # PrFixQueueItem (#1689's flag migration is), but that later migration
-      # adds only its own columns and never reads semanticConflict, so the
-      # first deploy runs it safely on the rewound copy.
-      - name: Create the production copy for the semantic-conflict migration
-        run: echo 'CREATE DATABASE dispatch_production_copy_prfix_semantic;' | npx prisma db execute --stdin
-      - name: Verify the semantic-conflict migration on a copy of the production schema
-        env:
-          DATABASE_URL: "postgresql://test:test@localhost:5432/dispatch_production_copy_prfix_semantic"
+      # #1641 deleted-PR stamp: same marker constraint as #1569 — the stamp
+      # migration must stay the LAST migration touching PrFixQueueItem.
+      - name: Exercise the deleted-PR stamp migration (#1641)
         run: |
-          npx prisma migrate resolve --applied 20261128000000_add_pr_fix_semantic_conflict
-          npm run db:deploy
-          npx prisma db execute --file scripts/seed-production-copy-pr-fix-queue.sql
-          npx prisma db execute --file scripts/snapshot-pr-fix-queue-item-structure-semantic-conflict.sql
-          npx prisma db execute --file scripts/revert-add-pr-fix-semantic-conflict-migration.sql
-          npm run db:deploy
-          npx prisma db execute --file scripts/verify-add-pr-fix-semantic-conflict-migration.sql
-          npx prisma db execute --file scripts/verify-pr-fix-queue-item-structure-semantic-conflict.sql
-      # The #1797 demotion-deferral migration against a COPY OF THE
-      # PRODUCTION SCHEMA: the database already carries the production schema
-      # and production-shaped PrFixQueueItem rows, rewound to the
-      # pre-migration state, so the migration is exercised the way a
-      # production instance would run it — real rows in the table, not an
-      # empty database. The verification proves the three additive columns
-      # landed, the pre-existing rows survived with their values intact, and
-      # the stamp back-fills nothing: a pre-existing row keeps a NULL
-      # demotionDeferredReason/demotionDeferredAt/demotionDeferredIssue,
-      # because the stamp records an OBSERVED demotion deferral and a
-      # back-filled value would hand every legacy PR-fix row a deferral that
-      # was never observed.
+          bash scripts/migration-copy-exercise.sh \
+            --database dispatch_production_copy_prfix_stamp \
+            --resolve-marker 20261116000000_add_pr_fix_presence_probe_stamp \
+            --seed scripts/seed-production-copy-pr-fix-queue.sql \
+            --snapshot scripts/snapshot-pr-fix-queue-item-structure-presence-stamp.sql \
+            --revert scripts/revert-add-pr-fix-presence-stamp-migration.sql \
+            --verify scripts/verify-add-pr-fix-presence-stamp-migration.sql \
+            --verify scripts/verify-pr-fix-queue-item-structure-presence-stamp.sql
       #
-      # Scope: the migration touches PrFixQueueItem only, so the structural
-      # comparison covers that table only.
-      #
-      # Ordering: the marked migration is NOT the last one that touches
-      # PrFixQueueItem (the #1866 deferred-head-sha migration is), but that
-      # later migration adds only its own column and never reads the demotion
-      # columns, so the first deploy runs it safely on the rewound copy.
-      - name: Create the production copy for the demotion-deferral migration
-        run: echo 'CREATE DATABASE dispatch_production_copy_prfix_demotion;' | npx prisma db execute --stdin
-      - name: Verify the demotion-deferral migration on a copy of the production schema
-        env:
-          DATABASE_URL: "postgresql://test:test@localhost:5432/dispatch_production_copy_prfix_demotion"
+      # #1689 review-conflict flag: same marker constraint as #1569 — the flag
+      # migration must stay the LAST migration touching PrFixQueueItem.
+      - name: Exercise the review-conflict flag migration (#1689)
         run: |
-          npx prisma migrate resolve --applied 20261212000000_add_pr_fix_demotion_deferral
-          npm run db:deploy
-          npx prisma db execute --file scripts/seed-production-copy-pr-fix-queue.sql
-          npx prisma db execute --file scripts/snapshot-pr-fix-queue-item-structure-demotion-deferral.sql
-          npx prisma db execute --file scripts/revert-add-pr-fix-demotion-deferral-migration.sql
-          npm run db:deploy
-          npx prisma db execute --file scripts/verify-add-pr-fix-demotion-deferral-migration.sql
-          npx prisma db execute --file scripts/verify-pr-fix-queue-item-structure-demotion-deferral.sql
-      # The #1866 deferred-head-sha migration against a COPY OF THE
-      # PRODUCTION SCHEMA: the database already carries the production schema
-      # and production-shaped PrFixQueueItem rows, rewound to the
-      # pre-migration state, so the migration is exercised the way a
-      # production instance would run it — real rows in the table, not an
-      # empty database. The verification proves the one additive column
-      # landed, the pre-existing rows survived with their values intact, and
-      # the marker back-fills nothing: a pre-existing row keeps a NULL
-      # deferredHeadSha, because the column records an OBSERVED deferral
-      # baseline and a back-filled value would hand every legacy PR-fix row a
-      # deferral that was never observed.
+          bash scripts/migration-copy-exercise.sh \
+            --database dispatch_production_copy_prfix_conflict \
+            --resolve-marker 20261129000000_add_pr_fix_review_conflict_flag \
+            --seed scripts/seed-production-copy-pr-fix-queue.sql \
+            --snapshot scripts/snapshot-pr-fix-queue-item-structure-review-conflict.sql \
+            --revert scripts/revert-add-pr-fix-review-conflict-flag-migration.sql \
+            --verify scripts/verify-add-pr-fix-review-conflict-flag-migration.sql \
+            --verify scripts/verify-pr-fix-queue-item-structure-review-conflict.sql
       #
-      # Scope: the migration touches PrFixQueueItem only, so the structural
-      # comparison covers that table only.
+      # #1676 semantic-conflict: NOT the last touching PrFixQueueItem (#1689's
+      # is), but that later migration adds only its own columns and never reads
+      # semanticConflict, so the first deploy runs it safely on the rewound copy.
+      - name: Exercise the semantic-conflict migration (#1676)
+        run: |
+          bash scripts/migration-copy-exercise.sh \
+            --database dispatch_production_copy_prfix_semantic \
+            --resolve-marker 20261128000000_add_pr_fix_semantic_conflict \
+            --seed scripts/seed-production-copy-pr-fix-queue.sql \
+            --snapshot scripts/snapshot-pr-fix-queue-item-structure-semantic-conflict.sql \
+            --revert scripts/revert-add-pr-fix-semantic-conflict-migration.sql \
+            --verify scripts/verify-add-pr-fix-semantic-conflict-migration.sql \
+            --verify scripts/verify-pr-fix-queue-item-structure-semantic-conflict.sql
       #
-      # Ordering: the marked migration is NOT the last one that touches
-      # PrFixQueueItem (#1871's review-wait-head-sha migration is), but that
-      # later migration adds only its own column and never reads the deferred
-      # column, so the first deploy runs it safely on the rewound copy.
-      - name: Create the production copy for the deferred-head-sha migration
-        run: echo 'CREATE DATABASE dispatch_production_copy_prfix_deferred_head;' | npx prisma db execute --stdin
-      - name: Verify the deferred-head-sha migration on a copy of the production schema
-        env:
-          DATABASE_URL: "postgresql://test:test@localhost:5432/dispatch_production_copy_prfix_deferred_head"
+      # #1797 demotion-deferral: NOT the last touching PrFixQueueItem (#1866's
+      # is), but that later migration adds only its own column and never reads
+      # the demotion columns, so the first deploy runs it safely.
+      - name: Exercise the demotion-deferral migration (#1797)
         run: |
-          npx prisma migrate resolve --applied 20261213210000_add_pr_fix_deferred_head_sha
-          npm run db:deploy
-          npx prisma db execute --file scripts/seed-production-copy-pr-fix-queue.sql
-          npx prisma db execute --file scripts/snapshot-pr-fix-queue-item-structure-deferred-head-sha.sql
-          npx prisma db execute --file scripts/revert-add-pr-fix-deferred-head-sha-migration.sql
-          npm run db:deploy
-          npx prisma db execute --file scripts/verify-add-pr-fix-deferred-head-sha-migration.sql
-          npx prisma db execute --file scripts/verify-pr-fix-queue-item-structure-deferred-head-sha.sql
-      # The #1871 review-wait-head-sha migration against a COPY OF THE
-      # PRODUCTION SCHEMA: the database already carries the production schema
-      # and production-shaped PrFixQueueItem rows, rewound to the
-      # pre-migration state, so the migration is exercised the way a
-      # production instance would run it — real rows in the table, not an
-      # empty database. The verification proves the one additive column
-      # landed, the pre-existing rows survived with their values intact, and
-      # the marker back-fills nothing: a pre-existing row keeps a NULL
-      # reviewWaitHeadSha, because the column records an OBSERVED review-owned
-      # wait proof and a back-filled value would hand every legacy PR-fix row
-      # a trusted tombstone that was never proven (#1871: a head move alone
-      # never makes a tombstone trusted).
+          bash scripts/migration-copy-exercise.sh \
+            --database dispatch_production_copy_prfix_demotion \
+            --resolve-marker 20261212000000_add_pr_fix_demotion_deferral \
+            --seed scripts/seed-production-copy-pr-fix-queue.sql \
+            --snapshot scripts/snapshot-pr-fix-queue-item-structure-demotion-deferral.sql \
+            --revert scripts/revert-add-pr-fix-demotion-deferral-migration.sql \
+            --verify scripts/verify-add-pr-fix-demotion-deferral-migration.sql \
+            --verify scripts/verify-pr-fix-queue-item-structure-demotion-deferral.sql
       #
-      # Scope: the migration touches PrFixQueueItem only, so the structural
-      # comparison covers that table only.
+      # #1866 deferred-head-sha: NOT the last touching PrFixQueueItem (#1871's
+      # is), but that later migration adds only its own column and never reads
+      # the deferred column, so the first deploy runs it safely.
+      - name: Exercise the deferred-head-sha migration (#1866)
+        run: |
+          bash scripts/migration-copy-exercise.sh \
+            --database dispatch_production_copy_prfix_deferred_head \
+            --resolve-marker 20261213210000_add_pr_fix_deferred_head_sha \
+            --seed scripts/seed-production-copy-pr-fix-queue.sql \
+            --snapshot scripts/snapshot-pr-fix-queue-item-structure-deferred-head-sha.sql \
+            --revert scripts/revert-add-pr-fix-deferred-head-sha-migration.sql \
+            --verify scripts/verify-add-pr-fix-deferred-head-sha-migration.sql \
+            --verify scripts/verify-pr-fix-queue-item-structure-deferred-head-sha.sql
       #
-      # Ordering: this migration is the LAST one that touches PrFixQueueItem,
-      # so it can be marked applied on its own.
-      - name: Create the production copy for the review-wait-head-sha migration
-        run: echo 'CREATE DATABASE dispatch_production_copy_prfix_review_wait;' | npx prisma db execute --stdin
-      - name: Verify the review-wait-head-sha migration on a copy of the production schema
-        env:
-          DATABASE_URL: "postgresql://test:test@localhost:5432/dispatch_production_copy_prfix_review_wait"
+      # #1871 review-wait-head-sha: IS the last migration touching
+      # PrFixQueueItem, so it can be marked applied on its own.
+      - name: Exercise the review-wait-head-sha migration (#1871)
         run: |
-          npx prisma migrate resolve --applied 20261216000000_add_pr_fix_review_wait_head_sha
-          npm run db:deploy
-          npx prisma db execute --file scripts/seed-production-copy-pr-fix-queue.sql
-          npx prisma db execute --file scripts/snapshot-pr-fix-queue-item-structure-review-wait-head-sha.sql
-          npx prisma db execute --file scripts/revert-add-pr-fix-review-wait-head-sha-migration.sql
-          npm run db:deploy
-          npx prisma db execute --file scripts/verify-add-pr-fix-review-wait-head-sha-migration.sql
-          npx prisma db execute --file scripts/verify-pr-fix-queue-item-structure-review-wait-head-sha.sql
-      # The #1736 grooming-undo-snapshot migration against a COPY OF THE
-      # PRODUCTION SCHEMA, including the #1770 review migration that adds the
-      # durable invalidation column and landing receipt. Both migrations are
-      # purely additive (one new table, one new column, one new stamp column),
-      # so the exercise proves they create and extend that table on a database
-      # that already carries production-shaped Issue rows: the pre-existing rows
-      # survive untouched, the table back-fills nothing (the only writer is
-      # code landing with it), and the (applicationKey, stepName) uniqueness
-      # plus the cascading Issue FK behave for real.
-      - name: Create the production copy for the undo-snapshot migration
-        run: echo 'CREATE DATABASE dispatch_production_copy_undo;' | npx prisma db execute --stdin
-      - name: Verify the undo-snapshot migration on a copy of the production schema
-        env:
-          DATABASE_URL: "postgresql://test:test@localhost:5432/dispatch_production_copy_undo"
+          bash scripts/migration-copy-exercise.sh \
+            --database dispatch_production_copy_prfix_review_wait \
+            --resolve-marker 20261216000000_add_pr_fix_review_wait_head_sha \
+            --seed scripts/seed-production-copy-pr-fix-queue.sql \
+            --snapshot scripts/snapshot-pr-fix-queue-item-structure-review-wait-head-sha.sql \
+            --revert scripts/revert-add-pr-fix-review-wait-head-sha-migration.sql \
+            --verify scripts/verify-add-pr-fix-review-wait-head-sha-migration.sql \
+            --verify scripts/verify-pr-fix-queue-item-structure-review-wait-head-sha.sql
+      #
+      # #1736 undo-snapshot (with #1770): both migrations are purely additive (one
+      # new table, one new column, one new stamp column); the exercise proves they
+      # create and extend that table over production-shaped Issue rows, that the
+      # rows survive, and that the unique index and cascading Issue FK behave.
+      - name: Exercise the undo-snapshot migrations (#1736, #1770)
         run: |
-          npx prisma migrate resolve --applied 20261204000000_add_grooming_undo_snapshot
-          npx prisma migrate resolve --applied 20261209000000_add_grooming_undo_snapshot_invalidated
-          npm run db:deploy
-          npx prisma db execute --file scripts/seed-production-copy-issues.sql
-          npx prisma db execute --file scripts/revert-add-grooming-undo-snapshot-migration.sql
-          npm run db:deploy
-          npx prisma db execute --file scripts/verify-add-grooming-undo-snapshot-migration.sql
-      # The #1859 index-reconciliation migration against a COPY OF THE
-      # PRODUCTION SCHEMA: the database already carries the production schema
-      # and production-shaped AgentRun/Lease rows, rewound to the
-      # pre-migration state, so the migration is exercised the way a
-      # production instance would run it — real rows in the indexed tables,
-      # not an empty database. The verification proves the five indexes the
-      # schema declares landed with the exact columns declared, and that the
-      # pre-existing rows survived with their values intact. The migration is
-      # additive only (five CREATE INDEX, no drops or type changes), so the
-      # rewind is just the migration record: the exercise removes it and the
-      # next deploy runs the migration for the first time against the seeded
-      # rows.
-      - name: Create the production copy for the indexes migration
-        run: echo 'CREATE DATABASE dispatch_production_copy_indexes;' | npx prisma db execute --stdin
-      - name: Verify the indexes migration on a copy of the production schema
-        env:
-          DATABASE_URL: "postgresql://test:test@localhost:5432/dispatch_production_copy_indexes"
+          bash scripts/migration-copy-exercise.sh \
+            --database dispatch_production_copy_undo \
+            --resolve-marker 20261204000000_add_grooming_undo_snapshot \
+            --resolve-marker 20261209000000_add_grooming_undo_snapshot_invalidated \
+            --seed scripts/seed-production-copy-issues.sql \
+            --revert scripts/revert-add-grooming-undo-snapshot-migration.sql \
+            --verify scripts/verify-add-grooming-undo-snapshot-migration.sql
+      #
+      # #1859 index-reconciliation: additive only (five CREATE INDEX), so the
+      # rewind is just the migration record. Requires the indexes migration to be
+      # the LAST migration in the set: no later migration may depend on the
+      # indexes it skips.
+      - name: Exercise the indexes migration (#1859)
         run: |
-          # Mark the indexes migration as applied WITHOUT running it: the
-          # deploy below then applies every OTHER migration and leaves the
-          # five indexes absent. The migration itself runs later, for the
-          # FIRST time, against the seeded production-shaped rows. This
-          # requires the indexes migration to be the LAST migration in the
-          # set: no later migration may depend on the indexes it skips.
-          npx prisma migrate resolve --applied 20261213120000_reconcile_agent_run_lease_indexes
-          npm run db:deploy
-          npx prisma db execute --file scripts/seed-production-copy-agent-run-lease.sql
-          npx prisma db execute --file scripts/revert-reconcile-agent-run-lease-indexes-migration.sql
-          npm run db:deploy
-          npx prisma db execute --file scripts/verify-reconcile-agent-run-lease-indexes-migration.sql
+          bash scripts/migration-copy-exercise.sh \
+            --database dispatch_production_copy_indexes \
+            --resolve-marker 20261213120000_reconcile_agent_run_lease_indexes \
+            --seed scripts/seed-production-copy-agent-run-lease.sql \
+            --revert scripts/revert-reconcile-agent-run-lease-indexes-migration.sql \
+            --verify scripts/verify-reconcile-agent-run-lease-indexes-migration.sql
 
   database-integration:
     name: Database integration
