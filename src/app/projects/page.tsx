@@ -13,6 +13,17 @@ import { withNormalizedReleaseSignal } from "@/lib/groomer/plan";
 
 export const dynamic = "force-dynamic";
 
+const PROJECTS_GRID_COLUMNS: Record<number, string> = {
+  4: "xl:grid-cols-4",
+  5: "xl:grid-cols-5",
+  6: "xl:grid-cols-6",
+  7: "xl:grid-cols-7",
+  8: "xl:grid-cols-8",
+};
+
+const projectsGridColumns =
+  PROJECTS_GRID_COLUMNS[BOARD_COLUMNS.length] ?? "xl:grid-cols-6";
+
 interface PageProps {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }
@@ -80,17 +91,22 @@ export default async function ProjectsPage(_props: PageProps) {
               </CardTitle>
             </CardHeader>
             <CardContent>
-              {/* Stacks on small screens, then becomes one scrollable row. A grid
-                  with a fixed column count adds a ROW when BOARD_COLUMNS outgrows
-                  it rather than overflowing this wrapper. */}
+              {/* Stacks on small screens, then fits every column on screen at once.
+                  Fractional grid tracks distribute available width instead of
+                  pinning columns to a fixed 18rem. The track count is derived
+                  from BOARD_COLUMNS so adding a column re-fits rather than
+                  wrapping onto a second row. overflow-x-auto stays as a fallback
+                  for viewports too narrow for the tracks to hold their min width. */}
               <div className="overflow-x-auto pb-2">
-                <div className="grid grid-cols-1 gap-4 lg:flex lg:min-w-max">
+                <div
+                  className={`grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 ${projectsGridColumns}`}
+                >
                   {BOARD_COLUMNS.map((column) => {
                     const statusIssues = project.issues.filter(
                       (i: IssueWithRepo) => getProjectIssueStatus(i) === column.id
                     );
                     return (
-                      <div key={column.id} className="space-y-2 lg:w-72 lg:shrink-0">
+                      <div key={column.id} className="space-y-2">
                         <h4 className="text-sm font-medium text-muted-foreground">
                           {column.title}
                         </h4>
