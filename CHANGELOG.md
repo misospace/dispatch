@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.5.81](https://github.com/misospace/dispatch/compare/v0.5.80...v0.5.81) (2026-12-26)
+
+
+### Features
+
+* **deps:** update dependency deepmerge-ts (8.0.3 → 9.0.0) ([#1963](https://github.com/misospace/dispatch/issues/1963)) ([cd15bf0](https://github.com/misospace/dispatch/commit/cd15bf0f050cbc638267a7f06d1b627b2ebfa39c))
+* **ui:** use the full window and highlight the active navigation link ([#1961](https://github.com/misospace/dispatch/issues/1961)) ([7ec6280](https://github.com/misospace/dispatch/commit/7ec628049be07422fde0e75d0613e3055f578be9))
+
+
+### Bug Fixes
+
+* **deps:** update dependency @radix-ui/react-slot (1.5.4 → 1.5.5) ([#1962](https://github.com/misospace/dispatch/issues/1962)) ([4a49df5](https://github.com/misospace/dispatch/commit/4a49df5f31d2d62486f484c53d5dae351dce2f73))
+* **pr-fix:** route settled review conflicts to rebase immediately ([#1953](https://github.com/misospace/dispatch/issues/1953)) ([#1954](https://github.com/misospace/dispatch/issues/1954)) ([b2d7619](https://github.com/misospace/dispatch/commit/b2d761921f08746e42b1bd9cc9dbd366de8743b0))
+
+
+### Documentation
+
+* **groomer:** add investigation-strategy evaluation harness and findings ([#1791](https://github.com/misospace/dispatch/issues/1791)) ([#1957](https://github.com/misospace/dispatch/issues/1957)) ([3add474](https://github.com/misospace/dispatch/commit/3add474f1078fbd231b3aa167f303a4af4fd7b93))
+
 ## [0.5.80](https://github.com/misospace/dispatch/compare/v0.5.79...v0.5.80) (2026-12-24)
 
 
