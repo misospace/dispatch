@@ -4,6 +4,7 @@ import Link from "next/link";
 import "./globals.css";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { MobileNav } from "@/components/mobile-nav";
+import { NavLinks } from "@/components/nav-links";
 import { AuthControls } from "@/components/auth-controls";
 import { GitHubLink } from "@/components/github-link";
 import { getVersionLabel } from "@/lib/version";
@@ -69,8 +70,8 @@ export default function RootLayout({
       </head>
       <body className={`${inter.className} bg-background text-foreground`}>
         <div className="min-h-screen flex flex-col bg-background">
-          <header className="border-b bg-card">
-            <div className="mx-auto w-full max-w-screen-2xl px-4 sm:px-6 lg:px-8 flex items-center gap-6 py-4">
+          <header className="relative border-b bg-card">
+            <div className="mx-auto w-full px-4 sm:px-6 lg:px-8 flex items-center gap-6 py-4">
               <Link href="/" className="flex items-center gap-3 shrink-0">
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
@@ -85,51 +86,24 @@ export default function RootLayout({
               </Link>
 
               {/* Desktop navigation */}
-              <nav className="hidden sm:flex gap-4 text-sm">
-                <Link href="/" className="text-muted-foreground hover:text-foreground">
-                  Overview
-                </Link>
-                <Link href="/board" className="text-muted-foreground hover:text-foreground">
-                  Board
-                </Link>
-                <Link href="/projects" className="text-muted-foreground hover:text-foreground">
-                  Projects
-                </Link>
-<Link href="/agents" className="text-muted-foreground hover:text-foreground">
-Agents
-</Link>
-<Link href="/attention" className="text-muted-foreground hover:text-foreground">
-Attention
-</Link>
-<Link href="/automation" className="text-muted-foreground hover:text-foreground">
-                  Automation
-                </Link>
-                <Link href="/groomer" className="text-muted-foreground hover:text-foreground">
-                  Groomer
-                </Link>
-                <Link href="/delivery" className="text-muted-foreground hover:text-foreground">
-                  Delivery
-                </Link>
-                <Link href="/contributions" className="text-muted-foreground hover:text-foreground">
-                  Contributions
-                </Link>
-              </nav>
+              <NavLinks />
 
-              {/* Mobile menu button */}
-              <MobileNav />
+              {/* Mobile menu button; the menu renders server-provided auth controls because client code cannot read the server-only auth mode (#1961). */}
+              <MobileNav authControls={<AuthControls />} />
 
-              <span className="text-xs text-muted-foreground/60 shrink-0">{getVersionLabel()}</span>
-              <div className="ml-auto shrink-0 flex items-center gap-2">
+              {/* The mobile menu footer duplicates these controls; hiding them below sm keeps the no-wrap header row within 390px viewports (#1961). */}
+              <span className="hidden text-xs text-muted-foreground/60 shrink-0 sm:inline">{getVersionLabel()}</span>
+              <div className="ml-auto hidden shrink-0 items-center gap-2 sm:flex">
                 <AuthControls />
                 <GitHubLink />
                 <ThemeToggle />
               </div>
             </div>
           </header>
-          <main className="flex-1 mx-auto w-full max-w-screen-2xl px-4 sm:px-6 lg:px-8 py-6">{children}</main>
+          <main className="flex-1 mx-auto w-full px-4 sm:px-6 lg:px-8 py-6">{children}</main>
           {sourceOfferUrl && (
             <footer className="border-t bg-card">
-              <div className="mx-auto w-full max-w-screen-2xl px-4 sm:px-6 lg:px-8 py-3">
+              <div className="mx-auto w-full px-4 sm:px-6 lg:px-8 py-3">
                 <a
                   href={sourceOfferUrl}
                   target="_blank"
