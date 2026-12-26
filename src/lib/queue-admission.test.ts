@@ -211,6 +211,33 @@ describe("evaluateQueueAdmission", () => {
       expect(codes(freshIssue({ currentLane: "local" }), run)).toEqual(["escalation_lane_mismatch"]);
     });
 
+    it("withholds an escalation-only issue routed to a fallback lane without explicit authorization", () => {
+      const run = appliedRun({}, { admission: "escalation", lane: "frontier" });
+      const issue = freshIssue({
+        currentLane: "frontier",
+        laneRouting: { effectiveLane: "local", escalationOnlyFallbackAuthorized: false },
+      });
+      expect(codes(issue, run)).toEqual(["escalation_lane_mismatch"]);
+    });
+
+    it("admits an escalation-only issue on an explicitly authorized claimable fallback lane", () => {
+      const run = appliedRun({}, { admission: "escalation", lane: "frontier" });
+      const issue = freshIssue({
+        currentLane: "frontier",
+        laneRouting: { effectiveLane: "local", escalationOnlyFallbackAuthorized: true },
+      });
+      expect(codes(issue, run)).toEqual([]);
+    });
+
+    it("does not treat authorization on a non-escalation source lane as an escalation fallback", () => {
+      const run = appliedRun({}, { admission: "escalation", lane: "frontier" });
+      const issue = freshIssue({
+        currentLane: "local",
+        laneRouting: { effectiveLane: "local", escalationOnlyFallbackAuthorized: true },
+      });
+      expect(codes(issue, run)).toEqual(["escalation_lane_mismatch"]);
+    });
+
     it("admits implementation-ready work on either lane", () => {
       expect(codes(freshIssue({ currentLane: "frontier" }), appliedRun())).toEqual([]);
     });

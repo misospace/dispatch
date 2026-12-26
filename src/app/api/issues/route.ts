@@ -16,6 +16,7 @@ import { STATUS_LABELS } from "@/types";
 import { withDependencyBlockReasons } from "@/lib/issue-dependency-annotation";
 import { withAdmissionAnnotations } from "@/lib/queue-admission";
 import { withUnroutableLaneAnnotations } from "@/lib/lane-annotation";
+import { withLaneRoutingAnnotations } from "@/lib/lane-routing";
 import { withNormalizedReleaseSignal } from "@/lib/groomer/plan";
 
 export async function GET(request: Request) {
@@ -95,10 +96,14 @@ export async function GET(request: Request) {
 
     // #1487: normalize cleared release-signal tombstones to null so the
     // projection's third persisted shape never reaches row consumers.
+    const routed = await withLaneRoutingAnnotations(
+      issues.map((issue) => withNormalizedReleaseSignal(issue)),
+      prisma,
+    );
     return NextResponse.json(
       withUnroutableLaneAnnotations(
         await withAdmissionAnnotations(
-          await withDependencyBlockReasons(issues.map((issue) => withNormalizedReleaseSignal(issue))),
+          await withDependencyBlockReasons(routed),
         ),
       ),
     );

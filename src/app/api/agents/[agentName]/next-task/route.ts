@@ -1687,10 +1687,13 @@ export async function GET(
         });
         continue;
       }
+      // Preserve PR-fix lane exclusivity: derive the PR-fix lane from the
+      // stored/configured issue lane, never an availability fallback (#1955).
+      const configuredIssueLane = followupItem.configuredLane ?? followupItem.lane;
       const queueLane =
         materializeClass === "ESCALATED"
           ? "ESCALATED"
-          : prFixLaneForRequest(followupItem.lane) ?? "NORMAL";
+          : prFixLaneForRequest(configuredIssueLane) ?? "NORMAL";
       const reasons = [...new Set(
         (health.followupReasons.length > 0 ? health.followupReasons : ["Linked PR needs follow-up"])
           .filter((reason): reason is string => Boolean(reason)),
@@ -1810,9 +1813,23 @@ export async function GET(
           `[queue-admission] audit: ${agentName} handed ${first.repoFullName ?? ""}#${first.number}, which enforce mode would withhold: ${first.admission.summary}`,
         );
       }
+      const laneRouting = first.laneRouting ?? undefined;
+      const laneChanged = Boolean(
+        laneRouting &&
+          (laneRouting.effectiveLane !== laneRouting.configuredLane ||
+            laneRouting.state !== "available" ||
+            laneRouting.held),
+      );
       const task = createImplementTask({
         agentName,
         lane: first.lane ?? undefined,
+        ...(laneChanged
+          ? {
+              configuredLane:
+                first.configuredLane ?? laneRouting?.configuredLane ?? first.lane ?? undefined,
+              laneRouting,
+            }
+          : {}),
         issue: {
           repoFullName: first.repoFullName ?? "",
           number: first.number,
@@ -1873,13 +1890,27 @@ export async function GET(
       // park (#1562).
       const plural = (n: number) => (n === 1 ? "" : "s");
       const admissionCount = withheldQueue.filter((item) => item.admission?.admitted === false).length;
-      const nonAdmission = withheldQueue.filter((item) => item.admission?.admitted !== false);
+      const laneHeldItems = withheldQueue.filter((item) => item.laneRouting?.held === true);
+      const nonAdmission = withheldQueue.filter(
+        (item) => item.admission?.admitted !== false && item.laneRouting?.held !== true,
+      );
       const conclusionCount = nonAdmission.filter((item) => item.noPrConclusion).length;
       const blockedCount = nonAdmission.length - conclusionCount;
+      const laneHoldReasons = [...new Set(
+        laneHeldItems
+          .map((item) => item.laneRouting?.reason)
+          .filter((reason): reason is string => Boolean(reason)),
+      )];
+      const laneHeldNote = laneHeldItems.length > 0
+        ? `${laneHeldItems.length} issue${plural(laneHeldItems.length)} held by lane availability${
+            laneHoldReasons.length > 0 ? `: ${laneHoldReasons.slice(0, 3).join("; ")}` : ""
+          }${laneHoldReasons.length > 3 ? `; and ${laneHoldReasons.length - 3} more` : ""}`
+        : null;
       const withheldNote = [
         admissionCount > 0 ? `${admissionCount} ready issue${plural(admissionCount)} withheld by grooming admission` : null,
         conclusionCount > 0 ? `${conclusionCount} issue${plural(conclusionCount)} parked by a terminal no-PR conclusion` : null,
         blockedCount > 0 ? `${blockedCount} issue${plural(blockedCount)} parked by repeated blocked settlements` : null,
+        laneHeldNote,
       ]
         .filter(Boolean)
         .join(" and ");

@@ -107,6 +107,7 @@ import { GET as queue } from "./queue/route";
 import { resetAuthCaches } from "@/lib/auth";
 import { buildAgentQueue } from "@/lib/agent-queue";
 import { dependencyKey } from "@/lib/issue-dependencies";
+import { getLaneRoutingContext } from "@/lib/lane-routing";
 import { computeGroomingIssueFingerprint } from "@/lib/groomer/freshness";
 
 const DIGEST = "sha256:evidence";
@@ -293,13 +294,19 @@ afterEach(() => {
 
 describe("admission off (default): queue behaviour is unchanged", () => {
   /** What the queue returned before #1065: buildAgentQueue over the same rows. */
-  function preAdmissionQueue() {
+  async function preAdmissionQueue() {
     const rows = fixture();
+    const context = await getLaneRoutingContext(
+      rows.map((r) => ({ id: r.id, currentLane: r.currentLane, state: "open" })),
+      { client: {} },
+    );
     const openIssueKeys = new Set(rows.map((r) => dependencyKey("org/repo", r.number)));
     return buildAgentQueue(
       rows.map((r) => ({
         ...r,
         lane: r.currentLane,
+        configuredLane: r.currentLane,
+        laneRouting: context.decisions.get(r.id) ?? null,
         issueId: r.id,
         repoFullName: "org/repo",
         linkedPrHealth: {
@@ -321,7 +328,7 @@ describe("admission off (default): queue behaviour is unchanged", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     if (mode !== undefined) process.env.DISPATCH_QUEUE_ADMISSION_MODE = mode;
     const body = await getQueue();
-    expect(body).toEqual(JSON.parse(JSON.stringify(preAdmissionQueue())));
+    expect(body).toEqual(JSON.parse(JSON.stringify(await preAdmissionQueue())));
     expect(body.every((item) => !("admission" in item))).toBe(true);
     // Stale/unknown ready work is still handed out, exactly as before.
     expect(body.map((item) => item.number)).toEqual([10, 11, 12, 13, 14]);

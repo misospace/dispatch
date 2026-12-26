@@ -233,6 +233,10 @@ export const WORKER_ALLOWLIST: ReadonlyArray<{ method: string | "*"; pattern: Re
   // maintainer-tier (worker tokens refused at the tier gate): the consumer
   // is the operator Agents page, not the worker loop.
   { method: "POST", pattern: /^\/api\/agent-work\/observations$/ },
+  // Lane consumer availability signal (#1955). The route is identity-scoped
+  // in-route (`enforceWorkerAgentScope`): a bound worker may only report for
+  // its own agent; the unbound legacy `DISPATCH_WORKER_TOKEN` is refused there.
+  { method: "POST", pattern: /^\/api\/agents\/[^/]+\/lane-signal$/ },
 ];
 
 /**

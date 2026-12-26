@@ -19,6 +19,7 @@ import type { QueueAdmission } from "@/lib/queue-admission";
 import type { NoPrConclusionMark } from "@/lib/no-pr-conclusion";
 import type { BlockedExternalParkMark } from "@/lib/blocked-external-park";
 import type { EscalationHandoff } from "@/lib/agent-task";
+import type { LaneRoutingDecision } from "@/lib/lane-routing";
 
 export { isRenovateIssue } from "@/lib/issue-filters";
 
@@ -54,6 +55,10 @@ export interface RankedIssue {
   agentMatch: boolean;
   rankingReason: string;
   lane?: string;
+  /** Stored/configured lane before any availability-policy routing (#1955). */
+  configuredLane?: string;
+  /** Availability-policy routing decision (#1955). */
+  laneRouting?: LaneRoutingDecision | null;
   decomposed?: boolean;
   issueId?: string;
   repoFullName?: string;
@@ -280,6 +285,8 @@ export function buildAgentQueue(
     title: string;
     url: string;
     lane?: string;
+    configuredLane?: string;
+    laneRouting?: LaneRoutingDecision | null;
     decomposed?: boolean;
     issueId?: string;
     repoFullName?: string;
@@ -372,6 +379,9 @@ export function buildAgentQueue(
       })
     : claimableOnly
       ? actionable.filter((issue) => {
+          // Lane-held work is split into withheldQueue by the fetch layer, so
+          // keep it visible here even when its effective lane is backlog.
+          if (issue.laneRouting?.held) return true;
           const resolved = resolveLaneId(issue.lane?.toLowerCase() ?? null);
           if (!resolved) return true; // no lane set — include
           // Don't exclude unknown lanes (preserve visibility)
@@ -419,6 +429,8 @@ export function buildAgentQueue(
       agentMatch,
       rankingReason: item.reason,
       lane: item.lane,
+      configuredLane: item.configuredLane ?? item.lane,
+      laneRouting: item.laneRouting ?? null,
       decomposed: item.decomposed ?? false,
       issueId: item.issueId,
       repoFullName: item.repoFullName,

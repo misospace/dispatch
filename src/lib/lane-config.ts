@@ -10,6 +10,23 @@
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 /**
+ * Administrative availability of a lane.
+ *
+ * "disabled" is an operator decision and outranks every consumer signal: a
+ * disabled lane is never served, whatever its consumers report.
+ */
+export type LaneAvailabilityDeclaration = "available" | "disabled";
+
+/**
+ * What happens to work whose lane is currently unavailable.
+ *
+ * - "wait": keep the work on its lane, held unclaimed.
+ * - "fallback": route the work to the configured fallback lane.
+ * - "backlog": return the unclaimed work to the backlog lane for grooming.
+ */
+export type LaneFallbackPolicy = "wait" | "fallback" | "backlog";
+
+/**
  * A single lane definition.
  */
 export interface LaneConfig {
@@ -27,6 +44,18 @@ export interface LaneConfig {
   color?: string;
   /** Default agent that handles this lane (optional) */
   defaultAgent?: string;
+  /** Administrative availability; "disabled" outranks consumer signals */
+  availability?: LaneAvailabilityDeclaration;
+  /** Policy applied when the lane is unavailable (default: "wait") */
+  fallbackPolicy?: LaneFallbackPolicy;
+  /** Destination lane for the "fallback" policy; must be a configured claimable lane */
+  fallbackLane?: string;
+  /**
+   * Whether work that requires escalation capability may leave this lane when
+   * it falls back. Escalation-only requirements are preserved unless this is
+   * explicitly set to true.
+   */
+  allowEscalationOnlyFallback?: boolean;
 }
 
 /**
@@ -450,6 +479,110 @@ function validateLaneConfigSet(config: LaneConfigSet): void {
       if (!ids.has(to)) {
         throw new Error(`Lane alias "${from}" -> "${to}" references an unconfigured lane`);
       }
+    }
+  }
+
+  validateAvailabilityConfig(config);
+}
+
+/**
+ * Validate the availability declaration and the fallback policy of every lane.
+ *
+ * The fallback graph must stay acyclic: a cycle has no correct destination,
+ * so it is rejected at configuration time rather than resolved at runtime.
+ */
+function validateAvailabilityConfig(config: LaneConfigSet): void {
+  const claimableIds = new Set(
+    config.lanes.filter((lane) => lane.claimable).map((lane) => lane.id),
+  );
+  const hasBacklogLane = config.lanes.some((lane) => !lane.claimable);
+
+  for (const lane of config.lanes) {
+    if (
+      lane.availability !== undefined &&
+      lane.availability !== "available" &&
+      lane.availability !== "disabled"
+    ) {
+      throw new Error(
+        `Lane "${lane.id}" availability must be "available" or "disabled", got: ${JSON.stringify(lane.availability)}`,
+      );
+    }
+
+    if (
+      lane.fallbackPolicy !== undefined &&
+      lane.fallbackPolicy !== "wait" &&
+      lane.fallbackPolicy !== "fallback" &&
+      lane.fallbackPolicy !== "backlog"
+    ) {
+      throw new Error(
+        `Lane "${lane.id}" fallbackPolicy must be "wait", "fallback" or "backlog", got: ${JSON.stringify(lane.fallbackPolicy)}`,
+      );
+    }
+
+    if (
+      lane.allowEscalationOnlyFallback !== undefined &&
+      typeof lane.allowEscalationOnlyFallback !== "boolean"
+    ) {
+      throw new Error(
+        `Lane "${lane.id}" allowEscalationOnlyFallback must be a boolean, got: ${JSON.stringify(lane.allowEscalationOnlyFallback)}`,
+      );
+    }
+
+    if (lane.fallbackLane !== undefined) {
+      if (typeof lane.fallbackLane !== "string" || lane.fallbackLane.trim().length === 0) {
+        throw new Error(`Lane "${lane.id}" fallbackLane must be a non-empty string`);
+      }
+      if (!claimableIds.has(lane.fallbackLane)) {
+        throw new Error(
+          `Lane "${lane.id}" fallbackLane "${lane.fallbackLane}" must name a configured claimable lane`,
+        );
+      }
+      if (lane.fallbackLane === lane.id) {
+        throw new Error(
+          `Lane fallback cycle detected: ${lane.id} -> ${lane.fallbackLane} (lane "${lane.id}" fallbackLane must not equal its own lane id)`,
+        );
+      }
+      if (lane.fallbackPolicy !== "fallback") {
+        throw new Error(
+          `Lane "${lane.id}" may only set fallbackLane when fallbackPolicy is "fallback"`,
+        );
+      }
+    }
+
+    if (lane.fallbackPolicy === "fallback" && lane.fallbackLane === undefined) {
+      throw new Error(`Lane "${lane.id}" with fallbackPolicy "fallback" requires a fallbackLane`);
+    }
+
+    if (lane.fallbackPolicy === "backlog" && !hasBacklogLane) {
+      throw new Error(
+        `Lane "${lane.id}" with fallbackPolicy "backlog" requires a configured non-claimable lane`,
+      );
+    }
+  }
+
+  // A fallback chain must terminate: a cycle has no destination, so reject it.
+  const fallbackTargets = new Map<string, string>();
+  for (const lane of config.lanes) {
+    if (lane.fallbackPolicy === "fallback" && lane.fallbackLane) {
+      fallbackTargets.set(lane.id, lane.fallbackLane);
+    }
+  }
+
+  for (const start of fallbackTargets.keys()) {
+    const path: string[] = [start];
+    const seen = new Map<string, number>([[start, 0]]);
+    let current = start;
+    while (true) {
+      const next = fallbackTargets.get(current);
+      if (next === undefined) break;
+      const firstSeenAt = seen.get(next);
+      if (firstSeenAt !== undefined) {
+        const chain = [...path.slice(firstSeenAt), next].join(" -> ");
+        throw new Error(`Lane fallback cycle detected: ${chain}`);
+      }
+      seen.set(next, path.length);
+      path.push(next);
+      current = next;
     }
   }
 }

@@ -37,6 +37,15 @@ function normalizeHexColor(color: string): string {
   return color.startsWith("#") ? color : `#${color}`;
 }
 
+function laneEvidenceText(evidence: NonNullable<Issue["laneRouting"]>["lastEvidence"]): string {
+  if (!evidence) return "none";
+  if (evidence.source === "config") return `config (${evidence.detail ?? "disabled"})`;
+  const stale = evidence.stale ? ", stale" : "";
+  const agent = evidence.agentName ? ` by ${evidence.agentName}` : "";
+  const at = evidence.observedAt ? ` at ${evidence.observedAt}` : "";
+  return `signal ${evidence.state ?? "unknown"}${agent}${at}${stale}`;
+}
+
 export function IssueCard({ issue, lanes, isDragging, onIssueUpdate }: IssueCardProps) {
   const {
     attributes,
@@ -74,6 +83,14 @@ export function IssueCard({ issue, lanes, isDragging, onIssueUpdate }: IssueCard
   const ownerLabel = getOwnerFromLabels(issue.labels);
   const priorityLabel = getPriorityFromLabels(issue.labels);
   const agentName = agentLabel?.replace(AGENT_PREFIX, "");
+  const laneRouting = issue.laneRouting ?? null;
+  const configuredLane = laneRouting?.configuredLane ?? issue.currentLane;
+  const laneRoutingChanged = Boolean(
+    laneRouting &&
+      (laneRouting.state !== "available" ||
+        laneRouting.held ||
+        laneRouting.effectiveLane !== laneRouting.configuredLane),
+  );
 
   // Fetch available agents on mount (once)
   const fetchAgents = useCallback(async () => {
@@ -642,8 +659,8 @@ export function IssueCard({ issue, lanes, isDragging, onIssueUpdate }: IssueCard
             >
               Un-routable: {issue.unroutableLane.rawId}
             </span>
-          ) : issue.currentLane && lanes ? (() => {
-            const laneConfig = lanes.find((l) => l.id === issue.currentLane);
+          ) : configuredLane && lanes ? (() => {
+            const laneConfig = lanes.find((l) => l.id === configuredLane);
             if (laneConfig) {
               const rawColor = laneConfig.color ?? "#6b7280";
               const hex = normalizeHexColor(rawColor).slice(1);
@@ -665,12 +682,25 @@ export function IssueCard({ issue, lanes, isDragging, onIssueUpdate }: IssueCard
             return (
               <span
                 className="px-1.5 py-0.5 text-xs rounded bg-gray-200 text-gray-600"
-                title={`Unknown lane: ${issue.currentLane} (not configured)`}
+                title={`Unknown lane: ${configuredLane} (not configured)`}
               >
-                Unknown: {issue.currentLane}
+                Unknown: {configuredLane}
               </span>
             );
           })() : null}
+          {laneRouting && laneRoutingChanged && !issue.unroutableLane && (
+            <span
+              className={`px-1.5 py-0.5 text-xs rounded ${
+                laneRouting.held ? "bg-amber-100 text-amber-700" : "bg-blue-100 text-blue-700"
+              }`}
+              data-testid="lane-routing-badge"
+              title={`${laneRouting.reason}; effective destination ${laneRouting.effectiveLane ?? "none"}; affected ${laneRouting.affectedCount}; last evidence ${laneEvidenceText(laneRouting.lastEvidence)}`}
+            >
+              {laneRouting.held
+                ? `Held: ${laneRouting.configuredLane ?? "none"}`
+                : `${laneRouting.configuredLane ?? "none"} → ${laneRouting.effectiveLane ?? "none"}`}
+            </span>
+          )}
           {issue.linkedPrNeedsFollowup && (
             <a
               href={issue.linkedPrUrl ?? issue.url}
@@ -695,7 +725,17 @@ export function IssueCard({ issue, lanes, isDragging, onIssueUpdate }: IssueCard
           const notReadyReason = issue.notReadyReason && !isSupersededGroomReason(issue.nextGroomingAction, "notReadyReason") ? issue.notReadyReason : null;
           const blockedReason = issue.blockedReason && !isSupersededGroomReason(issue.nextGroomingAction, "blockedReason") ? issue.blockedReason : null;
           const needsInfoReason = issue.needsInfoReason && !isSupersededGroomReason(issue.nextGroomingAction, "needsInfoReason") ? issue.needsInfoReason : null;
-          return notReadyReason || blockedReason || issue.dependencyBlockReason || issue.admissionWithheldReason || needsInfoReason || issue.groomingSummary ? (
+          const routingReason = laneRouting && laneRoutingChanged ? (
+            <div className="flex items-start gap-1 text-xs text-amber-700" data-testid="lane-routing-reason">
+              <AlertTriangle className="h-3 w-3 mt-0.5 shrink-0" />
+              <span>
+                Lane {laneRouting.configuredLane ?? "none"} → {laneRouting.effectiveLane ?? "none"} ({laneRouting.state}, policy{" "}
+                {laneRouting.policy}; affected {laneRouting.affectedCount}; last evidence {laneEvidenceText(laneRouting.lastEvidence)}):{" "}
+                {laneRouting.reason}
+              </span>
+            </div>
+          ) : null;
+          return notReadyReason || blockedReason || issue.dependencyBlockReason || issue.admissionWithheldReason || needsInfoReason || issue.groomingSummary || routingReason ? (
             <div className="mt-2 space-y-1">
               {notReadyReason && (
                 <div className="flex items-start gap-1 text-xs text-amber-700" data-testid="not-ready-reason">
@@ -721,6 +761,7 @@ export function IssueCard({ issue, lanes, isDragging, onIssueUpdate }: IssueCard
                   <span>{issue.admissionWithheldReason}</span>
                 </div>
               )}
+              {routingReason}
               {needsInfoReason && (
                 <div className="flex items-start gap-1 text-xs text-blue-700" data-testid="needs-info-reason">
                   <Info className="h-3 w-3 mt-0.5 shrink-0" />
