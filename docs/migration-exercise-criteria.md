@@ -18,12 +18,22 @@ omission.
 A migration does **not** need a production-copy exercise when every statement
 in its `migration.sql` is one of:
 
-- creates a new table, index, type, or constraint;
+- creates a new table, type, or sequence — including that table's own indexes,
+  constraints, and foreign keys: the table is new and empty, so nothing it
+  declares validates a pre-existing row;
 - adds a new enum value (`ALTER TYPE ... ADD VALUE`);
 - adds a column that leaves every pre-existing row in its **unrecorded** state:
   nullable (implicitly `NULL`), or `NOT NULL` with a default that records the
   absence of history rather than a fact about it (empty array, `0`, `false`, an
-  `UNKNOWN` sentinel).
+  `UNKNOWN` sentinel);
+- creates a new **non-unique** index: an index never rejects a row, so it
+  cannot fail on the shape of existing data;
+- adds a unique index, foreign key, or check constraint whose **only** subject
+  is a column this same migration adds as **nullable** — every pre-existing row
+  holds `NULL`, which a unique index counts as distinct, a foreign key ignores,
+  and a value check passes as unknown. A check whose predicate is a `NOT NULL`
+  test is the exception: it fails on that `NULL`, so it is a `NOT NULL`
+  constraint in disguise and does not qualify.
 
 and the migration never:
 
@@ -32,22 +42,41 @@ and the migration never:
 - rewrites existing rows (`UPDATE`, `DELETE`, or a back-fill of a meaningful
   value into rows that predate the migration).
 
+Anything else does not qualify. The important case is the **data-dependent**
+addition: a unique index, primary key, foreign key, check or exclusion
+constraint, or `NOT NULL` that inspects pre-existing row values. It does not
+qualify wherever it lands — on an existing column; on a column this migration
+adds `NOT NULL` with a default, because every pre-existing row then carries
+that one value; or, for `NOT NULL`, without a default at all. The next section
+explains why an empty database cannot prove these safe.
+
 ## Why the criterion is sufficient
 
 The exercise proves four things about a migration running on real rows: the
 migration's objects land, pre-existing rows survive with their values intact,
 nothing is back-filled, and the table keeps every structure the migration does
-not own. A purely additive migration rewrites no row, so "rows survive with
+not own. A row-independent migration rewrites no row, so "rows survive with
 their values intact" and "nothing is back-filled" are vacuously true, and the
-structure it owns is the structure it just added. The one thing an additive
-migration still has to prove — that its DDL is valid — the empty-database deploy
-step at the top of the same job already proves, against every migration in the
-set.
+structure it owns is the structure it just added. What remains to prove is that
+the migration's DDL is valid — and the empty-database deploy step at the top of
+the same job proves exactly that, against every migration in the set.
 
-The exercise earns its cost only for migrations that **touch existing data**:
-those that drop or retype a column, relax a constraint, or rewrite rows. Those
-are exactly the migrations the criterion excludes, and they are the ones the
-harness exercises.
+That is also the boundary of what the empty-database deploy proves. An empty
+database has no rows: it proves a migration's DDL is *valid* — the statements
+parse, the types resolve, the objects can be created — but it proves nothing
+about *compatibility with existing rows*. A unique index, primary key, foreign
+key, check constraint, or `NOT NULL` inspects the rows it is applied to. The
+same DDL succeeds on an empty table and fails on a production instance whose
+rows carry duplicate values, orphan references, values that break the check, or
+`NULL`s the constraint forbids — passing CI and then blocking the production
+deploy. Only the production-copy exercise runs a migration against rows that
+could violate it, which is why the exemption stops at additions that cannot
+depend on a row's value.
+
+The exercise earns its cost for migrations that **touch or validate existing
+data**: those that drop or retype a column, relax a constraint, rewrite rows,
+or add an object that validates pre-existing row values. Those are exactly the
+migrations the criterion excludes, and they are the ones the harness exercises.
 
 A `NOT NULL` column whose default stamps a value that is *not* an absence marker
 (for example `CURRENT_TIMESTAMP`) is a gray area: it hands every legacy row a
@@ -59,16 +88,17 @@ this document and are recorded below rather than re-exercised.
 
 Classify the migration at review time by reading its `migration.sql`:
 
-- **Qualifies** (additive-only): no exercise is needed. Say so in the PR so the
-  skip is visible; nothing else is required.
-- **Does not qualify**: add an exercise. Write a seed script (production-shaped
-  rows for the target table), a revert script (drop the migration's objects and
-  its `_prisma_migrations` record), and a verification script (the migration's
-  guarantees), then add one `migration-copy-exercise.sh` invocation to the
-  `database-migrations` job. Where the migration must run for the first time
-  only after the seeds and a structure snapshot are in place, mark it applied
-  with `--resolve-marker`; the script header documents the ordering constraint
-  that places on later migrations.
+- **Qualifies** (row-independent): no exercise is needed. Say so in the PR so
+  the skip is visible; nothing else is required.
+- **Does not qualify** (touches or validates existing data): add an exercise.
+  Write a seed script (production-shaped rows for the target table), a revert
+  script (drop the migration's objects and its `_prisma_migrations` record),
+  and a verification script (the migration's guarantees), then add one
+  `migration-copy-exercise.sh` invocation to the `database-migrations` job.
+  Where the migration must run for the first time only after the seeds and a
+  structure snapshot are in place, mark it applied with `--resolve-marker`; the
+  script header documents the ordering constraint that places on later
+  migrations.
 
 The empty-database deploy step keeps proving the DDL of every migration,
 qualifying or not.
@@ -98,17 +128,18 @@ The job's first steps run each migration's DDL against an empty database and
 assert its structural outcome:
 
 - `20260824000000_repair_current_lane_indexes` — `verify-current-lane-indexes.sql`
-  (the companion `20260104090836_add_current_lane_index` marker and the
-  production-compatibility step seed its applied record).
+  (two non-unique indexes; the companion `20260104090836_add_current_lane_index`
+  marker and the production-compatibility step seed its applied record).
 - `20261213000000_add_audit_undo_receipt_index` —
-  `verify-audit-undo-receipt-index.sql`.
+  `verify-audit-undo-receipt-index.sql` (a non-unique index, so row-independent
+  under the criterion).
 - `20261213000000_reconcile_lane_guard_defaults` —
   `verify-reconcile-lane-guard-defaults-migration.sql`. This migration is
   **not** additive (it drops four drifted defaults), but the drops are
   metadata-only and cannot fail on data shape, so the empty database is the
   right place to prove them.
 
-### Additive-only, no exercise needed (recent)
+### Row-independent, no exercise needed (recent)
 
 These recent migrations qualify under the criterion and ship without an
 exercise:
@@ -128,15 +159,19 @@ exercise:
 ### Pre-pattern cohort
 
 The migrations that are neither exercised by the harness, nor
-empty-database-verified, nor among the recent additive skips above split into
-two groups.
+empty-database-verified, nor among the recent row-independent skips above
+split into two groups.
 
-**Additive-only (the large majority).** Each creates new tables, indexes,
-types, or constraints, adds columns, or adds enum values, and none drops,
-retypes, or rewrites an existing object or row. They qualify under the
-criterion. Most predate the per-migration exercise discipline; the
-empty-database deploy step already proves their DDL, and for an additive-only
-migration the exercise's row-survival guarantee is vacuous.
+**Row-independent (the large majority).** Each creates new tables, types, or
+enum values, adds columns, or adds non-unique indexes, and none drops, retypes,
+or rewrites an existing object or row. The few that add a unique index or
+foreign key do so either inside a new table's creation or on a column the same
+migration adds as nullable (`20261014000000_capacity_handoff_recovery` on
+`Lease.claimToken`, `20261024000000_agent_run_pr_fix_round_link` on
+`AgentRun.prFixQueueItemId`), so none validates a pre-existing row value. They
+qualify under the criterion. Most predate the per-migration exercise discipline;
+the empty-database deploy step already proves their DDL, and for a
+row-independent migration the exercise's row-survival guarantee is vacuous.
 
 **Non-additive, no exercise (seven).** These migrations are **not** additive:
 `20260516010000_reconcile_lane_classification` (drops columns and a table),
