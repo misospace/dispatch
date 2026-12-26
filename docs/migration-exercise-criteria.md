@@ -29,11 +29,16 @@ in its `migration.sql` is one of:
 - creates a new **non-unique** index: an index never rejects a row, so it
   cannot fail on the shape of existing data;
 - adds a unique index, foreign key, or check constraint whose **only** subject
-  is a column this same migration adds as **nullable** — every pre-existing row
-  holds `NULL`, which a unique index counts as distinct, a foreign key ignores,
-  and a value check passes as unknown. A check whose predicate is a `NOT NULL`
-  test is the exception: it fails on that `NULL`, so it is a `NOT NULL`
-  constraint in disguise and does not qualify.
+  is a column this same migration adds as **nullable**, in a form that
+  demonstrably accepts `NULL` for every pre-existing row: an ordinary
+  (`NULLS DISTINCT`) unique index, which counts `NULL` as distinct; a foreign
+  key, which ignores `NULL`; or a check whose predicate is a bare value test on
+  the column (`col ~ '…'`, `col > 5`), which evaluates to unknown — and so
+  passes — for `NULL`. Forms that do **not** qualify even with a nullable
+  subject: a `NULLS NOT DISTINCT` unique index, which treats the pre-existing
+  `NULL`s as duplicates; and any check predicate that can evaluate to `FALSE`
+  for `NULL` — a `NOT NULL` test, or a wrapper such as `COALESCE(col, 0) > 0`,
+  rejects every pre-existing row.
 
 and the migration never:
 
