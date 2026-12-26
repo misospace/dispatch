@@ -26,8 +26,20 @@ in its `migration.sql` is one of:
   nullable (implicitly `NULL`), or `NOT NULL` with a default that records the
   absence of history rather than a fact about it (empty array, `0`, `false`, an
   `UNKNOWN` sentinel);
-- creates a new **non-unique** index: an index never rejects a row, so it
-  cannot fail on the shape of existing data;
+- creates a new **non-unique** index that cannot fail while evaluating the
+  rows it is built on: every indexed expression is a bare column reference
+  (the `ASC`/`DESC`/`NULLS FIRST`/`NULLS LAST` modifiers and `INCLUDE` payload
+  columns never evaluate a value), and any `WHERE` predicate is a bare value
+  test on a column (`col > 5`, `col ~ '…'`, `col IS NOT NULL`), which
+  evaluates to true, false, or unknown for every row without erroring. An
+  index never rejects a row, but rejection is not the only way a build fails —
+  the build evaluates its expressions and predicate against every existing
+  row, so an expression with a function, operator, cast, or arithmetic can
+  error on a row even in a non-unique index: `(1 / col)` fails on a row whose
+  `col` is `0`, `(col::numeric)` on a row that is not numeric — succeeding on
+  an empty table, failing on a populated one. Such an expression index, and a
+  partial index whose predicate contains anything beyond a bare value test, do
+  not qualify and need an exercise;
 - adds a unique index, foreign key, or check constraint whose **only** subject
   is a column this same migration adds as **nullable**, in a form that
   demonstrably accepts `NULL` for every pre-existing row: an ordinary
@@ -49,11 +61,13 @@ and the migration never:
 
 Anything else does not qualify. The important case is the **data-dependent**
 addition: a unique index, primary key, foreign key, check or exclusion
-constraint, or `NOT NULL` that inspects pre-existing row values. It does not
-qualify wherever it lands — on an existing column; on a column this migration
-adds `NOT NULL` with a default, because every pre-existing row then carries
-that one value; or, for `NOT NULL`, without a default at all. The next section
-explains why an empty database cannot prove these safe.
+constraint, or `NOT NULL` that inspects pre-existing row values, or an index
+whose expression or predicate evaluates a function, operator, cast, or
+arithmetic against them. It does not qualify wherever it lands — on an
+existing column; on a column this migration adds `NOT NULL` with a default,
+because every pre-existing row then carries that one value; or, for
+`NOT NULL`, without a default at all. The next section explains why an empty
+database cannot prove these safe.
 
 ## Why the criterion is sufficient
 
@@ -70,13 +84,14 @@ That is also the boundary of what the empty-database deploy proves. An empty
 database has no rows: it proves a migration's DDL is *valid* — the statements
 parse, the types resolve, the objects can be created — but it proves nothing
 about *compatibility with existing rows*. A unique index, primary key, foreign
-key, check constraint, or `NOT NULL` inspects the rows it is applied to. The
-same DDL succeeds on an empty table and fails on a production instance whose
-rows carry duplicate values, orphan references, values that break the check, or
-`NULL`s the constraint forbids — passing CI and then blocking the production
-deploy. Only the production-copy exercise runs a migration against rows that
-could violate it, which is why the exemption stops at additions that cannot
-depend on a row's value.
+key, check constraint, or `NOT NULL` inspects the rows it is applied to, and
+an index build evaluates its expressions and predicate against them. The same
+DDL succeeds on an empty table and fails on a production instance whose rows
+carry duplicate values, orphan references, values that break the check,
+`NULL`s the constraint forbids, or a zero that makes `(1 / col)` error —
+passing CI and then blocking the production deploy. Only the production-copy
+exercise runs a migration against rows that could violate it, which is why the
+exemption stops at additions that cannot depend on a row's value.
 
 The exercise earns its cost for migrations that **touch or validate existing
 data**: those that drop or retype a column, relax a constraint, rewrite rows,
@@ -168,10 +183,12 @@ empty-database-verified, nor among the recent row-independent skips above
 split into two groups.
 
 **Row-independent (the large majority).** Each creates new tables, types, or
-enum values, adds columns, or adds non-unique indexes, and none drops, retypes,
-or rewrites an existing object or row. The few that add a unique index or
-foreign key do so either inside a new table's creation or on a column the same
-migration adds as nullable (`20261014000000_capacity_handoff_recovery` on
+enum values, adds columns, or adds non-unique indexes (every one a plain
+column reference — no migration in the repository uses an expression or
+partial index), and none drops, retypes, or rewrites an existing object or
+row. The few that add a unique index or foreign key do so either inside a new
+table's creation or on a column the same migration adds as nullable
+(`20261014000000_capacity_handoff_recovery` on
 `Lease.claimToken`, `20261024000000_agent_run_pr_fix_round_link` on
 `AgentRun.prFixQueueItemId`), so none validates a pre-existing row value. They
 qualify under the criterion. Most predate the per-migration exercise discipline;
