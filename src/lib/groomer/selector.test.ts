@@ -17,6 +17,9 @@ const { mocks } = vi.hoisted(() => ({
   mocks: {
     issueFindMany: vi.fn(),
     groomingRunFindMany: vi.fn(),
+    laneConsumerSignalFindMany: vi.fn(),
+    leaseFindMany: vi.fn(),
+    agentWorkFindMany: vi.fn(),
   },
 }));
 
@@ -24,6 +27,9 @@ vi.mock("@/lib/prisma", () => ({
   prisma: {
     issue: { findMany: mocks.issueFindMany },
     groomingRun: { findMany: mocks.groomingRunFindMany },
+    laneConsumerSignal: { findMany: mocks.laneConsumerSignalFindMany },
+    lease: { findMany: mocks.leaseFindMany },
+    agentWork: { findMany: mocks.agentWorkFindMany },
   },
 }));
 
@@ -32,6 +38,9 @@ describe("selectGroomingCandidate", () => {
     vi.clearAllMocks();
     delete process.env.DISPATCH_EXCLUDED_LABELS;
     mocks.issueFindMany.mockResolvedValue([]);
+    mocks.laneConsumerSignalFindMany.mockResolvedValue([]);
+    mocks.leaseFindMany.mockResolvedValue([]);
+    mocks.agentWorkFindMany.mockResolvedValue([]);
   });
 
   it("returns null when no issues exist", async () => {
@@ -885,6 +894,87 @@ describe("selectGroomingCandidate", () => {
       const result = await selectGroomingCandidate();
 
       expect(result?.number).toBe(20);
+    });
+  });
+
+  describe("lane-availability backlog routing (#1955)", () => {
+    beforeEach(() => {
+      setLaneConfig({
+        lanes: [
+          { id: "local", title: "Local", claimable: true, role: "default" },
+          {
+            id: "frontier",
+            title: "Frontier",
+            claimable: true,
+            availability: "disabled",
+            fallbackPolicy: "backlog",
+          },
+          { id: "backlog", title: "Backlog", claimable: false },
+        ],
+      });
+    });
+
+    afterEach(() => {
+      resetLaneConfig();
+    });
+
+    it("treats a fully classified ready issue on a backlog-policy lane as a backlog candidate", async () => {
+      mocks.issueFindMany.mockResolvedValue([
+        {
+          id: "issue-1",
+          number: 1,
+          title: "Ready on disabled lane",
+          url: "https://github.com/org/repo/issues/1",
+          labels: ["status/ready", "priority/p1", "agent/alice"],
+          currentLane: "frontier",
+          blockedReason: null,
+          groomedIssueFingerprint: "fp",
+          groomingStaleAt: null,
+          repository: { fullName: "org/repo" },
+        },
+      ]);
+
+      const result = await selectGroomingCandidate();
+
+      expect(result).not.toBeNull();
+      expect(result!.number).toBe(1);
+      expect(result!.selectionReason).toBe("classification");
+    });
+
+    it("does not treat a wait-policy held issue as a backlog candidate", async () => {
+      setLaneConfig({
+        lanes: [
+          { id: "local", title: "Local", claimable: true, role: "default" },
+          {
+            id: "frontier",
+            title: "Frontier",
+            claimable: true,
+            availability: "disabled",
+            fallbackPolicy: "wait",
+          },
+          { id: "backlog", title: "Backlog", claimable: false },
+        ],
+      });
+      mocks.issueFindMany.mockResolvedValue([
+        {
+          id: "issue-1",
+          number: 1,
+          title: "Ready on disabled lane",
+          url: "https://github.com/org/repo/issues/1",
+          labels: ["status/ready", "priority/p1", "agent/alice"],
+          currentLane: "frontier",
+          blockedReason: null,
+          groomedIssueFingerprint: "fp",
+          groomingStaleAt: null,
+          repository: { fullName: "org/repo" },
+        },
+      ]);
+
+      const result = await selectGroomingCandidate();
+
+      // A fully classified, fresh, claimed issue on a wait-held lane has no
+      // grooming trigger: it is not backlog-routed and not a triage gap.
+      expect(result).toBeNull();
     });
   });
 });

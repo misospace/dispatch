@@ -168,6 +168,48 @@ describe("fetchAgentQueueData lane availability routing (#1955)", () => {
     expect(result.withheldQueue[0].laneRouting?.reason).toContain("grooming");
   });
 
+  it("keeps a backlog-routed item visible to a poll scoped to its configured source lane", async () => {
+    configureFrontier({ fallbackPolicy: "backlog", fallbackLane: undefined });
+    mocks.issueFindMany.mockResolvedValue([issue(1, "frontier")]);
+
+    const result = await fetchAgentQueueData(params("frontier"));
+
+    expect(result.rankedQueue).toEqual([]);
+    expect(result.withheldQueue).toHaveLength(1);
+    expect(result.withheldQueue[0]).toMatchObject({
+      number: 1,
+      claimable: false,
+      configuredLane: "frontier",
+      laneRouting: {
+        configuredLane: "frontier",
+        effectiveLane: "backlog",
+        policy: "backlog",
+        held: true,
+      },
+    });
+  });
+
+  it("keeps a wait-held item visible to a poll scoped to its configured source lane", async () => {
+    configureFrontier({ fallbackPolicy: "wait", fallbackLane: undefined });
+    mocks.issueFindMany.mockResolvedValue([issue(1, "frontier")]);
+
+    const result = await fetchAgentQueueData(params("frontier"));
+
+    expect(result.rankedQueue).toEqual([]);
+    expect(result.withheldQueue).toHaveLength(1);
+    expect(result.withheldQueue[0]).toMatchObject({
+      number: 1,
+      claimable: false,
+      configuredLane: "frontier",
+      laneRouting: {
+        configuredLane: "frontier",
+        effectiveLane: "frontier",
+        policy: "wait",
+        held: true,
+      },
+    });
+  });
+
   it("never moves an issue with a live writer", async () => {
     configureFrontier();
     mocks.issueFindMany.mockResolvedValue([issue(1, "frontier")]);

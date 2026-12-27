@@ -606,7 +606,12 @@ function normalizeSignalRow(row: unknown): LaneSignal | null {
 }
 
 /**
- * Load the persisted consumer signals.
+ * Load the persisted consumer signals for the configured lanes.
+ *
+ * Every configured lane's latest signal per agent is loaded — no global row
+ * cap — so a lane's still-fresh unavailable signal is never pushed past a
+ * truncation limit by unrelated lanes' reporting volume. Signals for
+ * unconfigured lanes are ignored by the derivation anyway.
  *
  * Fails closed: a client without the delegate, a missing table (Prisma
  * P2021), or any read error yields no evidence at all, which keeps the
@@ -621,12 +626,14 @@ export async function loadLaneConsumerSignals(
   )?.laneConsumerSignal?.findMany;
   if (typeof delegate !== "function") return [];
 
+  const laneIds = getConfiguredLanes().map((lane) => lane.id);
+
   try {
     const rows = await (
       client as { laneConsumerSignal: { findMany: (args: unknown) => Promise<unknown> } }
     ).laneConsumerSignal.findMany({
+      where: { lane: { in: laneIds } },
       orderBy: { observedAt: "desc" },
-      take: 1000,
     });
     if (!Array.isArray(rows)) return [];
     const signals: LaneSignal[] = [];

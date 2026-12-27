@@ -13,6 +13,7 @@ import {
   getQueueAdmissionMode,
   loadAdmissionRuns,
 } from "@/lib/queue-admission";
+import { getLaneRoutingContext } from "@/lib/lane-routing";
 import { isFreshnessTrackedStatus } from "./freshness";
 
 /**
@@ -165,6 +166,17 @@ export async function selectGroomingCandidate(
     orderBy: { number: "asc" },
   });
 
+  // Lane-availability routing (#1955): a lane whose fallback policy is
+  // "backlog" returns unclaimed work to the backlog lane for grooming. The
+  // stored lane and labels are unchanged, so the groomer must read the routing
+  // decision to treat those issues as backlog candidates.
+  const routing = await getLaneRoutingContext(
+    issues.map((issue) => ({ id: issue.id, currentLane: issue.currentLane, state: "open" })),
+    { client: prisma },
+  );
+  const backlogLane = getBacklogLane();
+  const routingForIssue = (issueId: string) => routing.decisions.get(issueId) ?? null;
+
   // Pass 1: the facts a candidate's labels and persisted state give directly.
   const scanned = issues.map((issue) => {
     const hasStatus = issue.labels.some((l) => l.startsWith("status/"));
@@ -172,7 +184,14 @@ export async function selectGroomingCandidate(
     const hasAgent = issue.labels.some((l) => l.startsWith("agent/"));
     const hasLane = !!issue.currentLane;
     const isBacklogLaneValue = issue.currentLane ? isBacklogLane(issue.currentLane) : false;
-    const isBacklog = isBacklogLaneValue || issue.labels.includes("status/backlog");
+    const decision = routingForIssue(issue.id);
+    const backlogRouted =
+      decision?.policy === "backlog" &&
+      decision?.held === true &&
+      backlogLane !== undefined &&
+      decision?.effectiveLane === backlogLane.id;
+    const isBacklog =
+      isBacklogLaneValue || issue.labels.includes("status/backlog") || backlogRouted;
     const isUnlabeled = issue.labels.length === 0;
     const isUnexplainedBlocked = issue.labels.includes("status/blocked") && issue.blockedReason == null;
 

@@ -580,10 +580,13 @@ describe("lane-routing loaders", () => {
     expect(signals[0].retryAfter).toBeInstanceOf(Date);
   });
 
-  it("reads the signals newest first and bounded", async () => {
+  it("reads the signals newest first for the configured lanes without a global cap", async () => {
     const findMany = vi.fn().mockResolvedValue([]);
     await loadLaneConsumerSignals({ laneConsumerSignal: { findMany } });
-    expect(findMany).toHaveBeenCalledWith({ orderBy: { observedAt: "desc" }, take: 1000 });
+    expect(findMany).toHaveBeenCalledWith({
+      where: { lane: { in: getConfiguredLanes().map((lane) => lane.id) } },
+      orderBy: { observedAt: "desc" },
+    });
   });
 
   it("never reads heartbeat or run evidence", async () => {

@@ -374,8 +374,14 @@ export function buildAgentQueue(
   // When claimableOnly=false, include all lanes (including backlog/non-claimable)
   const filtered = normalizedLane
     ? actionable.filter((issue) => {
-        // Include issues whose raw lane matches the filter or aliases to it
-        return laneMatchesConfigured(issue.lane?.toLowerCase(), normalizedLane);
+        // Include issues whose effective lane matches the filter or aliases to
+        // it. A held item (wait/backlog policy) keeps its configured source
+        // lane visible to source-lane polls so the hold reason is not lost.
+        if (laneMatchesConfigured(issue.lane?.toLowerCase(), normalizedLane)) return true;
+        if (issue.laneRouting?.held && issue.configuredLane) {
+          return laneMatchesConfigured(issue.configuredLane.toLowerCase(), normalizedLane);
+        }
+        return false;
       })
     : claimableOnly
       ? actionable.filter((issue) => {
