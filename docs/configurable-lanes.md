@@ -327,6 +327,7 @@ Each lane accepts these optional fields:
 | `fallbackPolicy` | `"wait"` \| `"fallback"` \| `"backlog"` | `"wait"` | Policy for unclaimed work when the lane is unavailable. |
 | `fallbackLane` | string | none | Destination lane for `"fallback"`. It must be a configured claimable lane and must not equal the source lane. |
 | `allowEscalationOnlyFallback` | boolean | `false` | Explicit authorization to move escalation-only work from an escalation-role source lane to a non-escalation fallback lane. |
+| `consumers` | `string[]` | none | Operator-declared consumer allowlist for availability signals, and the fail-closed activation of worker-reported availability. Bound worker credentials may report only lanes that list the agent (case-insensitive); reports for other lanes, and for lanes with no declaration, are refused with `403`. On a declared lane, only listed members' reports count as availability evidence. Maintainer credentials bypass the allowlist. |
 
 Dispatch rejects invalid targets and fallback cycles at startup. A `"fallback"` policy requires `fallbackLane`. A `"backlog"` policy requires a configured non-claimable lane. A lane may only set `fallbackLane` when its policy is `"fallback"`.
 
@@ -377,6 +378,8 @@ One available consumer keeps a shared lane served, even when another consumer re
 
 A compatible worker can report lane availability through `POST /api/agents/{agentName}/lane-signal`. The route is worker-tier and identity-scoped. A bound worker credential can report only for its own agent. The legacy unbound worker token is refused with `403`. Maintainer credentials can report for any agent. The route accepts one signal object or a `signals` array of 1 to 32 objects.
 
+Lane membership is part of the same boundary, and it is fail-closed. A bound worker credential may report only lanes that declare it as a consumer: a report for a lane that lists other agents, or for a lane with no `consumers` declaration at all, is refused with `403` and writes nothing. Worker-reported availability for a lane is therefore operator-activated by declaring its `consumers`, and a denial is recorded as a best-effort `lane_membership_denied` audit row. On a declared lane, only listed members' reports count as availability evidence, whoever wrote them. An undeclared lane accepts no worker report, so the only evidence it can carry is operator-authored. Maintainer credentials bypass the allowlist and may report for any agent and lane.
+
 ```json
 {
   "lane": "frontier",
@@ -421,6 +424,7 @@ The value must be a valid JSON string matching the `LaneConfigSet` interface. Di
 - At least one claimable lane is required
 - Aliases must point to configured lane IDs
 - Availability, fallback policy, fallback target, and fallback cycle rules must pass validation
+- A declared `consumers` allowlist must be a non-empty array of non-empty agent names
 
 If `DISPATCH_LANE_CONFIG_JSON` is not set, Dispatch uses the [default lane setup](#default-lane-setup).
 

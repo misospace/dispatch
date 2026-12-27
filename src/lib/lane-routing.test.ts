@@ -196,6 +196,56 @@ describe("lane-routing availability derivation", () => {
     expect(availability.reason).toContain("model quota free");
   });
 
+  it("ignores signals from agents outside a lane's declared consumer allowlist", () => {
+    configureLanes([
+      { id: "local", title: "Local", claimable: true, role: "default", consumers: ["alpha"] },
+      { id: "backlog", title: "Backlog", claimable: false },
+    ]);
+    const availability = deriveLaneAvailability(getLaneById("local")!, [
+      makeSignal("local", "bravo", "unavailable"),
+    ], NOW);
+    expect(availability.state).toBe("available");
+    expect(availability.reason).toContain("no availability signal");
+    expect(availability.lastEvidence).toBeNull();
+  });
+
+  it("counts a declared consumer's unavailable report on a restricted lane", () => {
+    configureLanes([
+      { id: "local", title: "Local", claimable: true, role: "default", consumers: ["alpha"] },
+      { id: "backlog", title: "Backlog", claimable: false },
+    ]);
+    const availability = deriveLaneAvailability(getLaneById("local")!, [
+      makeSignal("local", "bravo", "available"),
+      makeSignal("local", "alpha", "unavailable"),
+    ], NOW);
+    expect(availability.state).toBe("unserved");
+  });
+
+  it("matches consumer membership case-insensitively", () => {
+    configureLanes([
+      { id: "local", title: "Local", claimable: true, role: "default", consumers: ["ALPHA"] },
+      { id: "backlog", title: "Backlog", claimable: false },
+    ]);
+    const availability = deriveLaneAvailability(getLaneById("local")!, [
+      makeSignal("local", "alpha", "unavailable"),
+    ], NOW);
+    expect(availability.state).toBe("unserved");
+  });
+
+  it("treats a restricted lane whose only signals are stale non-member reports as evidence-free", () => {
+    configureLanes([
+      { id: "local", title: "Local", claimable: true, role: "default", consumers: ["alpha"] },
+      { id: "backlog", title: "Backlog", claimable: false },
+    ]);
+    const availability = deriveLaneAvailability(getLaneById("local")!, [
+      makeSignal("local", "bravo", "unavailable", {
+        observedAt: new Date("2026-12-25T11:00:00.000Z"),
+      }),
+    ], NOW);
+    expect(availability.state).toBe("available");
+    expect(availability.lastEvidence).toBeNull();
+  });
+
   it("derives availability for every configured lane", () => {
     const availability = deriveAllLaneAvailability(
       [makeSignal("local", "alpha", "available")],

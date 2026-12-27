@@ -12,6 +12,8 @@ import {
   isBacklogLane,
   isClaimableLane,
   isValidLane,
+  laneAcceptsConsumer,
+  laneDeclaresConsumer,
   resetLaneConfig,
   resolveLaneId,
   isKnownOrAliasedLane,
@@ -245,6 +247,97 @@ describe("lane-config custom config", () => {
     expect(lane?.description).toBe("A custom lane");
     expect(lane?.color).toBe("#ff0000");
     expect(lane?.defaultAgent).toBe("custom-agent");
+  });
+});
+
+describe("lane-config consumer allowlist", () => {
+  beforeEach(() => resetLaneConfig());
+
+  it("accepts a declared consumers allowlist", () => {
+    setLaneConfig({
+      lanes: [
+        { id: "local", title: "Local", claimable: true, consumers: ["alpha", "bravo"] },
+        { id: "backlog", title: "Backlog", claimable: false },
+      ],
+    });
+    expect(getLaneById("local")?.consumers).toEqual(["alpha", "bravo"]);
+  });
+
+  it("rejects an empty consumers array", () => {
+    expect(() =>
+      setLaneConfig({
+        lanes: [
+          { id: "local", title: "Local", claimable: true, consumers: [] },
+          { id: "backlog", title: "Backlog", claimable: false },
+        ],
+      }),
+    ).toThrow("consumers must be a non-empty array");
+  });
+
+  it("rejects a non-array consumers value", () => {
+    expect(() =>
+      setLaneConfig({
+        lanes: [
+          { id: "local", title: "Local", claimable: true, consumers: "alpha" as unknown as string[] },
+          { id: "backlog", title: "Backlog", claimable: false },
+        ],
+      }),
+    ).toThrow("consumers must be a non-empty array");
+  });
+
+  it("rejects empty consumers entries", () => {
+    expect(() =>
+      setLaneConfig({
+        lanes: [
+          { id: "local", title: "Local", claimable: true, consumers: ["alpha", "  "] },
+          { id: "backlog", title: "Backlog", claimable: false },
+        ],
+      }),
+    ).toThrow("consumers must contain only non-empty agent names");
+  });
+
+  it("rejects non-string consumers entries", () => {
+    expect(() =>
+      setLaneConfig({
+        lanes: [
+          { id: "local", title: "Local", claimable: true, consumers: [123 as unknown as string] },
+          { id: "backlog", title: "Backlog", claimable: false },
+        ],
+      }),
+    ).toThrow("consumers must contain only non-empty agent names");
+  });
+
+  it("counts every report on an undeclared lane but refuses worker writes there", () => {
+    setLaneConfig({
+      lanes: [
+        { id: "local", title: "Local", claimable: true },
+        { id: "backlog", title: "Backlog", claimable: false },
+      ],
+    });
+    // Derivation-side: operator-authored evidence on an undeclared lane counts.
+    expect(laneAcceptsConsumer(getLaneById("local"), "any-agent")).toBe(true);
+    // Write-gate side: fail-closed — an undeclared lane declares no consumer.
+    expect(laneDeclaresConsumer("local", "any-agent")).toBe(false);
+  });
+
+  it("restricts a declared lane to its listed agents, case-insensitively", () => {
+    setLaneConfig({
+      lanes: [
+        { id: "local", title: "Local", claimable: true, consumers: ["Alpha"] },
+        { id: "backlog", title: "Backlog", claimable: false },
+      ],
+    });
+    expect(laneDeclaresConsumer("local", "alpha")).toBe(true);
+    expect(laneDeclaresConsumer("local", " ALPHA ")).toBe(true);
+    expect(laneDeclaresConsumer("local", "bravo")).toBe(false);
+    expect(laneDeclaresConsumer("local", "")).toBe(false);
+    expect(laneAcceptsConsumer(getLaneById("local"), "alpha")).toBe(true);
+    expect(laneAcceptsConsumer(getLaneById("local"), "bravo")).toBe(false);
+  });
+
+  it("refuses membership and evidence for an unconfigured lane", () => {
+    expect(laneDeclaresConsumer("nowhere", "alpha")).toBe(false);
+    expect(laneAcceptsConsumer(undefined, "alpha")).toBe(false);
   });
 });
 

@@ -56,6 +56,18 @@ export interface LaneConfig {
    * explicitly set to true.
    */
   allowEscalationOnlyFallback?: boolean;
+  /**
+   * Operator-declared consumer allowlist for availability signals, and the
+   * fail-closed activation of worker-reported availability for the lane.
+   *
+   * When present, only the listed agents (trim/case-insensitive, the same
+   * convention as the worker pools) may report this lane's availability
+   * through bound worker credentials, and only their reports count as
+   * availability evidence. When absent, the lane declares no consumers and
+   * bound-worker reports for it are refused. Maintainer-tier credentials
+   * bypass the allowlist.
+   */
+  consumers?: string[];
 }
 
 /**
@@ -193,6 +205,35 @@ export function getLaneIds(): string[] {
 export function isBacklogLane(id: string): boolean {
   const backlog = getBacklogLane();
   return backlog !== undefined && backlog.id === id;
+}
+
+/**
+ * Whether a signal from `agentName` counts as availability evidence for the
+ * lane (the derivation-side predicate).
+ *
+ * A declared lane counts only its listed agents (trim/case-insensitive, the
+ * same convention as the worker pools), whoever wrote the report. An
+ * undeclared lane counts every report: the write gate refuses bound workers
+ * on such lanes, so only operator-authored evidence can exist there. An
+ * unconfigured lane is refused.
+ */
+export function laneAcceptsConsumer(lane: LaneConfig | undefined, agentName: string): boolean {
+  if (!lane) return false;
+  if (lane.consumers === undefined) return true;
+  const agent = agentName.trim().toLowerCase();
+  if (agent.length === 0) return false;
+  return lane.consumers.some((consumer) => consumer.trim().toLowerCase() === agent);
+}
+
+/**
+ * Whether the lane declares `agentName` as a consumer (the write-gate
+ * predicate, fail-closed): a lane without a `consumers` declaration declares
+ * nobody, so bound-worker availability reports for it are refused.
+ */
+export function laneDeclaresConsumer(laneId: string, agentName: string): boolean {
+  const lane = getLaneById(laneId);
+  if (!lane || lane.consumers === undefined) return false;
+  return laneAcceptsConsumer(lane, agentName);
 }
 
 // ─── Alias / Migration Helpers ────────────────────────────────────────────────
@@ -526,6 +567,21 @@ function validateAvailabilityConfig(config: LaneConfigSet): void {
       throw new Error(
         `Lane "${lane.id}" allowEscalationOnlyFallback must be a boolean, got: ${JSON.stringify(lane.allowEscalationOnlyFallback)}`,
       );
+    }
+
+    if (lane.consumers !== undefined) {
+      if (!Array.isArray(lane.consumers) || lane.consumers.length === 0) {
+        throw new Error(
+          `Lane "${lane.id}" consumers must be a non-empty array of agent names`,
+        );
+      }
+      for (const consumer of lane.consumers) {
+        if (typeof consumer !== "string" || consumer.trim().length === 0) {
+          throw new Error(
+            `Lane "${lane.id}" consumers must contain only non-empty agent names`,
+          );
+        }
+      }
     }
 
     if (lane.fallbackLane !== undefined) {

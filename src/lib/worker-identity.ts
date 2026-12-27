@@ -6,14 +6,15 @@ const UNBOUND_WORKER_MESSAGE =
   'Worker token is not bound to an agent; configure DISPATCH_WORKER_TOKENS as "agent:token" pairs';
 
 /**
- * Best-effort audit row when a worker-tier credential is denied by the
- * identity-scope gate. Throttled per actor so a probing worker cannot
+ * Best-effort audit row when a worker-tier credential is denied by an
+ * identity gate. Throttled per actor so a probing worker cannot
  * write-amplify the audit table, and fully wrapped so a limiter or DB failure
  * can never change the denial. Token values are never recorded.
  */
-async function recordWorkerScopeDenial(
+async function recordWorkerDenial(
   auth: AuthorizedRequest,
-  targetAgent: string,
+  action: string,
+  message: string,
 ): Promise<void> {
   try {
     const actor =
@@ -24,17 +25,17 @@ async function recordWorkerScopeDenial(
     // so every bucket key for this stream follows the same rule as routes.
     const throttleKey = auth.authorized ? auth.throttleKey : "unknown";
     const { checkRateLimit } = await import("./rate-limit");
-    if (!checkRateLimit(`worker_scope_denied:${throttleKey}`, { limit: 10, windowMs: 60_000 }).allowed) {
+    if (!checkRateLimit(`${action}:${throttleKey}`, { limit: 10, windowMs: 60_000 }).allowed) {
       return;
     }
     const { prisma } = await import("./prisma");
     await prisma.auditLog.create({
       data: {
         actor,
-        action: "worker_scope_denied",
+        action,
         repoFullName: "unknown",
         success: false,
-        errorMessage: `worker token bound to ${auth.authorized && auth.type === "bearer" && auth.agentName ? auth.agentName : "no agent"} denied acting for "${targetAgent}"`,
+        errorMessage: message,
         beforeLabels: [],
         afterLabels: [],
       },
@@ -43,6 +44,36 @@ async function recordWorkerScopeDenial(
     // Best-effort audit only — never let a limiter or DB failure affect the
     // scope decision.
   }
+}
+
+async function recordWorkerScopeDenial(
+  auth: AuthorizedRequest,
+  targetAgent: string,
+): Promise<void> {
+  const bound =
+    auth.authorized && auth.type === "bearer" && auth.agentName ? auth.agentName : "no agent";
+  await recordWorkerDenial(
+    auth,
+    "worker_scope_denied",
+    `worker token bound to ${bound} denied acting for "${targetAgent}"`,
+  );
+}
+
+/**
+ * Best-effort audit row when a bound worker credential is denied lane
+ * membership for an availability report (#1955). Same throttled,
+ * best-effort contract as the scope-denial recorder.
+ */
+export async function recordLaneMembershipDenial(
+  auth: AuthorizedRequest,
+  agentName: string,
+  lane: string,
+): Promise<void> {
+  await recordWorkerDenial(
+    auth,
+    "lane_membership_denied",
+    `bound worker "${agentName}" is not a declared consumer of lane "${lane}" and may not report its availability`,
+  );
 }
 
 /**

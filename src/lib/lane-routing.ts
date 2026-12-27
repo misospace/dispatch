@@ -17,6 +17,7 @@ import {
   getConfiguredLanes,
   getLaneById,
   isValidLane,
+  laneAcceptsConsumer,
   resolveLaneId,
   type LaneConfig,
   type LaneFallbackPolicy,
@@ -228,8 +229,13 @@ export function deriveLaneAvailability(
     };
   }
 
+  // Evidence from an agent the operator did not declare a consumer of the
+  // lane is not trusted availability evidence (#1955 review): a lane with a
+  // declared `consumers` allowlist counts only its members' reports.
   const laneSignals = signals.filter(
-    (signal) => (signal.lane ?? "").toLowerCase() === lane.id.toLowerCase(),
+    (signal) =>
+      (signal.lane ?? "").toLowerCase() === lane.id.toLowerCase() &&
+      laneAcceptsConsumer(lane, signal.agentName),
   );
   const active = laneSignals.filter((signal) => isActiveSignal(signal, now, ttlMs));
 

@@ -7,9 +7,11 @@
 //
 // Identity boundaries:
 // - a BOUND worker credential may only report for its own agent
-//   (`enforceWorkerAgentScope`); the legacy UNBOUND worker token carries no
-//   identity and is refused (403);
-// - maintainers (bearer maintainer / basic / OIDC) may report for any agent.
+//   (`enforceWorkerAgentScope`), and only for lanes that declare it as a
+//   consumer (the lane `consumers` allowlist, fail-closed); the legacy
+//   UNBOUND worker token carries no identity and is refused (403);
+// - maintainers (bearer maintainer / basic / OIDC) may report for any agent
+//   and any lane.
 //
 // The report is inert on its own: it never moves work. It only informs the
 // routing decision, which stays fail-closed on stale or missing telemetry.
@@ -17,10 +19,10 @@
 import { NextResponse } from "next/server";
 import { errorResponse, handleApiError, readJsonObjectBody } from "@/lib/api-errors";
 import { authorizeRequest, authErrorResponse } from "@/lib/auth";
-import { enforceWorkerAgentScope } from "@/lib/worker-identity";
+import { enforceWorkerAgentScope, recordLaneMembershipDenial } from "@/lib/worker-identity";
 import { enforceRateLimit } from "@/lib/rate-limit";
 import { prisma } from "@/lib/prisma";
-import { resolveRequestLane } from "@/lib/lane-config";
+import { resolveRequestLane, laneDeclaresConsumer } from "@/lib/lane-config";
 import { LANE_SIGNAL_AVAILABILITIES, type LaneSignalAvailability } from "@/lib/lane-routing";
 
 const RATE_LIMIT = { limit: 30, windowMs: 60_000 };
@@ -143,6 +145,21 @@ export async function POST(
     const normalized = normalizeEntry(rawEntry as Record<string, unknown>);
     if ("error" in normalized) return errorResponse(normalized.error, 400);
     signals.push(normalized.signal);
+  }
+
+  // Lane membership is fail-closed: a bound worker credential may only
+  // report lanes that declare it as a consumer. Maintainer-tier credentials
+  // bypass the allowlist. Refuse the whole request before any write.
+  if (auth.type === "bearer" && auth.tier === "worker") {
+    for (const signal of signals) {
+      if (!laneDeclaresConsumer(signal.lane, agentName)) {
+        await recordLaneMembershipDenial(auth, agentName, signal.lane);
+        return errorResponse(
+          `Agent "${agentName}" is not a declared consumer of lane "${signal.lane}" and may not report its availability`,
+          403,
+        );
+      }
+    }
   }
 
   try {

@@ -24,6 +24,7 @@ vi.mock("@/lib/prisma", () => ({
 import { POST } from "./route";
 import { resetAuthCaches } from "@/lib/auth";
 import { resetRateLimits } from "@/lib/rate-limit";
+import { setLaneConfig } from "@/lib/lane-config";
 
 const TEST_AGENT = "test-agent";
 
@@ -252,6 +253,13 @@ describe("POST /api/agents/[agentName]/lane-signal — identity scope", () => {
   });
 
   it("allows a bound worker to report for its own agent", async () => {
+    setLaneConfig({
+      lanes: [
+        { id: "local", title: "Local", claimable: true, role: "default", consumers: ["alpha"] },
+        { id: "backlog", title: "Backlog", claimable: false },
+      ],
+    });
+
     const res = await makeRequest(
       { lane: "local", availability: "available" },
       { token: "bound-token", agentName: "alpha" },
@@ -275,6 +283,152 @@ describe("POST /api/agents/[agentName]/lane-signal — identity scope", () => {
     const res = await makeRequest(
       { lane: "local", availability: "available" },
       { token: "test-worker-token", agentName: "alpha" },
+    );
+
+    expect(res.status).toBe(403);
+    expect(mocks.upsert).not.toHaveBeenCalled();
+  });
+});
+
+describe("POST /api/agents/[agentName]/lane-signal — lane membership", () => {
+  beforeEach(() => {
+    delete process.env.DISPATCH_AUTH_MODE;
+    resetAuthCaches();
+    resetRateLimits();
+    vi.clearAllMocks();
+    mocks.upsert.mockResolvedValue({});
+  });
+
+  it("refuses a bound worker reporting a lane its agent is not a declared consumer of", async () => {
+    setLaneConfig({
+      lanes: [
+        { id: "local", title: "Local", claimable: true, role: "default", consumers: ["beta"] },
+        { id: "cloud", title: "Cloud", claimable: true },
+        { id: "backlog", title: "Backlog", claimable: false },
+      ],
+    });
+
+    const res = await makeRequest(
+      { lane: "local", availability: "unavailable" },
+      { token: "bound-token", agentName: "alpha" },
+    );
+
+    expect(res.status).toBe(403);
+    expect((await res.json()).error).toContain("not a declared consumer");
+    expect(mocks.upsert).not.toHaveBeenCalled();
+    const denial = mocks.auditCreate.mock.calls
+      .map((call) => call[0].data)
+      .find((data) => data.action === "lane_membership_denied");
+    expect(denial).toBeDefined();
+    expect(denial.actor).toBe("alpha");
+  });
+
+  it("refuses a bound worker on a lane without a declared consumer allowlist", async () => {
+    const res = await makeRequest(
+      { lane: "local", availability: "available" },
+      { token: "bound-token", agentName: "alpha" },
+    );
+
+    expect(res.status).toBe(403);
+    expect((await res.json()).error).toContain("not a declared consumer");
+    expect(mocks.upsert).not.toHaveBeenCalled();
+  });
+
+  it("allows a bound worker reporting a declared lane with a case-insensitive match", async () => {
+    setLaneConfig({
+      lanes: [
+        { id: "local", title: "Local", claimable: true, role: "default", consumers: ["ALPHA"] },
+        { id: "backlog", title: "Backlog", claimable: false },
+      ],
+    });
+
+    const res = await makeRequest(
+      { lane: "local", availability: "busy" },
+      { token: "bound-token", agentName: "alpha" },
+    );
+
+    expect(res.status).toBe(200);
+    expect(mocks.upsert).toHaveBeenCalledTimes(1);
+  });
+
+  it("checks membership against the resolved lane for an aliased report", async () => {
+    setLaneConfig({
+      lanes: [
+        { id: "local", title: "Local", claimable: true, role: "default", consumers: ["alpha"] },
+        { id: "frontier", title: "Frontier", claimable: true, role: "escalation" },
+        { id: "backlog", title: "Backlog", claimable: false },
+      ],
+      laneAliases: { normal: "local", escalated: "frontier" },
+    });
+
+    const allowed = await makeRequest(
+      { lane: "NORMAL", availability: "available" },
+      { token: "bound-token", agentName: "alpha" },
+    );
+    expect(allowed.status).toBe(200);
+    expect(mocks.upsert.mock.calls[0][0].create.lane).toBe("local");
+
+    // The alias resolves to a lane that does not declare the agent: refused.
+    const refused = await makeRequest(
+      { lane: "ESCALATED", availability: "available" },
+      { token: "bound-token", agentName: "alpha" },
+    );
+    expect(refused.status).toBe(403);
+    expect(mocks.upsert).toHaveBeenCalledTimes(1);
+  });
+
+  it("allows a bound worker reporting a lane its agent is a declared consumer of", async () => {
+    setLaneConfig({
+      lanes: [
+        { id: "local", title: "Local", claimable: true, role: "default", consumers: ["alpha"] },
+        { id: "backlog", title: "Backlog", claimable: false },
+      ],
+    });
+
+    const res = await makeRequest(
+      { lane: "local", availability: "busy" },
+      { token: "bound-token", agentName: "alpha" },
+    );
+
+    expect(res.status).toBe(200);
+    expect(mocks.upsert).toHaveBeenCalledTimes(1);
+    expect(mocks.upsert.mock.calls[0][0].create.agentName).toBe("alpha");
+  });
+
+  it("allows a maintainer to report a restricted lane for any agent", async () => {
+    setLaneConfig({
+      lanes: [
+        { id: "local", title: "Local", claimable: true, role: "default", consumers: ["beta"] },
+        { id: "backlog", title: "Backlog", claimable: false },
+      ],
+    });
+
+    const res = await makeRequest(
+      { lane: "local", availability: "available" },
+      { token: mockToken, agentName: "bravo" },
+    );
+
+    expect(res.status).toBe(200);
+    expect(mocks.upsert.mock.calls[0][0].create.agentName).toBe("bravo");
+  });
+
+  it("refuses the whole batch when one lane is not a declared consumer", async () => {
+    setLaneConfig({
+      lanes: [
+        { id: "local", title: "Local", claimable: true, role: "default", consumers: ["beta"] },
+        { id: "cloud", title: "Cloud", claimable: true },
+        { id: "backlog", title: "Backlog", claimable: false },
+      ],
+    });
+
+    const res = await makeRequest(
+      {
+        signals: [
+          { lane: "cloud", availability: "available" },
+          { lane: "local", availability: "unavailable" },
+        ],
+      },
+      { token: "bound-token", agentName: "alpha" },
     );
 
     expect(res.status).toBe(403);
