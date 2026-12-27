@@ -949,6 +949,10 @@ async function executeGroomerRun(
         : null;
     if (backlogLaneHold != null) {
       output.lane = { ...output.lane, id: backlogLaneHold };
+      // The application key hashes diff.lane, so the pin must ride there too:
+      // a held groom and an ordinary groom of the same plan intend different
+      // lane writes and must not share a replay identity.
+      diff.lane = backlogLaneHold;
     }
 
     // mark_not_ready degrades instead of failing the run (dispatch#839). The
