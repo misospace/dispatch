@@ -378,8 +378,14 @@ export function buildAgentQueue(
         // it. A held item (wait/backlog policy) keeps its configured source
         // lane visible to source-lane polls so the hold reason is not lost.
         if (laneMatchesConfigured(issue.lane?.toLowerCase(), normalizedLane)) return true;
-        if (issue.laneRouting?.held && issue.configuredLane) {
-          return laneMatchesConfigured(issue.configuredLane.toLowerCase(), normalizedLane);
+        if (issue.laneRouting && issue.configuredLane) {
+          // A routed-away item (fallback policy, not held) stays visible to a
+          // source-lane poll too: linked-PR discovery is PR work and must not
+          // be hidden by the implementation fallback filter. The fetch layer
+          // keeps it out of implementation dispatch on that lane (#1955).
+          if (issue.laneRouting.held || issue.laneRouting.fallbackAuthorized) {
+            return laneMatchesConfigured(issue.configuredLane.toLowerCase(), normalizedLane);
+          }
         }
         return false;
       })

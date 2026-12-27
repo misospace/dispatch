@@ -231,6 +231,83 @@ describe("fetchAgentQueueData lane availability routing (#1955)", () => {
     });
   });
 
+  it("keeps a fallback-routed issue discoverable to a poll scoped to its configured source lane", async () => {
+    configureFrontier();
+    mocks.issueFindMany.mockResolvedValue([
+      { ...issue(1, "frontier"), linkedPrNumber: 42, linkedPrNeedsFollowup: true },
+    ]);
+
+    const result = await fetchAgentQueueData(params("frontier"));
+
+    // The fallback policy routes implementation pickup to the destination
+    // lane, so the source-lane poll hands nothing out — but linked-PR
+    // discovery scans fullQueue and PR-fix work stays on the configured
+    // lane, so the issue must remain visible there (#1955 review).
+    expect(result.rankedQueue).toEqual([]);
+    expect(result.fullQueue.map((item) => item.number)).toEqual([1]);
+    expect(result.fullQueue[0].laneRouting).toMatchObject({
+      configuredLane: "frontier",
+      effectiveLane: "local",
+      held: false,
+      fallbackAuthorized: true,
+    });
+    expect(result.withheldQueue).toEqual([]);
+  });
+
+  it("keeps a fallback-routed item dispatchable to an unfiltered poll", async () => {
+    configureFrontier();
+    mocks.issueFindMany.mockResolvedValue([issue(1, "frontier")]);
+
+    const result = await fetchAgentQueueData(params());
+
+    // An unfiltered poll serves every lane, so fallback-authorized work stays
+    // dispatchable there — the source-lane visibility split only narrows polls
+    // scoped to another lane (#1955 review).
+    expect(result.rankedQueue).toHaveLength(1);
+    expect(result.rankedQueue[0]).toMatchObject({
+      lane: "local",
+      configuredLane: "frontier",
+      laneRouting: { effectiveLane: "local", held: false, fallbackAuthorized: true },
+    });
+  });
+
+  it("keeps a fallback-routed item out of the enforce admission split but visible in fullQueue", async () => {
+    process.env.DISPATCH_QUEUE_ADMISSION_MODE = "enforce";
+    try {
+      configureFrontier();
+      mocks.issueFindMany.mockResolvedValue([issue(1, "frontier")]);
+
+      const result = await fetchAgentQueueData(params("frontier"));
+
+      // A status/ready issue with no freshness baseline is "not admitted", but
+      // routed-away work is destination-lane work: the enforce split never
+      // withholds or lists it on a source-lane poll, while discovery still
+      // sees it in fullQueue (#1955 review).
+      expect(result.rankedQueue).toEqual([]);
+      expect(result.fullQueue.map((item) => item.number)).toEqual([1]);
+      expect(result.fullQueue[0].admission?.admitted).toBe(false);
+      expect(result.withheldQueue).toEqual([]);
+    } finally {
+      delete process.env.DISPATCH_QUEUE_ADMISSION_MODE;
+    }
+  });
+
+  it("audit: keeps a fallback-routed item out of rankedQueue but visible in fullQueue", async () => {
+    process.env.DISPATCH_QUEUE_ADMISSION_MODE = "audit";
+    try {
+      configureFrontier();
+      mocks.issueFindMany.mockResolvedValue([issue(1, "frontier")]);
+
+      const result = await fetchAgentQueueData(params("frontier"));
+
+      expect(result.rankedQueue).toEqual([]);
+      expect(result.fullQueue.map((item) => item.number)).toEqual([1]);
+      expect(result.withheldQueue).toEqual([]);
+    } finally {
+      delete process.env.DISPATCH_QUEUE_ADMISSION_MODE;
+    }
+  });
+
   it("never moves an issue with a live writer", async () => {
     configureFrontier();
     mocks.issueFindMany.mockResolvedValue([issue(1, "frontier")]);

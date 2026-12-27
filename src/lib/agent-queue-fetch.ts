@@ -3,7 +3,7 @@ import { buildAgentQueue } from "@/lib/agent-queue";
 import { listQueuedPrFixItems, toAgentQueuePrFixItem } from "@/lib/pr-fix-queue";
 import { findLeasedIssueIds } from "@/lib/lease";
 import { parseExcludedLabels } from "@/lib/config";
-import { resolveRequestLane, getLaneIds, prFixLaneForRequest } from "@/lib/lane-config";
+import { resolveRequestLane, getLaneIds, laneMatchesConfigured, prFixLaneForRequest } from "@/lib/lane-config";
 import { dependencyKey } from "@/lib/issue-dependencies";
 import { normalizePrFixType, AGENT_PREFIX } from "@/types";
 import {
@@ -75,11 +75,12 @@ export interface AgentQueueFetchResult {
    */
   rankedQueue: RankedIssue[];
   /**
-   * The ranked queue before admission, no-PR-conclusion, and
-   * lane-availability filtering, in the same order. Equal to rankedQueue
-   * unless admission, a #1506 park, or a lane hold (#1955) is in effect;
-   * linked-PR follow-up routing scans this, so it is unaffected by issue
-   * admission, conclusion parks, and implementation-availability holds.
+   * The ranked queue before admission, no-PR-conclusion, lane-availability
+   * hold, and implementation-fallback filtering, in the same order. Equal to
+   * rankedQueue unless admission, a #1506 park, a lane hold (#1955), or a
+   * fallback route (#1955) is in effect; linked-PR follow-up routing scans
+   * this, so it is unaffected by issue admission, conclusion parks,
+   * implementation-availability holds, and fallback routing.
    */
   fullQueue: RankedIssue[];
   /**
@@ -517,6 +518,25 @@ export async function fetchAgentQueueData(
     laneHeldQueue.length > 0
       ? rankedQueue.filter((item) => item.laneRouting?.held !== true)
       : rankedQueue;
+  // A routed-away item (fallback policy authorized, not held) is implementation
+  // work for its effective destination lane: a poll scoped to any other lane
+  // (its configured source lane) keeps it visible for linked-PR discovery
+  // (fullQueue) but never hands it out (#1955 review). An unfiltered poll
+  // serves every lane and keeps it dispatchable.
+  const isRoutedAwayFromThisPoll = (item: RankedIssue): boolean => {
+    const routing = item.laneRouting;
+    if (
+      routing == null ||
+      routing.held !== false ||
+      routing.fallbackAuthorized !== true ||
+      routing.effectiveLane === routing.configuredLane
+    ) {
+      return false;
+    }
+    if (resolvedLane === null) return false;
+    return !laneMatchesConfigured(routing.effectiveLane?.toLowerCase() ?? null, resolvedLane);
+  };
+  const implementationQueue = laneDispatchable.filter((item) => !isRoutedAwayFromThisPoll(item));
 
   // Defer an issue whose brief could not be loaded. A claim would consume
   // the hand-off without delivering its decision. The deferral covers both
@@ -526,7 +546,7 @@ export async function fetchAgentQueueData(
   const isDeferredIssue = (item: RankedIssue): boolean =>
     escalationDeferral !== null &&
     (escalationDeferral.scope === "all" || (item.issueId != null && deferredIssueIds.has(item.issueId)));
-  const dispatchQueue: RankedIssue[] = laneDispatchable.filter((item) => !isDeferredIssue(item));
+  const dispatchQueue: RankedIssue[] = implementationQueue.filter((item) => !isDeferredIssue(item));
   // Linked-PR follow-up discovery scans fullQueue, and that is PR work, not
   // implementation pickup: lane-held items stay visible to it (the #1506
   // precedent), so an unavailable lane never hides a linked PR that needs
@@ -607,9 +627,12 @@ export async function fetchAgentQueueData(
     return { ...item, admission };
   });
   // Admission withholding and the park split apply to dispatchable work only:
-  // a lane-held item is already withheld with its lane-hold reason, and
-  // counting it on the admission side too would double-list it.
-  const dispatchableFull = fullQueue.filter((item) => item.laneRouting?.held !== true);
+  // a lane-held item is already withheld with its lane-hold reason, and a
+  // routed-away item is destination-lane work, so counting either here would
+  // double-list or mis-dispatch it.
+  const dispatchableFull = fullQueue.filter(
+    (item) => item.laneRouting?.held !== true && !isRoutedAwayFromThisPoll(item),
+  );
 
   if (admissionMode === "audit") {
     // The holds are independent knobs: admission-audit annotates without

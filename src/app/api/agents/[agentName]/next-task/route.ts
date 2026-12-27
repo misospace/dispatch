@@ -1615,10 +1615,11 @@ export async function GET(
     }
 
     // Linked-PR follow-up is PR work, not implementation pickup, so it scans
-    // the queue before grooming admission (#1065); in off/audit mode the two
-    // queues are the same list. The caller's PR-fix lane (`requestPrFixLane`,
-    // derived above for the #1503 gate) decides here too whether this poll may
-    // consume/materialize PR-fix work at all (#1046).
+    // fullQueue: the queue before grooming admission (#1065), lane holds, and
+    // implementation-fallback routing (#1955) — those narrow what a poll may
+    // hand out, never what discovery may see. The caller's PR-fix lane
+    // (`requestPrFixLane`, derived above for the #1503 gate) decides here too
+    // whether this poll may consume/materialize PR-fix work at all (#1046).
     const dispatchedLinkedPrs = new Set<string>();
 
     for (const followupItem of fullQueue) {
