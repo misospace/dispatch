@@ -22,6 +22,7 @@ import { authorizeRequest, authErrorResponse } from "@/lib/auth";
 import { enforceWorkerAgentScope, recordLaneMembershipDenial } from "@/lib/worker-identity";
 import { enforceRateLimit } from "@/lib/rate-limit";
 import { prisma } from "@/lib/prisma";
+import { isUniqueViolation } from "@/lib/prisma-errors";
 import { resolveRequestLane, laneDeclaresConsumer } from "@/lib/lane-config";
 import { LANE_SIGNAL_AVAILABILITIES, type LaneSignalAvailability } from "@/lib/lane-routing";
 
@@ -98,6 +99,60 @@ function normalizeEntry(
   return { signal: { lane, availability: availability as LaneSignalAvailability, reason, retryAfter } };
 }
 
+// (#1955 review) A report is applied only when it is at least as recent as the
+// row stored for its (lane, agent), so a delayed older request can never
+// replace a newer committed one. Bounded read-decide-write loop — the same
+// observation-ordering discipline as agent-executions.
+const LANE_SIGNAL_MAX_WRITE_ATTEMPTS = 3;
+
+async function recordLaneSignal(
+  signal: NormalizedSignal,
+  agentName: string,
+  observedAt: Date,
+): Promise<void> {
+  const data = {
+    availability: signal.availability,
+    reason: signal.reason,
+    retryAfter: signal.retryAfter,
+    observedAt,
+  };
+  for (let attempt = 1; attempt <= LANE_SIGNAL_MAX_WRITE_ATTEMPTS; attempt++) {
+    // Atomic: the update lands only while this report is at least as recent as
+    // the stored row, keeping observedAt monotonic.
+    const updated = await prisma.laneConsumerSignal.updateMany({
+      where: { lane: signal.lane, agentName, observedAt: { lte: observedAt } },
+      data,
+    });
+    if (updated.count > 0) return;
+
+    // Nothing updated: either no row exists yet or a newer report is stored.
+    const existing = await prisma.laneConsumerSignal.findUnique({
+      where: { lane_agentName: { lane: signal.lane, agentName } },
+      select: { observedAt: true },
+    });
+    if (existing) {
+      if (existing.observedAt.getTime() > observedAt.getTime()) {
+        // A newer report is already stored; this one is stale.
+        return;
+      }
+      // The row appeared after this attempt's update; retry so the newer of
+      // the two still wins by observedAt.
+      continue;
+    }
+    try {
+      await prisma.laneConsumerSignal.create({
+        data: { lane: signal.lane, agentName, ...data },
+      });
+      return;
+    } catch (error) {
+      // Lost the create race: re-decide against the winning row, not fail.
+      if (isUniqueViolation(error)) continue;
+      throw error;
+    }
+  }
+  // Attempts exhausted: a newer report won; treat this one as stale.
+}
+
 export async function POST(
   request: Request,
   { params }: { params: Promise<{ agentName: string }> },
@@ -165,25 +220,11 @@ export async function POST(
   try {
     const observedAt = new Date();
     for (const signal of signals) {
-      await prisma.laneConsumerSignal.upsert({
-        where: { lane_agentName: { lane: signal.lane, agentName } },
-        create: {
-          lane: signal.lane,
-          agentName,
-          availability: signal.availability,
-          reason: signal.reason,
-          retryAfter: signal.retryAfter,
-          observedAt,
-        },
-        update: {
-          availability: signal.availability,
-          reason: signal.reason,
-          retryAfter: signal.retryAfter,
-          observedAt,
-        },
-      });
+      await recordLaneSignal(signal, agentName, observedAt);
     }
 
+    // The echo acknowledges receipt, not storage: a report that lost to a
+    // newer one for its (lane, agent) is intentionally not recorded.
     return NextResponse.json({
       agentName,
       signals: signals.map((signal) => ({

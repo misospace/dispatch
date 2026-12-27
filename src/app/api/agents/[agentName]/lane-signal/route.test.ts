@@ -9,14 +9,20 @@ vi.mock("@/lib/dispatch-env", () =>
 
 const { mocks } = vi.hoisted(() => ({
   mocks: {
-    upsert: vi.fn(),
+    findUnique: vi.fn(),
+    create: vi.fn(),
+    updateMany: vi.fn(),
     auditCreate: vi.fn(),
   },
 }));
 
 vi.mock("@/lib/prisma", () => ({
   prisma: {
-    laneConsumerSignal: { upsert: mocks.upsert },
+    laneConsumerSignal: {
+      findUnique: mocks.findUnique,
+      create: mocks.create,
+      updateMany: mocks.updateMany,
+    },
     auditLog: { create: mocks.auditCreate },
   },
 }));
@@ -35,13 +41,26 @@ function makeRequest(body: unknown, options: { token?: string; agentName?: strin
   });
 }
 
+// Reset the lane-signal write mocks to a clean "no stored row" state, so a
+// report takes the create path. mockReset clears any once-queues from a prior
+// test; the defaults then make updateMany miss (count 0) and findUnique return
+// null, which is exactly the fresh-row case.
+function resetLaneSignalMocks() {
+  mocks.findUnique.mockReset();
+  mocks.create.mockReset();
+  mocks.updateMany.mockReset();
+  mocks.findUnique.mockResolvedValue(null);
+  mocks.create.mockResolvedValue({});
+  mocks.updateMany.mockResolvedValue({ count: 0 });
+}
+
 describe("POST /api/agents/[agentName]/lane-signal", () => {
   beforeEach(() => {
     delete process.env.DISPATCH_AUTH_MODE;
     resetAuthCaches();
     resetRateLimits();
     vi.clearAllMocks();
-    mocks.upsert.mockResolvedValue({});
+    resetLaneSignalMocks();
   });
 
   afterEach(() => {
@@ -56,7 +75,7 @@ describe("POST /api/agents/[agentName]/lane-signal", () => {
 
     expect(res.status).toBe(401);
     expect((await res.json()).error).toBe("Unauthorized");
-    expect(mocks.upsert).not.toHaveBeenCalled();
+    expect(mocks.create).not.toHaveBeenCalled();
   });
 
   it("returns 401 for a bad bearer token", async () => {
@@ -69,7 +88,7 @@ describe("POST /api/agents/[agentName]/lane-signal", () => {
     );
 
     expect(res.status).toBe(401);
-    expect(mocks.upsert).not.toHaveBeenCalled();
+    expect(mocks.create).not.toHaveBeenCalled();
   });
 
   it("accepts a single signal and records it", async () => {
@@ -81,22 +100,21 @@ describe("POST /api/agents/[agentName]/lane-signal", () => {
     expect(body.signals).toHaveLength(1);
     expect(body.signals[0]).toMatchObject({ lane: "local", availability: "available" });
 
-    expect(mocks.upsert).toHaveBeenCalledTimes(1);
-    const arg = mocks.upsert.mock.calls[0][0];
-    expect(arg.where).toEqual({ lane_agentName: { lane: "local", agentName: TEST_AGENT } });
-    expect(arg.create.lane).toBe("local");
-    expect(arg.create.agentName).toBe(TEST_AGENT);
-    expect(arg.create.availability).toBe("available");
-    expect(arg.create.observedAt).toBeInstanceOf(Date);
-    expect(arg.update.availability).toBe("available");
+    // Fresh-row path: the conditional update misses, findUnique sees no row,
+    // and the report is created.
+    expect(mocks.create).toHaveBeenCalledTimes(1);
+    const arg = mocks.create.mock.calls[0][0];
+    expect(arg.data.lane).toBe("local");
+    expect(arg.data.agentName).toBe(TEST_AGENT);
+    expect(arg.data.availability).toBe("available");
+    expect(arg.data.observedAt).toBeInstanceOf(Date);
   });
 
   it("resolves an aliased lane to its configured lane", async () => {
     const res = await makeRequest({ lane: "NORMAL", availability: "busy" });
 
     expect(res.status).toBe(200);
-    const arg = mocks.upsert.mock.calls[0][0];
-    expect(arg.create.lane).toBe("local");
+    expect(mocks.create.mock.calls[0][0].data.lane).toBe("local");
     expect((await res.json()).signals[0].lane).toBe("local");
   });
 
@@ -108,8 +126,7 @@ describe("POST /api/agents/[agentName]/lane-signal", () => {
     });
 
     expect(res.status).toBe(200);
-    const arg = mocks.upsert.mock.calls[0][0];
-    expect(arg.create.observedAt.getTime()).toBeGreaterThan(Date.now() - 60_000);
+    expect(mocks.create.mock.calls[0][0].data.observedAt.getTime()).toBeGreaterThan(Date.now() - 60_000);
     expect((await res.json()).signals[0].observedAt).not.toBe("2020-01-01T00:00:00.000Z");
   });
 
@@ -124,9 +141,9 @@ describe("POST /api/agents/[agentName]/lane-signal", () => {
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.signals).toHaveLength(2);
-    expect(mocks.upsert).toHaveBeenCalledTimes(2);
-    expect(mocks.upsert.mock.calls[1][0].create.lane).toBe("cloud");
-    expect(mocks.upsert.mock.calls[1][0].create.reason).toBe("model busy");
+    expect(mocks.create).toHaveBeenCalledTimes(2);
+    expect(mocks.create.mock.calls[1][0].data.lane).toBe("cloud");
+    expect(mocks.create.mock.calls[1][0].data.reason).toBe("model busy");
   });
 
   it("trims the reason and keeps an explicit null retryAfter", async () => {
@@ -138,9 +155,9 @@ describe("POST /api/agents/[agentName]/lane-signal", () => {
     });
 
     expect(res.status).toBe(200);
-    const arg = mocks.upsert.mock.calls[0][0];
-    expect(arg.create.reason).toBe("no quota");
-    expect(arg.create.retryAfter).toBeNull();
+    const arg = mocks.create.mock.calls[0][0];
+    expect(arg.data.reason).toBe("no quota");
+    expect(arg.data.retryAfter).toBeNull();
   });
 
   it("accepts an ISO retryAfter and an epoch retryAfter", async () => {
@@ -150,7 +167,7 @@ describe("POST /api/agents/[agentName]/lane-signal", () => {
       retryAfter: "2026-12-25T12:30:00.000Z",
     });
     expect(iso.status).toBe(200);
-    expect(mocks.upsert.mock.calls[0][0].create.retryAfter.toISOString()).toBe(
+    expect(mocks.create.mock.calls[0][0].data.retryAfter.toISOString()).toBe(
       "2026-12-25T12:30:00.000Z",
     );
 
@@ -160,7 +177,7 @@ describe("POST /api/agents/[agentName]/lane-signal", () => {
       retryAfter: 1795516200000,
     });
     expect(epoch.status).toBe(200);
-    expect(mocks.upsert.mock.calls[1][0].create.retryAfter.getTime()).toBe(1795516200000);
+    expect(mocks.create.mock.calls[1][0].data.retryAfter.getTime()).toBe(1795516200000);
   });
 
   it("rejects an unknown lane", async () => {
@@ -168,7 +185,7 @@ describe("POST /api/agents/[agentName]/lane-signal", () => {
 
     expect(res.status).toBe(400);
     expect((await res.json()).error).toBe('Invalid lane: "nowhere"');
-    expect(mocks.upsert).not.toHaveBeenCalled();
+    expect(mocks.create).not.toHaveBeenCalled();
   });
 
   it("rejects an unknown availability", async () => {
@@ -176,7 +193,7 @@ describe("POST /api/agents/[agentName]/lane-signal", () => {
 
     expect(res.status).toBe(400);
     expect((await res.json()).error).toContain("Invalid availability");
-    expect(mocks.upsert).not.toHaveBeenCalled();
+    expect(mocks.create).not.toHaveBeenCalled();
   });
 
   it("rejects an invalid retryAfter", async () => {
@@ -188,7 +205,7 @@ describe("POST /api/agents/[agentName]/lane-signal", () => {
 
     expect(res.status).toBe(400);
     expect((await res.json()).error).toContain("Invalid retryAfter");
-    expect(mocks.upsert).not.toHaveBeenCalled();
+    expect(mocks.create).not.toHaveBeenCalled();
   });
 
   it("rejects a non-positive epoch retryAfter", async () => {
@@ -207,7 +224,7 @@ describe("POST /api/agents/[agentName]/lane-signal", () => {
 
     expect(res.status).toBe(400);
     expect((await res.json()).error).toContain("at least one signal");
-    expect(mocks.upsert).not.toHaveBeenCalled();
+    expect(mocks.create).not.toHaveBeenCalled();
   });
 
   it("rejects more than 32 signals", async () => {
@@ -216,7 +233,7 @@ describe("POST /api/agents/[agentName]/lane-signal", () => {
 
     expect(res.status).toBe(400);
     expect((await res.json()).error).toContain("at most 32 signals");
-    expect(mocks.upsert).not.toHaveBeenCalled();
+    expect(mocks.create).not.toHaveBeenCalled();
   });
 
   it("rejects a malformed body", async () => {
@@ -234,12 +251,76 @@ describe("POST /api/agents/[agentName]/lane-signal", () => {
   });
 
   it("returns 500 when the write fails", async () => {
-    mocks.upsert.mockRejectedValue(new Error("connection refused"));
+    mocks.create.mockRejectedValue(new Error("connection refused"));
 
     const res = await makeRequest({ lane: "local", availability: "available" });
 
     expect(res.status).toBe(500);
     expect((await res.json()).error).toBe("Failed to record lane consumer signal");
+  });
+
+  // (#1955 review) Observation ordering: a report is only applied when it is
+  // at least as recent as the row already stored for its (lane, agent), so a
+  // delayed older request can never replace a newer committed one.
+  it("fences the conditional update on the report's observedAt", async () => {
+    mocks.updateMany.mockResolvedValue({ count: 1 });
+
+    await makeRequest({ lane: "local", availability: "available" });
+
+    expect(mocks.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          lane: "local",
+          agentName: TEST_AGENT,
+          observedAt: { lte: expect.any(Date) },
+        }),
+      }),
+    );
+  });
+
+  it("ignores a report older than the stored row", async () => {
+    // A newer report is already stored: the conditional update misses and the
+    // re-decide sees the newer row, so this older report is not recorded.
+    mocks.findUnique.mockResolvedValue({ observedAt: new Date(Date.now() + 60_000) });
+
+    const res = await makeRequest({ lane: "local", availability: "available" });
+
+    expect(res.status).toBe(200);
+    expect(mocks.create).not.toHaveBeenCalled();
+  });
+
+  it("replaces an older stored report with the newer one", async () => {
+    // The conditional update matches (this report is at least as recent), so it
+    // is applied in place and no new row is created.
+    mocks.updateMany.mockResolvedValue({ count: 1 });
+
+    const res = await makeRequest({
+      lane: "local",
+      availability: "unavailable",
+      reason: "quota exhausted",
+    });
+
+    expect(res.status).toBe(200);
+    expect(mocks.updateMany).toHaveBeenCalledTimes(1);
+    expect(mocks.create).not.toHaveBeenCalled();
+    const arg = mocks.updateMany.mock.calls[0][0];
+    expect(arg.data.availability).toBe("unavailable");
+    expect(arg.data.reason).toBe("quota exhausted");
+  });
+
+  it("re-decides against the stored winner after losing a create race", async () => {
+    // The first create loses the unique race; the re-decide finds a newer
+    // stored row and skips, so the older report is not forced in.
+    mocks.findUnique.mockResolvedValueOnce(null);
+    mocks.findUnique.mockResolvedValue({ observedAt: new Date(Date.now() + 60_000) });
+    mocks.create.mockRejectedValueOnce(
+      Object.assign(new Error("Unique constraint violation"), { code: "P2002" }),
+    );
+
+    const res = await makeRequest({ lane: "local", availability: "available" });
+
+    expect(res.status).toBe(200);
+    expect(mocks.create).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -249,7 +330,7 @@ describe("POST /api/agents/[agentName]/lane-signal — identity scope", () => {
     resetAuthCaches();
     resetRateLimits();
     vi.clearAllMocks();
-    mocks.upsert.mockResolvedValue({});
+    resetLaneSignalMocks();
   });
 
   it("allows a bound worker to report for its own agent", async () => {
@@ -266,7 +347,7 @@ describe("POST /api/agents/[agentName]/lane-signal — identity scope", () => {
     );
 
     expect(res.status).toBe(200);
-    expect(mocks.upsert.mock.calls[0][0].create.agentName).toBe("alpha");
+    expect(mocks.create.mock.calls[0][0].data.agentName).toBe("alpha");
   });
 
   it("refuses a bound worker reporting for another agent", async () => {
@@ -276,7 +357,7 @@ describe("POST /api/agents/[agentName]/lane-signal — identity scope", () => {
     );
 
     expect(res.status).toBe(403);
-    expect(mocks.upsert).not.toHaveBeenCalled();
+    expect(mocks.create).not.toHaveBeenCalled();
   });
 
   it("refuses the unbound legacy worker token", async () => {
@@ -286,7 +367,7 @@ describe("POST /api/agents/[agentName]/lane-signal — identity scope", () => {
     );
 
     expect(res.status).toBe(403);
-    expect(mocks.upsert).not.toHaveBeenCalled();
+    expect(mocks.create).not.toHaveBeenCalled();
   });
 });
 
@@ -296,7 +377,7 @@ describe("POST /api/agents/[agentName]/lane-signal — lane membership", () => {
     resetAuthCaches();
     resetRateLimits();
     vi.clearAllMocks();
-    mocks.upsert.mockResolvedValue({});
+    resetLaneSignalMocks();
   });
 
   it("refuses a bound worker reporting a lane its agent is not a declared consumer of", async () => {
@@ -315,7 +396,7 @@ describe("POST /api/agents/[agentName]/lane-signal — lane membership", () => {
 
     expect(res.status).toBe(403);
     expect((await res.json()).error).toContain("not a declared consumer");
-    expect(mocks.upsert).not.toHaveBeenCalled();
+    expect(mocks.create).not.toHaveBeenCalled();
     const denial = mocks.auditCreate.mock.calls
       .map((call) => call[0].data)
       .find((data) => data.action === "lane_membership_denied");
@@ -331,7 +412,7 @@ describe("POST /api/agents/[agentName]/lane-signal — lane membership", () => {
 
     expect(res.status).toBe(403);
     expect((await res.json()).error).toContain("not a declared consumer");
-    expect(mocks.upsert).not.toHaveBeenCalled();
+    expect(mocks.create).not.toHaveBeenCalled();
   });
 
   it("allows a bound worker reporting a declared lane with a case-insensitive match", async () => {
@@ -348,7 +429,7 @@ describe("POST /api/agents/[agentName]/lane-signal — lane membership", () => {
     );
 
     expect(res.status).toBe(200);
-    expect(mocks.upsert).toHaveBeenCalledTimes(1);
+    expect(mocks.create).toHaveBeenCalledTimes(1);
   });
 
   it("checks membership against the resolved lane for an aliased report", async () => {
@@ -366,7 +447,7 @@ describe("POST /api/agents/[agentName]/lane-signal — lane membership", () => {
       { token: "bound-token", agentName: "alpha" },
     );
     expect(allowed.status).toBe(200);
-    expect(mocks.upsert.mock.calls[0][0].create.lane).toBe("local");
+    expect(mocks.create.mock.calls[0][0].data.lane).toBe("local");
 
     // The alias resolves to a lane that does not declare the agent: refused.
     const refused = await makeRequest(
@@ -374,7 +455,7 @@ describe("POST /api/agents/[agentName]/lane-signal — lane membership", () => {
       { token: "bound-token", agentName: "alpha" },
     );
     expect(refused.status).toBe(403);
-    expect(mocks.upsert).toHaveBeenCalledTimes(1);
+    expect(mocks.create).toHaveBeenCalledTimes(1);
   });
 
   it("allows a bound worker reporting a lane its agent is a declared consumer of", async () => {
@@ -391,8 +472,8 @@ describe("POST /api/agents/[agentName]/lane-signal — lane membership", () => {
     );
 
     expect(res.status).toBe(200);
-    expect(mocks.upsert).toHaveBeenCalledTimes(1);
-    expect(mocks.upsert.mock.calls[0][0].create.agentName).toBe("alpha");
+    expect(mocks.create).toHaveBeenCalledTimes(1);
+    expect(mocks.create.mock.calls[0][0].data.agentName).toBe("alpha");
   });
 
   it("allows a maintainer to report a restricted lane for any agent", async () => {
@@ -409,7 +490,7 @@ describe("POST /api/agents/[agentName]/lane-signal — lane membership", () => {
     );
 
     expect(res.status).toBe(200);
-    expect(mocks.upsert.mock.calls[0][0].create.agentName).toBe("bravo");
+    expect(mocks.create.mock.calls[0][0].data.agentName).toBe("bravo");
   });
 
   it("refuses the whole batch when one lane is not a declared consumer", async () => {
@@ -432,6 +513,6 @@ describe("POST /api/agents/[agentName]/lane-signal — lane membership", () => {
     );
 
     expect(res.status).toBe(403);
-    expect(mocks.upsert).not.toHaveBeenCalled();
+    expect(mocks.create).not.toHaveBeenCalled();
   });
 });
