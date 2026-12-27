@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.5.81](https://github.com/misospace/dispatch/compare/v0.5.80...v0.5.81) (2026-12-27)
+
+
+### Features
+
+* **deps:** update dependency deepmerge-ts (8.0.3 → 9.0.0) ([#1963](https://github.com/misospace/dispatch/issues/1963)) ([cd15bf0](https://github.com/misospace/dispatch/commit/cd15bf0f050cbc638267a7f06d1b627b2ebfa39c))
+* **helm:** update chart common (5.4.0 → 5.5.1) ([#1966](https://github.com/misospace/dispatch/issues/1966)) ([e10447c](https://github.com/misospace/dispatch/commit/e10447cc3cca63f6e95ca5934e7d3dd08afb29a4))
+* **ui:** use the full window and highlight the active navigation link ([#1961](https://github.com/misospace/dispatch/issues/1961)) ([7ec6280](https://github.com/misospace/dispatch/commit/7ec628049be07422fde0e75d0613e3055f578be9))
+
+
+### Bug Fixes
+
+* **deps:** update dependency @radix-ui/react-slot (1.5.4 → 1.5.5) ([#1962](https://github.com/misospace/dispatch/issues/1962)) ([4a49df5](https://github.com/misospace/dispatch/commit/4a49df5f31d2d62486f484c53d5dae351dce2f73))
+* **deps:** update dependency @radix-ui/react-slot (1.5.5 → 1.5.6) ([#1965](https://github.com/misospace/dispatch/issues/1965)) ([38391ff](https://github.com/misospace/dispatch/commit/38391ffe288d707c9a265f1c539522e29ba99c43))
+* **pr-fix:** route settled review conflicts to rebase immediately ([#1953](https://github.com/misospace/dispatch/issues/1953)) ([#1954](https://github.com/misospace/dispatch/issues/1954)) ([b2d7619](https://github.com/misospace/dispatch/commit/b2d761921f08746e42b1bd9cc9dbd366de8743b0))
+
+
+### Chores
+
+* **deps:** remove unused class-variance-authority ([#1970](https://github.com/misospace/dispatch/issues/1970)) ([c47f656](https://github.com/misospace/dispatch/commit/c47f65698434481b343c383936a87ad68cbf725c))
+* **deps:** sync the deepmerge-ts override rationale to the ^9.0.0 pin ([#1968](https://github.com/misospace/dispatch/issues/1968)) ([#1969](https://github.com/misospace/dispatch/issues/1969)) ([ed563e6](https://github.com/misospace/dispatch/commit/ed563e64b5bccea54227f8d66c7bb951597f0e59))
+
+
+### Documentation
+
+* **groomer:** add investigation-strategy evaluation harness and findings ([#1791](https://github.com/misospace/dispatch/issues/1791)) ([#1957](https://github.com/misospace/dispatch/issues/1957)) ([3add474](https://github.com/misospace/dispatch/commit/3add474f1078fbd231b3aa167f303a4af4fd7b93))
+
+
+### Refactors
+
+* **ui:** consolidate duplicated nav link policy into nav-config ([#1971](https://github.com/misospace/dispatch/issues/1971)) ([d1bda65](https://github.com/misospace/dispatch/commit/d1bda652cb1e7bd0e4e5afcaa0d7b5fd9af47fad))
+
 ## [0.5.80](https://github.com/misospace/dispatch/compare/v0.5.79...v0.5.80) (2026-12-24)
 
 
