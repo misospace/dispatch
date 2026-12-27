@@ -1,5 +1,6 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { rebaseWorkItem } from "@/lib/pr-fix-rebase";
+import { setLaneConfig } from "@/lib/lane-config";
 import { TEST_AGENT_TOKEN as mockToken, makeDispatchEnvMock, authedRequest } from "@/test/route-helpers";
 
 process.env.DISPATCH_AGENT_TOKEN = mockToken;
@@ -54,6 +55,10 @@ const { mocks } = vi.hoisted(() => ({
     // #1569: the live Lease read the ownership gate's lazy claimant
     // re-resolution performs (the client's `lease` model).
     leaseFindFirst: vi.fn(),
+    // #1955: lane availability signal and live-writer reads in the queue fetch.
+    laneSignalFindMany: vi.fn(async (): Promise<Record<string, unknown>[]> => []),
+    liveLeaseFindMany: vi.fn(async (): Promise<Record<string, unknown>[]> => []),
+    liveWorkFindMany: vi.fn(async (): Promise<Record<string, unknown>[]> => []),
     // #1917: the escalation hand-off read (queue fetch) and the claim read that
     // decides whether a hand-off was already consumed. The implementation is
     // passed to `vi.fn` so `clearAllMocks` cannot strip the empty default.
@@ -122,7 +127,9 @@ vi.mock("@/lib/prisma", () => {
       issue: { findMany: mocks.issueFindMany, findFirst: mocks.issueFindFirst },
       // #1569: the ownership gate's lazy claimant re-resolution may read a
       // live Lease through the client's `lease` model.
-      lease: { findFirst: mocks.leaseFindFirst },
+      lease: { findFirst: mocks.leaseFindFirst, findMany: mocks.liveLeaseFindMany },
+      laneConsumerSignal: { findMany: mocks.laneSignalFindMany },
+      agentWork: { findMany: mocks.liveWorkFindMany },
       // #1506: the terminal no-PR conclusion park ledger read/cleanup.
       noPrConclusion: {
         findMany: mocks.noPrConclusionFindMany,
@@ -5732,5 +5739,95 @@ describe("GET next-task escalation-brief delivery", () => {
       issues: [],
       note: expect.stringContaining("escalation brief could not be loaded"),
     });
+  });
+});
+
+describe("next-task lane availability routing (#1955)", () => {
+  beforeEach(() => {
+    delete process.env.DISPATCH_AUTH_MODE;
+    resetAuthCaches();
+    vi.clearAllMocks();
+    mocks.prFixFindMany.mockResolvedValue([]);
+    mocks.issueFindMany.mockResolvedValue([]);
+    mocks.issueFindFirst.mockResolvedValue(null);
+    mocks.findLeasedIssueIds.mockResolvedValue([]);
+    mocks.laneSignalFindMany.mockResolvedValue([]);
+    mocks.liveLeaseFindMany.mockResolvedValue([]);
+    mocks.liveWorkFindMany.mockResolvedValue([]);
+    mocks.escalationHandoffFindMany.mockResolvedValue([]);
+    mocks.lifecycleEventFindMany.mockResolvedValue([]);
+    mocks.capacityHandoffFindMany.mockResolvedValue([]);
+    mocks.noPrConclusionFindMany.mockResolvedValue([]);
+  });
+
+  function poll(url = "/api/agents/example-agent/next-task?lane=local") {
+    return GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) });
+  }
+
+  function configureLanes(overrides: Record<string, unknown> = {}) {
+    setLaneConfig({
+      lanes: [
+        { id: "local", title: "Local", claimable: true, role: "default" },
+        {
+          id: "frontier",
+          title: "Frontier",
+          claimable: true,
+          role: "escalation",
+          availability: "disabled",
+          fallbackPolicy: "fallback",
+          fallbackLane: "local",
+          allowEscalationOnlyFallback: true,
+          ...overrides,
+        },
+        { id: "backlog", title: "Backlog", claimable: false },
+      ],
+    });
+  }
+
+  it("hands out a fallback issue to the effective lane with the routing decision", async () => {
+    configureLanes();
+    mocks.issueFindMany.mockResolvedValue([independentIssue(42, { currentLane: "frontier" })]);
+
+    const body = await (await poll()).json();
+
+    expect(body.type).toBe("implement");
+    expect(body.lane).toBe("local");
+    expect(body.configuredLane).toBe("frontier");
+    expect(body.laneRouting).toMatchObject({
+      configuredLane: "frontier",
+      effectiveLane: "local",
+      state: "disabled",
+      policy: "fallback",
+      held: false,
+      fallbackAuthorized: true,
+      escalationOnlyFallbackAuthorized: true,
+      affectedCount: 1,
+    });
+  });
+
+  it("does not hand out a wait-held issue and explains the hold", async () => {
+    configureLanes({ fallbackPolicy: "wait", fallbackLane: undefined });
+    mocks.issueFindMany.mockResolvedValue([independentIssue(42, { currentLane: "frontier" })]);
+
+    const body = await (await poll("/api/agents/example-agent/next-task?lane=frontier")).json();
+
+    expect(body.type).toBe("idle");
+    expect(body.shouldRun).toBe(false);
+    expect(body.reason).toContain("held by lane availability");
+  });
+
+  it("never moves a live writer to the fallback lane", async () => {
+    configureLanes();
+    mocks.issueFindMany.mockResolvedValue([independentIssue(42, { currentLane: "frontier" })]);
+    mocks.liveLeaseFindMany.mockResolvedValue([{ issueId: "issue-42" }]);
+
+    const body = await (await poll("/api/agents/example-agent/next-task")).json();
+
+    expect(body.type).toBe("implement");
+    expect(body.lane).toBe("frontier");
+    expect(body.configuredLane).toBe("frontier");
+    expect(body.laneRouting.effectiveLane).toBe("frontier");
+    expect(body.laneRouting.fallbackAuthorized).toBe(false);
+    expect(body.laneRouting.reason).toContain("live writer preserved");
   });
 });

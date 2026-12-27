@@ -769,6 +769,158 @@ describe("buildAgentQueue excludes non-worker-actionable issues (issue #369)", (
     });
   });
 
+  describe("lane-availability routing (#1955)", () => {
+    afterEach(() => {
+      resetLaneConfig();
+    });
+
+    const routedAwayDecision = {
+      configuredLane: "frontier",
+      effectiveLane: "local",
+      state: "disabled" as const,
+      policy: "fallback" as const,
+      reason: 'Lane "frontier" is unavailable and policy "fallback" routes to "local"',
+      held: false,
+      fallbackAuthorized: true,
+      escalationOnlyFallbackAuthorized: true,
+      affectedCount: 1,
+      lastEvidence: null,
+    };
+
+    it("keeps a fallback-routed issue visible to a poll scoped to its configured source lane", () => {
+      setLaneConfig({
+        lanes: [
+          { id: "local", title: "Local", claimable: true, role: "default" },
+          {
+            id: "frontier",
+            title: "Frontier",
+            claimable: true,
+            role: "escalation",
+            availability: "disabled",
+            fallbackPolicy: "fallback",
+            fallbackLane: "local",
+            allowEscalationOnlyFallback: true,
+          },
+          { id: "backlog", title: "Backlog", claimable: false },
+        ],
+      });
+
+      const issues = [
+        {
+          ...makeIssue({ number: 1, labels: ["priority/p1", "status/ready"], lane: "local" }),
+          configuredLane: "frontier",
+          laneRouting: routedAwayDecision,
+        },
+      ];
+
+      // Source-lane poll: the item stays visible (the fetch layer keeps it out
+      // of implementation dispatch on that lane; linked-PR discovery scans it).
+      const sourcePoll = buildAgentQueue(issues, "worker-agent", { lane: "frontier" });
+      expect(sourcePoll.map((i) => i.number)).toEqual([1]);
+      expect(sourcePoll[0].lane).toBe("local");
+      expect(sourcePoll[0].configuredLane).toBe("frontier");
+
+      // Destination-lane poll: dispatchable implementation work, as before.
+      const destPoll = buildAgentQueue(issues, "worker-agent", { lane: "local" });
+      expect(destPoll.map((i) => i.number)).toEqual([1]);
+
+      // Unrelated lane: not visible.
+      const unrelatedPoll = buildAgentQueue(issues, "worker-agent", { lane: "backlog" });
+      expect(unrelatedPoll).toHaveLength(0);
+    });
+
+    it("keeps a wait-held issue visible to a poll scoped to its configured source lane", () => {
+      setLaneConfig({
+        lanes: [
+          { id: "local", title: "Local", claimable: true, role: "default" },
+          {
+            id: "frontier",
+            title: "Frontier",
+            claimable: true,
+            role: "escalation",
+            availability: "disabled",
+            fallbackPolicy: "wait",
+          },
+          { id: "backlog", title: "Backlog", claimable: false },
+        ],
+      });
+
+      const issues = [
+        {
+          ...makeIssue({ number: 1, labels: ["priority/p1", "status/ready"], lane: "frontier" }),
+          configuredLane: "frontier",
+          laneRouting: {
+            ...routedAwayDecision,
+            effectiveLane: "frontier",
+            policy: "wait" as const,
+            held: true,
+            fallbackAuthorized: false,
+            escalationOnlyFallbackAuthorized: false,
+          },
+        },
+      ];
+
+      const sourcePoll = buildAgentQueue(issues, "worker-agent", { lane: "frontier" });
+      expect(sourcePoll.map((i) => i.number)).toEqual([1]);
+      expect(sourcePoll[0].laneRouting?.held).toBe(true);
+
+      // The destination lane never sees wait-held work.
+      const destPoll = buildAgentQueue(issues, "worker-agent", { lane: "local" });
+      expect(destPoll).toHaveLength(0);
+    });
+
+    it("treats a chain-routed item held on the backlog lane as held, not as dispatchable work", () => {
+      setLaneConfig({
+        lanes: [
+          { id: "local", title: "Local", claimable: true, role: "default" },
+          {
+            id: "work",
+            title: "Work",
+            claimable: true,
+            availability: "disabled",
+            fallbackPolicy: "fallback",
+            fallbackLane: "review",
+          },
+          {
+            id: "review",
+            title: "Review",
+            claimable: true,
+            availability: "disabled",
+            fallbackPolicy: "backlog",
+          },
+          { id: "backlog", title: "Backlog", claimable: false },
+        ],
+      });
+
+      // A fallback chain ending on the backlog lane: held, with the origin
+      // lane's policy retained and fallbackAuthorized true (lane-routing.ts
+      // keeps the origin policy on the decision).
+      const issues = [
+        {
+          ...makeIssue({ number: 1, labels: ["priority/p1", "status/ready"], lane: "backlog" }),
+          configuredLane: "work",
+          laneRouting: {
+            ...routedAwayDecision,
+            configuredLane: "work",
+            effectiveLane: "backlog",
+            held: true,
+            escalationOnlyFallbackAuthorized: false,
+          },
+        },
+      ];
+
+      // Source-lane poll: visible as held work (the hold branch).
+      const sourcePoll = buildAgentQueue(issues, "worker-agent", { lane: "work" });
+      expect(sourcePoll.map((i) => i.number)).toEqual([1]);
+      expect(sourcePoll[0].laneRouting?.held).toBe(true);
+
+      // An unrelated lane sees nothing: the chain's terminal lane is the
+      // backlog lane, not "local".
+      const unrelatedPoll = buildAgentQueue(issues, "worker-agent", { lane: "local" });
+      expect(unrelatedPoll).toHaveLength(0);
+    });
+  });
+
   it("excludes status/in-review from default worker queue", () => {
     const issues = [
       makeIssue({ number: 1, labels: ["status/in-review", "priority/p0"] }),

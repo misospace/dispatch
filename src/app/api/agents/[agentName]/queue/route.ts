@@ -25,6 +25,8 @@ export async function GET(request: Request, { params }: { params: Promise<{ agen
   // Diagnostics: append issues withheld by grooming admission (enforce mode),
   // each with claimable: false and its admission reasons. Off by default so
   // queue consumers never see work they may not pick up.
+  // Lane-held items (#1955) are always exposed: they are the visibility this
+  // feature exists to provide, carrying their laneRouting hold reason.
   const includeWithheld = searchParams.get("includeWithheld") === "true";
 
   try {
@@ -40,7 +42,14 @@ export async function GET(request: Request, { params }: { params: Promise<{ agen
       return errorResponse(`Invalid lane: "${lane}". Must be one of: ${availableLanes.join(", ")}`, 400);
     }
 
-    return NextResponse.json([...prFixItems, ...rankedQueue, ...(includeWithheld ? withheldQueue : [])]);
+    const laneHeld = withheldQueue.filter((item) => item.laneRouting?.held === true);
+    const otherWithheld = withheldQueue.filter((item) => item.laneRouting?.held !== true);
+    return NextResponse.json([
+      ...prFixItems,
+      ...rankedQueue,
+      ...laneHeld,
+      ...(includeWithheld ? otherWithheld : []),
+    ]);
   } catch (error) {
     return handleApiError("fetch agent queue", error);
   }

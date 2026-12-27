@@ -173,6 +173,7 @@ const AUDIT_ACTION_ALLOWLIST: ReadonlySet<string> = new Set([
   "agent_work_checkpoint",
   "workflow_rerun",
   "worker_scope_denied",
+  "lane_membership_denied",
   "ownership_register",
   "ownership_disposition",
   "issue_decomposed",

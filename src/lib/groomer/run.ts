@@ -936,6 +936,25 @@ async function executeGroomerRun(
     // and existing run/history consumers read this shape.
     const output = diff.output;
 
+    // Lane-availability backlog hold (#1955): an issue routed to the configured
+    // backlog lane because its stored lane is unavailable under a "backlog"
+    // fallback policy keeps its stored classification. The groom still triages
+    // it (labels, readiness, summary), but every lane write is pinned to the
+    // stored lane so normal routing returns to it when the lane is available
+    // again. The model's proposed lane stays recorded in this run's rawOutput
+    // and validatedOutput for audit only.
+    const backlogLaneHold =
+      candidate.laneRoutedToBacklog === true && candidate.currentLane != null
+        ? assertValidLaneForWrite(candidate.currentLane)
+        : null;
+    if (backlogLaneHold != null) {
+      output.lane = { ...output.lane, id: backlogLaneHold };
+      // The application key hashes diff.lane, so the pin must ride there too:
+      // a held groom and an ordinary groom of the same plan intend different
+      // lane writes and must not share a replay identity.
+      diff.lane = backlogLaneHold;
+    }
+
     // mark_not_ready degrades instead of failing the run (dispatch#839). The
     // model is not obliged to emit notReadyReason, so a routine omission must
     // not 500 the whole run. Fallback order, best to worst:
@@ -1633,16 +1652,21 @@ async function executeGroomerRun(
       data: issueData,
     });
 
-    // Create IssueLane history row
-    await deps.prisma.issueLane.create({
-      data: {
-        issueId: candidate.id,
-        lane: output.lane.id,
-        confidence: output.lane.confidence,
-        reason: output.lane.reason,
-        model: config.model,
-      },
-    });
+    // Create IssueLane history row. A lane-availability backlog hold (#1955)
+    // does not reclassify: the groom preserves the stored lane, so no new
+    // classification verdict is recorded and the stored lane stays the newest
+    // history row (consistent with the pinned Issue.currentLane write above).
+    if (backlogLaneHold == null) {
+      await deps.prisma.issueLane.create({
+        data: {
+          issueId: candidate.id,
+          lane: output.lane.id,
+          confidence: output.lane.confidence,
+          reason: output.lane.reason,
+          model: config.model,
+        },
+      });
+    }
 
     const partial = applied.outcome === "partial";
     const partialMessage = partial

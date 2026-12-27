@@ -17,6 +17,9 @@ const { mocks } = vi.hoisted(() => ({
   mocks: {
     issueFindMany: vi.fn(),
     groomingRunFindMany: vi.fn(),
+    laneConsumerSignalFindMany: vi.fn(),
+    leaseFindMany: vi.fn(),
+    agentWorkFindMany: vi.fn(),
   },
 }));
 
@@ -24,6 +27,9 @@ vi.mock("@/lib/prisma", () => ({
   prisma: {
     issue: { findMany: mocks.issueFindMany },
     groomingRun: { findMany: mocks.groomingRunFindMany },
+    laneConsumerSignal: { findMany: mocks.laneConsumerSignalFindMany },
+    lease: { findMany: mocks.leaseFindMany },
+    agentWork: { findMany: mocks.agentWorkFindMany },
   },
 }));
 
@@ -32,6 +38,9 @@ describe("selectGroomingCandidate", () => {
     vi.clearAllMocks();
     delete process.env.DISPATCH_EXCLUDED_LABELS;
     mocks.issueFindMany.mockResolvedValue([]);
+    mocks.laneConsumerSignalFindMany.mockResolvedValue([]);
+    mocks.leaseFindMany.mockResolvedValue([]);
+    mocks.agentWorkFindMany.mockResolvedValue([]);
   });
 
   it("returns null when no issues exist", async () => {
@@ -202,6 +211,9 @@ describe("selectGroomingCandidate", () => {
     ]);
     const result = await selectGroomingCandidate();
     expect(result!.number).toBe(40);
+    // Already sitting on the backlog lane is not a lane-availability routing
+    // hold (#1955): no unavailable source lane, so the groom may reclassify.
+    expect(result!.laneRoutedToBacklog).toBeFalsy();
   });
 
   it("selects a blocked issue with no reason for routine grooming", async () => {
@@ -885,6 +897,210 @@ describe("selectGroomingCandidate", () => {
       const result = await selectGroomingCandidate();
 
       expect(result?.number).toBe(20);
+    });
+  });
+
+  describe("lane-availability backlog routing (#1955)", () => {
+    beforeEach(() => {
+      setLaneConfig({
+        lanes: [
+          { id: "local", title: "Local", claimable: true, role: "default" },
+          {
+            id: "frontier",
+            title: "Frontier",
+            claimable: true,
+            availability: "disabled",
+            fallbackPolicy: "backlog",
+          },
+          { id: "backlog", title: "Backlog", claimable: false },
+        ],
+      });
+    });
+
+    afterEach(() => {
+      resetLaneConfig();
+    });
+
+    it("treats a fully classified ready issue on a backlog-policy lane as a backlog candidate", async () => {
+      mocks.issueFindMany.mockResolvedValue([
+        {
+          id: "issue-1",
+          number: 1,
+          title: "Ready on disabled lane",
+          url: "https://github.com/org/repo/issues/1",
+          labels: ["status/ready", "priority/p1"],
+          currentLane: "frontier",
+          blockedReason: null,
+          groomedIssueFingerprint: "fp",
+          groomingStaleAt: null,
+          repository: { fullName: "org/repo" },
+        },
+      ]);
+
+      const result = await selectGroomingCandidate();
+
+      expect(result).not.toBeNull();
+      expect(result!.number).toBe(1);
+      expect(result!.selectionReason).toBe("classification");
+      // The run pins the lane write to this stored lane (#1955 backlog hold).
+      expect(result!.laneRoutedToBacklog).toBe(true);
+    });
+
+    it("does not treat a wait-policy held issue as a backlog candidate", async () => {
+      setLaneConfig({
+        lanes: [
+          { id: "local", title: "Local", claimable: true, role: "default" },
+          {
+            id: "frontier",
+            title: "Frontier",
+            claimable: true,
+            availability: "disabled",
+            fallbackPolicy: "wait",
+          },
+          { id: "backlog", title: "Backlog", claimable: false },
+        ],
+      });
+      mocks.issueFindMany.mockResolvedValue([
+        {
+          id: "issue-1",
+          number: 1,
+          title: "Ready on disabled lane",
+          url: "https://github.com/org/repo/issues/1",
+          labels: ["status/ready", "priority/p1", "agent/alice"],
+          currentLane: "frontier",
+          blockedReason: null,
+          groomedIssueFingerprint: "fp",
+          groomingStaleAt: null,
+          repository: { fullName: "org/repo" },
+        },
+      ]);
+
+      const result = await selectGroomingCandidate();
+
+      // A fully classified, fresh, claimed issue on a wait-held lane is
+      // preserved on its configured lane: it is not backlog-routed and has no
+      // grooming trigger.
+      expect(result).toBeNull();
+    });
+
+    it("preserves a claimed issue on a backlog-policy lane instead of routing it to backlog", async () => {
+      // The availability policies apply to unclaimed work: an issue carrying
+      // an agent/* claim keeps its assignment and configured lane, and is not
+      // a backlog grooming candidate (#1955 review).
+      mocks.issueFindMany.mockResolvedValue([
+        {
+          id: "issue-1",
+          number: 1,
+          title: "Claimed on disabled lane",
+          url: "https://github.com/org/repo/issues/1",
+          labels: ["status/ready", "priority/p1", "agent/alice"],
+          currentLane: "frontier",
+          blockedReason: null,
+          groomedIssueFingerprint: "fp",
+          groomingStaleAt: null,
+          repository: { fullName: "org/repo" },
+        },
+      ]);
+
+      const result = await selectGroomingCandidate();
+
+      expect(result).toBeNull();
+    });
+
+    it("treats a fallback-chain issue held on the backlog lane as a backlog candidate", async () => {
+      // A "fallback" lane falls back to an unavailable "backlog"-policy lane:
+      // the decision carries the origin lane's policy, but the terminal
+      // outcome is work held on the backlog lane.
+      setLaneConfig({
+        lanes: [
+          { id: "local", title: "Local", claimable: true, role: "default" },
+          {
+            id: "work",
+            title: "Work",
+            claimable: true,
+            availability: "disabled",
+            fallbackPolicy: "fallback",
+            fallbackLane: "review",
+          },
+          {
+            id: "review",
+            title: "Review",
+            claimable: true,
+            availability: "disabled",
+            fallbackPolicy: "backlog",
+          },
+          { id: "backlog", title: "Backlog", claimable: false },
+        ],
+      });
+      mocks.issueFindMany.mockResolvedValue([
+        {
+          id: "issue-1",
+          number: 1,
+          title: "Ready behind an unavailable chain",
+          url: "https://github.com/org/repo/issues/1",
+          labels: ["status/ready", "priority/p1"],
+          currentLane: "work",
+          blockedReason: null,
+          groomedIssueFingerprint: "fp",
+          groomingStaleAt: null,
+          repository: { fullName: "org/repo" },
+        },
+      ]);
+
+      const result = await selectGroomingCandidate();
+
+      expect(result).not.toBeNull();
+      expect(result!.number).toBe(1);
+      expect(result!.selectionReason).toBe("classification");
+      // Terminal outcome is a hold on the backlog lane even though the decision
+      // carries the origin lane's policy; the stored lane ("work") is preserved.
+      expect(result!.laneRoutedToBacklog).toBe(true);
+    });
+
+    it("does not treat a chain issue held on a wait lane as a backlog candidate", async () => {
+      setLaneConfig({
+        lanes: [
+          { id: "local", title: "Local", claimable: true, role: "default" },
+          {
+            id: "work",
+            title: "Work",
+            claimable: true,
+            availability: "disabled",
+            fallbackPolicy: "fallback",
+            fallbackLane: "review",
+          },
+          {
+            id: "review",
+            title: "Review",
+            claimable: true,
+            availability: "disabled",
+            fallbackPolicy: "wait",
+          },
+          { id: "backlog", title: "Backlog", claimable: false },
+        ],
+      });
+      mocks.issueFindMany.mockResolvedValue([
+        {
+          id: "issue-1",
+          number: 1,
+          title: "Ready behind an unavailable chain",
+          url: "https://github.com/org/repo/issues/1",
+          labels: ["status/ready", "priority/p1"],
+          currentLane: "work",
+          blockedReason: null,
+          groomedIssueFingerprint: "fp",
+          groomingStaleAt: null,
+          repository: { fullName: "org/repo" },
+        },
+      ]);
+
+      const result = await selectGroomingCandidate();
+
+      // The chain ends held on "review", not on the backlog lane: no backlog
+      // transition happened. The unclaimed issue is still selected as a
+      // claim-gap candidate, but never as a backlog-routed one.
+      expect(result).not.toBeNull();
+      expect(result!.laneRoutedToBacklog).toBe(false);
     });
   });
 });

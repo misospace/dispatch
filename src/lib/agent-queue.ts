@@ -19,6 +19,7 @@ import type { QueueAdmission } from "@/lib/queue-admission";
 import type { NoPrConclusionMark } from "@/lib/no-pr-conclusion";
 import type { BlockedExternalParkMark } from "@/lib/blocked-external-park";
 import type { EscalationHandoff } from "@/lib/agent-task";
+import type { LaneRoutingDecision } from "@/lib/lane-routing";
 
 export { isRenovateIssue } from "@/lib/issue-filters";
 
@@ -54,6 +55,10 @@ export interface RankedIssue {
   agentMatch: boolean;
   rankingReason: string;
   lane?: string;
+  /** Stored/configured lane before any availability-policy routing (#1955). */
+  configuredLane?: string;
+  /** Availability-policy routing decision (#1955). */
+  laneRouting?: LaneRoutingDecision | null;
   decomposed?: boolean;
   issueId?: string;
   repoFullName?: string;
@@ -280,6 +285,8 @@ export function buildAgentQueue(
     title: string;
     url: string;
     lane?: string;
+    configuredLane?: string;
+    laneRouting?: LaneRoutingDecision | null;
     decomposed?: boolean;
     issueId?: string;
     repoFullName?: string;
@@ -367,11 +374,26 @@ export function buildAgentQueue(
   // When claimableOnly=false, include all lanes (including backlog/non-claimable)
   const filtered = normalizedLane
     ? actionable.filter((issue) => {
-        // Include issues whose raw lane matches the filter or aliases to it
-        return laneMatchesConfigured(issue.lane?.toLowerCase(), normalizedLane);
+        // Include issues whose effective lane matches the filter or aliases to
+        // it. A held item (wait/backlog policy) keeps its configured source
+        // lane visible to source-lane polls so the hold reason is not lost.
+        if (laneMatchesConfigured(issue.lane?.toLowerCase(), normalizedLane)) return true;
+        if (issue.laneRouting && issue.configuredLane) {
+          // A routed-away item (fallback policy, not held) stays visible to a
+          // source-lane poll too: linked-PR discovery is PR work and must not
+          // be hidden by the implementation fallback filter. The fetch layer
+          // keeps it out of implementation dispatch on that lane (#1955).
+          if (issue.laneRouting.held || issue.laneRouting.fallbackAuthorized) {
+            return laneMatchesConfigured(issue.configuredLane.toLowerCase(), normalizedLane);
+          }
+        }
+        return false;
       })
     : claimableOnly
       ? actionable.filter((issue) => {
+          // Lane-held work is split into withheldQueue by the fetch layer, so
+          // keep it visible here even when its effective lane is backlog.
+          if (issue.laneRouting?.held) return true;
           const resolved = resolveLaneId(issue.lane?.toLowerCase() ?? null);
           if (!resolved) return true; // no lane set — include
           // Don't exclude unknown lanes (preserve visibility)
@@ -419,6 +441,8 @@ export function buildAgentQueue(
       agentMatch,
       rankingReason: item.reason,
       lane: item.lane,
+      configuredLane: item.configuredLane ?? item.lane,
+      laneRouting: item.laneRouting ?? null,
       decomposed: item.decomposed ?? false,
       issueId: item.issueId,
       repoFullName: item.repoFullName,

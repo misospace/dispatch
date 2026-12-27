@@ -406,6 +406,67 @@ describe("IssueCard superseded grooming reasons (#1453)", () => {
   });
 });
 
+describe("IssueCard lane availability routing display (#1955)", () => {
+  it("shows the configured lane, effective destination, reason, affected count and last evidence", () => {
+    const lanes = [
+      { id: "local", title: "Local", claimable: true, color: "#3b82f6" },
+      { id: "frontier", title: "Frontier", claimable: true, color: "#f97316" },
+    ];
+    const issue = makeIssue({
+      currentLane: "frontier",
+      laneRouting: {
+        configuredLane: "frontier",
+        effectiveLane: "local",
+        state: "disabled",
+        policy: "fallback",
+        reason: 'Lane "frontier" is disabled by configuration; fallback routes to "local"',
+        held: false,
+        fallbackAuthorized: true,
+        escalationOnlyFallbackAuthorized: true,
+        affectedCount: 3,
+        lastEvidence: { source: "config", state: "disabled", detail: "availability=disabled" },
+      },
+    });
+
+    render(React.createElement(IssueCard, { issue, lanes }));
+
+    expect(screen.getByText("Frontier")).toBeInTheDocument();
+    const badge = screen.getByTestId("lane-routing-badge");
+    expect(badge).toHaveTextContent("frontier → local");
+    expect(badge).toHaveAttribute("title", expect.stringContaining("affected 3"));
+    expect(badge).toHaveAttribute("title", expect.stringContaining("last evidence config"));
+    const reason = screen.getByTestId("lane-routing-reason");
+    expect(reason).toHaveTextContent("frontier → local");
+    expect(reason).toHaveTextContent("affected 3");
+    expect(reason).toHaveTextContent("last evidence config");
+    expect(reason).toHaveTextContent("disabled by configuration");
+  });
+
+  it("shows a held badge and reason for wait-held work", () => {
+    const lanes = [{ id: "frontier", title: "Frontier", claimable: true, color: "#f97316" }];
+    const issue = makeIssue({
+      currentLane: "frontier",
+      laneRouting: {
+        configuredLane: "frontier",
+        effectiveLane: "frontier",
+        state: "disabled",
+        policy: "wait",
+        reason: 'Lane "frontier" is disabled by configuration; policy "wait" preserves the assignment',
+        held: true,
+        fallbackAuthorized: false,
+        escalationOnlyFallbackAuthorized: false,
+        affectedCount: 1,
+        lastEvidence: { source: "config", state: "disabled", detail: "availability=disabled" },
+      },
+    });
+
+    render(React.createElement(IssueCard, { issue, lanes }));
+
+    expect(screen.getByTestId("lane-routing-badge")).toHaveTextContent("Held: frontier");
+    expect(screen.getByTestId("lane-routing-reason")).toHaveTextContent("policy wait");
+  });
+});
+
 describe("IssueCard un-routable lane display (#1590)", () => {
   it("renders the un-routable lane badge for an annotated unknown lane id", () => {
     const issue = makeIssue({ currentLane: "normal", unroutableLane: { rawId: "normal" } });

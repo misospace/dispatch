@@ -3,7 +3,7 @@ import { buildAgentQueue } from "@/lib/agent-queue";
 import { listQueuedPrFixItems, toAgentQueuePrFixItem } from "@/lib/pr-fix-queue";
 import { findLeasedIssueIds } from "@/lib/lease";
 import { parseExcludedLabels } from "@/lib/config";
-import { resolveRequestLane, getLaneIds, prFixLaneForRequest } from "@/lib/lane-config";
+import { resolveRequestLane, getLaneIds, laneMatchesConfigured, prFixLaneForRequest } from "@/lib/lane-config";
 import { dependencyKey } from "@/lib/issue-dependencies";
 import { normalizePrFixType, AGENT_PREFIX } from "@/types";
 import {
@@ -37,6 +37,7 @@ import {
   type EscalationHandoffClient,
 } from "@/lib/escalation-handoff";
 import { getLiveIssueLabels } from "@/lib/claim-gate";
+import { getLaneRoutingContext } from "@/lib/lane-routing";
 
 /**
  * Parameters for fetching the agent queue.
@@ -74,10 +75,12 @@ export interface AgentQueueFetchResult {
    */
   rankedQueue: RankedIssue[];
   /**
-   * The ranked queue before admission and no-PR-conclusion filtering, in the
-   * same order. Equal to rankedQueue unless admission or the #1506 park is
-   * enforced; linked-PR follow-up routing scans this so it is unaffected by
-   * issue admission and by conclusion parks.
+   * The ranked queue before admission, no-PR-conclusion, lane-availability
+   * hold, and implementation-fallback filtering, in the same order. Equal to
+   * rankedQueue unless admission, a #1506 park, a lane hold (#1955), or a
+   * fallback route (#1955) is in effect; linked-PR follow-up routing scans
+   * this, so it is unaffected by issue admission, conclusion parks,
+   * implementation-availability holds, and fallback routing.
    */
   fullQueue: RankedIssue[];
   /**
@@ -458,23 +461,43 @@ export async function fetchAgentQueueData(
   // Open-issue key set for dependency gating (issues are already filtered to state: "open")
   const openIssueKeys = new Set(issues.map((i) => dependencyKey(i.repository.fullName, i.number)));
 
+  // Lane availability routing (#1955). Effective lanes shape the queue filter
+  // and the actual hand-out; the stored/configured lane stays on the item.
+  // Labels ride along so an `agent/*` claim is preserved, never held or
+  // rerouted (#1955 review).
+  const routing = await getLaneRoutingContext(
+    issues.map((issue) => ({
+      id: issue.id,
+      currentLane: issue.currentLane,
+      labels: issue.labels,
+      state: "open",
+    })),
+    { client: prisma },
+  );
+  const routingForIssue = (issueId: string) => routing.decisions.get(issueId) ?? null;
+
   // Build ranked issue queue
   const rankedQueue = buildAgentQueue(
-    filteredIssues.map((issue) => ({
-      ...issue,
-      lane: issue.currentLane ?? undefined,
-      issueId: issue.id,
-      repoFullName: issue.repository.fullName,
-      linkedPrHealth: {
-        number: issue.linkedPrNumber,
-        url: issue.linkedPrUrl,
-        needsFollowup: issue.linkedPrNeedsFollowup,
-        followupReasons: issue.linkedPrFollowupReasons,
-        reviewDecision: issue.linkedPrReviewDecision,
-        mergeState: issue.linkedPrMergeState,
-        checkedAt: issue.linkedPrHealthCheckedAt?.toISOString() ?? null,
-      },
-    })),
+    filteredIssues.map((issue) => {
+      const laneRouting = routingForIssue(issue.id);
+      return {
+        ...issue,
+        lane: laneRouting?.effectiveLane ?? issue.currentLane ?? undefined,
+        configuredLane: issue.currentLane ?? undefined,
+        laneRouting,
+        issueId: issue.id,
+        repoFullName: issue.repository.fullName,
+        linkedPrHealth: {
+          number: issue.linkedPrNumber,
+          url: issue.linkedPrUrl,
+          needsFollowup: issue.linkedPrNeedsFollowup,
+          followupReasons: issue.linkedPrFollowupReasons,
+          reviewDecision: issue.linkedPrReviewDecision,
+          mergeState: issue.linkedPrMergeState,
+          checkedAt: issue.linkedPrHealthCheckedAt?.toISOString() ?? null,
+        },
+      };
+    }),
     agentName,
     {
       lane: resolvedLane ?? undefined,
@@ -491,17 +514,51 @@ export async function fetchAgentQueueData(
   const escalationLoad = await loadPendingEscalations(rankedQueue, agentName);
   const escalations = escalationLoad.escalations;
   const escalationDeferral = escalationLoad.deferral;
+
+  // Lane-availability holds (wait/backlog) are withheld in every admission
+  // mode and never handed out for implementation pickup; fallback items
+  // remain dispatchable on their effective destination lane.
+  const laneHeldQueue = rankedQueue
+    .filter((item) => item.laneRouting?.held === true)
+    .map((item) => ({ ...item, claimable: false }));
+  const laneDispatchable =
+    laneHeldQueue.length > 0
+      ? rankedQueue.filter((item) => item.laneRouting?.held !== true)
+      : rankedQueue;
+  // A routed-away item (fallback policy authorized, not held) is implementation
+  // work for its effective destination lane: a poll scoped to any other lane
+  // (its configured source lane) keeps it visible for linked-PR discovery
+  // (fullQueue) but never hands it out (#1955 review). An unfiltered poll
+  // serves every lane and keeps it dispatchable.
+  const isRoutedAwayFromThisPoll = (item: RankedIssue): boolean => {
+    const routing = item.laneRouting;
+    if (
+      routing == null ||
+      routing.held !== false ||
+      routing.fallbackAuthorized !== true ||
+      routing.effectiveLane === routing.configuredLane
+    ) {
+      return false;
+    }
+    if (resolvedLane === null) return false;
+    return !laneMatchesConfigured(routing.effectiveLane?.toLowerCase() ?? null, resolvedLane);
+  };
+  const implementationQueue = laneDispatchable.filter((item) => !isRoutedAwayFromThisPoll(item));
+
   // Defer an issue whose brief could not be loaded. A claim would consume
   // the hand-off without delivering its decision. The deferral covers both
   // implement pickup and linked-PR follow-up. An unknown affected set
   // dispatches no issue work.
   const deferredIssueIds = new Set(escalationDeferral?.issues.map((entry) => entry.issueId) ?? []);
-  const dispatchQueue: RankedIssue[] =
-    escalationDeferral === null
-      ? rankedQueue
-      : escalationDeferral.scope === "all"
-        ? []
-        : rankedQueue.filter((item) => !item.issueId || !deferredIssueIds.has(item.issueId));
+  const isDeferredIssue = (item: RankedIssue): boolean =>
+    escalationDeferral !== null &&
+    (escalationDeferral.scope === "all" || (item.issueId != null && deferredIssueIds.has(item.issueId)));
+  const dispatchQueue: RankedIssue[] = implementationQueue.filter((item) => !isDeferredIssue(item));
+  // Linked-PR follow-up discovery scans fullQueue, and that is PR work, not
+  // implementation pickup: lane-held items stay visible to it (the #1506
+  // precedent), so an unavailable lane never hides a linked PR that needs
+  // follow-up (#1955 review).
+  const followupQueue: RankedIssue[] = rankedQueue.filter((item) => !isDeferredIssue(item));
 
   // Attach park marks before admission annotation so they survive onto the
   // withheld entries (#1506, #1562). The marks are carried in every mode
@@ -540,10 +597,11 @@ export async function fetchAgentQueueData(
         ? dispatchQueue.filter((item) => !isWithheldByAnyPark(item))
         : dispatchQueue,
       // fullQueue feeds linked-PR follow-up routing, which is PR work and
-      // was never gated by issue-side holds — parked issues stay visible to
-      // it (#1506, mirroring the PR-fix precedent from admission).
-      fullQueue: dispatchQueue,
-      withheldQueue: conclusionWithheld,
+      // was never gated by issue-side holds — parked and lane-held issues
+      // stay visible to it (#1506, mirroring the PR-fix precedent from
+      // admission; lane holds added by #1955).
+      fullQueue: followupQueue,
+      withheldQueue: [...conclusionWithheld, ...laneHeldQueue],
       admissionMode,
       prFixItems,
       availableLanes,
@@ -558,36 +616,46 @@ export async function fetchAgentQueueData(
   const issueById = new Map<string, AdmissionIssueState>(
     filteredIssues.map((issue) => [issue.id, issue as unknown as AdmissionIssueState]),
   );
-  const rankedStates = dispatchQueue
+  const rankedStates = followupQueue
     .map((item) => (item.issueId ? issueById.get(item.issueId) : undefined))
     .filter((state): state is AdmissionIssueState => state !== undefined);
   const runs = await loadAdmissionRuns(rankedStates);
 
-  const fullQueue: RankedIssue[] = dispatchQueue.map((item) => {
+  const fullQueue: RankedIssue[] = followupQueue.map((item) => {
     const state = item.issueId ? issueById.get(item.issueId) : undefined;
-    const admission = evaluateQueueAdmission(state ?? { labels: item.labels, title: item.title, body: null }, {
-      mode: admissionMode,
-      run: state?.groomedRunId ? runs.get(state.groomedRunId) : null,
-      dependencyBlockReason: item.dependencyBlockReason,
-    });
+    const admission = evaluateQueueAdmission(
+      { ...(state ?? { labels: item.labels, title: item.title, body: null }), laneRouting: item.laneRouting ?? null },
+      {
+        mode: admissionMode,
+        run: state?.groomedRunId ? runs.get(state.groomedRunId) : null,
+        dependencyBlockReason: item.dependencyBlockReason,
+      },
+    );
     return { ...item, admission };
   });
+  // Admission withholding and the park split apply to dispatchable work only:
+  // a lane-held item is already withheld with its lane-hold reason, and a
+  // routed-away item is destination-lane work, so counting either here would
+  // double-list or mis-dispatch it.
+  const dispatchableFull = fullQueue.filter(
+    (item) => item.laneRouting?.held !== true && !isRoutedAwayFromThisPoll(item),
+  );
 
   if (admissionMode === "audit") {
     // The holds are independent knobs: admission-audit annotates without
     // filtering, but an enforce park of either kind still withholds here
     // (#1506, #1562).
-    const admissionAuditWithheld = fullQueue
+    const admissionAuditWithheld = dispatchableFull
       .filter(isWithheldByAnyPark)
       .map((item) => ({ ...item, claimable: false }));
     return {
       resolvedLane,
       laneValid: true,
       rankedQueue: admissionAuditWithheld.length
-        ? fullQueue.filter((item) => !isWithheldByAnyPark(item))
-        : fullQueue,
+        ? dispatchableFull.filter((item) => !isWithheldByAnyPark(item))
+        : dispatchableFull,
       fullQueue,
-      withheldQueue: admissionAuditWithheld,
+      withheldQueue: [...admissionAuditWithheld, ...laneHeldQueue],
       admissionMode,
       prFixItems,
       availableLanes,
@@ -596,10 +664,10 @@ export async function fetchAgentQueueData(
     };
   }
 
-  const admissionWithheld = fullQueue
+  const admissionWithheld = dispatchableFull
     .filter((item) => item.admission?.admitted === false)
     .map((item) => ({ ...item, claimable: false }));
-  const admitted = fullQueue.filter((item) => item.admission?.admitted !== false);
+  const admitted = dispatchableFull.filter((item) => item.admission?.admitted !== false);
   // A parked issue that admission also withheld is counted once, on the
   // admission side; a park never double-lists it, and an item withheld by
   // both park kinds appears once (single filter pass) (#1506, #1562).
@@ -611,6 +679,7 @@ export async function fetchAgentQueueData(
     withheldQueue: [
       ...admissionWithheld,
       ...admitted.filter(isWithheldByAnyPark).map((item) => ({ ...item, claimable: false })),
+      ...laneHeldQueue,
     ],
     admissionMode,
     prFixItems,

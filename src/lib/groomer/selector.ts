@@ -13,6 +13,7 @@ import {
   getQueueAdmissionMode,
   loadAdmissionRuns,
 } from "@/lib/queue-admission";
+import { getLaneRoutingContext } from "@/lib/lane-routing";
 import { isFreshnessTrackedStatus } from "./freshness";
 
 /**
@@ -43,6 +44,15 @@ export interface GroomingCandidate {
   selectionReason?: GroomingSelectionReason;
   /** Why the previous result went stale, when selectionReason is "stale". */
   staleReasons?: string[];
+  /**
+   * True when lane-availability routing (#1955) holds this issue on the
+   * configured backlog lane because its stored lane is unavailable with a
+   * "backlog" fallback policy. The groomer still triages the issue, but the
+   * stored lane is its routing classification and must survive the groom so
+   * normal routing returns to it when the lane is available again — the run
+   * pins every lane write to `currentLane` for these candidates.
+   */
+  laneRoutedToBacklog?: boolean;
 }
 
 /** A stale result is re-groomed only after this long, so no trigger can spin the groomer on one issue. */
@@ -165,6 +175,24 @@ export async function selectGroomingCandidate(
     orderBy: { number: "asc" },
   });
 
+  // Lane-availability routing (#1955): a lane whose fallback policy is
+  // "backlog" returns unclaimed work to the backlog lane for grooming. The
+  // stored lane and labels are unchanged, so the groomer must read the routing
+  // decision to treat those issues as backlog candidates. Labels ride along so
+  // a claimed issue is preserved and never becomes a backlog candidate (#1955
+  // review): the policies apply to unclaimed work only.
+  const routing = await getLaneRoutingContext(
+    issues.map((issue) => ({
+      id: issue.id,
+      currentLane: issue.currentLane,
+      labels: issue.labels,
+      state: "open",
+    })),
+    { client: prisma },
+  );
+  const backlogLane = getBacklogLane();
+  const routingForIssue = (issueId: string) => routing.decisions.get(issueId) ?? null;
+
   // Pass 1: the facts a candidate's labels and persisted state give directly.
   const scanned = issues.map((issue) => {
     const hasStatus = issue.labels.some((l) => l.startsWith("status/"));
@@ -172,7 +200,16 @@ export async function selectGroomingCandidate(
     const hasAgent = issue.labels.some((l) => l.startsWith("agent/"));
     const hasLane = !!issue.currentLane;
     const isBacklogLaneValue = issue.currentLane ? isBacklogLane(issue.currentLane) : false;
-    const isBacklog = isBacklogLaneValue || issue.labels.includes("status/backlog");
+    const decision = routingForIssue(issue.id);
+    // The terminal outcome matters, not the origin lane's policy: a fallback
+    // chain (A "fallback" -> B "backlog") holds the issue on the backlog lane
+    // while the decision still carries A's policy.
+    const backlogRouted =
+      decision?.held === true &&
+      backlogLane !== undefined &&
+      decision?.effectiveLane === backlogLane.id;
+    const isBacklog =
+      isBacklogLaneValue || issue.labels.includes("status/backlog") || backlogRouted;
     const isUnlabeled = issue.labels.length === 0;
     const isUnexplainedBlocked = issue.labels.includes("status/blocked") && issue.blockedReason == null;
 
@@ -216,6 +253,7 @@ export async function selectGroomingCandidate(
       triageGap,
       unclaimed,
       isBacklog,
+      laneRoutedToBacklog: backlogRouted,
       isUnlabeled,
       hasStatus,
       hasPriority,
@@ -315,7 +353,7 @@ export async function selectGroomingCandidate(
                   ? "classification"
                   : "freshness_unknown";
 
-      return { issue, eligible, score, selectionReason, isStale: c.isStale };
+      return { issue, eligible, score, selectionReason, isStale: c.isStale, laneRoutedToBacklog: c.laneRoutedToBacklog };
     })
     .filter((c) => c.eligible)
     .sort((a, b) => b.score - a.score || a.issue.number - b.issue.number);
@@ -324,7 +362,7 @@ export async function selectGroomingCandidate(
     return null;
   }
 
-  const { issue: best, selectionReason, isStale } = candidates[0];
+  const { issue: best, selectionReason, isStale, laneRoutedToBacklog } = candidates[0];
   return {
     id: best.id,
     number: best.number,
@@ -343,5 +381,6 @@ export async function selectGroomingCandidate(
     commentsCount: best.commentsCount,
     selectionReason,
     staleReasons: isStale ? (best.groomingStaleReasons ?? []) : [],
+    laneRoutedToBacklog,
   };
 }

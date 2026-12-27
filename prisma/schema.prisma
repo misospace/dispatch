@@ -1553,6 +1553,32 @@ model Lease {
 }
 
 // ---------------------------------------------------------------------------
+// Lane consumer signals (#1955) — persisted availability telemetry.
+//
+// A consumer reports, per lane, whether it can currently take work. The row
+// is the ONLY availability evidence the router reads: no heartbeat, no
+// AgentRun, no liveness probe. A signal that ages out is stale, and stale
+// telemetry never authorizes a reassignment.
+//
+// One row per (lane, agent): the latest report replaces the previous one.
+// ---------------------------------------------------------------------------
+
+model LaneConsumerSignal {
+  id           String   @id @default(cuid())
+  lane         String
+  agentName    String
+  availability String // available | busy | unavailable
+  reason       String?  @db.Text
+  retryAfter   DateTime?
+  observedAt   DateTime
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@unique([lane, agentName])
+  @@index([lane, observedAt])
+}
+
+// ---------------------------------------------------------------------------
 // Capacity handoffs (#1256) — bounded, capacity-SCOPED cooldowns.
 //
 // When a worker explicitly recognizes that its execution capacity (an opaque

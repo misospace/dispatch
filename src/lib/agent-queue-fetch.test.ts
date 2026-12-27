@@ -55,7 +55,15 @@ vi.mock("@/lib/pr-fix-queue", () => ({
 }));
 vi.mock("@/lib/lease", () => ({ findLeasedIssueIds: mocks.findLeasedIssueIds }));
 vi.mock("@/lib/config", () => ({ parseExcludedLabels: mocks.parseExcludedLabels }));
-vi.mock("@/lib/lane-config", () => ({ resolveRequestLane: mocks.resolveRequestLane, getLaneIds: mocks.getLaneIds, prFixLaneForRequest: mocks.prFixLaneForRequest }));
+vi.mock("@/lib/lane-config", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/lane-config")>();
+  return {
+    ...actual,
+    resolveRequestLane: mocks.resolveRequestLane,
+    getLaneIds: mocks.getLaneIds,
+    prFixLaneForRequest: mocks.prFixLaneForRequest,
+  };
+});
 
 import { fetchAgentQueueData } from "./agent-queue-fetch";
 import { computeConclusionContentFingerprint } from "@/lib/no-pr-conclusion";
@@ -696,5 +704,96 @@ describe("fetchAgentQueueData — the escalation hand-off (#1917)", () => {
 
     expect(result.rankedQueue).toEqual([]);
     expect(result.escalations).toHaveLength(1);
+  });
+});
+
+describe("fetchAgentQueueData — lane-availability hold visibility (#1955)", () => {
+  const heldDecision = {
+    configuredLane: "frontier",
+    effectiveLane: "backlog",
+    state: "disabled",
+    policy: "backlog",
+    reason: 'Lane "frontier" is unavailable and policy "backlog" returns unclaimed work to "backlog" for grooming',
+    held: true,
+    fallbackAuthorized: false,
+    escalationOnlyFallbackAuthorized: false,
+    affectedCount: 1,
+    lastEvidence: null,
+  };
+
+  it("keeps a lane-held issue in fullQueue for linked-PR discovery but out of rankedQueue", async () => {
+    mocks.findMany.mockResolvedValue([issue("held")]);
+    mocks.buildAgentQueue.mockReturnValue([
+      { issueId: "held", title: "#held", labels: [], laneRouting: heldDecision },
+    ]);
+
+    const r = await fetchAgentQueueData(params());
+
+    expect(r.rankedQueue).toEqual([]);
+    // The hold withholds implementation pickup, but fullQueue still carries
+    // the issue so linked-PR follow-up discovery can see it.
+    expect(r.fullQueue.map((i) => i.issueId)).toEqual(["held"]);
+    expect(r.withheldQueue.map((i) => i.issueId)).toEqual(["held"]);
+    expect(r.withheldQueue[0]).toMatchObject({ claimable: false });
+  });
+
+  it("lists a lane-held issue once even when admission would also withhold it", async () => {
+    process.env.DISPATCH_QUEUE_ADMISSION_MODE = "enforce";
+    // status/ready with no freshness baseline: admission evaluates "not
+    // admitted", so the only thing keeping this out of a second listing is
+    // the lane-hold side's exclusion from the admission split.
+    mocks.findMany.mockResolvedValue([issue("held", { labels: ["status/ready"] })]);
+    mocks.buildAgentQueue.mockReturnValue([
+      {
+        issueId: "held",
+        title: "#held",
+        labels: ["status/ready"],
+        laneRouting: heldDecision,
+      },
+    ]);
+
+    const r = await fetchAgentQueueData(params());
+
+    expect(r.rankedQueue).toEqual([]);
+    expect(r.fullQueue.map((i) => i.issueId)).toEqual(["held"]);
+    expect(r.fullQueue[0].admission?.admitted).toBe(false);
+    // Counted on the lane-hold side, never double-listed on the admission side.
+    expect(r.withheldQueue).toHaveLength(1);
+    expect(r.withheldQueue[0]).toMatchObject({ issueId: "held", claimable: false });
+  });
+
+  it("audit: a lane-held issue stays out of rankedQueue but visible in fullQueue", async () => {
+    process.env.DISPATCH_QUEUE_ADMISSION_MODE = "audit";
+    mocks.findMany.mockResolvedValue([issue("held", { labels: ["status/ready"] })]);
+    mocks.buildAgentQueue.mockReturnValue([
+      {
+        issueId: "held",
+        title: "#held",
+        labels: ["status/ready"],
+        laneRouting: heldDecision,
+      },
+    ]);
+
+    const r = await fetchAgentQueueData(params());
+
+    // Audit annotates without filtering admission, but a lane hold still
+    // withholds implementation pickup in every mode.
+    expect(r.rankedQueue).toEqual([]);
+    expect(r.fullQueue.map((i) => i.issueId)).toEqual(["held"]);
+    expect(r.withheldQueue.map((i) => i.issueId)).toEqual(["held"]);
+  });
+
+  it("keeps a dispatchable issue beside a lane-held issue in fullQueue", async () => {
+    mocks.findMany.mockResolvedValue([issue("held"), issue("ok")]);
+    mocks.buildAgentQueue.mockReturnValue([
+      { issueId: "held", title: "#held", labels: [], laneRouting: heldDecision },
+      { issueId: "ok", title: "#ok", labels: [], laneRouting: null },
+    ]);
+
+    const r = await fetchAgentQueueData(params());
+
+    expect(r.rankedQueue.map((i) => i.issueId)).toEqual(["ok"]);
+    expect(r.fullQueue.map((i) => i.issueId)).toEqual(["held", "ok"]);
+    expect(r.withheldQueue.map((i) => i.issueId)).toEqual(["held"]);
   });
 });

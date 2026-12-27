@@ -16,6 +16,8 @@ import { getConfiguredLanes, isValidLane } from "@/lib/lane-config";
 import { withDependencyBlockReasons } from "@/lib/issue-dependency-annotation";
 import { withAdmissionAnnotations } from "@/lib/queue-admission";
 import { withUnroutableLaneAnnotations } from "@/lib/lane-annotation";
+import { annotateIssuesWithLaneRouting, getLaneRoutingContext } from "@/lib/lane-routing";
+import { LaneAvailabilitySummaryStrip } from "@/components/lane-availability-summary";
 import { withNormalizedReleaseSignal } from "@/lib/groomer/plan";
 import { collectRepoReleaseHealth } from "@/lib/release-pulse-read";
 import { buildReleasePulseView, releasePulseStripVisible, type ReleasePulseView } from "@/lib/release-pulse-view";
@@ -48,11 +50,15 @@ async function getIssues(repo?: string, agent?: string, owner?: string, priority
   // #1487: the board serializes raw issue rows into the page payload, so a
   // cleared release-signal tombstone is normalized back to null here — the
   // projection's third persisted shape never reaches a row consumer.
-  return withUnroutableLaneAnnotations(
+  const normalized = issues.map((issue) => withNormalizedReleaseSignal(issue));
+  const routing = await getLaneRoutingContext(normalized, { client: prisma });
+  const routed = annotateIssuesWithLaneRouting(normalized, routing);
+  const annotated = withUnroutableLaneAnnotations(
     await withAdmissionAnnotations(
-      await withDependencyBlockReasons(issues.map((issue) => withNormalizedReleaseSignal(issue))),
+      await withDependencyBlockReasons(routed),
     ),
   );
+  return { issues: annotated, laneSummaries: routing.summaries };
 }
 
 async function getRepos() {
@@ -136,7 +142,7 @@ interface PageProps {
 export default async function BoardPage({ searchParams }: PageProps) {
   const params = await searchParams;
   const includeClosed = params.includeClosed === "true";
-  const [issues, repos, filterOptions, syncStatus, stripView] = await Promise.all([
+  const [{ issues, laneSummaries }, repos, filterOptions, syncStatus, stripView] = await Promise.all([
     getIssues(params.repo, params.agent, params.owner, params.priority, params.lane, includeClosed),
     getRepos(),
     getFilterOptions(includeClosed),
@@ -175,6 +181,8 @@ export default async function BoardPage({ searchParams }: PageProps) {
           lane: params.lane || "",
         }}
       />
+
+      <LaneAvailabilitySummaryStrip summaries={laneSummaries} />
 
       {stripView && stripRepo && <ReleasePulseStrip view={stripView} repoFullName={stripRepo} />}
 
