@@ -291,6 +291,37 @@ describe("lane-routing decisions", () => {
     expect(decision.reason).toContain("backlog");
   });
 
+  it("holds a fallback chain that ends at a backlog-policy lane on the backlog lane", () => {
+    // The decision keeps the ORIGIN lane's policy ("fallback") while the
+    // terminal outcome is work held on the backlog lane: consumers that care
+    // about the backlog transition must read the terminal state, not the
+    // policy field (#1955 review).
+    configureLanes([
+      {
+        id: "local",
+        title: "Local",
+        claimable: true,
+        availability: "disabled",
+        fallbackPolicy: "fallback",
+        fallbackLane: "cloud",
+      },
+      {
+        id: "cloud",
+        title: "Cloud",
+        claimable: true,
+        availability: "disabled",
+        fallbackPolicy: "backlog",
+      },
+      { id: "backlog", title: "Backlog", claimable: false },
+    ]);
+    const availability = deriveAllLaneAvailability([], getConfiguredLanes(), NOW);
+    const decision = resolveLaneRoutingForIssue("local", availability);
+    expect(decision.effectiveLane).toBe("backlog");
+    expect(decision.held).toBe(true);
+    expect(decision.policy).toBe("fallback");
+    expect(decision.reason).toContain("backlog");
+  });
+
   it("routes to the configured fallback lane when the policy is fallback", () => {
     configureLanes([
       {

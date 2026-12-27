@@ -130,7 +130,10 @@ describe("fetchAgentQueueData lane availability routing (#1955)", () => {
     const result = await fetchAgentQueueData(params());
 
     expect(result.rankedQueue).toEqual([]);
-    expect(result.fullQueue).toEqual([]);
+    // fullQueue keeps the held item: linked-PR follow-up discovery is PR
+    // work and is not gated by implementation-availability holds (#1955).
+    expect(result.fullQueue.map((item) => item.number)).toEqual([1]);
+    expect(result.fullQueue[0].laneRouting?.held).toBe(true);
     expect(result.withheldQueue).toHaveLength(1);
     expect(result.withheldQueue[0]).toMatchObject({
       number: 1,
@@ -144,6 +147,24 @@ describe("fetchAgentQueueData lane availability routing (#1955)", () => {
       },
     });
     expect(result.withheldQueue[0].laneRouting?.reason).toContain("wait");
+  });
+
+  it("keeps a lane-held issue in fullQueue for linked-PR follow-up discovery", async () => {
+    configureFrontier({ fallbackPolicy: "backlog", fallbackLane: undefined });
+    mocks.issueFindMany.mockResolvedValue([
+      { ...issue(1, "frontier"), linkedPrNumber: 42, linkedPrNeedsFollowup: true },
+    ]);
+
+    const result = await fetchAgentQueueData(params());
+
+    // The hold withholds implementation pickup, but the issue stays visible
+    // to the linked-PR discovery scan (fullQueue), and is listed once, as
+    // lane-held, in the withheld queue.
+    expect(result.rankedQueue).toEqual([]);
+    expect(result.fullQueue.map((item) => item.number)).toEqual([1]);
+    expect(result.fullQueue[0].laneRouting).toMatchObject({ effectiveLane: "backlog", held: true });
+    expect(result.withheldQueue.map((item) => item.number)).toEqual([1]);
+    expect(result.withheldQueue[0]).toMatchObject({ claimable: false });
   });
 
   it("returns unclaimed work to the backlog lane with a grooming reason", async () => {

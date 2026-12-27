@@ -976,5 +976,96 @@ describe("selectGroomingCandidate", () => {
       // grooming trigger: it is not backlog-routed and not a triage gap.
       expect(result).toBeNull();
     });
+
+    it("treats a fallback-chain issue held on the backlog lane as a backlog candidate", async () => {
+      // A "fallback" lane falls back to an unavailable "backlog"-policy lane:
+      // the decision carries the origin lane's policy, but the terminal
+      // outcome is work held on the backlog lane.
+      setLaneConfig({
+        lanes: [
+          { id: "local", title: "Local", claimable: true, role: "default" },
+          {
+            id: "work",
+            title: "Work",
+            claimable: true,
+            availability: "disabled",
+            fallbackPolicy: "fallback",
+            fallbackLane: "review",
+          },
+          {
+            id: "review",
+            title: "Review",
+            claimable: true,
+            availability: "disabled",
+            fallbackPolicy: "backlog",
+          },
+          { id: "backlog", title: "Backlog", claimable: false },
+        ],
+      });
+      mocks.issueFindMany.mockResolvedValue([
+        {
+          id: "issue-1",
+          number: 1,
+          title: "Ready behind an unavailable chain",
+          url: "https://github.com/org/repo/issues/1",
+          labels: ["status/ready", "priority/p1", "agent/alice"],
+          currentLane: "work",
+          blockedReason: null,
+          groomedIssueFingerprint: "fp",
+          groomingStaleAt: null,
+          repository: { fullName: "org/repo" },
+        },
+      ]);
+
+      const result = await selectGroomingCandidate();
+
+      expect(result).not.toBeNull();
+      expect(result!.number).toBe(1);
+      expect(result!.selectionReason).toBe("classification");
+    });
+
+    it("does not treat a chain issue held on a wait lane as a backlog candidate", async () => {
+      setLaneConfig({
+        lanes: [
+          { id: "local", title: "Local", claimable: true, role: "default" },
+          {
+            id: "work",
+            title: "Work",
+            claimable: true,
+            availability: "disabled",
+            fallbackPolicy: "fallback",
+            fallbackLane: "review",
+          },
+          {
+            id: "review",
+            title: "Review",
+            claimable: true,
+            availability: "disabled",
+            fallbackPolicy: "wait",
+          },
+          { id: "backlog", title: "Backlog", claimable: false },
+        ],
+      });
+      mocks.issueFindMany.mockResolvedValue([
+        {
+          id: "issue-1",
+          number: 1,
+          title: "Ready behind an unavailable chain",
+          url: "https://github.com/org/repo/issues/1",
+          labels: ["status/ready", "priority/p1", "agent/alice"],
+          currentLane: "work",
+          blockedReason: null,
+          groomedIssueFingerprint: "fp",
+          groomingStaleAt: null,
+          repository: { fullName: "org/repo" },
+        },
+      ]);
+
+      const result = await selectGroomingCandidate();
+
+      // The chain ends held on "review", not on the backlog lane: no backlog
+      // transition happened, so this is not a backlog grooming candidate.
+      expect(result).toBeNull();
+    });
   });
 });

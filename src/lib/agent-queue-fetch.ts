@@ -75,10 +75,11 @@ export interface AgentQueueFetchResult {
    */
   rankedQueue: RankedIssue[];
   /**
-   * The ranked queue before admission and no-PR-conclusion filtering, in the
-   * same order. Equal to rankedQueue unless admission or the #1506 park is
-   * enforced; linked-PR follow-up routing scans this so it is unaffected by
-   * issue admission and by conclusion parks.
+   * The ranked queue before admission, no-PR-conclusion, and
+   * lane-availability filtering, in the same order. Equal to rankedQueue
+   * unless admission, a #1506 park, or a lane hold (#1955) is in effect;
+   * linked-PR follow-up routing scans this, so it is unaffected by issue
+   * admission, conclusion parks, and implementation-availability holds.
    */
   fullQueue: RankedIssue[];
   /**
@@ -507,8 +508,8 @@ export async function fetchAgentQueueData(
   const escalationDeferral = escalationLoad.deferral;
 
   // Lane-availability holds (wait/backlog) are withheld in every admission
-  // mode and never handed out; fallback items remain dispatchable on their
-  // effective destination lane.
+  // mode and never handed out for implementation pickup; fallback items
+  // remain dispatchable on their effective destination lane.
   const laneHeldQueue = rankedQueue
     .filter((item) => item.laneRouting?.held === true)
     .map((item) => ({ ...item, claimable: false }));
@@ -522,12 +523,15 @@ export async function fetchAgentQueueData(
   // implement pickup and linked-PR follow-up. An unknown affected set
   // dispatches no issue work.
   const deferredIssueIds = new Set(escalationDeferral?.issues.map((entry) => entry.issueId) ?? []);
-  const dispatchQueue: RankedIssue[] =
-    escalationDeferral === null
-      ? laneDispatchable
-      : escalationDeferral.scope === "all"
-        ? []
-        : laneDispatchable.filter((item) => !item.issueId || !deferredIssueIds.has(item.issueId));
+  const isDeferredIssue = (item: RankedIssue): boolean =>
+    escalationDeferral !== null &&
+    (escalationDeferral.scope === "all" || (item.issueId != null && deferredIssueIds.has(item.issueId)));
+  const dispatchQueue: RankedIssue[] = laneDispatchable.filter((item) => !isDeferredIssue(item));
+  // Linked-PR follow-up discovery scans fullQueue, and that is PR work, not
+  // implementation pickup: lane-held items stay visible to it (the #1506
+  // precedent), so an unavailable lane never hides a linked PR that needs
+  // follow-up (#1955 review).
+  const followupQueue: RankedIssue[] = rankedQueue.filter((item) => !isDeferredIssue(item));
 
   // Attach park marks before admission annotation so they survive onto the
   // withheld entries (#1506, #1562). The marks are carried in every mode
@@ -566,9 +570,10 @@ export async function fetchAgentQueueData(
         ? dispatchQueue.filter((item) => !isWithheldByAnyPark(item))
         : dispatchQueue,
       // fullQueue feeds linked-PR follow-up routing, which is PR work and
-      // was never gated by issue-side holds — parked issues stay visible to
-      // it (#1506, mirroring the PR-fix precedent from admission).
-      fullQueue: dispatchQueue,
+      // was never gated by issue-side holds — parked and lane-held issues
+      // stay visible to it (#1506, mirroring the PR-fix precedent from
+      // admission; lane holds added by #1955).
+      fullQueue: followupQueue,
       withheldQueue: [...conclusionWithheld, ...laneHeldQueue],
       admissionMode,
       prFixItems,
@@ -584,12 +589,12 @@ export async function fetchAgentQueueData(
   const issueById = new Map<string, AdmissionIssueState>(
     filteredIssues.map((issue) => [issue.id, issue as unknown as AdmissionIssueState]),
   );
-  const rankedStates = dispatchQueue
+  const rankedStates = followupQueue
     .map((item) => (item.issueId ? issueById.get(item.issueId) : undefined))
     .filter((state): state is AdmissionIssueState => state !== undefined);
   const runs = await loadAdmissionRuns(rankedStates);
 
-  const fullQueue: RankedIssue[] = dispatchQueue.map((item) => {
+  const fullQueue: RankedIssue[] = followupQueue.map((item) => {
     const state = item.issueId ? issueById.get(item.issueId) : undefined;
     const admission = evaluateQueueAdmission(
       { ...(state ?? { labels: item.labels, title: item.title, body: null }), laneRouting: item.laneRouting ?? null },
@@ -601,20 +606,24 @@ export async function fetchAgentQueueData(
     );
     return { ...item, admission };
   });
+  // Admission withholding and the park split apply to dispatchable work only:
+  // a lane-held item is already withheld with its lane-hold reason, and
+  // counting it on the admission side too would double-list it.
+  const dispatchableFull = fullQueue.filter((item) => item.laneRouting?.held !== true);
 
   if (admissionMode === "audit") {
     // The holds are independent knobs: admission-audit annotates without
     // filtering, but an enforce park of either kind still withholds here
     // (#1506, #1562).
-    const admissionAuditWithheld = fullQueue
+    const admissionAuditWithheld = dispatchableFull
       .filter(isWithheldByAnyPark)
       .map((item) => ({ ...item, claimable: false }));
     return {
       resolvedLane,
       laneValid: true,
       rankedQueue: admissionAuditWithheld.length
-        ? fullQueue.filter((item) => !isWithheldByAnyPark(item))
-        : fullQueue,
+        ? dispatchableFull.filter((item) => !isWithheldByAnyPark(item))
+        : dispatchableFull,
       fullQueue,
       withheldQueue: [...admissionAuditWithheld, ...laneHeldQueue],
       admissionMode,
@@ -625,10 +634,10 @@ export async function fetchAgentQueueData(
     };
   }
 
-  const admissionWithheld = fullQueue
+  const admissionWithheld = dispatchableFull
     .filter((item) => item.admission?.admitted === false)
     .map((item) => ({ ...item, claimable: false }));
-  const admitted = fullQueue.filter((item) => item.admission?.admitted !== false);
+  const admitted = dispatchableFull.filter((item) => item.admission?.admitted !== false);
   // A parked issue that admission also withheld is counted once, on the
   // admission side; a park never double-lists it, and an item withheld by
   // both park kinds appears once (single filter pass) (#1506, #1562).

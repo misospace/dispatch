@@ -185,8 +185,10 @@ export async function selectGroomingCandidate(
     const hasLane = !!issue.currentLane;
     const isBacklogLaneValue = issue.currentLane ? isBacklogLane(issue.currentLane) : false;
     const decision = routingForIssue(issue.id);
+    // The terminal outcome matters, not the origin lane's policy: a fallback
+    // chain (A "fallback" -> B "backlog") holds the issue on the backlog lane
+    // while the decision still carries A's policy.
     const backlogRouted =
-      decision?.policy === "backlog" &&
       decision?.held === true &&
       backlogLane !== undefined &&
       decision?.effectiveLane === backlogLane.id;
