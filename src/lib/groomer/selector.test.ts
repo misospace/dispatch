@@ -211,6 +211,9 @@ describe("selectGroomingCandidate", () => {
     ]);
     const result = await selectGroomingCandidate();
     expect(result!.number).toBe(40);
+    // Already sitting on the backlog lane is not a lane-availability routing
+    // hold (#1955): no unavailable source lane, so the groom may reclassify.
+    expect(result!.laneRoutedToBacklog).toBeFalsy();
   });
 
   it("selects a blocked issue with no reason for routine grooming", async () => {
@@ -939,6 +942,8 @@ describe("selectGroomingCandidate", () => {
       expect(result).not.toBeNull();
       expect(result!.number).toBe(1);
       expect(result!.selectionReason).toBe("classification");
+      // The run pins the lane write to this stored lane (#1955 backlog hold).
+      expect(result!.laneRoutedToBacklog).toBe(true);
     });
 
     it("does not treat a wait-policy held issue as a backlog candidate", async () => {
@@ -1022,6 +1027,9 @@ describe("selectGroomingCandidate", () => {
       expect(result).not.toBeNull();
       expect(result!.number).toBe(1);
       expect(result!.selectionReason).toBe("classification");
+      // Terminal outcome is a hold on the backlog lane even though the decision
+      // carries the origin lane's policy; the stored lane ("work") is preserved.
+      expect(result!.laneRoutedToBacklog).toBe(true);
     });
 
     it("does not treat a chain issue held on a wait lane as a backlog candidate", async () => {

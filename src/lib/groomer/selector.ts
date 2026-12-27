@@ -44,6 +44,15 @@ export interface GroomingCandidate {
   selectionReason?: GroomingSelectionReason;
   /** Why the previous result went stale, when selectionReason is "stale". */
   staleReasons?: string[];
+  /**
+   * True when lane-availability routing (#1955) holds this issue on the
+   * configured backlog lane because its stored lane is unavailable with a
+   * "backlog" fallback policy. The groomer still triages the issue, but the
+   * stored lane is its routing classification and must survive the groom so
+   * normal routing returns to it when the lane is available again — the run
+   * pins every lane write to `currentLane` for these candidates.
+   */
+  laneRoutedToBacklog?: boolean;
 }
 
 /** A stale result is re-groomed only after this long, so no trigger can spin the groomer on one issue. */
@@ -237,6 +246,7 @@ export async function selectGroomingCandidate(
       triageGap,
       unclaimed,
       isBacklog,
+      laneRoutedToBacklog: backlogRouted,
       isUnlabeled,
       hasStatus,
       hasPriority,
@@ -336,7 +346,7 @@ export async function selectGroomingCandidate(
                   ? "classification"
                   : "freshness_unknown";
 
-      return { issue, eligible, score, selectionReason, isStale: c.isStale };
+      return { issue, eligible, score, selectionReason, isStale: c.isStale, laneRoutedToBacklog: c.laneRoutedToBacklog };
     })
     .filter((c) => c.eligible)
     .sort((a, b) => b.score - a.score || a.issue.number - b.issue.number);
@@ -345,7 +355,7 @@ export async function selectGroomingCandidate(
     return null;
   }
 
-  const { issue: best, selectionReason, isStale } = candidates[0];
+  const { issue: best, selectionReason, isStale, laneRoutedToBacklog } = candidates[0];
   return {
     id: best.id,
     number: best.number,
@@ -364,5 +374,6 @@ export async function selectGroomingCandidate(
     commentsCount: best.commentsCount,
     selectionReason,
     staleReasons: isStale ? (best.groomingStaleReasons ?? []) : [],
+    laneRoutedToBacklog,
   };
 }

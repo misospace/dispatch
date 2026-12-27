@@ -2254,6 +2254,97 @@ describe("runHostedGroomer", () => {
     );
   });
 
+  // Lane-availability backlog hold (#1955): the selector routes an issue to the
+  // configured backlog lane when its stored lane is unavailable under a "backlog"
+  // fallback policy. The groom still triages it, but the stored lane is its
+  // routing classification and must survive the groom so normal routing returns
+  // to it when the lane is available again.
+  describe("lane-availability backlog hold (#1955)", () => {
+    it("pins currentLane to the stored lane and skips the history row when backlog-routed", async () => {
+      // Stored lane "frontier" (unavailable, backlog policy); the model proposes
+      // a different lane ("local"). The run must NOT overwrite the classification.
+      mocks.selectGroomingCandidate.mockResolvedValue({
+        ...mockCandidate,
+        currentLane: "frontier",
+        laneRoutedToBacklog: true,
+      });
+
+      await runHostedGroomer();
+
+      expect(mocks.prisma.issue.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ currentLane: "frontier" }),
+        }),
+      );
+      expect(mocks.prisma.issue.update).not.toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ currentLane: "local" }),
+        }),
+      );
+      // No reclassification, so no new IssueLane verdict: the stored lane stays
+      // the newest history row (consistent with the pinned currentLane).
+      expect(mocks.prisma.issueLane.create).not.toHaveBeenCalled();
+    });
+
+    it("writes the model lane and a history row when the candidate is not backlog-routed", async () => {
+      mocks.selectGroomingCandidate.mockResolvedValue({
+        ...mockCandidate,
+        currentLane: "frontier",
+        laneRoutedToBacklog: false,
+      });
+
+      await runHostedGroomer();
+
+      expect(mocks.prisma.issue.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ currentLane: "local" }),
+        }),
+      );
+      expect(mocks.prisma.issueLane.create).toHaveBeenCalledTimes(1);
+    });
+
+    it("records no lane undo snapshot because the pinned write does not move the lane", async () => {
+      mocks.issueRow.currentLane = "frontier";
+      mocks.selectGroomingCandidate.mockResolvedValue({
+        ...mockCandidate,
+        currentLane: "frontier",
+        laneRoutedToBacklog: true,
+      });
+
+      await runHostedGroomer();
+
+      expect(mocks.undoRows.some((row) => row.stepName === "lane")).toBe(false);
+    });
+
+    it("keys the application on the model plan, not the pinned lane (#1955)", async () => {
+      // The pin sits after computeMutationDiff, so the application key (hashed
+      // from diff.lane, the model's lane) is unchanged by the hold: a backlog-
+      // routed run and an ordinary run of the same plan key identically, and a
+      // refactor that moved the pin before the diff would break that.
+      mocks.selectGroomingCandidate.mockResolvedValue({
+        ...mockCandidate,
+        currentLane: "frontier",
+        laneRoutedToBacklog: true,
+      });
+      await runHostedGroomer();
+      const heldKey = [...mocks.applications.keys()][0];
+
+      // Clear the application store so the second run is a fresh application,
+      // not a replay of the first.
+      mocks.applications.clear();
+      mocks.selectGroomingCandidate.mockResolvedValue({
+        ...mockCandidate,
+        currentLane: "frontier",
+        laneRoutedToBacklog: false,
+      });
+      await runHostedGroomer();
+      const ordinaryKey = [...mocks.applications.keys()][0];
+
+      expect(heldKey).toBeDefined();
+      expect(heldKey).toBe(ordinaryKey);
+    });
+  });
+
   // Undo snapshots (#1736): the lane/reason rows describe the run's local
   // Issue write, captured at that write — never the selection-time lane guess
   // the applier used to be handed.
