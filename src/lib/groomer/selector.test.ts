@@ -928,7 +928,7 @@ describe("selectGroomingCandidate", () => {
           number: 1,
           title: "Ready on disabled lane",
           url: "https://github.com/org/repo/issues/1",
-          labels: ["status/ready", "priority/p1", "agent/alice"],
+          labels: ["status/ready", "priority/p1"],
           currentLane: "frontier",
           blockedReason: null,
           groomedIssueFingerprint: "fp",
@@ -977,8 +977,33 @@ describe("selectGroomingCandidate", () => {
 
       const result = await selectGroomingCandidate();
 
-      // A fully classified, fresh, claimed issue on a wait-held lane has no
-      // grooming trigger: it is not backlog-routed and not a triage gap.
+      // A fully classified, fresh, claimed issue on a wait-held lane is
+      // preserved on its configured lane: it is not backlog-routed and has no
+      // grooming trigger.
+      expect(result).toBeNull();
+    });
+
+    it("preserves a claimed issue on a backlog-policy lane instead of routing it to backlog", async () => {
+      // The availability policies apply to unclaimed work: an issue carrying
+      // an agent/* claim keeps its assignment and configured lane, and is not
+      // a backlog grooming candidate (#1955 review).
+      mocks.issueFindMany.mockResolvedValue([
+        {
+          id: "issue-1",
+          number: 1,
+          title: "Claimed on disabled lane",
+          url: "https://github.com/org/repo/issues/1",
+          labels: ["status/ready", "priority/p1", "agent/alice"],
+          currentLane: "frontier",
+          blockedReason: null,
+          groomedIssueFingerprint: "fp",
+          groomingStaleAt: null,
+          repository: { fullName: "org/repo" },
+        },
+      ]);
+
+      const result = await selectGroomingCandidate();
+
       expect(result).toBeNull();
     });
 
@@ -1013,7 +1038,7 @@ describe("selectGroomingCandidate", () => {
           number: 1,
           title: "Ready behind an unavailable chain",
           url: "https://github.com/org/repo/issues/1",
-          labels: ["status/ready", "priority/p1", "agent/alice"],
+          labels: ["status/ready", "priority/p1"],
           currentLane: "work",
           blockedReason: null,
           groomedIssueFingerprint: "fp",
@@ -1060,7 +1085,7 @@ describe("selectGroomingCandidate", () => {
           number: 1,
           title: "Ready behind an unavailable chain",
           url: "https://github.com/org/repo/issues/1",
-          labels: ["status/ready", "priority/p1", "agent/alice"],
+          labels: ["status/ready", "priority/p1"],
           currentLane: "work",
           blockedReason: null,
           groomedIssueFingerprint: "fp",
@@ -1072,8 +1097,10 @@ describe("selectGroomingCandidate", () => {
       const result = await selectGroomingCandidate();
 
       // The chain ends held on "review", not on the backlog lane: no backlog
-      // transition happened, so this is not a backlog grooming candidate.
-      expect(result).toBeNull();
+      // transition happened. The unclaimed issue is still selected as a
+      // claim-gap candidate, but never as a backlog-routed one.
+      expect(result).not.toBeNull();
+      expect(result!.laneRoutedToBacklog).toBe(false);
     });
   });
 });

@@ -297,7 +297,7 @@ describe("admission off (default): queue behaviour is unchanged", () => {
   async function preAdmissionQueue() {
     const rows = fixture();
     const context = await getLaneRoutingContext(
-      rows.map((r) => ({ id: r.id, currentLane: r.currentLane, state: "open" })),
+      rows.map((r) => ({ id: r.id, currentLane: r.currentLane, labels: r.labels, state: "open" })),
       { client: {} },
     );
     const openIssueKeys = new Set(rows.map((r) => dependencyKey("org/repo", r.number)));

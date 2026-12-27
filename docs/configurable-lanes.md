@@ -398,6 +398,7 @@ Signals persist in the `LaneConsumerSignal` table, so they survive a restart. Th
 - Dispatch applies the policy to new and existing unclaimed open issues.
 - Queue listings, grooming admission, and actual hand-outs use the same effective destination.
 - Dispatch never moves an issue with a live writer. A live lease or non-terminal `AgentWork` row preserves the configured lane.
+- Dispatch never moves a claimed issue. An issue carrying an `agent/*` assignment label preserves its configured lane: it is never held, rerouted, or returned to the backlog lane, because the availability policies apply to unclaimed work only. The queue's existing claimed filter still scopes it to its assigned agent.
 - PR-fix work keeps its own lane exclusivity, ownership gate, and active attempts. Lane availability policies do not reroute PR-fix queue items.
 - Closed issues and issues without a lane are not routed.
 

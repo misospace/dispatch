@@ -563,6 +563,58 @@ describe("lane-routing decisions", () => {
     expect(decision.reason).toContain("live writer preserved");
   });
 
+  it("never moves a claimed issue, whatever the policy says", () => {
+    configureLanes([
+      {
+        id: "local",
+        title: "Local",
+        claimable: true,
+        availability: "disabled",
+        fallbackPolicy: "fallback",
+        fallbackLane: "cloud",
+      },
+      { id: "cloud", title: "Cloud", claimable: true },
+      { id: "backlog", title: "Backlog", claimable: false },
+    ]);
+    const availability = deriveAllLaneAvailability([], getConfiguredLanes(), NOW);
+    const decision = resolveLaneRoutingForIssue("local", availability, { claimed: true });
+    expect(decision.effectiveLane).toBe("local");
+    expect(decision.held).toBe(false);
+    expect(decision.fallbackAuthorized).toBe(false);
+    expect(decision.reason).toContain("claimed assignment preserved");
+  });
+
+  it("never moves a claimed issue when the policy is backlog", () => {
+    configureLanes([
+      {
+        id: "local",
+        title: "Local",
+        claimable: true,
+        availability: "disabled",
+        fallbackPolicy: "backlog",
+      },
+      { id: "cloud", title: "Cloud", claimable: true },
+      { id: "backlog", title: "Backlog", claimable: false },
+    ]);
+    const availability = deriveAllLaneAvailability([], getConfiguredLanes(), NOW);
+    const decision = resolveLaneRoutingForIssue("local", availability, { claimed: true });
+    expect(decision.effectiveLane).toBe("local");
+    expect(decision.held).toBe(false);
+    expect(decision.reason).toContain("claimed assignment preserved");
+  });
+
+  it("changes nothing for a claimed issue on an available lane", () => {
+    configureLanes([
+      { id: "local", title: "Local", claimable: true, role: "default" },
+      { id: "cloud", title: "Cloud", claimable: true },
+      { id: "backlog", title: "Backlog", claimable: false },
+    ]);
+    const availability = deriveAllLaneAvailability([], getConfiguredLanes(), NOW);
+    const claimed = resolveLaneRoutingForIssue("local", availability, { claimed: true });
+    const unclaimed = resolveLaneRoutingForIssue("local", availability);
+    expect(claimed).toEqual(unclaimed);
+  });
+
   it("does not reassign work on stale telemetry", () => {
     const availability = deriveAllLaneAvailability(
       [makeSignal("local", "alpha", "available", { observedAt: new Date("2026-12-25T11:00:00.000Z") })],
@@ -836,6 +888,57 @@ describe("lane-routing context", () => {
     expect(context.decisions.get("issue-1")?.effectiveLane).toBe("local");
     expect(context.decisions.get("issue-1")?.reason).toContain("live writer preserved");
     expect(context.decisions.get("issue-2")?.effectiveLane).toBe("cloud");
+  });
+
+  it("never moves a claimed issue, whatever the policy says", async () => {
+    configureLanes([
+      {
+        id: "local",
+        title: "Local",
+        claimable: true,
+        role: "default",
+        availability: "disabled",
+        fallbackPolicy: "backlog",
+      },
+      { id: "cloud", title: "Cloud", claimable: true },
+      { id: "backlog", title: "Backlog", claimable: false },
+    ]);
+    const context = await getLaneRoutingContext(
+      [
+        { id: "issue-1", currentLane: "local", labels: ["status/ready", "agent/alpha"] },
+        { id: "issue-2", currentLane: "local" },
+      ],
+      { now: NOW, client: makeClient() },
+    );
+    // The claimed issue keeps its configured lane; the unclaimed sibling is
+    // still returned to the backlog lane for grooming.
+    const claimed = context.decisions.get("issue-1");
+    expect(claimed?.effectiveLane).toBe("local");
+    expect(claimed?.held).toBe(false);
+    expect(claimed?.reason).toContain("claimed assignment preserved");
+    expect(context.decisions.get("issue-2")?.effectiveLane).toBe("backlog");
+  });
+
+  it("treats a non-agent label as no claim", async () => {
+    configureLanes([
+      {
+        id: "local",
+        title: "Local",
+        claimable: true,
+        role: "default",
+        availability: "disabled",
+        fallbackPolicy: "backlog",
+      },
+      { id: "cloud", title: "Cloud", claimable: true },
+      { id: "backlog", title: "Backlog", claimable: false },
+    ]);
+    const context = await getLaneRoutingContext(
+      [{ id: "issue-1", currentLane: "local", labels: ["status/ready", "owner/alice"] }],
+      { now: NOW, client: makeClient() },
+    );
+    // An owner/* label is not an agent claim: the backlog policy still applies.
+    expect(context.decisions.get("issue-1")?.effectiveLane).toBe("backlog");
+    expect(context.decisions.get("issue-1")?.held).toBe(true);
   });
 
   it("restores the persisted signals after a restart", async () => {

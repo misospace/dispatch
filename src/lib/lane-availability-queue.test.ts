@@ -330,6 +330,51 @@ describe("fetchAgentQueueData lane availability routing (#1955)", () => {
     expect(unfiltered.rankedQueue[0].laneRouting?.reason).toContain("live writer preserved");
   });
 
+  it("preserves a claimed issue on an unavailable lane instead of holding it", async () => {
+    configureFrontier({ fallbackPolicy: "wait", fallbackLane: undefined });
+    mocks.issueFindMany.mockResolvedValue([
+      { ...issue(1, "frontier"), labels: ["priority/p2", "status/ready", "agent/local-worker"] },
+    ]);
+
+    const result = await fetchAgentQueueData(params());
+
+    // The agent/* claim preserves the assignment: the issue stays dispatchable
+    // to its owner on the configured lane and is never lane-held (#1955
+    // review — the availability policies apply to unclaimed work only).
+    expect(result.rankedQueue).toHaveLength(1);
+    expect(result.rankedQueue[0]).toMatchObject({
+      lane: "frontier",
+      configuredLane: "frontier",
+      laneRouting: {
+        configuredLane: "frontier",
+        effectiveLane: "frontier",
+        state: "disabled",
+        policy: "wait",
+        held: false,
+        fallbackAuthorized: false,
+      },
+    });
+    expect(result.rankedQueue[0].laneRouting?.reason).toContain("claimed assignment preserved");
+    expect(result.withheldQueue).toEqual([]);
+  });
+
+  it("does not return a claimed issue to the backlog lane", async () => {
+    configureFrontier({ fallbackPolicy: "backlog", fallbackLane: undefined });
+    mocks.issueFindMany.mockResolvedValue([
+      { ...issue(1, "frontier"), labels: ["priority/p2", "status/ready", "agent/local-worker"] },
+    ]);
+
+    const result = await fetchAgentQueueData(params());
+
+    expect(result.rankedQueue).toHaveLength(1);
+    expect(result.rankedQueue[0].laneRouting).toMatchObject({
+      configuredLane: "frontier",
+      effectiveLane: "frontier",
+      held: false,
+    });
+    expect(result.withheldQueue).toEqual([]);
+  });
+
   it("restores normal routing when consumer availability returns", async () => {
     setLaneConfig({
       lanes: [

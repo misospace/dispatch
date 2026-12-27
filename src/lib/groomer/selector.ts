@@ -178,9 +178,16 @@ export async function selectGroomingCandidate(
   // Lane-availability routing (#1955): a lane whose fallback policy is
   // "backlog" returns unclaimed work to the backlog lane for grooming. The
   // stored lane and labels are unchanged, so the groomer must read the routing
-  // decision to treat those issues as backlog candidates.
+  // decision to treat those issues as backlog candidates. Labels ride along so
+  // a claimed issue is preserved and never becomes a backlog candidate (#1955
+  // review): the policies apply to unclaimed work only.
   const routing = await getLaneRoutingContext(
-    issues.map((issue) => ({ id: issue.id, currentLane: issue.currentLane, state: "open" })),
+    issues.map((issue) => ({
+      id: issue.id,
+      currentLane: issue.currentLane,
+      labels: issue.labels,
+      state: "open",
+    })),
     { client: prisma },
   );
   const backlogLane = getBacklogLane();

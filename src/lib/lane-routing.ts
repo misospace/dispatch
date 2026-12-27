@@ -22,6 +22,7 @@ import {
   type LaneConfig,
   type LaneFallbackPolicy,
 } from "./lane-config";
+import { isAgentLabel } from "@/types";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -117,6 +118,13 @@ export interface LaneRoutingIssue {
   id: string;
   currentLane?: string | null;
   state?: string | null;
+  /**
+   * Issue labels, read for the `agent/*` claim: an assigned issue keeps its
+   * assignment and is never held, rerouted or backlog-routed, because the
+   * availability policies apply to unclaimed work only (#1955 review).
+   * Optional — a caller without labels routes on liveness alone.
+   */
+  labels?: readonly string[];
 }
 
 // ─── Configuration ────────────────────────────────────────────────────────────
@@ -479,15 +487,18 @@ function applyFallbackPolicy(
 /**
  * Resolve the routing decision for one issue.
  *
- * `liveWriter` marks an issue that a worker is actively writing: it is never
- * moved, whatever the lane's availability says.
+ * `liveWriter` marks an issue that a worker is actively writing and `claimed`
+ * marks an issue carrying an `agent/*` assignment label: either is never moved,
+ * whatever the lane's availability says. The wait/fallback/backlog policies
+ * apply to unclaimed work only.
  */
 export function resolveLaneRoutingForIssue(
   rawLane: string | null | undefined,
   availability: Map<string, LaneAvailability>,
-  options?: { liveWriter?: boolean },
+  options?: { liveWriter?: boolean; claimed?: boolean },
 ): LaneRoutingDecision {
   const liveWriter = options?.liveWriter === true;
+  const claimed = options?.claimed === true;
 
   if (!rawLane) {
     return {
@@ -522,7 +533,7 @@ export function resolveLaneRoutingForIssue(
 
   const laneAvailability = availability.get(resolved) ?? defaultAvailability(resolved);
 
-  if (liveWriter) {
+  if (liveWriter || claimed) {
     return {
       configuredLane: resolved,
       effectiveLane: resolved,
@@ -531,7 +542,7 @@ export function resolveLaneRoutingForIssue(
       reason:
         laneAvailability.state === "available"
           ? laneAvailability.reason
-          : `${laneAvailability.reason}; live writer preserved (never moved)`,
+          : `${laneAvailability.reason}; ${liveWriter ? "live writer" : "claimed assignment"} preserved (never moved)`,
       held: false,
       fallbackAuthorized: false,
       escalationOnlyFallbackAuthorized: false,
@@ -737,9 +748,10 @@ export async function getLaneRoutingContext(
   const openIssues = issues.filter((issue) => issue.state !== "closed");
   for (const issue of openIssues) {
     const liveWriter = liveWriterUnknown ? true : (liveWriters?.has(issue.id) ?? false);
+    const claimed = (issue.labels ?? []).some(isAgentLabel);
     decisions.set(
       issue.id,
-      resolveLaneRoutingForIssue(issue.currentLane, availability, { liveWriter }),
+      resolveLaneRoutingForIssue(issue.currentLane, availability, { liveWriter, claimed }),
     );
   }
 

@@ -463,8 +463,15 @@ export async function fetchAgentQueueData(
 
   // Lane availability routing (#1955). Effective lanes shape the queue filter
   // and the actual hand-out; the stored/configured lane stays on the item.
+  // Labels ride along so an `agent/*` claim is preserved, never held or
+  // rerouted (#1955 review).
   const routing = await getLaneRoutingContext(
-    issues.map((issue) => ({ id: issue.id, currentLane: issue.currentLane, state: "open" })),
+    issues.map((issue) => ({
+      id: issue.id,
+      currentLane: issue.currentLane,
+      labels: issue.labels,
+      state: "open",
+    })),
     { client: prisma },
   );
   const routingForIssue = (issueId: string) => routing.decisions.get(issueId) ?? null;
