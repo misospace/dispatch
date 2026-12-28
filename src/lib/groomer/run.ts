@@ -793,6 +793,8 @@ async function executeGroomerRun(
           // #1789: the exploration stage's own model binding; the plan stage
           // below keeps `config.model`.
           model: config.exploreModel,
+          // #1972: the exploration stage's effort binding; the plan stage keeps the default.
+          reasoningEffort: config.exploreReasoningEffort ?? undefined,
           repoFullName: candidate.repoFullName,
           prompt: exploreContext,
           timeoutMs: config.exploration.timeoutMs,
@@ -885,6 +887,9 @@ async function executeGroomerRun(
         baseUrl: config.llmBaseUrl!,
         apiKey: config.apiKey!,
         model: config.model,
+        // #1972: the default effort; the repair turn inherits it with the
+        // spread in model-stage.ts.
+        reasoningEffort: config.reasoningEffort ?? undefined,
         responseFormat: config.responseFormat,
         prompt: context,
         timeoutMs: config.timeoutMs,

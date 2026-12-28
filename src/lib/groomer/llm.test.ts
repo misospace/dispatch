@@ -1,5 +1,6 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { callGroomerLLM, buildGroomerResponseSchema, GroomerOutputParseError, MAX_REPAIR_ECHO_BYTES } from "./llm";
+import { exploreRepository, type ExploreDeps } from "./explore";
 import { LITELLM_SESSION_HEADER } from "./session-affinity";
 import { PLAN_LABELS } from "./plan";
 import { buildEvidenceCatalog } from "./plan-evidence";
@@ -1027,6 +1028,120 @@ describe("callGroomerLLM inference ledger (dispatch#1790)", () => {
         },
       }),
     ).resolves.toEqual({ ok: true });
+    vi.unstubAllGlobals();
+  });
+});
+
+describe("per-stage reasoning effort (#1972)", () => {
+  const planOptions = {
+    baseUrl: "https://llm.example.com",
+    apiKey: "sk-test",
+    model: "shared-model",
+    prompt: "Classify this issue",
+    timeoutMs: 10_000,
+  };
+
+  function planCompletion() {
+    return {
+      ok: true,
+      json: async () => ({
+        choices: [{ message: { content: '{"labelsToAdd":[],"labelsToRemove":[],"lane":{"id":"local","confidence":"high","reason":"test"},"summary":"ok"}' } }],
+      }),
+      text: async () => "",
+    };
+  }
+
+  it("sends reasoning_effort verbatim on the plan call when the stage sets one", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(planCompletion());
+    vi.stubGlobal("fetch", fetchMock);
+
+    await callGroomerLLM({ ...planOptions, reasoningEffort: "high" });
+
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(body.reasoning_effort).toBe("high");
+    expect(body.model).toBe("shared-model");
+    vi.unstubAllGlobals();
+  });
+
+  it("omits reasoning_effort entirely when unset, keeping the request unchanged", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(planCompletion());
+    vi.stubGlobal("fetch", fetchMock);
+
+    await callGroomerLLM({ ...planOptions });
+
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect("reasoning_effort" in body).toBe(false);
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps reasoning_effort on the json_object fallback", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, status: 400, text: async () => "unsupported response_format" })
+      .mockResolvedValue(planCompletion());
+    vi.stubGlobal("fetch", fetchMock);
+
+    await callGroomerLLM({ ...planOptions, reasoningEffort: "medium" });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const first = JSON.parse(fetchMock.mock.calls[0][1].body);
+    const second = JSON.parse(fetchMock.mock.calls[1][1].body);
+    expect(first.reasoning_effort).toBe("medium");
+    expect(second.reasoning_effort).toBe("medium");
+    expect(second.response_format.type).toBe("json_object");
+    vi.unstubAllGlobals();
+  });
+
+  it("lets the plan and exploration stages carry different effort on the same model and endpoint", async () => {
+    // The #1972 ask in one fixture: one endpoint, one model, two stages, two
+    // declared effort levels — each request carries its own stage's binding.
+    const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const fetchMock = vi.fn().mockImplementation(async (url: string, init: { body: string }) => {
+      requests.push({ url, body: JSON.parse(init.body) });
+      return planCompletion();
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await callGroomerLLM({ ...planOptions, reasoningEffort: "high" });
+
+    const exploreDeps: ExploreDeps = {
+      tools: {
+        searchCode: vi.fn().mockResolvedValue([]),
+        readFile: vi.fn().mockResolvedValue(""),
+        listDir: vi.fn().mockResolvedValue([]),
+        fetchRelatedIssue: vi.fn().mockResolvedValue({}),
+        fetchRelatedPullRequest: vi.fn().mockResolvedValue({}),
+        fetchRelatedCommit: vi.fn().mockResolvedValue({}),
+        searchRelatedWork: vi.fn().mockResolvedValue([]),
+        fetchPullRequestClosingIssues: vi.fn().mockResolvedValue({ issues: [], truncated: false }),
+      },
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    };
+    await exploreRepository(
+      {
+        baseUrl: planOptions.baseUrl,
+        apiKey: planOptions.apiKey,
+        model: planOptions.model,
+        repoFullName: "org/repo",
+        prompt: "Issue #1: a prompt",
+        timeoutMs: 10_000,
+        maxRounds: 1,
+        maxTotalBytes: 8192,
+        maxSearchResults: 10,
+        maxFileBytes: 4096,
+        maxDirEntries: 60,
+        reasoningEffort: "low",
+      },
+      exploreDeps,
+    );
+
+    expect(requests).toHaveLength(2);
+    expect(requests[0].url).toBe("https://llm.example.com/chat/completions");
+    expect(requests[1].url).toBe(requests[0].url);
+    expect(requests[0].body.model).toBe("shared-model");
+    expect(requests[1].body.model).toBe("shared-model");
+    expect(requests[0].body.reasoning_effort).toBe("high");
+    expect(requests[1].body.reasoning_effort).toBe("low");
     vi.unstubAllGlobals();
   });
 });

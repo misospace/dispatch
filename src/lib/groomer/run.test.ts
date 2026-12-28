@@ -1203,6 +1203,42 @@ describe("runHostedGroomer", () => {
         );
       });
 
+      it("passes the per-stage reasoning effort to both model stages (#1972)", async () => {
+        mocks.getHostedGroomerConfig.mockReturnValue({
+          ...mockConfig,
+          dryRun: true,
+          toolLoopEnabled: true,
+          reasoningEffort: "medium",
+          exploreReasoningEffort: "low",
+        });
+        mocks.exploreRepository.mockResolvedValue(mockExploration);
+
+        await runHostedGroomer();
+
+        expect(mocks.exploreRepository).toHaveBeenCalledWith(
+          expect.objectContaining({ reasoningEffort: "low" }),
+        );
+        expect(mocks.callGroomerLLM).toHaveBeenCalledWith(
+          expect.objectContaining({ reasoningEffort: "medium" }),
+        );
+      });
+
+      it("omits the effort fields when the config declares none (#1972)", async () => {
+        mocks.getHostedGroomerConfig.mockReturnValue({
+          ...mockConfig,
+          dryRun: true,
+          toolLoopEnabled: true,
+        });
+        mocks.exploreRepository.mockResolvedValue(mockExploration);
+
+        await runHostedGroomer();
+
+        const exploreOptions = mocks.exploreRepository.mock.calls[0][0] as { reasoningEffort?: string };
+        expect(exploreOptions.reasoningEffort).toBeUndefined();
+        const llmOptions = mocks.callGroomerLLM.mock.calls[0][0] as { reasoningEffort?: string };
+        expect(llmOptions.reasoningEffort).toBeUndefined();
+      });
+
       it("records the effective stage bindings on the run", async () => {
         mocks.getHostedGroomerConfig.mockReturnValue({
           ...mockConfig,

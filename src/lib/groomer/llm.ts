@@ -59,6 +59,15 @@ export interface CallLlmOptions {
    */
   sessionId?: string;
   /**
+   * The reasoning effort this call asks for (#1972), sent as `reasoning_effort`
+   * on every request of the call — the schema fallback and the retries
+   * included. Absent omits the parameter and keeps the request byte-identical
+   * to a no-effort call. The value is sent verbatim: an effort the backend
+   * does not support surfaces as the backend's own error, never as a silent
+   * retry without the parameter.
+   */
+  reasoningEffort?: string;
+  /**
    * The stage's declared context window (#1789). When the stage declared one,
    * the COMPLETE request — messages, response schema and the model's own
    * output reserve — has to fit inside it, or the call is refused before any
@@ -231,8 +240,8 @@ function buildRequest(options: CallLlmOptions): BuiltRequest {
 
 /**
  * Bytes the complete request occupies on the wire: every message, the
- * response schema and the request envelope (model, temperature) — the
- * largest form this call can send.
+ * response schema and the request envelope (model, temperature, and the
+ * effort when one is set) — the largest form this call can send.
  */
 function requestBytesOf(options: CallLlmOptions, request: BuiltRequest): number {
   const body = JSON.stringify({
@@ -240,6 +249,7 @@ function requestBytesOf(options: CallLlmOptions, request: BuiltRequest): number 
     messages: request.messages,
     response_format: request.responseFormat,
     temperature: 0.1,
+    ...(options.reasoningEffort ? { reasoning_effort: options.reasoningEffort } : {}),
   });
   return Buffer.byteLength(body, "utf8");
 }
@@ -280,6 +290,7 @@ function postChatCompletion(
       messages: request.messages,
       response_format: responseFormat,
       temperature: 0.1,
+      ...(options.reasoningEffort ? { reasoning_effort: options.reasoningEffort } : {}),
     }),
     signal,
   });
