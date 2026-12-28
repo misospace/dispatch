@@ -28,6 +28,8 @@ const MANAGED_ENV_KEYS = [
   "DISPATCH_GROOMER_EXPLORE_MODEL",
   "DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS",
   "DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS",
+  "DISPATCH_GROOMER_REASONING_EFFORT",
+  "DISPATCH_GROOMER_EXPLORE_REASONING_EFFORT",
 ];
 
 function clearManagedEnv() {
@@ -686,5 +688,76 @@ describe("groomer stage model bindings (#1789)", () => {
     process.env.DISPATCH_GROOMER_EXPLORE_MODEL = "   ";
     const config = getHostedGroomerConfig();
     expect(config.planWindow.source).toBe("undeclared");
+  });
+});
+
+describe("groomer reasoning effort (#1972)", () => {
+  beforeEach(() => {
+    for (const key of MANAGED_ENV_KEYS) delete process.env[key];
+    process.env.DISPATCH_HOSTED_GROOMER_ENABLED = "true";
+    process.env.DISPATCH_LLM_BASE_URL = "https://llm.example.com";
+    process.env.DISPATCH_LLM_API_KEY = "test-key";
+    process.env.DISPATCH_GROOMER_MODEL = "planner-model";
+  });
+
+  afterAll(() => {
+    for (const key of MANAGED_ENV_KEYS) delete process.env[key];
+  });
+
+  it("leaves both stages' effort unset when neither variable is set", () => {
+    const config = getHostedGroomerConfig();
+    expect(config.reasoningEffort).toBeNull();
+    expect(config.exploreReasoningEffort).toBeNull();
+  });
+
+  it("serves the default effort to every stage when the override is unset", () => {
+    process.env.DISPATCH_GROOMER_REASONING_EFFORT = "medium";
+    const config = getHostedGroomerConfig();
+    expect(config.reasoningEffort).toBe("medium");
+    expect(config.exploreReasoningEffort).toBe("medium");
+  });
+
+  it("binds the exploration override and keeps the default for plan and repair", () => {
+    process.env.DISPATCH_GROOMER_REASONING_EFFORT = "high";
+    process.env.DISPATCH_GROOMER_EXPLORE_REASONING_EFFORT = "low";
+    const config = getHostedGroomerConfig();
+    expect(config.reasoningEffort).toBe("high");
+    expect(config.exploreReasoningEffort).toBe("low");
+  });
+
+  it("applies the exploration override without a default", () => {
+    process.env.DISPATCH_GROOMER_EXPLORE_REASONING_EFFORT = "minimal";
+    const config = getHostedGroomerConfig();
+    expect(config.reasoningEffort).toBeNull();
+    expect(config.exploreReasoningEffort).toBe("minimal");
+  });
+
+  it("treats empty and whitespace-only values as unset", () => {
+    process.env.DISPATCH_GROOMER_REASONING_EFFORT = "";
+    process.env.DISPATCH_GROOMER_EXPLORE_REASONING_EFFORT = "   ";
+    const config = getHostedGroomerConfig();
+    expect(config.reasoningEffort).toBeNull();
+    expect(config.exploreReasoningEffort).toBeNull();
+  });
+
+  it("trims the declared values and keeps anything else verbatim", () => {
+    // No allowlist: backends differ on which levels they accept, so the value
+    // is sent as declared and an unsupported one surfaces as the backend's
+    // own error instead of being dropped or downgraded here.
+    process.env.DISPATCH_GROOMER_REASONING_EFFORT = "  high  ";
+    process.env.DISPATCH_GROOMER_EXPLORE_REASONING_EFFORT = " some-future-level ";
+    const config = getHostedGroomerConfig();
+    expect(config.reasoningEffort).toBe("high");
+    expect(config.exploreReasoningEffort).toBe("some-future-level");
+  });
+
+  it("a disabled groomer ignores the effort variables", () => {
+    delete process.env.DISPATCH_HOSTED_GROOMER_ENABLED;
+    process.env.DISPATCH_GROOMER_REASONING_EFFORT = "high";
+    process.env.DISPATCH_GROOMER_EXPLORE_REASONING_EFFORT = "low";
+    const config = getHostedGroomerConfig();
+    expect(config.enabled).toBe(false);
+    expect(config.reasoningEffort).toBeNull();
+    expect(config.exploreReasoningEffort).toBeNull();
   });
 });

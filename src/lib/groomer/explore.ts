@@ -46,6 +46,14 @@ export interface ExploreOptions {
    */
   sessionId?: string;
   /**
+   * The reasoning effort this loop asks for (#1972), sent as `reasoning_effort`
+   * on every round's request. Absent omits the parameter and keeps the round's
+   * request byte-identical to a no-effort round. The value is sent verbatim:
+   * an effort the backend does not support surfaces through the round's own
+   * unavailable path, never as a silent retry without the parameter.
+   */
+  reasoningEffort?: string;
+  /**
    * The exploration stage's declared context window (#1789). When declared,
    * every round's COMPLETE request — system prompt, tool definitions and the
    * accumulated message history — is measured against the window (plus the
@@ -387,6 +395,7 @@ export async function exploreRepository(
         tools: toolDefinitions,
         tool_choice: "auto",
         temperature: 0.1,
+        ...(options.reasoningEffort ? { reasoning_effort: options.reasoningEffort } : {}),
       });
       if (
         options.stageWindow &&

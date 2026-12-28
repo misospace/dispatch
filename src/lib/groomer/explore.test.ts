@@ -1326,6 +1326,31 @@ describe("exploreRepository session affinity (dispatch#1677)", () => {
 
     expect(headersOf(spy)[0]).not.toHaveProperty(LITELLM_SESSION_HEADER);
   });
+
+  it("sends reasoning_effort verbatim on every round when the loop sets one (#1972)", async () => {
+    const spy = vi.fn(
+      fetchReturning(
+        { content: null, tool_calls: [toolCall("1", "read_file", { path: "a.ts" })] },
+        { content: null, tool_calls: [toolCall("2", "submit_findings", { files: ["a.ts"], ask: "why", notes: "" })] },
+      ),
+    );
+    await exploreRepository({ ...options, reasoningEffort: "low" }, makeDeps({}, spy as unknown as typeof fetch));
+
+    expect(spy).toHaveBeenCalledTimes(2);
+    for (const call of spy.mock.calls) {
+      const body = JSON.parse((call[1] as { body: string }).body);
+      expect(body.reasoning_effort).toBe("low");
+      expect(body.model).toBe(options.model);
+    }
+  });
+
+  it("omits reasoning_effort entirely when unset, keeping the round unchanged (#1972)", async () => {
+    const spy = vi.fn(fetchReturning({ content: "done", tool_calls: [] }));
+    await exploreRepository(options, makeDeps({}, spy as unknown as typeof fetch));
+
+    const body = JSON.parse((spy.mock.calls[0][1] as { body: string }).body);
+    expect("reasoning_effort" in body).toBe(false);
+  });
 });
 
 describe("exploreRepository inference ledger (dispatch#1790)", () => {

@@ -22,6 +22,8 @@ The feature is disabled by default.
 | `DISPATCH_GROOMER_MODEL` | required when enabled | Model sent to the chat completions API. Must be set explicitly when the hosted groomer is enabled. Also the plan and repair stage's model (#1789). |
 | `DISPATCH_GROOMER_EXPLORE_MODEL` | unset | Optional model for the repository exploration stage only (#1789). Unset or empty means the exploration stage uses `DISPATCH_GROOMER_MODEL`; the plan and repair stages always use `DISPATCH_GROOMER_MODEL`. Both stages share the configured base URL and key. Binding a different model requires `DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS`; the config load fails without it. |
 | `DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS` | unset | The exploration model's real context window in tokens (#1789). When set, the exploration budget is derived from it instead of `DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS`, so a smaller exploration model never inherits an oversized budget. It is also the ceiling of the exploration tool output, and every exploration round's complete request is measured against it before it is sent. A set but malformed value fails at config load. |
+| `DISPATCH_GROOMER_REASONING_EFFORT` | unset | The reasoning effort sent as `reasoning_effort` on the plan, repair and exploration requests (#1972). Unset or empty omits the parameter, keeping the requests byte-identical to a no-effort call. The value is sent verbatim — there is no Dispatch-side allowlist, because backends differ on which levels they accept; an effort the backend does not support surfaces as the backend's own error, never as a silent retry without the parameter or a downgrade to another level. |
+| `DISPATCH_GROOMER_EXPLORE_REASONING_EFFORT` | unset | The exploration stage's effort override (#1972). Unset or empty falls back to `DISPATCH_GROOMER_REASONING_EFFORT`; the plan and repair stages always use the default. It exists so one model can run its exploration loop at a different effort than its planning call, with no model aliases and no gateway changes. |
 | `DISPATCH_GROOMER_TIMEOUT_MS` | Scaled | LLM request timeout. Defaults to `60s + 5s/KB of maxContextBytes`, clamped to 60s–300s. An explicit value is floored at 1s and capped at 2147483647ms; a malformed, zero, or negative value falls back to the scaled default. |
 | `DISPATCH_GROOMER_MAX_CONTEXT_BYTES` | `8192` | Budget for issue context sent to the model. A malformed, zero, or negative value falls back to this default (#1914). |
 | `DISPATCH_GROOMER_DRY_RUN` | `true` | Keeps rollout safe by returning a mutation plan without writes. Legacy boolean view of `DISPATCH_GROOMER_MODE`. |
@@ -211,6 +213,31 @@ the response schema take about 26 KB on their own, so a window below about
 A stage without a declared window keeps the legacy budgets, and Dispatch does
 not measure its requests. The effective windows are recorded on every run
 under `contextSummary.stages`.
+
+## Per-stage reasoning effort (#1972)
+
+Stage bindings are not only models. `DISPATCH_GROOMER_REASONING_EFFORT` sets
+the reasoning effort for every model stage, and
+`DISPATCH_GROOMER_EXPLORE_REASONING_EFFORT` overrides it for the exploration
+loop alone, so one model can investigate at one effort level and plan at
+another. The split is configuration in Dispatch: no model aliases, no gateway
+changes, and both stages keep sharing the configured base URL and key.
+
+- The plan stage, its schema fallback, its bounded retries and the repair turn
+  send `DISPATCH_GROOMER_REASONING_EFFORT`. The repair turn inherits the
+  plan call's binding with it.
+- The exploration loop sends `DISPATCH_GROOMER_EXPLORE_REASONING_EFFORT` when
+  set, otherwise the default, and the run's LiteLLM pins are unaffected: the
+  effort does not split the model history, so the #1677 pinning is unchanged.
+- Unset or empty omits `reasoning_effort` from the request entirely. The
+  requests stay byte-identical to a no-effort call, including the window
+  measurement, which counts the effort parameter whenever one is set.
+- The value is sent verbatim. Dispatch keeps no allowlist of effort levels,
+  because backends disagree on which they accept; a value the configured
+  backend does not support fails as the backend's own error — a run error on
+  the plan and repair calls, and the exploration loop's recorded
+  "unavailable" warning — instead of being silently dropped or downgraded to
+  another level.
 
 ## Model session affinity (#1677)
 

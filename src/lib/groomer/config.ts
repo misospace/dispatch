@@ -36,6 +36,21 @@ export interface HostedGroomerConfig {
    * base URL and key.
    */
   exploreModel: string;
+  /**
+   * The default reasoning effort for the model stages (#1972), sent as
+   * `reasoning_effort` on the plan, repair and exploration requests. Null
+   * (the default) omits the parameter, keeping today's request bytes.
+   * Optional for legacy harness configs; getHostedGroomerConfig always
+   * populates it.
+   */
+  reasoningEffort?: string | null;
+  /**
+   * The exploration stage's effort binding (#1972). Resolved at config load:
+   * `DISPATCH_GROOMER_EXPLORE_REASONING_EFFORT` when set, otherwise
+   * `reasoningEffort`. The plan and repair stages always use
+   * `reasoningEffort`; this binding only steers the exploration loop.
+   */
+  exploreReasoningEffort?: string | null;
   responseFormat: boolean;
   timeoutMs: number;
   maxContextBytes: number;
@@ -77,6 +92,18 @@ const parseIntEnv = (value: string | undefined, defaultValue: number, min = 1): 
   const parsed = parseInt(value, 10);
   return Number.isFinite(parsed) && parsed >= min ? parsed : defaultValue;
 };
+
+/**
+ * Reasoning effort is an operator-declared value (#1972) with no canonical
+ * vocabulary: backends differ on which levels they accept. An unset or
+ * whitespace-only value means "omit the parameter" (null); anything else is
+ * kept verbatim so an explicit value is never silently dropped or downgraded
+ * — a level the backend does not support surfaces as the backend's own error.
+ */
+function parseReasoningEffort(value: string | undefined): string | null {
+  const trimmed = value?.trim();
+  return trimmed || null;
+}
 
 function computeDefaultTimeoutMs(maxContextBytes: number): number {
   // Base 60s + 5s per KB of context budget, clamped to [60000, 300000].
@@ -166,6 +193,8 @@ export function getHostedGroomerConfig(): HostedGroomerConfig {
       responseFormat: true,
       model: "gpt-4o-mini",
       exploreModel: "gpt-4o-mini",
+      reasoningEffort: null,
+      exploreReasoningEffort: null,
       timeoutMs: 60000,
       maxContextBytes: 8192,
       repoContextEnabled: false,
@@ -205,6 +234,12 @@ export function getHostedGroomerConfig(): HostedGroomerConfig {
   // "no override" and the exploration stage uses `model`; the plan/repair
   // stage always uses `model`.
   const exploreModel = process.env.DISPATCH_GROOMER_EXPLORE_MODEL?.trim() || "";
+  // #1972: optional per-stage reasoning effort. The default serves the plan,
+  // repair and exploration requests; the exploration override only steers the
+  // exploration loop and falls back to the default when unset.
+  const reasoningEffort = parseReasoningEffort(process.env.DISPATCH_GROOMER_REASONING_EFFORT);
+  const exploreReasoningEffort =
+    parseReasoningEffort(process.env.DISPATCH_GROOMER_EXPLORE_REASONING_EFFORT) ?? reasoningEffort;
 
   if (!baseUrl) {
     throw new Error("DISPATCH_HOSTED_GROOMER_ENABLED requires DISPATCH_LLM_BASE_URL");
@@ -241,6 +276,8 @@ export function getHostedGroomerConfig(): HostedGroomerConfig {
     apiKey,
     model,
     exploreModel: exploreModel || model,
+    reasoningEffort,
+    exploreReasoningEffort,
     responseFormat: parseBool(process.env.DISPATCH_LLM_RESPONSE_FORMAT, true),
     timeoutMs: 0, // computed below after maxContextBytes is resolved
     maxContextBytes: parseIntEnv(process.env.DISPATCH_GROOMER_MAX_CONTEXT_BYTES, 8192),
