@@ -34,7 +34,10 @@ const { mocks } = vi.hoisted(() => ({
     findLeasedIssueIds: vi.fn(),
     linkedRows: [] as any[],
     fetchPullRequestLabels: vi.fn().mockResolvedValue([]),
-    fetchPullRequestHeadSha: vi.fn().mockResolvedValue(null),
+    // Mirrors the github-prs head mock's default: the successor
+    // reconciliation's pre-issuance re-verification reads through this
+    // surface, so the two defaults must agree for a scripted hand-out.
+    fetchPullRequestHeadSha: vi.fn().mockResolvedValue("46c3e2764d9b3f1a2c4e5f60718293a4b5c6d7e8"),
     // #1638: the materialization gate proves the head repo against the base
     // repo; echo the requested repo so fixtures keep their behavior.
     fetchPullRequestHeadRepo: vi.fn(async (repo: string): Promise<string | null> => repo),
@@ -5964,8 +5967,10 @@ describe("GET next-task — successor evidence reconciliation (#1922)", () => {
     mocks.noPrConclusionFindMany.mockResolvedValue([]);
     mocks.noPrConclusionDeleteMany.mockResolvedValue({ count: 0 });
     // The reconciliation reads the live head and the live reviews; both must
-    // be readable for the attempt to be issued.
+    // be readable for the attempt to be issued. The route re-verifies the
+    // head once more before issuance through @/lib/github's read.
     mocks.gprsHeadSha.mockResolvedValue(LIVE_HEAD);
+    mocks.fetchPullRequestHeadSha.mockResolvedValue(LIVE_HEAD);
     mocks.gprsReviews.mockResolvedValue([]);
     // The inline reads are reset per case: a case that scripts them must not
     // leak its comments or its author into the next one.
@@ -6084,6 +6089,29 @@ describe("GET next-task — successor evidence reconciliation (#1922)", () => {
     // an attempt without that finding.
     expect(append.where.feedback).toEqual({ equals: ["recorded finding"] });
     expect(append.where.agentHandouts).toEqual({ equals: [] });
+  });
+
+  it("defers when the forge head moves between reconciliation and issuance", async () => {
+    const row = successorRow();
+    scriptRow(row);
+    // The reconciliation verifies LIVE_HEAD (head, recheck, final), but a
+    // push lands before the route's pre-issuance re-verification: the DB
+    // pins still match (sync has not moved the row), so only the
+    // re-verification catches it.
+    mocks.gprsHeadSha
+      .mockResolvedValueOnce(LIVE_HEAD)
+      .mockResolvedValueOnce(LIVE_HEAD)
+      .mockResolvedValueOnce(LIVE_HEAD)
+      .mockResolvedValue("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
+
+    const body = await (
+      await GET(request("/api/agents/example-agent/next-task"), {
+        params: Promise.resolve({ agentName: "example-agent" }),
+      })
+    ).json();
+
+    expect(body.type).toBe("idle");
+    expect(handoutWrites()).toHaveLength(0);
   });
 
   it("defers the candidate when the forge head cannot be read (no stranded hand-out)", async () => {

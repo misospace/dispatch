@@ -16,6 +16,7 @@ import { fetchAgentQueueData, type EscalationDeferral } from "@/lib/agent-queue-
 import { agentAlreadyHanded, agentHandoutToken, approvedAdvisoryMode, approvedAdvisoryRowHold, backfillPrFixClaimant, createLinkedPrFixItem, enforcePrFixHandoutLaneExclusivity, evaluatePrFixHandoutOwnership, handoutReceipt, hasInFlightRebaseHandout, isHeadRepoOfBaseRepo, isRebaseLaneAgent, isRebaseModelLaneAgent, linkedIssueEscalationClassified, linkedIssueEscalationClassifiedForModelPhase, linkedIssueEscalationClassifiedLocked, linkedIssueRowAbsent, markPrFixItem, newHandoutToken, normalizeQueueRepo, prFixOwnershipMode, readMergeConflictFlag, rebaseModelWorkerReachable, reconcileSuccessorEvidence, stampPrFixDispatch, storedEscalatedParentClass, withHandoutLaneExclusivityFence, withRebaseLaneAdmission, type LinkedIssueEscalationClassification, type MarkPrFixResult, type PrFixQueueClient, type SuccessorReconciliationDecision } from "@/lib/pr-fix-queue";
 import { prFixOwnershipEvidence } from "@/lib/pr-fix-ownership";
 import { fetchPullRequestLabels, fetchPullRequestHeadSha, fetchPullRequestHeadRepo } from "@/lib/github";
+import { fetchPullRequestHeadSha as fetchForgeHeadSha } from "@/lib/github-prs";
 import { NEEDS_HUMAN_LABEL } from "@/lib/pr-fix-surfacing";
 import { CONFLICTING_STATUSES } from "@/lib/linked-pr-health";
 import { rebaseModelAssistFeedback, rebaseModelHandoutBlock, rebaseModelOfferEligible, rebaseWorkItem, reviewFeedbackRebaseInstruction, scopedRebaseSemanticConflict, type RebaseSemanticConflictContext } from "@/lib/pr-fix-rebase";
@@ -1783,6 +1784,25 @@ export async function GET(
         // corrected there) or after the fence's commit (issuance was valid at
         // its commit). Any fence failure defers the candidate (fail closed,
         // next poll retries).
+        // #1922 review: re-verify the forge head once more, immediately
+        // before the issuance transaction. The reconciliation's final check
+        // runs before its ledger read and before this call, so a push in
+        // either gap still leaves the DB head pins matching (sync has not
+        // moved the row) — rechecking here defers instead of issuing on a
+        // pre-push baseline.
+        if (
+          successorReconciliation?.outcome === "issue" &&
+          successorReconciliation.verifiedHeadSha &&
+          (candidate.headSha || candidate.attemptHeadSha || (candidate.feedback?.length ?? 0) > 0)
+        ) {
+          let recheckedHeadSha: string | null = null;
+          try {
+            recheckedHeadSha = await fetchForgeHeadSha(candidate.repo, candidate.pr);
+          } catch {
+            recheckedHeadSha = null;
+          }
+          if (recheckedHeadSha !== successorReconciliation.verifiedHeadSha) return null;
+        }
         // #1491: `flushIssuance` stays OUTSIDE the transaction — the durable
         // ledger row must not be inserted inside a possibly-aborted
         // transaction; it flushes via the module client after the commit.

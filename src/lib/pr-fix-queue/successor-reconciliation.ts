@@ -669,14 +669,17 @@ export async function reconcileSuccessorEvidence(
   // the last read, so the decision is made on the head the evidence was read
   // at — and an unverifiable recheck defers (an unreadable fact is never a
   // resolution).
+  const recordedReviews = await readReviewEvidenceRows(client, item.id);
+
+  // The FINAL head verification runs after the ledger read too — the last
+  // read before the decision — so a push during any read (including the
+  // ledger read) defers rather than leaving the verified head stale.
   if (liveHeadSha !== null && liveReviews !== null && liveInlineComments !== null) {
     const finalHeadSha = await readLiveHeadSha(item.repo, item.pr, "final head recheck");
     if (finalHeadSha !== liveHeadSha) {
       return deferForUnstableHead(item, liveHeadSha, finalHeadSha, "inline evidence read");
     }
   }
-
-  const recordedReviews = await readReviewEvidenceRows(client, item.id);
 
   return decideSuccessorReconciliation({
     recordedHeadSha: item.headSha ?? null,
