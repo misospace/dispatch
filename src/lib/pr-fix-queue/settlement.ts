@@ -949,6 +949,17 @@ export async function markPrFixItem(
           ...(publication ? { attemptEvidenceWatermark: fresh.attemptEvidenceWatermark, evidenceSequence: fresh.evidenceSequence } : {}),
           ...reconciledSnapshotPin,
         },
+        data: {
+          ...data,
+          postDispatchEvidenceKeys: [],
+          // #1871: the re-decision re-earns the wait record from the fresh
+          // row and fresh entries — a proof that stopped holding in the gap
+          // writes no record, and one that newly holds writes its candidate
+          // head. Non-FIXED settles never touch the column.
+          ...(nextStatus === "FIXED"
+            ? { ...completedCandidate(fresh, freshReopenContext), reviewWaitHeadSha: freshWaitHead }
+            : {}),
+        },
       });
       if (count !== 1) return null;
       const row = await tx.prFixQueueItem.findUnique({ where: { id: fresh.id } });

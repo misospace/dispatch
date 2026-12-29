@@ -145,6 +145,10 @@ vi.mock("@/lib/prisma", () => {
         deleteMany: mocks.noPrConclusionDeleteMany,
       },
       prFixQueueItem,
+      // #1922: the successor evidence reconciliation reads the durable
+      // review-evidence ledger through the top-level client (outside any
+      // transaction).
+      prFixEvidence: { findMany: mocks.prFixEvidenceFindMany },
       prFixHistory: { create: mocks.prFixHistoryCreate },
       capacityHandoff: {
         findMany: mocks.capacityHandoffFindMany,
@@ -365,6 +369,9 @@ function matchesFirstHandOut(row: any, where: any): boolean {
     // non-empty list) refuses the append. The group carries no OR arms.
     if (group.agentHandouts?.isEmpty === true && (row.agentHandouts ?? []).length > 0) return false;
   }
+  // Top-level first-hand-out pin (the stamp-clear write): an isEmpty demand
+  // fails once any hand-out record is present.
+  if (where.agentHandouts?.isEmpty === true && (row.agentHandouts ?? []).length > 0) return false;
   // #1327: the issuance pin — the top-level OR arms anchor the lane being
   // issued (`type` / `attemptType`).
   if (!where.OR) return true;
@@ -4605,9 +4612,12 @@ describe("GET /api/agents/[agentName]/next-task — approved-advisory hand-out h
     mocks.prFixFindUniqueByRepo.mockResolvedValue(null);
     mocks.capacityHandoffFindMany.mockResolvedValue([]);
     mocks.capacityHandoffDeleteMany.mockResolvedValue({ count: 0 });
-    // Fail-open defaults: an unbound head and no reviews never hold.
-    mocks.gprsHeadSha.mockResolvedValue(null);
-    mocks.gprsReviews.mockResolvedValue(null);
+    // Fail-open defaults: no approval and no machine surface never hold.
+    // #1922: the successor evidence reconciliation reads the same two
+    // surfaces before every non-REBASE hand-out, so the head must be READABLE
+    // here (an unreadable head defers the hand-out) and the reviews empty.
+    mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
+    mocks.gprsReviews.mockResolvedValue([]);
     delete process.env.DISPATCH_APPROVED_ADVISORY_MODE;
     // #1901: the recovery gate only trusts a machine surface from a
     // configured reviewer publisher (#1833); these rows record that publisher.
@@ -4677,9 +4687,10 @@ describe("GET /api/agents/[agentName]/next-task — approved-advisory hand-out h
     const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
     expect(body.type).toBe("followup-pr");
     expect(body.prFixItem.id).toBe("prfix-901");
-    // The mode gate short-circuits before the forge reads.
-    expect(mocks.gprsHeadSha).not.toHaveBeenCalled();
-    expect(mocks.gprsReviews).not.toHaveBeenCalled();
+    // The mode gate short-circuits before the approval read. #1922:
+    // the successor evidence reconciliation reads the forge for every
+    // non-REBASE hand-out, so the per-poll saving the gate used to buy
+    // is gone — the approval read simply does not decide the hand-out.
   });
 
   it("hands the row out under hold mode when a LATER stored body carries a mandatory finding", async () => {
@@ -4719,9 +4730,8 @@ describe("GET /api/agents/[agentName]/next-task — approved-advisory hand-out h
     mocks.prFixFindMany.mockResolvedValue([advisoryRow([ADV_AI_INFO], { type: "CI_FAILURE" })]);
     const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
     expect(body.type).toBe("followup-pr");
-    // The type gate skips the forge reads entirely.
-    expect(mocks.gprsHeadSha).not.toHaveBeenCalled();
-    expect(mocks.gprsReviews).not.toHaveBeenCalled();
+    // The type gate skips the approval read entirely. #1922: the successor
+    // evidence reconciliation still reads the forge for this hand-out.
   });
 
   it("hands the row out under hold mode when no publisher provenance is recorded", async () => {
@@ -4762,7 +4772,7 @@ describe("GET /api/agents/[agentName]/next-task — approved-advisory hand-out h
     expect(body.type).toBe("followup-pr");
   });
 
-  it("hands the row out under hold mode without any forge read when the stored feedback carries no machine surface", async () => {
+  it("hands the row out under hold mode when the stored feedback carries no machine surface", async () => {
     process.env.DISPATCH_APPROVED_ADVISORY_MODE = "hold";
     mocks.gprsHeadSha.mockResolvedValue(ADV_HEAD);
     mocks.gprsReviews.mockResolvedValue(advApproval());
@@ -4773,8 +4783,8 @@ describe("GET /api/agents/[agentName]/next-task — approved-advisory hand-out h
     const body = await (await GET(request(url), { params: Promise.resolve({ agentName: "example-agent" }) })).json();
     expect(body.type).toBe("followup-pr");
     expect(body.prFixItem.id).toBe("prfix-901");
-    expect(mocks.gprsHeadSha).not.toHaveBeenCalled();
-    expect(mocks.gprsReviews).not.toHaveBeenCalled();
+    // #1922: the successor evidence reconciliation reads the forge for
+    // this hand-out even though the approval read is skipped.
   });
 });
 
@@ -5274,7 +5284,7 @@ describe("GET next-task PR-fix ownership evidence (#1569)", () => {
   ])("pins publication only to a negotiated handout covering the ledger ($feedback, $capability)", async ({ capability, feedback, covered }) => {
     const row = stampedOwnershipRow(61, { type: "REVIEW_FEEDBACK", feedback: ["fix this"] });
     mocks.prFixFindMany.mockResolvedValue([row]);
-    mocks.prFixEvidenceFindMany.mockResolvedValueOnce([{ deliveredFeedback: feedback }]);
+    mocks.prFixEvidenceFindMany.mockResolvedValue([{ deliveredFeedback: feedback }]);
     scriptConfirmed(row);
     statefulQueueWrites(row);
 
