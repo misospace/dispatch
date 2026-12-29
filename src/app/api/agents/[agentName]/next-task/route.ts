@@ -1190,6 +1190,14 @@ export async function GET(
               ? {
                   headSha: candidate.headSha ?? null,
                   attemptHeadSha: candidate.attemptHeadSha ?? null,
+                  // #1922 review: the dedup that produced additionalFindings
+                  // ran against the candidate's feedback snapshot. Pin that
+                  // exact array so a concurrent enqueue that evicts a body
+                  // from the capped feedback between the reconciliation and
+                  // this write misses the append instead of issuing an
+                  // attempt whose payload lost a finding the scan marked
+                  // covered; the next poll re-reconciles.
+                  feedback: { equals: candidate.feedback ?? [] },
                 }
               : {};
          try {

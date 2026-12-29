@@ -6078,6 +6078,11 @@ describe("GET next-task — successor evidence reconciliation (#1922)", () => {
     // hand-out instead of issuing it on a stale baseline.
     expect(append.where.headSha).toBe(OLD_HEAD);
     expect(append.where.attemptHeadSha).toBe(OLD_HEAD);
+    // The dedup that produced the shipped findings ran against this exact
+    // feedback snapshot: pin it so a concurrent enqueue evicting a body
+    // between the reconciliation and the append misses instead of issuing
+    // an attempt without that finding.
+    expect(append.where.feedback).toEqual({ equals: ["recorded finding"] });
     expect(append.where.agentHandouts).toEqual({ equals: [] });
   });
 
