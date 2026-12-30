@@ -71,11 +71,13 @@ export interface ExternalWaitContract {
    */
   ownershipRefusal?: "unresolved" | "human-owned" | "rebase-executor-claimant";
   /**
-   * #1980: stamped by `markPrFixItem` when a claimant write (stamp /
-   * transfer / clear) landed after the dispatch this wait settles was
-   * issued — the worker acted on ownership evidence recorded at hand-out
-   * time, so its wait may be a stale refusal even when the gate authorizes
-   * the current claimant pair. Absent when no claimant write intervened.
+   * #1980: stamped by `markPrFixItem` when the earliest claimant write
+   * (stamp / transfer / clear) after the dispatch this wait settles was
+   * issued overrode the dispatch-time pair and the gate refused that
+   * pair, while the gate now authorizes the current pair — the worker
+   * acted on ownership evidence recorded at hand-out time, so its wait
+   * may be a stale refusal. Later claimant writes prove nothing about
+   * the dispatch. Absent when the dispatch-time pair was eligible.
    * A wake treats this marker like `ownershipRefusal` (forge-checkable
    * kinds still need a satisfied live predicate).
    */

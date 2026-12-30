@@ -97,8 +97,9 @@ export async function reactivateDueExternalWaits(client: PrFixQueueClient, now: 
  *
  * Authoritative evidence, not diagnostic text: the wait must carry the
  * `ownershipRefusal` marker `markPrFixItem` stamped at wait time (or the
- * `staleDispatchRefusal` marker, when a claimant write landed after the
- * dispatch the wait settles), and its trigger must be `cooldown_recheck`. A wait recorded while the gate
+ * `staleDispatchRefusal` marker, when the earliest claimant write after
+ * the dispatch the wait settles overrode the refused dispatch-time
+ * pair), and its trigger must be `cooldown_recheck`. A wait recorded while the gate
  * authorized the claimant pair names a dependency — a parseable
  * `cooldown_recheck` with an upstream ref proves nothing about the
  * mismatch — so it is preserved, as are live-predicate, `service_ready`,

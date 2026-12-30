@@ -1,7 +1,7 @@
 import { Prisma } from "@prisma/client";
 import { normalizePrFixStatus, PrFixStatus, type PrFixDecisionContext } from "@/types";
 import { surfacePrFixBlocked, surfacePrFixParked } from "../pr-fix-surfacing";
-import { parseExternalWaitInput } from "../pr-fix-external-wait";
+import { parseExternalWaitInput, parseStoredExternalWait } from "../pr-fix-external-wait";
 import { fetchPullRequestReviewWaitState } from "../github-prs";
 import { type PrFixQueueClient } from "./client";
 import { MAX_EVIDENCE_LENGTH, normalizeQueueRepo, resolvePrFixOutcome } from "./shared";
@@ -48,22 +48,43 @@ function hasDecisionQuestion(decision: PrFixDecisionContext | null | undefined):
   return typeof decision?.question === "string" && decision.question.trim().length > 0;
 }
 
+/** The claimant pair a claimant-invalidation audit note overrode: the
+ * invalidation clears only an `agent-label` pair to NULL, and its note
+ * names the invalidated identity, so the dispatch-time pair is exactly
+ * recoverable — unlike a generic unparsed audit entry. */
+function parseClaimantInvalidationNote(note: unknown): { previousClaimant: string | null; previousSource: string | null } | null {
+  if (typeof note !== "string") return null;
+  const match = /^#1695 claimant invalidated: agent\/(.+) is no longer on the issue's reconciled labels/.exec(note);
+  return match ? { previousClaimant: match[1], previousSource: "agent-label" } : null;
+}
+
 /**
- * #1980: whether a claimant write (transfer / clear / stamp — the
- * operator writers that audit a claimant change in `PrFixHistory`; a
- * stamp lands only on a NULL claimant, whose pair the gate always
- * refuses, so a post-dispatch clear-then-stamp qualifies; other writers
- * such as invalidation and backfill do not produce a matched note, so
- * their changes defer to `retryAt`) landed after the dispatch this wait
- * settles was issued, overriding a pair the gate refused, while the gate
- * now authorizes the current pair. Only then is the worker's ownership
+ * #1980: whether the dispatch this wait settles was issued while the
+ * claimant pair the gate refused, and a claimant write (transfer / clear /
+ * stamp — the operator writers that audit a claimant change in
+ * `PrFixHistory`; a stamp lands only on a NULL claimant, whose pair the
+ * gate always refuses) has since replaced that pair, while the gate now
+ * authorizes the current pair. Only then is the worker's ownership
  * evidence provably stale: the wait may be a refusal recorded against
- * the refused pair that has since been replaced. An eligible → eligible
- * write during the dispatch proves nothing about causation and never
- * stamps this marker, so a genuine dependency wait is preserved.
- * Fails closed (false) when the history surface is absent or unreadable
- * or a note cannot be parsed — the wait is then stored unmarked and
- * reactivated at `retryAt`, the pre-#1980 behavior.
+ * the refused pair that has since been replaced.
+ *
+ * The dispatch-time pair is the pair in effect when the first claimant
+ * write after `dispatchedAt` landed — that write's recorded previous
+ * pair. Only the FIRST post-dispatch entry counts, and only when its
+ * previous pair is exactly recoverable (a transfer/clear/stamp note, or
+ * a claimant-invalidation note naming the invalidated agent-label
+ * pair). A refused previous pair on a later write proves nothing about
+ * the dispatch, since an eligible dispatch may have seen an eligible →
+ * refused → eligible sequence while the worker worked, and a genuine
+ * dependency wait reported afterwards must be preserved. An eligible
+ * dispatch-time pair therefore never stamps this marker, whatever
+ * intervening flips followed. Fails closed (false) when the history
+ * surface is absent or unreadable or the first post-dispatch entry's
+ * previous pair cannot be recovered exactly — an unparseable writer
+ * (e.g. a backfill or demotion audit) is never skipped past, since the
+ * next write's previous pair would then witness the wrong pair. The
+ * wait is then stored unmarked and reactivated at `retryAt`, the
+ * pre-#1980 behavior.
  */
 async function staleDispatchRefusal(
   client: PrFixQueueClient,
@@ -76,20 +97,28 @@ async function staleDispatchRefusal(
   const dispatchedAtMs = new Date(existing.dispatchedAt).getTime();
   if (Number.isNaN(dispatchedAtMs)) return false;
   try {
-    // Only post-dispatch entries can witness this dispatch's staleness;
-    // scoping the query to them keeps an unrelated history flood from
-    // pushing the claimant write out of the bounded scan.
+    // Ascending, with the row id as a deterministic tiebreak: the
+    // first post-dispatch entry is the dispatch-time witness (its
+    // previous pair was in effect at dispatch). Scoping to
+    // post-dispatch entries keeps an unrelated history flood from
+    // pushing the witness out of the bounded scan; if no post-dispatch
+    // entry exists, there is no dispatch-time proof.
     const entries = await client.prFixHistory.findMany({
       where: { itemId: existing.id, at: { gt: new Date(dispatchedAtMs) } },
-      orderBy: { at: "desc" },
+      orderBy: [{ at: "asc" }, { id: "asc" }],
       take: 50,
     });
     if (!Array.isArray(entries)) return false;
     for (const entry of entries) {
       const atMs = new Date(entry?.at).getTime();
       if (Number.isNaN(atMs) || atMs <= dispatchedAtMs) continue;
-      const previous = parseClaimantWriteNote(entry?.note);
-      if (!previous) continue;
+      const previous = parseClaimantWriteNote(entry?.note) ?? parseClaimantInvalidationNote(entry?.note);
+      // The first post-dispatch entry is the only witness. An
+      // unrecoverable previous pair fails closed instead of being
+      // skipped past: the next write's previous pair would witness
+      // the pair after an intervening claimant change, not the
+      // dispatch-time pair.
+      if (!previous) return false;
       const decision = evaluatePrFixHandoutOwnership(
         {
           id: existing.id,
@@ -107,12 +136,67 @@ async function staleDispatchRefusal(
         undefined,
         { quiet: true },
       );
-      if (decision.decision === "refuse") return true;
+      return decision.decision === "refuse";
     }
     return false;
   } catch {
     return false;
   }
+}
+
+/**
+ * #1980: wake a stored wait stamped `staleDispatchRefusal`, when the
+ * gate authorizes the row's current claimant pair. Shared by the
+ * wait-write path (the claimant write already replaced the pair the
+ * worker declined against, so no later flip may come) and the
+ * same-generation replay path, so a wake that failed after the wait
+ * committed is retried by a settlement replay instead of being
+ * answered as a plain idempotent success. Returns the woken row, or
+ * null when the wait is not wakeable now (not stale-marked, gate still
+ * refusing, or a live predicate unsatisfied — all held until
+ * `retryAt`). A transient error is retried against a fresh read; a
+ * failure that outlasts the retries propagates, so the caller reports
+ * a retryable failure instead of a success that stranded the wait.
+ */
+async function wakeStaleDispatchWait(
+  client: PrFixQueueClient,
+  initial: any,
+): Promise<any | null> {
+  let lastError: unknown;
+  let row: any = initial;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      if (row?.status !== "WAITING_EXTERNAL") return null;
+      const stored = parseStoredExternalWait(row.externalWait);
+      if (!stored?.staleDispatchRefusal) return null;
+      const gate = evaluatePrFixHandoutOwnership(
+        { id: row.id, repo: row.repo, pr: row.pr, generation: row.generation, lane: row.lane ?? null, issue: row.issue ?? null, author: row.author ?? null, claimant: row.claimant ?? null, claimantSource: row.claimantSource ?? null, fixType: row.attemptType ?? row.type ?? null },
+        undefined,
+        undefined,
+        { quiet: true },
+      );
+      if (gate.decision !== "eligible") return null;
+      if (await wakeCooldownWaitAfterClaimantChange(client, row)) {
+        return await client.prFixQueueItem.findUnique({ where: { id: row.id } });
+      }
+      // Not woken: only retry when a claimant write moved the pair
+      // under the wake pin; an unsatisfied predicate or unchanged
+      // pair stays held. If the row already left WAITING_EXTERNAL (the
+      // wake landed, or another writer moved it), report the current
+      // row instead of a stale pre-wake snapshot.
+      const fresh = await client.prFixQueueItem.findUnique({ where: { id: row.id } });
+      if (!fresh) return null;
+      if (fresh.status !== "WAITING_EXTERNAL" || fresh.generation !== row.generation) return fresh;
+      if (fresh.claimant === row.claimant && fresh.claimantSource === row.claimantSource) return null;
+      row = fresh;
+    } catch (error) {
+      lastError = error;
+      if (attempt === 2) break;
+      row = await client.prFixQueueItem.findUnique({ where: { id: initial.id } }).catch(() => row);
+    }
+  }
+  if (lastError) throw lastError;
+  return null;
 }
 
 export async function markPrFixItem(
@@ -163,7 +247,13 @@ export async function markPrFixItem(
     if (!scopedReplayAllowed(existing)) {
       return { mutated: false, reason: "not-handed" };
     }
-    return { mutated: true, item: existing };
+    // #1980: a replay of a stale-dispatch wait retries its immediate
+    // wake — the wait may already be committed while the wake failed,
+    // and answering success here would strand it until `retryAt` with
+    // no later flip to wake it. Unmarked waits keep the idempotent
+    // answer untouched.
+    const woken = await wakeStaleDispatchWait(client, existing);
+    return { mutated: true, item: woken ?? existing };
   }
 
   // Hand-out binding (#1428): a worker-tier settlement (the route supplies the
@@ -438,18 +528,8 @@ export async function markPrFixItem(
       // worker is disturbed); a forge-checkable wait whose predicate is not
       // yet satisfied stays held and the future flip re-checks it.
       if (staleDispatchWait) {
-        const fresh = await client.prFixQueueItem.findUnique({ where: { id: existing.id } });
-        const gate = fresh
-          ? evaluatePrFixHandoutOwnership(
-              { id: fresh.id, repo: fresh.repo, pr: fresh.pr, generation: fresh.generation, lane: fresh.lane ?? null, issue: fresh.issue ?? null, author: fresh.author ?? null, claimant: fresh.claimant ?? null, claimantSource: fresh.claimantSource ?? null, fixType: fresh.attemptType ?? fresh.type ?? null },
-              undefined,
-              undefined,
-              { quiet: true },
-            )
-          : null;
-        if (fresh?.status === "WAITING_EXTERNAL" && gate?.decision === "eligible" && (await wakeCooldownWaitAfterClaimantChange(client, fresh))) {
-          return { mutated: true, item: await client.prFixQueueItem.findUnique({ where: { id: existing.id } }) };
-        }
+        const woken = await wakeStaleDispatchWait(client, result);
+        if (woken) return { mutated: true, item: woken };
       }
       return { mutated: true, item: result };
     }
