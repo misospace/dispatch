@@ -59,71 +59,63 @@ function parseClaimantInvalidationNote(note: unknown): { previousClaimant: strin
 }
 
 /**
- * #1980: whether the dispatch this wait settles was issued while the
- * claimant pair the gate refused, and a claimant write (transfer / clear /
- * stamp — the operator writers that audit a claimant change in
- * `PrFixHistory`; a stamp lands only on a NULL claimant, whose pair the
- * gate always refuses) has since replaced that pair, while the gate now
- * authorizes the current pair. Only then is the worker's ownership
- * evidence provably stale: the wait may be a refusal recorded against
- * the refused pair that has since been replaced.
+ * #1980: dispatch-time ownership decision for the wait being written.
+ * `refuse`/`eligible` prove the gate decision for the pair in effect at
+ * dispatch; `no-dispatch` means no dispatch is recorded at all, so the
+ * caller falls back to the wait-time gate; `unknown` fails closed (stamp
+ * neither marker).
  *
- * The dispatch-time pair is the pair in effect when the first claimant
- * write after `dispatchedAt` landed — that write's recorded previous
- * pair. Only the FIRST claimant-write entry counts (hand-out
- * acknowledgement entries, which never change the claimant pair, are
- * skipped), and only when its previous pair is exactly recoverable (a
- * transfer/clear/stamp note, or a claimant-invalidation note naming the
- * invalidated agent-label pair). A refused previous pair on a later write proves nothing about
- * the dispatch, since an eligible dispatch may have seen an eligible →
- * refused → eligible sequence while the worker worked, and a genuine
- * dependency wait reported afterwards must be preserved. An eligible
- * dispatch-time pair therefore never stamps this marker, whatever
- * intervening flips followed. Fails closed (false) when the history
- * surface is absent or unreadable or the first claimant-write entry's
- * previous pair cannot be recovered exactly — an unparseable writer
- * (e.g. a backfill or demotion audit) is never skipped past, since the
- * next write's previous pair would then witness the wrong pair. The
- * wait is then stored unmarked and reactivated at `retryAt`, the
- * pre-#1980 behavior.
+ * The dispatch-time pair is the previous pair recorded by the first
+ * claimant-write entry after `dispatchedAt` (a transfer/clear/stamp
+ * note, or a claimant-invalidation note). Only `ack` and
+ * `capacity_handoff` entries are skipped — neither changes the claimant
+ * pair; every other action must carry a parseable claimant note, or the
+ * proof fails closed rather than skipping past an unrecoverable writer.
+ * When a dispatch for this generation is recorded but no claimant-write
+ * entry follows it, the pair is unchanged since dispatch, so the
+ * dispatch-time decision is the wait-time gate decision passed in.
+ * A refused pair on a later write proves nothing: an eligible dispatch
+ * may have seen eligible → refused → eligible flips while working.
  */
-async function staleDispatchRefusal(
+type DispatchTimeOwnership = "refuse" | "eligible" | "unknown" | "no-dispatch";
+
+async function dispatchTimeOwnership(
   client: PrFixQueueClient,
   existing: { id: string; repo: string; pr: number; generation?: number; lane?: string | null; issue?: number | null; author?: string | null; attemptType?: string | null; type?: string | null; dispatchedGeneration?: number | null; dispatchedAt?: Date | string | null },
   expectedGeneration: number | undefined,
-  currentGateEligible: boolean,
-): Promise<boolean> {
-  if (!currentGateEligible || !client.prFixHistory?.findMany || typeof expectedGeneration !== "number") return false;
-  if (existing.dispatchedGeneration !== expectedGeneration || !existing.dispatchedAt) return false;
+  waitGateDecision: "eligible" | "refuse",
+): Promise<DispatchTimeOwnership> {
+  if (typeof expectedGeneration !== "number") return "unknown";
+  if (existing.dispatchedGeneration == null && existing.dispatchedAt == null) return "no-dispatch";
+  if (existing.dispatchedGeneration !== expectedGeneration || !existing.dispatchedAt) return "unknown";
   const dispatchedAtMs = new Date(existing.dispatchedAt).getTime();
-  if (Number.isNaN(dispatchedAtMs)) return false;
+  if (Number.isNaN(dispatchedAtMs) || !client.prFixHistory?.findMany) return "unknown";
   try {
     // Ascending, with the row id as a deterministic tiebreak: the
     // first post-dispatch entry is the dispatch-time witness (its
     // previous pair was in effect at dispatch). Scoping to
     // post-dispatch entries keeps an unrelated history flood from
-    // pushing the witness out of the bounded scan; if no post-dispatch
-    // entry exists, there is no dispatch-time proof.
+    // pushing the witness out of the bounded scan.
     const entries = await client.prFixHistory.findMany({
       where: { itemId: existing.id, at: { gt: new Date(dispatchedAtMs) } },
       orderBy: [{ at: "asc" }, { id: "asc" }],
       take: 50,
     });
-    if (!Array.isArray(entries)) return false;
+    if (!Array.isArray(entries)) return "unknown";
     for (const entry of entries) {
       const atMs = new Date(entry?.at).getTime();
       if (Number.isNaN(atMs) || atMs <= dispatchedAtMs) continue;
-      // Hand-out acknowledgements are the common first post-dispatch entry:
-      // they record only the ack list and never change the claimant pair, so
-      // they are not a witness and must not fail the proof closed.
-      if (entry?.action === "ack") continue;
+      // Hand-out acknowledgements and capacity handoffs never change the
+      // claimant pair, so they are not witnesses and must not fail the
+      // proof closed.
+      if (entry?.action === "ack" || entry?.action === "capacity_handoff") continue;
       const previous = parseClaimantWriteNote(entry?.note) ?? parseClaimantInvalidationNote(entry?.note);
       // The first claimant-write entry is the only witness. An
       // unrecoverable previous pair fails closed instead of being
       // skipped past: the next write's previous pair would witness
       // the pair after an intervening claimant change, not the
       // dispatch-time pair.
-      if (!previous) return false;
+      if (!previous) return "unknown";
       const decision = evaluatePrFixHandoutOwnership(
         {
           id: existing.id,
@@ -141,11 +133,13 @@ async function staleDispatchRefusal(
         undefined,
         { quiet: true },
       );
-      return decision.decision === "refuse";
+      return decision.decision === "refuse" ? "refuse" : "eligible";
     }
-    return false;
+    // No claimant write after dispatch: the pair is unchanged, so the
+    // dispatch-time decision is the wait-time gate decision.
+    return waitGateDecision === "refuse" ? "refuse" : "eligible";
   } catch {
-    return false;
+    return "unknown";
   }
 }
 
@@ -394,25 +388,32 @@ export async function markPrFixItem(
       undefined,
       { quiet: true },
     );
-    // #1980: a claimant write after this generation's dispatch makes the
-    // wait's ownership evidence stale even when the gate now authorizes the
-    // current pair — a transfer that completed before this read is invisible
-    // to the claimant-pair pin below, so the durable claimant-write audit
-    // history is the only witness that a refusal is in flight.
-    staleDispatchWait = await staleDispatchRefusal(client, existing, expectedGeneration, waitGate.decision === "eligible");
-    const staleDispatch = staleDispatchWait;
+    // #1980: gate the stamp on the dispatch-time pair, not the wait-time
+    // pair alone: a dispatch-time-eligible pair that was later replaced by
+    // a refused pair must not let a genuine external wait be discarded
+    // when the pair flips back. A dispatch-time refusal stamps the
+    // wait-time refusal when the gate still refuses, or the
+    // stale-dispatch marker (woken immediately below) when it now
+    // authorizes. An eligible or unknown dispatch-time decision stamps
+    // neither; with no dispatch recorded, fall back to the wait-time gate.
+    const dispatchDecision = await dispatchTimeOwnership(client, existing, expectedGeneration, waitGate.decision);
+    const waitStamp: { ownershipRefusal?: string; staleDispatchRefusal?: boolean } = {};
+    if (dispatchDecision === "refuse") {
+      if (waitGate.decision === "refuse" && waitGate.refusal) {
+        waitStamp.ownershipRefusal = waitGate.refusal;
+      } else if (waitGate.decision === "eligible") {
+        waitStamp.staleDispatchRefusal = true;
+        staleDispatchWait = true;
+      }
+    } else if (dispatchDecision === "no-dispatch" && waitGate.decision === "refuse" && waitGate.refusal) {
+      waitStamp.ownershipRefusal = waitGate.refusal;
+    }
     // A caller-supplied `ownershipRefusal` / `staleDispatchRefusal` is never
-    // trusted: only the gate evaluation and the history check above may
-    // stamp the markers, so a wait recorded while the gate authorized the
-    // pair and no claimant write intervened can never carry a forged
-    // mismatch claim.
+    // trusted: only the gate evaluations and the history check above may
+    // stamp the markers.
     const { ownershipRefusal: _callerStamp, staleDispatchRefusal: _callerStale, ...callerWait } = parsedWait.wait;
     data.retryAt = new Date(Date.now() + externalWaitCooldownMs());
-    data.externalWait = waitGate.decision === "refuse" && waitGate.refusal
-      ? { ...callerWait, ownershipRefusal: waitGate.refusal, ...(staleDispatch ? { staleDispatchRefusal: true } : {}) }
-      : staleDispatch
-        ? { ...callerWait, staleDispatchRefusal: true }
-        : callerWait;
+    data.externalWait = { ...callerWait, ...waitStamp };
     data.outcome = null;
     data.decisionDetail = null;
     data.postDispatchEvidenceKeys = [];
