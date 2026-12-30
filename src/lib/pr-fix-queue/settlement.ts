@@ -65,7 +65,10 @@ function parseClaimantInvalidationNote(note: unknown): { previousClaimant: strin
  * caller falls back to the wait-time gate; `unknown` fails closed (stamp
  * neither marker).
  *
- * The dispatch-time pair is the previous pair recorded by the first
+ * The dispatch-time pair is the pair recorded at hand-out issuance
+ * (`dispatchedClaimant`/`dispatchedClaimantSource`), when present. The
+ * history scan below is only the legacy fallback for rows handed out
+ * before that record existed: the previous pair recorded by the first
  * claimant-write entry after `dispatchedAt` (a transfer/clear/stamp
  * note, or a claimant-invalidation note). Only `ack` and
  * `capacity_handoff` entries are skipped — neither changes the claimant
@@ -81,13 +84,37 @@ type DispatchTimeOwnership = "refuse" | "eligible" | "unknown" | "no-dispatch";
 
 async function dispatchTimeOwnership(
   client: PrFixQueueClient,
-  existing: { id: string; repo: string; pr: number; generation?: number; lane?: string | null; issue?: number | null; author?: string | null; attemptType?: string | null; type?: string | null; dispatchedGeneration?: number | null; dispatchedAt?: Date | string | null },
+  existing: { id: string; repo: string; pr: number; generation?: number; lane?: string | null; issue?: number | null; author?: string | null; attemptType?: string | null; type?: string | null; dispatchedGeneration?: number | null; dispatchedAt?: Date | string | null; dispatchedClaimant?: string | null; dispatchedClaimantSource?: string | null },
   expectedGeneration: number | undefined,
   waitGateDecision: "eligible" | "refuse",
 ): Promise<DispatchTimeOwnership> {
   if (typeof expectedGeneration !== "number") return "unknown";
   if (existing.dispatchedGeneration == null && existing.dispatchedAt == null) return "no-dispatch";
   if (existing.dispatchedGeneration !== expectedGeneration || !existing.dispatchedAt) return "unknown";
+  if (typeof existing.dispatchedClaimant === "string" && existing.dispatchedClaimant.length > 0) {
+    try {
+      const decision = evaluatePrFixHandoutOwnership(
+        {
+          id: existing.id,
+          repo: existing.repo,
+          pr: existing.pr,
+          generation: existing.generation,
+          lane: existing.lane ?? null,
+          issue: existing.issue ?? null,
+          author: existing.author ?? null,
+          claimant: existing.dispatchedClaimant,
+          claimantSource: existing.dispatchedClaimantSource ?? null,
+          fixType: existing.attemptType ?? existing.type ?? null,
+        },
+        undefined,
+        undefined,
+        { quiet: true },
+      );
+      return decision.decision === "refuse" ? "refuse" : "eligible";
+    } catch {
+      return "unknown";
+    }
+  }
   const dispatchedAtMs = new Date(existing.dispatchedAt).getTime();
   if (Number.isNaN(dispatchedAtMs) || !client.prFixHistory?.findMany) return "unknown";
   try {
@@ -427,6 +454,8 @@ export async function markPrFixItem(
     data.attemptEvidenceWatermark = null;
     data.dispatchedGeneration = null;
     data.dispatchedAt = null;
+    data.dispatchedClaimant = null;
+    data.dispatchedClaimantSource = null;
     data.agentHandouts = [];
     data.handoutReceipts = [];
     data.handoutAcks = [];

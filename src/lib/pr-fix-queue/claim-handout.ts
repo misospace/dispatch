@@ -504,6 +504,8 @@ export async function reclaimStalePrFixHandouts(
                 handoutReceipts: [],
                 dispatchedGeneration: null,
                 dispatchedAt: null,
+                dispatchedClaimant: null,
+                dispatchedClaimantSource: null,
                 // #1249: a terminal disposition ends the attempt, so the
                 // snapshot boundary dies with it — the same clear
                 // markPrFixItem's STALE branch does.
@@ -584,6 +586,8 @@ export async function reclaimStalePrFixHandouts(
                 handoutReceipts: [],
                 dispatchedGeneration: null,
                 dispatchedAt: null,
+                dispatchedClaimant: null,
+                dispatchedClaimantSource: null,
                 // #1249: terminal park ends the attempt's evidence snapshot.
                 attemptEvidenceWatermark: null,
               },
@@ -664,6 +668,8 @@ export async function reclaimStalePrFixHandouts(
               postDispatchEvidenceKeys: [],
               dispatchedGeneration: null,
               dispatchedAt: null,
+              dispatchedClaimant: null,
+              dispatchedClaimantSource: null,
               attemptHeadSha: item.headSha ?? item.attemptHeadSha ?? null,
             },
           });

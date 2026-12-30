@@ -42,6 +42,8 @@ type Row = {
   externalWait: unknown;
   dispatchedGeneration: number | null;
   dispatchedAt: Date | null;
+  dispatchedClaimant: string | null;
+  dispatchedClaimantSource: string | null;
   postDispatchEvidenceKeys: string[];
   agentHandouts: string[];
   handoutAcks: string[];
@@ -86,6 +88,8 @@ function makeRow(overrides: Partial<Row> = {}): Row {
     externalWait: cooldownWait,
     dispatchedGeneration: 4,
     dispatchedAt: new Date(),
+    dispatchedClaimant: null,
+    dispatchedClaimantSource: null,
     postDispatchEvidenceKeys: ["evidence-1"],
     agentHandouts: ["worker@4"],
     handoutAcks: ["worker@4"],
@@ -1330,6 +1334,56 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
     })).rejects.toThrow("persistent wake failure");
     expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4 });
     expect(fake.rows[0].externalWait).toMatchObject({ staleDispatchRefusal: true });
+  });
+
+  it("prefers the recorded eligible dispatched pair over a post-dispatch refused->eligible history entry", async () => {
+    const fake = makeClient([makeRow({
+      status: "QUEUED", retryAt: null, externalWait: null,
+      claimant: "fix-bot", claimantSource: "operator",
+      dispatchedAt: new Date(Date.now() - 60_000),
+      dispatchedClaimant: "fix-bot", dispatchedClaimantSource: "operator",
+    })]);
+    fake.history.push({
+      itemId: "pf1",
+      action: "mark",
+      note: '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> fix-bot (provenance "operator").',
+      at: new Date(Date.now() - 30_000),
+    });
+
+    const result = await markPrFixItem(fake.client, {
+      repo: "org/repo",
+      pr: 90,
+      status: "WAITING_EXTERNAL",
+      expectedGeneration: 4,
+      externalWait: { kind: "external_service", ref: "billing-svc", evidence: "billing service returning 503", trigger: { kind: "cooldown_recheck" } },
+    });
+
+    expect(result.mutated).toBe(true);
+    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4 });
+    expect(fake.rows[0].externalWait).not.toHaveProperty("ownershipRefusal");
+    expect(fake.rows[0].externalWait).not.toHaveProperty("staleDispatchRefusal");
+  });
+
+  it("stamps staleDispatchRefusal from the recorded refused dispatched pair when the wait-time gate authorizes", async () => {
+    const fake = makeClient([makeRow({
+      status: "QUEUED", retryAt: null, externalWait: null,
+      claimant: "fix-bot", claimantSource: "operator",
+      dispatchedAt: new Date(Date.now() - 60_000),
+      dispatchedClaimant: "rebase-bot", dispatchedClaimantSource: "agent-label",
+    })]);
+
+    const result = await markPrFixItem(fake.client, {
+      repo: "org/repo",
+      pr: 90,
+      status: "WAITING_EXTERNAL",
+      expectedGeneration: 4,
+      externalWait: cooldownWait,
+    });
+
+    expect(result.mutated).toBe(true);
+    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4 });
+    expect(fake.rows[0].externalWait).toMatchObject({ staleDispatchRefusal: true });
+    expect(fake.rows[0].externalWait).not.toHaveProperty("ownershipRefusal");
   });
 
   it("does not log a refusal for the internal previous-pair evaluation", async () => {

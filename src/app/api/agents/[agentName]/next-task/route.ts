@@ -544,6 +544,8 @@ async function clearRefusedDispatchStamp(
       data: {
         dispatchedGeneration: null,
         dispatchedAt: null,
+        dispatchedClaimant: null,
+        dispatchedClaimantSource: null,
         postDispatchEvidenceKeys: [],
         attemptEvidenceWatermark: null,
       },
@@ -1231,6 +1233,8 @@ export async function GET(
                id: candidate.id,
                generation: confirmed.generation,
                status: "QUEUED",
+                claimant: ownershipClaimant ?? null,
+                claimantSource: ownershipClaimantSource ?? null,
                 NOT: { agentHandouts: { has: agentHandoutToken(agentName, confirmed.generation) } },
                  ...(dispatchedLane ? { OR: [{ type: dispatchedLane }, { attemptType: dispatchedLane }] } : {}),
                  // #1922: the baseline re-anchor is conditional on the row
@@ -1274,6 +1278,8 @@ export async function GET(
              data: {
                agentHandouts: { push: [agentHandoutToken(agentName, confirmed.generation)] },
                handoutReceipts: { push: [receipt] },
+                dispatchedClaimant: ownershipClaimant,
+                dispatchedClaimantSource: ownershipClaimantSource,
                ...(publicationCovered ? { publicationReceipt: receipt } : {}),
                // The lane stamp IS the issuance: written atomically with the
                // hand-out record, never before it, so a failed append can never

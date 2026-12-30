@@ -5060,6 +5060,11 @@ describe("GET next-task PR-fix ownership evidence (#1569)", () => {
       expect(body.type).toBe("followup-pr");
       expect(body.prFixItem.id).toBe(row.id);
       expect(body.prFixItem.originalClaimant).toBe("courier-dual");
+      // #1980: the append pins the gate-evaluated pair and records it as
+      // the dispatch-time pair, so settlement need not infer it from history.
+      const append = handoutWrites().find((args: any) => Array.isArray(args.data?.agentHandouts?.push));
+      expect(append?.where).toMatchObject({ claimant: "courier-dual", claimantSource: "agent-label" });
+      expect(append?.data).toMatchObject({ dispatchedClaimant: "courier-dual", dispatchedClaimantSource: "agent-label" });
     } finally {
       delete process.env.DISPATCH_REBASE_AGENTS;
       delete process.env.DISPATCH_REBASE_DUAL_ROLE_AGENTS;
@@ -5342,6 +5347,8 @@ describe("GET next-task PR-fix ownership evidence (#1569)", () => {
     expect(rollback.data).toEqual({
       dispatchedGeneration: null,
       dispatchedAt: null,
+      dispatchedClaimant: null,
+      dispatchedClaimantSource: null,
       postDispatchEvidenceKeys: [],
       attemptEvidenceWatermark: null,
     });

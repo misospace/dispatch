@@ -77,7 +77,7 @@ export async function reactivateDueExternalWaits(client: PrFixQueueClient, now: 
       await client.$transaction(async (tx) => {
         const { count } = await tx.prFixQueueItem.updateMany({
           where: { id: row.id, status: "WAITING_EXTERNAL", generation: row.generation, retryAt: row.retryAt },
-          data: { status: "QUEUED", ...freshAttemptGeneration(), retryAt: null, dispatchedGeneration: null, dispatchedAt: null, postDispatchEvidenceKeys: [], attemptHeadSha: row.headSha ?? row.attemptHeadSha ?? null, outcome: null, decisionDetail: null, agentHandouts: [], handoutAcks: [], handoutAckTimes: [], handoutReceipts: [], externalWaitBy: null, externalWait: Prisma.DbNull },
+          data: { status: "QUEUED", ...freshAttemptGeneration(), retryAt: null, dispatchedGeneration: null, dispatchedAt: null, dispatchedClaimant: null, dispatchedClaimantSource: null, postDispatchEvidenceKeys: [], attemptHeadSha: row.headSha ?? row.attemptHeadSha ?? null, outcome: null, decisionDetail: null, agentHandouts: [], handoutAcks: [], handoutAckTimes: [], handoutReceipts: [], externalWaitBy: null, externalWait: Prisma.DbNull },
         });
         if (count === 1) await tx.prFixHistory.create({ data: { itemId: row.id, action: "mark", status: "QUEUED", lane: row.lane, note: "External-wait cooldown elapsed; retrying prerequisite check." } });
       });
@@ -170,7 +170,7 @@ export async function wakeCooldownWaitAfterClaimantChange(
         dispatchedGeneration: row.dispatchedGeneration ?? null,
         dispatchedAt: row.dispatchedAt ?? null,
       },
-      data: { status: "QUEUED", ...freshAttemptGeneration(), retryAt: null, dispatchedGeneration: null, dispatchedAt: null, postDispatchEvidenceKeys: [], attemptHeadSha: row.headSha ?? row.attemptHeadSha ?? null, outcome: null, decisionDetail: null, agentHandouts: [], handoutAcks: [], handoutAckTimes: [], handoutReceipts: [], externalWaitBy: null, externalWait: Prisma.DbNull, staleDisposition: false },
+      data: { status: "QUEUED", ...freshAttemptGeneration(), retryAt: null, dispatchedGeneration: null, dispatchedAt: null, dispatchedClaimant: null, dispatchedClaimantSource: null, postDispatchEvidenceKeys: [], attemptHeadSha: row.headSha ?? row.attemptHeadSha ?? null, outcome: null, decisionDetail: null, agentHandouts: [], handoutAcks: [], handoutAckTimes: [], handoutReceipts: [], externalWaitBy: null, externalWait: Prisma.DbNull, staleDisposition: false },
     });
     if (count === 1) {
       await tx.prFixHistory.create({
@@ -267,6 +267,8 @@ export async function reconcileExternalWaitTriggers(
           retryAt: null,
           dispatchedGeneration: null,
           dispatchedAt: null,
+          dispatchedClaimant: null,
+          dispatchedClaimantSource: null,
           postDispatchEvidenceKeys: [],
           attemptHeadSha: row.headSha ?? row.attemptHeadSha ?? null,
           outcome: null,
