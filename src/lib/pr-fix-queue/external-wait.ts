@@ -101,13 +101,16 @@ export async function reactivateDueExternalWaits(client: PrFixQueueClient, now: 
  * authorized the claimant pair names a dependency — a parseable
  * `cooldown_recheck` with an upstream ref proves nothing about the
  * mismatch — so it is preserved, as are live-predicate, `service_ready`,
- * and legacy waits. The underlying live predicate (merged / closed /
- * check_success) must additionally evaluate `satisfied` before waking; an
- * unsatisfied or unknown dependency stays held. `external_service` has no
- * verifier, so a marker alone never wakes it: a wait recorded while the
- * gate refused may be a genuine service dependency (the worker was
- * handed out while eligible, then the claimant changed), and waking it
- * would discard that cooldown. Only forge-checkable kinds wake.
+ * and legacy waits. A forge-checkable kind (`upstream_pr` / `upstream_issue`
+ * / `ci_check`) must additionally evaluate its live predicate (merged /
+ * closed / check_success) as `satisfied` before waking; an unsatisfied or
+ * unknown dependency stays held. `external_service` has no forge-checkable
+ * dependency and no verifier: a `cooldown_recheck` on it names no
+ * independent prerequisite, so the refusal marker plus the verified
+ * refuse → eligible flip is itself the recheck that resolves the only
+ * blocker recorded — waking it requeues the row for a fresh hand-out
+ * evaluation, and any genuine service problem re-records a wait on the
+ * new generation. Only marked `cooldown_recheck` waits wake.
  * The status/generation/`retryAt`/claimant-pair pins, together with
  * the exact dispatch arrays and dispatch stamp, make a concurrent hand-out,
  * wait change, or second claimant write a no-op. Returns whether the wake
@@ -142,11 +145,12 @@ export async function wakeCooldownWaitAfterClaimantChange(
   if (!wait || wait.trigger.kind !== "cooldown_recheck" || !wait.ownershipRefusal) return false;
   const liveTrigger =
     wait.kind === "upstream_pr" ? "merged" : wait.kind === "upstream_issue" ? "closed" : wait.kind === "ci_check" ? "check_success" : null;
-  // Unverifiable (`external_service`): no live predicate can prove the
-  // dependency resolved, so the marker alone never wakes the wait.
-  if (!liveTrigger) return false;
-  const evaluation = await evaluateExternalWaitTrigger({ ...wait, trigger: { kind: liveTrigger } }, row.repo, deps);
-  if (evaluation !== "satisfied") return false;
+  // `external_service` (`liveTrigger` null) names no forge-checkable
+  // dependency: the refusal marker plus the verified flip is the recheck.
+  if (liveTrigger) {
+    const evaluation = await evaluateExternalWaitTrigger({ ...wait, trigger: { kind: liveTrigger } }, row.repo, deps);
+    if (evaluation !== "satisfied") return false;
+  }
   return client.$transaction(async (tx) => {
     const { count } = await tx.prFixQueueItem.updateMany({
       where: {

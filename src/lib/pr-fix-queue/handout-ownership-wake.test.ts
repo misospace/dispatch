@@ -466,19 +466,56 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
     expect(fenceHistory(fake.history)).toHaveLength(1);
   });
 
-  it("preserves a marked external_service cooldown when the flip resolves the recorded refusal", async () => {
-    // external_service has no verifier: a marker stamped while the gate
-    // refused does not prove the service dependency resolved, so the wait
-    // stays held until retryAt even though the claimant is now eligible.
+  it("wakes a marked external_service cooldown when the flip resolves the recorded refusal", async () => {
+    // external_service names no forge-checkable dependency: the refusal
+    // marker plus the verified refuse → eligible flip is the recheck, so
+    // the ownership-only cooldown wakes instead of waiting out retryAt.
     const fake = makeClient([makeRow({ externalWait: markedCooldownWait, ...noDispatch })]);
     expect(gate(fake.rows[0]).decision).toBe("refuse");
 
     const result = await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
 
     expect(result).toMatchObject({ updated: true });
+    expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, claimant: "fix-bot", retryAt: null });
+    expect(fenceHistory(fake.history)).toHaveLength(1);
+  });
+
+  it("preserves an unmarked external_service cooldown on the same flip", async () => {
+    // No wait-time refusal marker: the wait was recorded while the gate
+    // authorized the pair, so it names a dependency, not the mismatch.
+    const unmarked = { ...markedCooldownWait };
+    delete (unmarked as { ownershipRefusal?: string }).ownershipRefusal;
+    const fake = makeClient([makeRow({ externalWait: unmarked, ...noDispatch })]);
+
+    await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
     expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, claimant: "fix-bot" });
-    expect(fake.rows[0].externalWait).toEqual(markedCooldownWait);
+    expect(fake.rows[0].externalWait).toEqual(unmarked);
     expect(fenceHistory(fake.history)).toHaveLength(0);
+  });
+
+  it("wakes a marked external_service cooldown recorded by a live-dispatch refusal, then transferred back", async () => {
+    // Late-refusal ordering: the row was handed out, the claimant moved to
+    // a refused pair, and the in-flight refusal recorded a marked wait
+    // while the gate refused. Transferring back flips refuse → eligible
+    // and the marked cooldown wakes; the live-dispatch fence never runs
+    // on a WAITING_EXTERNAL row.
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null })]);
+    expect(gate(fake.rows[0]).decision).toBe("refuse");
+    const marked = await markPrFixItem(fake.client, {
+      repo: "org/repo",
+      pr: 90,
+      status: "WAITING_EXTERNAL",
+      expectedGeneration: 4,
+      externalWait: { kind: "external_service", ref: "claimant-lane", evidence: "hand-out declined: claimant belongs to another lane", trigger: { kind: "cooldown_recheck" } },
+    });
+    expect(marked.mutated).toBe(true);
+    expect(fake.rows[0].externalWait).toMatchObject({ ownershipRefusal: "rebase-executor-claimant" });
+
+    await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+    expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, claimant: "fix-bot", retryAt: null });
+    expect(fenceHistory(fake.history)).toHaveLength(1);
   });
 
   it("preserves a marker-carrying cooldown wait when the transfer still fails the gate", async () => {
@@ -644,14 +681,25 @@ describe("wakeCooldownWaitAfterClaimantChange (#1980 forge-checkable waits)", ()
     expect(open.rows[0].externalWait).toEqual(wait);
   });
 
-  it("never wakes a marked external_service cooldown, with no verifier to prove resolution", async () => {
+  it("wakes a marked external_service cooldown on the verified flip, with no forge predicate to prove", async () => {
     const fake = makeClient([makeRow({ externalWait: markedCooldownWait, claimant: "fix-bot", claimantSource: "operator", ...noDispatch })]);
+
+    const landed = await wakeCooldownWaitAfterClaimantChange(fake.client, fake.rows[0]);
+
+    expect(landed).toBe(true);
+    expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, retryAt: null });
+  });
+
+  it("does not wake an unmarked external_service cooldown", async () => {
+    const unmarked = { ...markedCooldownWait };
+    delete (unmarked as { ownershipRefusal?: string }).ownershipRefusal;
+    const fake = makeClient([makeRow({ externalWait: unmarked, claimant: "fix-bot", claimantSource: "operator", ...noDispatch })]);
 
     const landed = await wakeCooldownWaitAfterClaimantChange(fake.client, fake.rows[0]);
 
     expect(landed).toBe(false);
     expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4 });
-    expect(fake.rows[0].externalWait).toEqual(markedCooldownWait);
+    expect(fake.rows[0].externalWait).toEqual(unmarked);
   });
 
   it("does not wake a marked cooldown wait when the dependency read is unknown", async () => {
