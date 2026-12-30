@@ -357,8 +357,9 @@ function hasLiveDispatch(row: any): boolean {
  *
  * WAITING_EXTERNAL row: woken only through
  * `wakeCooldownWaitAfterClaimantChange`, which requires the wait to carry
- * the `ownershipRefusal` marker stamped at wait time and a
- * `cooldown_recheck` trigger. Forge-checkable kinds additionally require
+ * the `ownershipRefusal` marker stamped at wait time (or the
+ * `staleDispatchRefusal` marker for a claimant write that landed after the
+ * wait's dispatch) and a `cooldown_recheck` trigger. Forge-checkable kinds additionally require
  * a satisfied live predicate (merged / closed / check_success);
  * `external_service` names no forge-checkable dependency, so the marker
  * plus the verified flip wakes it. Every other wait — recorded while the

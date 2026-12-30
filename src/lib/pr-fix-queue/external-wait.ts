@@ -96,8 +96,9 @@ export async function reactivateDueExternalWaits(client: PrFixQueueClient, now: 
  * performs.
  *
  * Authoritative evidence, not diagnostic text: the wait must carry the
- * `ownershipRefusal` marker `markPrFixItem` stamped at wait time, and its
- * trigger must be `cooldown_recheck`. A wait recorded while the gate
+ * `ownershipRefusal` marker `markPrFixItem` stamped at wait time (or the
+ * `staleDispatchRefusal` marker, when a claimant write landed after the
+ * dispatch the wait settles), and its trigger must be `cooldown_recheck`. A wait recorded while the gate
  * authorized the claimant pair names a dependency — a parseable
  * `cooldown_recheck` with an upstream ref proves nothing about the
  * mismatch — so it is preserved, as are live-predicate, `service_ready`,
@@ -142,7 +143,7 @@ export async function wakeCooldownWaitAfterClaimantChange(
 ): Promise<boolean> {
   if (row.status !== "WAITING_EXTERNAL") return false;
   const wait = parseStoredExternalWait(row.externalWait);
-  if (!wait || wait.trigger.kind !== "cooldown_recheck" || !wait.ownershipRefusal) return false;
+  if (!wait || wait.trigger.kind !== "cooldown_recheck" || (!wait.ownershipRefusal && !wait.staleDispatchRefusal)) return false;
   const liveTrigger =
     wait.kind === "upstream_pr" ? "merged" : wait.kind === "upstream_issue" ? "closed" : wait.kind === "ci_check" ? "check_success" : null;
   // `external_service` (`liveTrigger` null) names no forge-checkable

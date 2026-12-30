@@ -125,7 +125,7 @@ function valuesEqual(a: unknown, b: unknown): boolean {
 
 function makeClient(initial: Row[]) {
   const rows = initial.map((row) => ({ ...row }));
-  const history: Array<{ itemId: string; action: string; status?: string; lane?: string | null; note: string }> = [];
+  const history: Array<{ itemId: string; action: string; status?: string; lane?: string | null; note: string; at?: Date }> = [];
   const client: PrFixQueueClient = {
     issue: { findFirst: async () => null },
     prFixQueueItem: {
@@ -164,7 +164,12 @@ function makeClient(initial: Row[]) {
       },
     },
     prFixHistory: {
-      create: async ({ data }: any) => { history.push(data); return data; },
+      create: async ({ data }: any) => { const entry = { ...data, at: new Date() }; history.push(entry); return entry; },
+      findMany: async ({ where, orderBy, take }: any = {}) => {
+        const matched = history.filter((entry) => !where?.itemId || entry.itemId === where.itemId);
+        if (orderBy?.at === "desc") matched.sort((a, b) => (b.at?.getTime() ?? 0) - (a.at?.getTime() ?? 0));
+        return typeof take === "number" ? matched.slice(0, take) : matched;
+      },
     },
     $transaction: async (fn) => fn(client),
   };
@@ -674,6 +679,137 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
     expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 4, claimant: "fix-bot", externalWait: null });
   });
 
+  it("wakes a late refusal immediately when a claimant write landed after the dispatch and the gate is eligible", async () => {
+    // Transfer completed BEFORE the worker's wait lands: the claimant-pair
+    // pin cannot see it, and the gate reads eligible — the wait must not be
+    // stored as an unrelated unmarked wait stranded until retryAt.
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, claimant: "fix-bot", claimantSource: "operator", dispatchedAt: new Date(Date.now() - 60_000) })]);
+    fake.history.push({
+      itemId: "pf1",
+      action: "mark",
+      note: '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> fix-bot (provenance "operator").',
+      at: new Date(Date.now() - 30_000),
+    });
+
+    const result = await markPrFixItem(fake.client, {
+      repo: "org/repo",
+      pr: 90,
+      status: "WAITING_EXTERNAL",
+      expectedGeneration: 4,
+      externalWait: { kind: "external_service", ref: "claimant-lane", evidence: "hand-out declined: claimant belongs to another lane", trigger: { kind: "cooldown_recheck" } },
+    });
+
+    expect(result.mutated).toBe(true);
+    expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, claimant: "fix-bot", retryAt: null });
+    expect(fenceHistory(fake.history)).toHaveLength(1);
+  });
+
+  it("stores a stale-dispatch refusal while the gate still refuses, then wakes on the flip", async () => {
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, dispatchedAt: new Date(Date.now() - 60_000) })]);
+    fake.history.push({
+      itemId: "pf1",
+      action: "mark",
+      note: '#1695 operator claimant transfer: fix-bot (provenance "operator") -> rebase-bot (provenance "operator").',
+      at: new Date(Date.now() - 30_000),
+    });
+
+    const marked = await markPrFixItem(fake.client, {
+      repo: "org/repo",
+      pr: 90,
+      status: "WAITING_EXTERNAL",
+      expectedGeneration: 4,
+      externalWait: { kind: "external_service", ref: "claimant-lane", evidence: "hand-out declined: claimant belongs to another lane", trigger: { kind: "cooldown_recheck" } },
+    });
+
+    expect(marked.mutated).toBe(true);
+    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4 });
+    // Previous pair was eligible: the refusal is stamped by the gate at
+    // wait time, not as a stale-dispatch refusal.
+    expect(fake.rows[0].externalWait).toMatchObject({ ownershipRefusal: "rebase-executor-claimant" });
+    expect(fake.rows[0].externalWait).not.toHaveProperty("staleDispatchRefusal");
+
+    await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+    expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, claimant: "fix-bot", retryAt: null });
+  });
+
+  it("keeps a live-dispatch wait unmarked when no claimant write intervened", async () => {
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, claimant: "fix-bot", claimantSource: "operator" })]);
+
+    const result = await markPrFixItem(fake.client, {
+      repo: "org/repo",
+      pr: 90,
+      status: "WAITING_EXTERNAL",
+      expectedGeneration: 4,
+      externalWait: cooldownWait,
+    });
+
+    expect(result.mutated).toBe(true);
+    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4 });
+    expect(fake.rows[0].externalWait).not.toHaveProperty("ownershipRefusal");
+    expect(fake.rows[0].externalWait).not.toHaveProperty("staleDispatchRefusal");
+  });
+
+  it("does not mark a genuine wait after an eligible-to-eligible transfer during the dispatch", async () => {
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, claimant: "fix-bot", claimantSource: "operator", dispatchedAt: new Date(Date.now() - 60_000) })]);
+    fake.history.push({
+      itemId: "pf1",
+      action: "mark",
+      note: '#1695 operator claimant transfer: other-fix (provenance "operator") -> fix-bot (provenance "operator").',
+      at: new Date(Date.now() - 30_000),
+    });
+
+    const result = await markPrFixItem(fake.client, {
+      repo: "org/repo",
+      pr: 90,
+      status: "WAITING_EXTERNAL",
+      expectedGeneration: 4,
+      externalWait: { kind: "external_service", ref: "billing-svc", evidence: "billing service returning 503", trigger: { kind: "cooldown_recheck" } },
+    });
+
+    expect(result.mutated).toBe(true);
+    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4 });
+    expect(fake.rows[0].externalWait).not.toHaveProperty("ownershipRefusal");
+    expect(fake.rows[0].externalWait).not.toHaveProperty("staleDispatchRefusal");
+  });
+
+  it("drops a caller-supplied staleDispatchRefusal on a wait with no intervening claimant write", async () => {
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, claimant: "fix-bot", claimantSource: "operator" })]);
+
+    const result = await markPrFixItem(fake.client, {
+      repo: "org/repo",
+      pr: 90,
+      status: "WAITING_EXTERNAL",
+      expectedGeneration: 4,
+      externalWait: { kind: "external_service", ref: "billing-svc", evidence: "billing service returning 503", trigger: { kind: "cooldown_recheck" }, staleDispatchRefusal: true },
+    });
+
+    expect(result.mutated).toBe(true);
+    expect(fake.rows[0].externalWait).not.toHaveProperty("staleDispatchRefusal");
+  });
+
+  it("holds a stale forge-checkable wait whose live predicate is not satisfied", async () => {
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, claimant: "fix-bot", claimantSource: "operator", dispatchedAt: new Date(Date.now() - 60_000) })]);
+    fake.history.push({
+      itemId: "pf1",
+      action: "mark",
+      note: '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> fix-bot (provenance "operator").',
+      at: new Date(Date.now() - 30_000),
+    });
+
+    const result = await markPrFixItem(fake.client, {
+      repo: "org/repo",
+      pr: 90,
+      status: "WAITING_EXTERNAL",
+      expectedGeneration: 4,
+      externalWait: cooldownWait,
+    });
+
+    expect(result.mutated).toBe(true);
+    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4 });
+    expect(fake.rows[0].externalWait).toMatchObject({ staleDispatchRefusal: true });
+    expect(fake.rows[0].externalWait).not.toHaveProperty("ownershipRefusal");
+  });
+
   it("does not log a refusal for the internal previous-pair evaluation", async () => {
     const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, ...noDispatch })]);
     const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
@@ -724,6 +860,17 @@ describe("wakeCooldownWaitAfterClaimantChange (#1980 forge-checkable waits)", ()
     expect(landed).toBe(false);
     expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4 });
     expect(fake.rows[0].externalWait).toEqual(unmarked);
+  });
+
+  it("wakes a stale-dispatch cooldown without an ownership-refusal marker", async () => {
+    const wait = { ...markedCooldownWait, staleDispatchRefusal: true };
+    delete (wait as { ownershipRefusal?: string }).ownershipRefusal;
+    const fake = makeClient([makeRow({ externalWait: wait, claimant: "fix-bot", claimantSource: "operator", ...noDispatch })]);
+
+    const landed = await wakeCooldownWaitAfterClaimantChange(fake.client, fake.rows[0]);
+
+    expect(landed).toBe(true);
+    expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, retryAt: null });
   });
 
   it("does not wake a marked cooldown wait when the dependency read is unknown", async () => {

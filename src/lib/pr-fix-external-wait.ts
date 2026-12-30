@@ -70,6 +70,16 @@ export interface ExternalWaitContract {
    * wake the wait; a wait without it is preserved on claimant changes.
    */
   ownershipRefusal?: "unresolved" | "human-owned" | "rebase-executor-claimant";
+  /**
+   * #1980: stamped by `markPrFixItem` when a claimant write (stamp /
+   * transfer / clear) landed after the dispatch this wait settles was
+   * issued — the worker acted on ownership evidence recorded at hand-out
+   * time, so its wait may be a stale refusal even when the gate authorizes
+   * the current claimant pair. Absent when no claimant write intervened.
+   * A wake treats this marker like `ownershipRefusal` (forge-checkable
+   * kinds still need a satisfied live predicate).
+   */
+  staleDispatchRefusal?: boolean;
 }
 
 export type ExternalWaitEvaluation = "satisfied" | "unsatisfied" | "unknown";
@@ -161,10 +171,11 @@ export function parseExternalWaitInput(raw: unknown): ParsedExternalWait {
   }
   const refError = validateRefForKind(kind as ExternalWaitKind, ref as string);
   if (refError) return { ok: false, reason: refError };
-  // #1980: preserve only a well-formed ownership-refusal stamp; any other
-  // value is ignored, never a rejection. Callers may not set this
-  // authoritatively — `markPrFixItem` recomputes it from the gate and drops
-  // any caller-supplied value; parse only carries a stored stamp through.
+  // #1980: preserve only a well-formed ownership-refusal / stale-dispatch
+  // stamp; any other value is ignored, never a rejection. Callers may not
+  // set these authoritatively — `markPrFixItem` recomputes them from the
+  // gate and the claimant-write history and drops any caller-supplied
+  // value; parse only carries a stored stamp through.
   const ownershipRefusal = raw.ownershipRefusal;
   return {
     ok: true,
@@ -179,6 +190,7 @@ export function parseExternalWaitInput(raw: unknown): ParsedExternalWait {
       ...((ownershipRefusal === "unresolved" || ownershipRefusal === "human-owned" || ownershipRefusal === "rebase-executor-claimant")
         ? { ownershipRefusal: ownershipRefusal as ExternalWaitContract["ownershipRefusal"] }
         : {}),
+      ...(raw.staleDispatchRefusal === true ? { staleDispatchRefusal: true as const } : {}),
     },
   };
 }
