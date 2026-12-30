@@ -1828,6 +1828,8 @@ describe("stale-candidate model-phase races (#1676 re-review)", () => {
       data: {
         dispatchedGeneration: null,
         dispatchedAt: null,
+        dispatchedClaimant: null,
+        dispatchedClaimantSource: null,
         postDispatchEvidenceKeys: [],
         attemptEvidenceWatermark: null,
       },

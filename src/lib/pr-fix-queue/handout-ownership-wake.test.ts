@@ -783,14 +783,24 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
   it("wakes a late refusal immediately when a claimant write landed after the dispatch and the gate is eligible", async () => {
     // Transfer completed BEFORE the worker's wait lands: the claimant-pair
     // pin cannot see it, and the gate reads eligible — the wait must not be
-    // stored as an unrelated unmarked wait stranded until retryAt.
+    // stored as an unrelated unmarked wait stranded until retryAt. The ack
+    // preceding the transfer bounds it to post-issuance.
     const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, claimant: "fix-bot", claimantSource: "operator", dispatchedAt: new Date(Date.now() - 60_000) })]);
-    fake.history.push({
-      itemId: "pf1",
-      action: "mark",
-      note: '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> fix-bot (provenance "operator").',
-      at: new Date(Date.now() - 30_000),
-    });
+    fake.history.push(
+      {
+        itemId: "pf1",
+        action: "ack",
+        status: "QUEUED",
+        note: "Hand-out acknowledged for generation 4 by worker.",
+        at: new Date(Date.now() - 50_000),
+      },
+      {
+        itemId: "pf1",
+        action: "mark",
+        note: '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> fix-bot (provenance "operator").',
+        at: new Date(Date.now() - 30_000),
+      },
+    );
 
     const result = await markPrFixItem(fake.client, {
       repo: "org/repo",
@@ -805,17 +815,81 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
     expect(fenceHistory(fake.history)).toHaveLength(1);
   });
 
-  it("wakes a late refusal after a post-dispatch stamp over a cleared (NULL) claimant", async () => {
-    // Clear-then-stamp: the stamp's previous pair is NULL, which the gate
-    // always refuses, so a stamp landing after the dispatch is stale
-    // ownership evidence even though its note carries no provenance pair.
+  it("fails closed on a first refused previous pair with no issuance bound, even when it clears to NULL", async () => {
+    // A clear landing before the confirming re-read leaves the row NULL,
+    // after which a backfill can issue an eligible pair — the same
+    // ambiguity as a refuse→eligible transfer, so no marker either way.
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, claimant: null, claimantSource: null, dispatchedAt: new Date(Date.now() - 60_000) })]);
+    fake.history.push({
+      itemId: "pf1",
+      action: "mark",
+      note: '#1695 operator claimant clear: rebase-bot (provenance "agent-label") -> (unset).',
+      at: new Date(Date.now() - 30_000),
+    });
+
+    const result = await markPrFixItem(fake.client, {
+      repo: "org/repo",
+      pr: 90,
+      status: "WAITING_EXTERNAL",
+      expectedGeneration: 4,
+      externalWait: { kind: "external_service", ref: "external-svc", evidence: "external service cooling down", trigger: { kind: "cooldown_recheck" } },
+    });
+
+    expect(result.mutated).toBe(true);
+    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4 });
+    expect(fake.rows[0].externalWait).not.toHaveProperty("ownershipRefusal");
+    expect(fake.rows[0].externalWait).not.toHaveProperty("staleDispatchRefusal");
+  });
+
+  it("fails closed on a first refuse→eligible transfer with no issuance bound", async () => {
+    // The transfer may have landed between the dispatch stamp and the
+    // confirming re-read, issuing the worker the eligible pair — its
+    // wait is then a genuine cooldown, not a stale refusal. With no ack
+    // or capacity handoff preceding it, the legacy proof cannot tell,
+    // so it stamps neither marker and holds until retryAt.
     const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, claimant: "fix-bot", claimantSource: "operator", dispatchedAt: new Date(Date.now() - 60_000) })]);
     fake.history.push({
       itemId: "pf1",
       action: "mark",
-      note: '#1569 operator claimant stamp: (unset) -> fix-bot (provenance "operator").',
+      note: '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> fix-bot (provenance "operator").',
       at: new Date(Date.now() - 30_000),
     });
+
+    const result = await markPrFixItem(fake.client, {
+      repo: "org/repo",
+      pr: 90,
+      status: "WAITING_EXTERNAL",
+      expectedGeneration: 4,
+      externalWait: { kind: "external_service", ref: "billing-svc", evidence: "billing service returning 503", trigger: { kind: "cooldown_recheck" } },
+    });
+
+    expect(result.mutated).toBe(true);
+    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4 });
+    expect(fake.rows[0].externalWait).not.toHaveProperty("ownershipRefusal");
+    expect(fake.rows[0].externalWait).not.toHaveProperty("staleDispatchRefusal");
+  });
+
+  it("wakes a late refusal after a post-dispatch stamp over a cleared (NULL) claimant", async () => {
+    // Clear-then-stamp: the stamp's previous pair is NULL, which the gate
+    // always refuses, so a stamp landing after the dispatch is stale
+    // ownership evidence even though its note carries no provenance pair.
+    // The ack preceding it bounds it to post-issuance.
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, claimant: "fix-bot", claimantSource: "operator", dispatchedAt: new Date(Date.now() - 60_000) })]);
+    fake.history.push(
+      {
+        itemId: "pf1",
+        action: "ack",
+        status: "QUEUED",
+        note: "Hand-out acknowledged for generation 4 by worker.",
+        at: new Date(Date.now() - 50_000),
+      },
+      {
+        itemId: "pf1",
+        action: "mark",
+        note: '#1569 operator claimant stamp: (unset) -> fix-bot (provenance "operator").',
+        at: new Date(Date.now() - 30_000),
+      },
+    );
 
     const result = await markPrFixItem(fake.client, {
       repo: "org/repo",
@@ -861,13 +935,23 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
   });
 
   it("stamps the wait-time refusal when the dispatch-time pair was refused and the gate still refuses", async () => {
+    // The ack preceding the clear bounds it to post-issuance.
     const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, claimant: null, claimantSource: null, dispatchedAt: new Date(Date.now() - 60_000) })]);
-    fake.history.push({
-      itemId: "pf1",
-      action: "mark",
-      note: '#1695 operator claimant clear: rebase-bot (provenance "agent-label") -> (unset).',
-      at: new Date(Date.now() - 30_000),
-    });
+    fake.history.push(
+      {
+        itemId: "pf1",
+        action: "ack",
+        status: "QUEUED",
+        note: "Hand-out acknowledged for generation 4 by worker.",
+        at: new Date(Date.now() - 50_000),
+      },
+      {
+        itemId: "pf1",
+        action: "mark",
+        note: '#1695 operator claimant clear: rebase-bot (provenance "agent-label") -> (unset).',
+        at: new Date(Date.now() - 30_000),
+      },
+    );
 
     const marked = await markPrFixItem(fake.client, {
       repo: "org/repo",
@@ -943,12 +1027,21 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
 
   it("holds a stale forge-checkable wait whose live predicate is not satisfied", async () => {
     const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, claimant: "fix-bot", claimantSource: "operator", dispatchedAt: new Date(Date.now() - 60_000) })]);
-    fake.history.push({
-      itemId: "pf1",
-      action: "mark",
-      note: '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> fix-bot (provenance "operator").',
-      at: new Date(Date.now() - 30_000),
-    });
+    fake.history.push(
+      {
+        itemId: "pf1",
+        action: "ack",
+        status: "QUEUED",
+        note: "Hand-out acknowledged for generation 4 by worker.",
+        at: new Date(Date.now() - 50_000),
+      },
+      {
+        itemId: "pf1",
+        action: "mark",
+        note: '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> fix-bot (provenance "operator").',
+        at: new Date(Date.now() - 30_000),
+      },
+    );
 
     const result = await markPrFixItem(fake.client, {
       repo: "org/repo",
@@ -1001,12 +1094,21 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
 
   it("retries a transient failure of the immediate stale-dispatch wake", async () => {
     const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, claimant: "fix-bot", claimantSource: "operator", dispatchedAt: new Date(Date.now() - 60_000) })]);
-    fake.history.push({
-      itemId: "pf1",
-      action: "mark",
-      note: '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> fix-bot (provenance "operator").',
-      at: new Date(Date.now() - 30_000),
-    });
+    fake.history.push(
+      {
+        itemId: "pf1",
+        action: "ack",
+        status: "QUEUED",
+        note: "Hand-out acknowledged for generation 4 by worker.",
+        at: new Date(Date.now() - 50_000),
+      },
+      {
+        itemId: "pf1",
+        action: "mark",
+        note: '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> fix-bot (provenance "operator").',
+        at: new Date(Date.now() - 30_000),
+      },
+    );
     // The wait write is the first $transaction; fail the wake's once.
     const originalTransaction = fake.client.$transaction;
     let txCalls = 0;
@@ -1129,8 +1231,16 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
   });
 
   it("wakes a late refusal when an invalidation cleared a refused dispatch-time claimant", async () => {
+    // The ack preceding the invalidation bounds it to post-issuance.
     const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, claimant: "fix-bot", claimantSource: "operator", dispatchedAt: new Date(Date.now() - 60_000) })]);
     fake.history.push(
+      {
+        itemId: "pf1",
+        action: "ack",
+        status: "QUEUED",
+        note: "Hand-out acknowledged for generation 4 by worker.",
+        at: new Date(Date.now() - 50_000),
+      },
       {
         itemId: "pf1",
         action: "mark",
@@ -1311,12 +1421,21 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
 
   it("propagates a persistent failure of the immediate stale-dispatch wake", async () => {
     const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, claimant: "fix-bot", claimantSource: "operator", dispatchedAt: new Date(Date.now() - 60_000) })]);
-    fake.history.push({
-      itemId: "pf1",
-      action: "mark",
-      note: '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> fix-bot (provenance "operator").',
-      at: new Date(Date.now() - 30_000),
-    });
+    fake.history.push(
+      {
+        itemId: "pf1",
+        action: "ack",
+        status: "QUEUED",
+        note: "Hand-out acknowledged for generation 4 by worker.",
+        at: new Date(Date.now() - 50_000),
+      },
+      {
+        itemId: "pf1",
+        action: "mark",
+        note: '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> fix-bot (provenance "operator").',
+        at: new Date(Date.now() - 30_000),
+      },
+    );
     const originalTransaction = fake.client.$transaction;
     let txCalls = 0;
     (fake.client as any).$transaction = async (fn: any) => {

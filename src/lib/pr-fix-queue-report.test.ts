@@ -869,6 +869,8 @@ describe("resolvePrFixFromAgentReport", () => {
       handoutAckTimes: [],
       dispatchedGeneration: null,
       dispatchedAt: null,
+      dispatchedClaimant: null,
+      dispatchedClaimantSource: null,
       attemptEvidenceWatermark: null,
     });
   });
@@ -951,6 +953,8 @@ describe("resolvePrFixFromAgentReport", () => {
       handoutAckTimes: [],
       dispatchedGeneration: null,
       dispatchedAt: null,
+      dispatchedClaimant: null,
+      dispatchedClaimantSource: null,
       attemptEvidenceWatermark: null,
     });
     expect(prisma.prFixHistory.create).not.toHaveBeenCalled();

@@ -79,6 +79,16 @@ function parseClaimantInvalidationNote(note: unknown): { previousClaimant: strin
  * dispatch-time decision is the wait-time gate decision passed in.
  * A refused pair on a later write proves nothing: an eligible dispatch
  * may have seen eligible → refused → eligible flips while working.
+ * A first claimant write whose previous pair refuses is ambiguous
+ * without an issuance bound: it may have landed between the dispatch
+ * stamp and the confirming re-read, after which a later eligible pair
+ * (its own next pair, a second write, or a NULL-only backfill) was
+ * issued, or after issuance (the worker declined the refused pair).
+ * Only an `ack` / `capacity_handoff` entry for this generation
+ * preceding it proves issuance, since neither can occur before a
+ * hand-out; without that bound the proof fails closed. An eligible
+ * previous pair needs no bound: a hand-out issued at all proves the
+ * pair confirmed at issuance was eligible.
  */
 type DispatchTimeOwnership = "refuse" | "eligible" | "unknown" | "no-dispatch";
 
@@ -129,21 +139,8 @@ async function dispatchTimeOwnership(
       take: 50,
     });
     if (!Array.isArray(entries)) return "unknown";
-    for (const entry of entries) {
-      const atMs = new Date(entry?.at).getTime();
-      if (Number.isNaN(atMs) || atMs <= dispatchedAtMs) continue;
-      // Hand-out acknowledgements and capacity handoffs never change the
-      // claimant pair, so they are not witnesses and must not fail the
-      // proof closed.
-      if (entry?.action === "ack" || entry?.action === "capacity_handoff") continue;
-      const previous = parseClaimantWriteNote(entry?.note) ?? parseClaimantInvalidationNote(entry?.note);
-      // The first claimant-write entry is the only witness. An
-      // unrecoverable previous pair fails closed instead of being
-      // skipped past: the next write's previous pair would witness
-      // the pair after an intervening claimant change, not the
-      // dispatch-time pair.
-      if (!previous) return "unknown";
-      const decision = evaluatePrFixHandoutOwnership(
+    const gateDecision = (claimant: string | null, claimantSource: string | null): "refuse" | "eligible" =>
+      evaluatePrFixHandoutOwnership(
         {
           id: existing.id,
           repo: existing.repo,
@@ -152,15 +149,40 @@ async function dispatchTimeOwnership(
           lane: existing.lane ?? null,
           issue: existing.issue ?? null,
           author: existing.author ?? null,
-          claimant: previous.previousClaimant,
-          claimantSource: previous.previousSource,
+          claimant,
+          claimantSource,
           fixType: existing.attemptType ?? existing.type ?? null,
         },
         undefined,
         undefined,
         { quiet: true },
-      );
-      return decision.decision === "refuse" ? "refuse" : "eligible";
+      ).decision === "refuse" ? "refuse" : "eligible";
+    let issuedProven = false;
+    for (const entry of entries) {
+      const atMs = new Date(entry?.at).getTime();
+      if (Number.isNaN(atMs) || atMs <= dispatchedAtMs) continue;
+      // Hand-out acknowledgements and capacity handoffs never change the
+      // claimant pair, so they are not witnesses and must not fail the
+      // proof closed. Naming this generation, either can only occur
+      // after a hand-out was appended, so it bounds the next claimant
+      // write to post-issuance.
+      if (entry?.action === "ack" || entry?.action === "capacity_handoff") {
+        if (typeof entry?.note === "string" && new RegExp(`\\bgeneration ${expectedGeneration}\\b`).test(entry.note)) {
+          issuedProven = true;
+        }
+        continue;
+      }
+      // The first claimant-write entry is the only witness. An
+      // unrecoverable previous pair fails closed instead of being
+      // skipped past: the next write's previous pair would witness
+      // the pair after an intervening claimant change, not the
+      // dispatch-time pair.
+      const previous =
+        parseClaimantWriteNote(entry?.note) ?? parseClaimantInvalidationNote(entry?.note);
+      if (!previous) return "unknown";
+      const decision = gateDecision(previous.previousClaimant, previous.previousSource);
+      if (decision === "refuse" && !issuedProven) return "unknown";
+      return decision;
     }
     // No claimant write after dispatch: the pair is unchanged, so the
     // dispatch-time decision is the wait-time gate decision.
