@@ -70,16 +70,17 @@ function parseClaimantInvalidationNote(note: unknown): { previousClaimant: strin
  *
  * The dispatch-time pair is the pair in effect when the first claimant
  * write after `dispatchedAt` landed — that write's recorded previous
- * pair. Only the FIRST post-dispatch entry counts, and only when its
- * previous pair is exactly recoverable (a transfer/clear/stamp note, or
- * a claimant-invalidation note naming the invalidated agent-label
- * pair). A refused previous pair on a later write proves nothing about
+ * pair. Only the FIRST claimant-write entry counts (hand-out
+ * acknowledgement entries, which never change the claimant pair, are
+ * skipped), and only when its previous pair is exactly recoverable (a
+ * transfer/clear/stamp note, or a claimant-invalidation note naming the
+ * invalidated agent-label pair). A refused previous pair on a later write proves nothing about
  * the dispatch, since an eligible dispatch may have seen an eligible →
  * refused → eligible sequence while the worker worked, and a genuine
  * dependency wait reported afterwards must be preserved. An eligible
  * dispatch-time pair therefore never stamps this marker, whatever
  * intervening flips followed. Fails closed (false) when the history
- * surface is absent or unreadable or the first post-dispatch entry's
+ * surface is absent or unreadable or the first claimant-write entry's
  * previous pair cannot be recovered exactly — an unparseable writer
  * (e.g. a backfill or demotion audit) is never skipped past, since the
  * next write's previous pair would then witness the wrong pair. The
@@ -112,8 +113,12 @@ async function staleDispatchRefusal(
     for (const entry of entries) {
       const atMs = new Date(entry?.at).getTime();
       if (Number.isNaN(atMs) || atMs <= dispatchedAtMs) continue;
+      // Hand-out acknowledgements are the common first post-dispatch entry:
+      // they record only the ack list and never change the claimant pair, so
+      // they are not a witness and must not fail the proof closed.
+      if (entry?.action === "ack") continue;
       const previous = parseClaimantWriteNote(entry?.note) ?? parseClaimantInvalidationNote(entry?.note);
-      // The first post-dispatch entry is the only witness. An
+      // The first claimant-write entry is the only witness. An
       // unrecoverable previous pair fails closed instead of being
       // skipped past: the next write's previous pair would witness
       // the pair after an intervening claimant change, not the
