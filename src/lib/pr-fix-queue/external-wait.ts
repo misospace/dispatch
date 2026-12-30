@@ -86,6 +86,53 @@ export async function reactivateDueExternalWaits(client: PrFixQueueClient, now: 
   }
 }
 
+/**
+ * #1980: wake a cooldown wait whose ownership lane mismatch an operator
+ * claimant write just resolved. The caller has already proven, from the
+ * row's recorded claimant pair alone, that `evaluatePrFixHandoutOwnership`
+ * moved refuse → eligible; this helper only re-checks the wait itself —
+ * status, a parseable contract, and a `cooldown_recheck` trigger — and then
+ * performs the same generation-pinned, UNCHARGED reactivation
+ * `reactivateDueExternalWaits` performs. Live-predicate waits, service_ready
+ * waits, and legacy/unparseable waits are preserved. The status/generation/
+ * retryAt pins make a concurrent hand-out or wait change a no-op, the
+ * claimant-pair pin (claimant writes do not bump the generation) makes a
+ * second claimant write landing between the caller's evaluation and this
+ * write a no-op, and the generation bump fences a late refusal at the old
+ * generation. Returns whether the wake landed.
+ */
+export async function wakeCooldownWaitAfterClaimantChange(
+  client: PrFixQueueClient,
+  row: {
+    id: string;
+    status: string;
+    generation: number;
+    retryAt: Date | null;
+    externalWait: unknown;
+    lane: string | null;
+    claimant?: string | null;
+    claimantSource?: string | null;
+    headSha?: string | null;
+    attemptHeadSha?: string | null;
+  },
+): Promise<boolean> {
+  if (row.status !== "WAITING_EXTERNAL") return false;
+  const wait = parseStoredExternalWait(row.externalWait);
+  if (!wait || wait.trigger.kind !== "cooldown_recheck") return false;
+  return client.$transaction(async (tx) => {
+    const { count } = await tx.prFixQueueItem.updateMany({
+      where: { id: row.id, status: "WAITING_EXTERNAL", generation: row.generation, retryAt: row.retryAt, claimant: row.claimant ?? null, claimantSource: row.claimantSource ?? null },
+      data: { status: "QUEUED", ...freshAttemptGeneration(), retryAt: null, dispatchedGeneration: null, dispatchedAt: null, postDispatchEvidenceKeys: [], attemptHeadSha: row.headSha ?? row.attemptHeadSha ?? null, outcome: null, decisionDetail: null, agentHandouts: [], handoutAcks: [], handoutAckTimes: [], handoutReceipts: [], externalWaitBy: null, externalWait: Prisma.DbNull },
+    });
+    if (count === 1) {
+      await tx.prFixHistory.create({
+        data: { itemId: row.id, action: "mark", status: "QUEUED", lane: row.lane, note: "Claimant write resolved the ownership lane mismatch; waking the cooldown wait (#1980)." },
+      });
+    }
+    return count === 1;
+  });
+}
+
 // External-wait triggers with a LIVE predicate (#1253, row 12): the
 // evaluator can actually verify these against the forge.
 // `cooldown_recheck` recovers via `retryAt` (reactivateDueExternalWaits)

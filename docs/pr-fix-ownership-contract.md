@@ -63,6 +63,10 @@ The mode never allows an automatic hand-out of a row with unresolved ownership. 
 3. `POST /api/pr-fix-queue/claimant` with `{ repo, pr, claimant }` — maintainer-only; stamps provenance `operator`. The stamp refuses an existing claimant with `409`.
 4. The same endpoint with `action: "clear"` clears to unresolved (idempotently), or `action: "transfer"` overwrites any claimant with provenance `operator`. Both are audited; neither refuses an existing claimant. Input validation still applies: `clear` must omit `claimant` (`400` otherwise) and `transfer` must carry one. A missing row returns `404`. The bounded optimistic loop returns retryable `503`; lock contention exceeding the interactive-transaction timeout surfaces as `500`. Both are retryable by the caller.
 
+## Cooldown-wait wake after a resolved mismatch (#1980)
+
+An operator claimant write (stamp or transfer) can remove the lane mismatch that stranded a row in a cooldown wait. If the write flips the ownership gate from refuse to eligible while the row sits in `WAITING_EXTERNAL` with a `cooldown_recheck` wait, the row wakes to `QUEUED` at once instead of waiting out `retryAt`. The decision reads only the recorded claimant pair through `evaluatePrFixHandoutOwnership`. It never reads the wait's diagnostic text. Live-predicate waits, `service_ready` waits, legacy waits, human holds, remaining mismatches, and unrelated cooldowns stay untouched. The wake write pins status, generation, `retryAt`, and the claimant pair, so a concurrent hand-out, wait change, late refusal, or second claimant write makes it a no-op.
+
 ## Lane isolation at issuance
 
 Lane isolation is bidirectional and extends #1503:

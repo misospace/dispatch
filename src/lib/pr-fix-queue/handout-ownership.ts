@@ -3,6 +3,7 @@ import { normalizePrFixType } from "@/types";
 import { rebaseExecutorAgentNames, rebaseExecutorClaimantExclusion } from "./lane-admission";
 import { type PrFixQueueClient } from "./client";
 import { normalizeQueueRepo } from "./shared";
+import { wakeCooldownWaitAfterClaimantChange } from "./external-wait";
 
 // ─── PR-fix ownership enforcement (#1569) ──────────────────────────────────
 /**
@@ -142,7 +143,14 @@ export function evaluatePrFixHandoutOwnership(
    * `DISPATCH_PR_FIX_AGENTS`; an empty set disables the human-owned arm.
    */
   workerAgents: ReadonlySet<string> = prFixWorkerAgentIdentitySet(),
+  /**
+   * #1980: internal re-evaluations (the claimant-write wake check) pass
+   * `quiet` so the expected previous-pair refusal does not emit a
+   * next-task refusal log (or an AUDIT marker) from an unrelated route.
+   */
+  options: { quiet?: boolean } = {},
 ): { decision: "eligible" | "refuse"; evidence: PrFixOwnershipEvidence; refusal: PrFixOwnershipRefusal } {
+  const logInfo = options.quiet ? () => undefined : console.info;
   const evidence = prFixOwnershipEvidence(row);
   if (ownershipAuthorizesHandout(evidence)) {
     // #1615 Part A: a RESOLVED claimant can still be un-ownable — a human's
@@ -160,9 +168,9 @@ export function evaluatePrFixHandoutOwnership(
         ownershipProvenance: evidence.provenance,
       };
       if (mode === "audit") {
-        console.info("[next-task-pr-fix] AUDIT: refusing PR-fix hand-out with HUMAN-OWNED claimant (#1615)", logFields);
+        logInfo("[next-task-pr-fix] AUDIT: refusing PR-fix hand-out with HUMAN-OWNED claimant (#1615)", logFields);
       } else {
-        console.info("[next-task-pr-fix] refusing PR-fix hand-out with HUMAN-OWNED claimant (#1615)", logFields);
+        logInfo("[next-task-pr-fix] refusing PR-fix hand-out with HUMAN-OWNED claimant (#1615)", logFields);
       }
       return { decision: "refuse", evidence, refusal: "human-owned" };
     }
@@ -186,9 +194,9 @@ export function evaluatePrFixHandoutOwnership(
         dispatchedLane: normalizePrFixType(row.fixType),
       };
       if (mode === "audit") {
-        console.info("[next-task-pr-fix] AUDIT: refusing PR-fix hand-out with a REBASE-EXECUTOR claimant on a non-REBASE item (#1615)", logFields);
+        logInfo("[next-task-pr-fix] AUDIT: refusing PR-fix hand-out with a REBASE-EXECUTOR claimant on a non-REBASE item (#1615)", logFields);
       } else {
-        console.info("[next-task-pr-fix] refusing PR-fix hand-out with a REBASE-EXECUTOR claimant on a non-REBASE item (#1615)", logFields);
+        logInfo("[next-task-pr-fix] refusing PR-fix hand-out with a REBASE-EXECUTOR claimant on a non-REBASE item (#1615)", logFields);
       }
       return { decision: "refuse", evidence, refusal: "rebase-executor-claimant" };
     }
@@ -204,9 +212,9 @@ export function evaluatePrFixHandoutOwnership(
     ownershipProvenance: evidence.provenance,
   };
   if (mode === "audit") {
-    console.info("[next-task-pr-fix] AUDIT: refusing PR-fix hand-out with UNRESOLVED ownership (#1569)", logFields);
+    logInfo("[next-task-pr-fix] AUDIT: refusing PR-fix hand-out with UNRESOLVED ownership (#1569)", logFields);
   } else {
-    console.info("[next-task-pr-fix] refusing PR-fix hand-out with UNRESOLVED ownership (#1569)", logFields);
+    logInfo("[next-task-pr-fix] refusing PR-fix hand-out with UNRESOLVED ownership (#1569)", logFields);
   }
   return { decision: "refuse", evidence, refusal: "unresolved" };
 }
@@ -317,6 +325,47 @@ export async function backfillPrFixClaimant(
 }
 
 /**
+ * #1980: after a successful operator claimant write, wake a stranded
+ * `cooldown_recheck` wait when — and only when — the ownership gate flipped
+ * refuse → eligible across the write, judged solely on the row's recorded
+ * claimant pair (previous pair vs. re-read pair) through
+ * `evaluatePrFixHandoutOwnership`. Best-effort: a failure here never rolls
+ * back the committed mutation; the row keeps its wait until cooldown.
+ */
+async function maybeWakeCooldownWaitAfterClaimantWrite(
+  client: PrFixQueueClient,
+  input: { repo: string; pr: number; previousClaimant: string | null; previousSource: string | null },
+): Promise<void> {
+  try {
+    const repo = normalizeQueueRepo(input.repo);
+    const row = await client.prFixQueueItem.findUnique({
+      where: { repo_pr: { repo, pr: input.pr } },
+    });
+    if (!row) return;
+    const gateRow = (claimant: string | null, claimantSource: string | null): PrFixOwnershipRow => ({
+      id: row.id,
+      repo: row.repo,
+      pr: row.pr,
+      generation: row.generation,
+      lane: row.lane ?? null,
+      issue: row.issue ?? null,
+      author: row.author ?? null,
+      claimant,
+      claimantSource,
+      fixType: row.attemptType ?? row.type ?? null,
+    });
+    if (evaluatePrFixHandoutOwnership(gateRow(input.previousClaimant, input.previousSource), undefined, undefined, { quiet: true }).decision !== "refuse") return;
+    if (evaluatePrFixHandoutOwnership(gateRow(row.claimant ?? null, row.claimantSource ?? null), undefined, undefined, { quiet: true }).decision !== "eligible") return;
+    await wakeCooldownWaitAfterClaimantChange(client, row);
+  } catch (error) {
+    console.warn(
+      `[pr-fix-queue] #1980 cooldown-wait wake failed for ${input.repo} #${input.pr}:`,
+      error instanceof Error ? error.message : error,
+    );
+  }
+}
+
+/**
  * Operator recovery (#1569): explicitly stamp the ORIGINAL CLAIMANT of a
  * PR-fix row. This is the auditable act that resolves "missing" and
  * "ambiguous" rows; provenance becomes "operator" and no ingestion path may
@@ -337,7 +386,7 @@ export async function setPrFixClaimant(
   const repo = normalizeQueueRepo(input.repo);
   const claimant = input.claimant.trim();
   if (claimant === "") return { updated: false, reason: "not_found" };
-  return client.$transaction(async (tx) => {
+  const result = await client.$transaction(async (tx) => {
     const existing = await tx.prFixQueueItem.findUnique({
       where: { repo_pr: { repo, pr: input.pr } },
       select: { id: true },
@@ -357,6 +406,13 @@ export async function setPrFixClaimant(
     });
     return { updated: true } as const;
   });
+  if (result.updated) {
+    // A stamp only lands on a NULL claimant, so the pre-write gate decision
+    // is always refuse (unresolved); the wake fires only if the new
+    // operator-sourced claimant is eligible (#1980).
+    await maybeWakeCooldownWaitAfterClaimantWrite(client, { ...input, previousClaimant: null, previousSource: null });
+  }
+  return result;
 }
 
 export type PrFixClaimantMutationResult = {
@@ -437,9 +493,17 @@ export function clearPrFixClaimant(
   return mutatePrFixClaimant(client, { ...input, claimant: null });
 }
 
-export function transferPrFixClaimant(
+export async function transferPrFixClaimant(
   client: PrFixQueueClient,
   input: { repo: string; pr: number; claimant: string },
 ): Promise<PrFixClaimantMutationResult> {
-  return mutatePrFixClaimant(client, input);
+  const result = await mutatePrFixClaimant(client, input);
+  if (result.updated) {
+    await maybeWakeCooldownWaitAfterClaimantWrite(client, {
+      ...input,
+      previousClaimant: result.previousClaimant,
+      previousSource: result.previousSource,
+    });
+  }
+  return result;
 }
