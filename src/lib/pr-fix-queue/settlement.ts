@@ -344,6 +344,10 @@ export async function markPrFixItem(
   // stamping block below). Hoisted so the write-success path can wake a
   // stale refusal immediately instead of stranding it until `retryAt`.
   let staleDispatchWait = false;
+  // Hoisted for the write loop below: the stamp is recomputed from the
+  // fresh row when a claimant transfer lands between the read and the pin.
+  let waitStampComputer: ((row: any) => Promise<{ stamp: { ownershipRefusal?: string; staleDispatchRefusal?: boolean }; stale: boolean }>) | null = null;
+  let waitCallerWait: Record<string, unknown> | null = null;
   if (nextStatus === "WAITING_EXTERNAL") {
     // The same-generation idempotent duplicate (#1231) was already answered
     // above, before the #1428 hand-out binding.
@@ -420,49 +424,57 @@ export async function markPrFixItem(
     // recorded while the gate authorized the pair names a dependency, not
     // a lane mismatch, and is preserved on claimant changes. Quiet: the
     // expected refusal is provenance, not a next-task refusal log.
-    const waitGate = evaluatePrFixHandoutOwnership(
-      {
-        id: existing.id,
-        repo: existing.repo,
-        pr: existing.pr,
-        generation: existing.generation,
-        lane: existing.lane ?? null,
-        issue: existing.issue ?? null,
-        author: existing.author ?? null,
-        claimant: existing.claimant ?? null,
-        claimantSource: existing.claimantSource ?? null,
-        fixType: existing.attemptType ?? existing.type ?? null,
-      },
-      undefined,
-      undefined,
-      { quiet: true },
-    );
-    // #1980: gate the stamp on the dispatch-time pair, not the wait-time
-    // pair alone: a dispatch-time-eligible pair that was later replaced by
-    // a refused pair must not let a genuine external wait be discarded
-    // when the pair flips back. A dispatch-time refusal stamps the
-    // wait-time refusal when the gate still refuses, or the
-    // stale-dispatch marker (woken immediately below) when it now
-    // authorizes. An eligible or unknown dispatch-time decision stamps
-    // neither; with no dispatch recorded, fall back to the wait-time gate.
-    const dispatchDecision = await dispatchTimeOwnership(client, existing, expectedGeneration, waitGate.decision);
-    const waitStamp: { ownershipRefusal?: string; staleDispatchRefusal?: boolean } = {};
-    if (dispatchDecision === "refuse") {
-      if (waitGate.decision === "refuse" && waitGate.refusal) {
-        waitStamp.ownershipRefusal = waitGate.refusal;
-      } else if (waitGate.decision === "eligible") {
-        waitStamp.staleDispatchRefusal = true;
-        staleDispatchWait = true;
-      }
-    } else if (dispatchDecision === "no-dispatch" && waitGate.decision === "refuse" && waitGate.refusal) {
-      waitStamp.ownershipRefusal = waitGate.refusal;
-    }
     // A caller-supplied `ownershipRefusal` / `staleDispatchRefusal` is never
-    // trusted: only the gate evaluations and the history check above may
-    // stamp the markers.
+    // trusted: only the gate evaluations and the history check below may
+    // stamp the markers. The stamp is computed from a row snapshot, so the
+    // write loop below can recompute it against the fresh pair when a
+    // claimant transfer lands between the read and the pinned write.
     const { ownershipRefusal: _callerStamp, staleDispatchRefusal: _callerStale, ...callerWait } = parsedWait.wait;
-    data.retryAt = new Date(Date.now() + externalWaitCooldownMs());
-    data.externalWait = { ...callerWait, ...waitStamp };
+    waitCallerWait = callerWait;
+    const computeWaitStamp = async (
+      row: typeof existing,
+    ): Promise<{ stamp: { ownershipRefusal?: string; staleDispatchRefusal?: boolean }; stale: boolean }> => {
+      const waitGate = evaluatePrFixHandoutOwnership(
+        {
+          id: row.id,
+          repo: row.repo,
+          pr: row.pr,
+          generation: row.generation,
+          lane: row.lane ?? null,
+          issue: row.issue ?? null,
+          author: row.author ?? null,
+          claimant: row.claimant ?? null,
+          claimantSource: row.claimantSource ?? null,
+          fixType: row.attemptType ?? row.type ?? null,
+        },
+        undefined,
+        undefined,
+        { quiet: true },
+      );
+      // #1980: gate the stamp on the dispatch-time pair, not the wait-time
+      // pair alone: a dispatch-time-eligible pair that was later replaced by
+      // a refused pair must not let a genuine external wait be discarded
+      // when the pair flips back. A dispatch-time refusal stamps the
+      // wait-time refusal when the gate still refuses, or the
+      // stale-dispatch marker (woken immediately below) when it now
+      // authorizes. An eligible or unknown dispatch-time decision stamps
+      // neither; with no dispatch recorded, fall back to the wait-time gate.
+      const dispatchDecision = await dispatchTimeOwnership(client, row, expectedGeneration, waitGate.decision);
+      const stamp: { ownershipRefusal?: string; staleDispatchRefusal?: boolean } = {};
+      let stale = false;
+      if (dispatchDecision === "refuse") {
+        if (waitGate.decision === "refuse" && waitGate.refusal) {
+          stamp.ownershipRefusal = waitGate.refusal;
+        } else if (waitGate.decision === "eligible") {
+          stamp.staleDispatchRefusal = true;
+          stale = true;
+        }
+      } else if (dispatchDecision === "no-dispatch" && waitGate.decision === "refuse" && waitGate.refusal) {
+        stamp.ownershipRefusal = waitGate.refusal;
+      }
+      return { stamp, stale };
+    };
+    waitStampComputer = computeWaitStamp;
     data.outcome = null;
     data.decisionDetail = null;
     data.postDispatchEvidenceKeys = [];
@@ -556,47 +568,71 @@ export async function markPrFixItem(
   };
 
   if (nextStatus === "WAITING_EXTERNAL") {
-    const result = await client.$transaction(async (tx) => {
-      // #1980: pin the claimant pair the gate stamp above was computed
-      // from. A claimant transfer landing between the read and this write
-      // must no-op the wait instead of recording it against the new,
-      // eligible pair — an unmarked wait no later refuse→eligible flip
-      // could wake. The caller gets a generation-mismatch and may retry
-      // against the transferred pair; a live dispatch is never touched.
-      const { count } = await tx.prFixQueueItem.updateMany({
-        where: {
-          id: existing.id,
-          status: "QUEUED",
-          generation: expectedGeneration,
-          claimant: existing.claimant ?? null,
-          claimantSource: existing.claimantSource ?? null,
-        },
-        data,
+    // #1980: pin the claimant pair the gate stamp was computed from.
+    // A claimant transfer landing between the read and this write no-ops
+    // the pinned write instead of recording the wait against the new pair.
+    // When the row is still QUEUED at the same generation, retry against
+    // the fresh pair with the stamp recomputed from it: a transfer to an
+    // eligible pair must not strand the wait as a spurious
+    // generation-mismatch (the generation and live dispatch never moved),
+    // and a transfer to a still-refused pair records the refusal against
+    // the pair actually in effect. Only a genuine generation/status move
+    // ends the retry.
+    let attemptRow: any = existing;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (!waitStampComputer || !waitCallerWait) return { mutated: false, reason: "generation-mismatch" };
+      const { stamp, stale } = await waitStampComputer(attemptRow);
+      staleDispatchWait = stale;
+      data.retryAt = new Date(Date.now() + externalWaitCooldownMs());
+      data.externalWait = { ...waitCallerWait, ...stamp };
+      const result = await client.$transaction(async (tx) => {
+        const { count } = await tx.prFixQueueItem.updateMany({
+          where: {
+            id: attemptRow.id,
+            status: "QUEUED",
+            generation: expectedGeneration,
+            claimant: attemptRow.claimant ?? null,
+            claimantSource: attemptRow.claimantSource ?? null,
+          },
+          data,
+        });
+        if (count !== 1) return null;
+        await tx.prFixHistory.create({ data: { itemId: attemptRow.id, action: "mark", status: "WAITING_EXTERNAL", lane: attemptRow.lane, note: input.note ?? null } });
+        return tx.prFixQueueItem.findUnique({ where: { id: attemptRow.id } });
       });
-      if (count !== 1) return null;
-      await tx.prFixHistory.create({ data: { itemId: existing.id, action: "mark", status: "WAITING_EXTERNAL", lane: existing.lane, note: input.note ?? null } });
-      return tx.prFixQueueItem.findUnique({ where: { id: existing.id } });
-    });
-    if (result) {
-      // #1980: a stale-dispatch refusal whose claimant write already
-      // replaced the pair it declined against must not sit in a wait until
-      // `retryAt` — no later refuse → eligible flip may come. Wake it now
-      // (the wait write already cleared the settled dispatch, so no live
-      // worker is disturbed); a forge-checkable wait whose predicate is not
-      // yet satisfied stays held and the future flip re-checks it.
-      if (staleDispatchWait) {
-        const woken = await wakeStaleDispatchWait(client, result);
-        if (woken) return { mutated: true, item: woken };
+      if (result) {
+        // #1980: a stale-dispatch refusal whose claimant write already
+        // replaced the pair it declined against must not sit in a wait until
+        // `retryAt` — no later refuse → eligible flip may come. Wake it now
+        // (the wait write already cleared the settled dispatch, so no live
+        // worker is disturbed); a forge-checkable wait whose predicate is not
+        // yet satisfied stays held and the future flip re-checks it.
+        if (staleDispatchWait) {
+          const woken = await wakeStaleDispatchWait(client, result);
+          if (woken) return { mutated: true, item: woken };
+        }
+        return { mutated: true, item: result };
       }
-      return { mutated: true, item: result };
-    }
-    const latest = await client.prFixQueueItem.findUnique({ where: { id: existing.id } });
-    if (latest?.status === "WAITING_EXTERNAL" && latest.generation === expectedGeneration) {
-      // #1430: a scoped caller that lost the QUEUED→WAITING_EXTERNAL write to
-      // another agent's concurrent wait at the same generation must not read
-      // that agent's wait back; only the recorded waiter keeps the #1231
-      // idempotent answer here (own retry winning the race twice is fine).
-      return scopedReplayAllowed(latest) ? { mutated: true, item: latest } : { mutated: false, reason: "not-handed" };
+      const latest = await client.prFixQueueItem.findUnique({ where: { id: attemptRow.id } });
+      if (latest?.status === "WAITING_EXTERNAL" && latest.generation === expectedGeneration) {
+        // #1430: a scoped caller that lost the QUEUED→WAITING_EXTERNAL write to
+        // another agent's concurrent wait at the same generation must not read
+        // that agent's wait back; only the recorded waiter keeps the #1231
+        // idempotent answer here (own retry winning the race twice is fine).
+        return scopedReplayAllowed(latest) ? { mutated: true, item: latest } : { mutated: false, reason: "not-handed" };
+      }
+      if (!latest || latest.generation !== expectedGeneration || latest.status !== "QUEUED") {
+        return { mutated: false, reason: "generation-mismatch" };
+      }
+      if (input.handoutScopedAgent) {
+        const handouts: string[] = Array.isArray(latest.agentHandouts) ? latest.agentHandouts : [];
+        const handedThisAgent = handouts.some((entry) => {
+          const parsed = parseAgentHandoutToken(entry);
+          return parsed !== null && parsed.agentName === input.handoutScopedAgent && parsed.generation === expectedGeneration;
+        });
+        if (!handedThisAgent) return { mutated: false, reason: "not-handed" };
+      }
+      attemptRow = latest;
     }
     return { mutated: false, reason: "generation-mismatch" };
   }
