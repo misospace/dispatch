@@ -364,6 +364,12 @@ function hasLiveDispatch(row: any): boolean {
  * plus the verified flip wakes it. Every other wait — recorded while the
  * gate authorized the claimant pair, live-predicate, `service_ready`,
  * legacy — is preserved until `reactivateDueExternalWaits` at `retryAt`.
+ * A superseding eligible→eligible write that no-ops the wake pin is
+ * retried against the fresh pair, as on the QUEUED branch.
+ * Only operator stamp/transfer writes run this fence; ingestion backfill
+ * and escalation demotion re-resolve claimants on their own pinned paths
+ * and leave a wait held until `retryAt`, where reactivation re-checks
+ * eligibility at hand-out.
  * Best-effort: a failure here never rolls back the committed claimant
  * mutation.
  */
@@ -391,8 +397,33 @@ async function maybeFenceStaleRefusalsAfterClaimantWrite(
         fixType: row.attemptType ?? row.type ?? null,
       });
       if (evaluatePrFixHandoutOwnership(gateRow(initial, input.previousClaimant, input.previousSource), undefined, undefined, { quiet: true }).decision !== "refuse") return;
-      if (evaluatePrFixHandoutOwnership(gateRow(initial, initial.claimant ?? null, initial.claimantSource ?? null), undefined, undefined, { quiet: true }).decision !== "eligible") return;
-      await wakeCooldownWaitAfterClaimantChange(client, initial);
+      // Bounded retry, mirroring the QUEUED branch: a superseding
+      // eligible→eligible write between the evaluation and the wake pin
+      // no-ops the wake, but the overall refuse→eligible flip still stands.
+      // Retry only when the claimant pair moved and the wait itself did
+      // not; an unsatisfied live predicate or a preservation decision
+      // leaves the pair unchanged and stops here.
+      const baselineGeneration = initial.generation;
+      const sameWaitState = (a: any, b: any): boolean =>
+        JSON.stringify(a.externalWait ?? null) === JSON.stringify(b.externalWait ?? null) &&
+        JSON.stringify(a.agentHandouts ?? []) === JSON.stringify(b.agentHandouts ?? []) &&
+        JSON.stringify(a.handoutReceipts ?? []) === JSON.stringify(b.handoutReceipts ?? []) &&
+        JSON.stringify(a.handoutAcks ?? []) === JSON.stringify(b.handoutAcks ?? []) &&
+        JSON.stringify(a.handoutAckTimes ?? []) === JSON.stringify(b.handoutAckTimes ?? []) &&
+        JSON.stringify(a.postDispatchEvidenceKeys ?? []) === JSON.stringify(b.postDispatchEvidenceKeys ?? []) &&
+        (a.dispatchedGeneration ?? null) === (b.dispatchedGeneration ?? null) &&
+        (a.dispatchedAt ?? null)?.toISOString?.() === (b.dispatchedAt ?? null)?.toISOString?.() &&
+        (a.retryAt ?? null)?.toISOString?.() === (b.retryAt ?? null)?.toISOString?.();
+      let row: any = initial;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (row.status !== "WAITING_EXTERNAL" || row.generation !== baselineGeneration) return;
+        if (evaluatePrFixHandoutOwnership(gateRow(row, row.claimant ?? null, row.claimantSource ?? null), undefined, undefined, { quiet: true }).decision !== "eligible") return;
+        if (await wakeCooldownWaitAfterClaimantChange(client, row)) return;
+        const fresh = await readRow();
+        if (!fresh || fresh.status !== "WAITING_EXTERNAL" || fresh.generation !== baselineGeneration || !sameWaitState(row, fresh)) return;
+        if (fresh.claimant === row.claimant && fresh.claimantSource === row.claimantSource) return;
+        row = fresh;
+      }
       return;
     }
     if (initial.status !== "QUEUED" || hasLiveDispatch(initial)) return;

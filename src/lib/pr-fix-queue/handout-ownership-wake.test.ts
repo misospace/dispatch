@@ -480,6 +480,30 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
     expect(fenceHistory(fake.history)).toHaveLength(1);
   });
 
+  it("re-wakes a marked external_service cooldown when a superseding eligible-to-eligible transfer lands during the wake", async () => {
+    const fake = makeClient([makeRow({ externalWait: markedCooldownWait, ...noDispatch })]);
+    expect(gate(fake.rows[0]).decision).toBe("refuse");
+    const updateMany = fake.client.prFixQueueItem.updateMany;
+    let superseded = false;
+    fake.client.prFixQueueItem.updateMany = async (args: any) => {
+      // The wake's QUEUED-ifying write is the only updateMany carrying the
+      // fresh-generation increment on a WAITING row: a second claimant
+      // write lands before it, no-oping the wake's claimant-pair pin.
+      if (!superseded && args.where.status === "WAITING_EXTERNAL" && args.data.generation?.increment === 1) {
+        superseded = true;
+        Object.assign(fake.rows[0], { claimant: "other-fix", claimantSource: "operator" });
+      }
+      return updateMany(args);
+    };
+
+    const result = await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+    expect(result).toMatchObject({ updated: true });
+    expect(superseded).toBe(true);
+    expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, claimant: "other-fix", retryAt: null });
+    expect(fenceHistory(fake.history)).toHaveLength(1);
+  });
+
   it("preserves an unmarked external_service cooldown on the same flip", async () => {
     // No wait-time refusal marker: the wait was recorded while the gate
     // authorized the pair, so it names a dependency, not the mismatch.
