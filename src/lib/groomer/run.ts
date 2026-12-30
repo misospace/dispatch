@@ -417,11 +417,24 @@ async function executeGroomerRun(
       lease = leaseReceipt.lease;
       leaseMintedByThisRun = leaseReceipt.mintedToken === true;
     }
-    if (mode === "auto" && candidate.laneFill) {
+    if (mode === "auto" && !options.issueNumber && candidate.laneFill) {
       const runId = candidate.laneFill.runId;
       let lane: string | null = null;
+      let freshIssue: {
+        title: string;
+        body: string | null;
+        state: string;
+        labels: string[];
+        currentLane: string | null;
+        groomedIssueFingerprint: string | null;
+        groomedEvidenceDigest: string | null;
+        groomedEvidenceScope: string | null;
+        groomedRunId: string | null;
+        groomingStaleAt: Date | null;
+        groomingVerifiedSha: string | null;
+      } | null = null;
       try {
-        const freshIssue = await deps.prisma.issue.findUnique({
+        freshIssue = await deps.prisma.issue.findUnique({
           where: { id: candidate.id },
           select: {
             title: true, body: true, state: true, labels: true, currentLane: true,
@@ -437,11 +450,24 @@ async function executeGroomerRun(
       } catch (err) {
         console.warn(`[groomer] lane-fill re-read failed for ${candidate.repoFullName}#${candidate.number}; falling through to normal groom:`, err);
       }
-      if (lane) {
+      if (lane && freshIssue) {
         let cas: { count: number };
         try {
           cas = await deps.prisma.issue.updateMany({
-            where: { id: candidate.id, currentLane: null },
+            where: {
+              id: candidate.id,
+              currentLane: null,
+              title: freshIssue.title,
+              body: freshIssue.body,
+              state: freshIssue.state,
+              labels: { equals: freshIssue.labels },
+              groomedRunId: freshIssue.groomedRunId,
+              groomedIssueFingerprint: freshIssue.groomedIssueFingerprint,
+              groomedEvidenceDigest: freshIssue.groomedEvidenceDigest,
+              groomedEvidenceScope: freshIssue.groomedEvidenceScope,
+              groomingStaleAt: null,
+              groomingVerifiedSha: freshIssue.groomingVerifiedSha,
+            },
             data: { currentLane: lane },
           });
         } catch (err) {

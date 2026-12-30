@@ -52,6 +52,7 @@ export function storedVerdictLaneForFill(
 }
 
 export interface SoleMissingLaneGapInput {
+  targeted: boolean;
   hasLane: boolean;
   hasStatus: boolean;
   hasPriority: boolean;
@@ -68,6 +69,7 @@ export interface SoleMissingLaneGapInput {
 /** True only when the sole missing triage fact is the lane. */
 export function isSoleMissingLaneGap(input: SoleMissingLaneGapInput): boolean {
   return (
+    !input.targeted &&
     !input.hasLane &&
     input.hasStatus &&
     input.hasPriority &&

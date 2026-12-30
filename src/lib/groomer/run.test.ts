@@ -6546,6 +6546,7 @@ Investigate session handling in auth module.`;
       }),
       groomedEvidenceDigest: "d",
       groomedEvidenceScope: "none",
+      groomedRunId: "run-1",
       groomingStaleAt: null,
       groomingVerifiedSha: null,
     };
@@ -6594,7 +6595,20 @@ Investigate session handling in auth module.`;
       });
       expect(mocks.prisma.issue.updateMany).toHaveBeenCalledTimes(1);
       expect(mocks.prisma.issue.updateMany).toHaveBeenCalledWith({
-        where: { id: "issue-42", currentLane: null },
+        where: {
+          id: "issue-42",
+          currentLane: null,
+          title: freshIssue.title,
+          body: freshIssue.body,
+          state: "open",
+          labels: { equals: fillLabels },
+          groomedRunId: "run-1",
+          groomedIssueFingerprint: freshIssue.groomedIssueFingerprint,
+          groomedEvidenceDigest: "d",
+          groomedEvidenceScope: "none",
+          groomingStaleAt: null,
+          groomingVerifiedSha: null,
+        },
         data: { currentLane: "local" },
       });
       expect(mocks.callGroomerLLM).not.toHaveBeenCalled();

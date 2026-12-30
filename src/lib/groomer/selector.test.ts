@@ -662,7 +662,10 @@ describe("selectGroomingCandidate", () => {
       });
     });
 
-    afterEach(() => resetLaneConfig());
+    afterEach(() => {
+      delete process.env.DISPATCH_QUEUE_ADMISSION_MODE;
+      resetLaneConfig();
+    });
 
     it("attaches laneFill from the baseline run's stored verdict", async () => {
       mocks.issueFindMany.mockResolvedValue([soleGap]);
@@ -683,6 +686,30 @@ describe("selectGroomingCandidate", () => {
       mocks.groomingRunFindMany.mockResolvedValue([readyRun()]);
       const result = await selectGroomingCandidate();
       expect(result).toMatchObject({ number: 1 });
+      expect(result!.laneFill).toBeUndefined();
+    });
+
+    it("attaches no laneFill when admission withholds the not-ready baseline", async () => {
+      process.env.DISPATCH_QUEUE_ADMISSION_MODE = "enforce";
+      mocks.issueFindMany.mockResolvedValue([soleGap]);
+      mocks.groomingRunFindMany.mockResolvedValue([
+        readyRun({
+          validatedOutput: {
+            readiness: { ready: false, admission: null, lane: null, evidenceDigest: "d", reasons: ["not ready"] },
+            verdict: { lane: { id: "local" } },
+          },
+        }),
+      ]);
+      const result = await selectGroomingCandidate({ freshnessBackfill: true, admissionRegroom: true });
+      expect(result).toMatchObject({ number: 1 });
+      expect(result!.laneFill).toBeUndefined();
+    });
+
+    it("attaches no laneFill for a targeted selection", async () => {
+      mocks.issueFindMany.mockResolvedValue([soleGap]);
+      mocks.groomingRunFindMany.mockResolvedValue([readyRun()]);
+      const result = await selectGroomingCandidate({ issueNumber: 1 });
+      expect(result).toMatchObject({ number: 1, selectionReason: "targeted" });
       expect(result!.laneFill).toBeUndefined();
     });
   });

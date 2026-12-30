@@ -101,6 +101,7 @@ describe("storedVerdictLaneForFill", () => {
 
 describe("isSoleMissingLaneGap", () => {
   const base = {
+    targeted: false,
     hasLane: false,
     hasStatus: true,
     hasPriority: true,
@@ -119,6 +120,7 @@ describe("isSoleMissingLaneGap", () => {
   });
 
   it.each([
+    ["targeted", { targeted: true }],
     ["has lane", { hasLane: true }],
     ["missing status", { hasStatus: false }],
     ["missing priority", { hasPriority: false }],

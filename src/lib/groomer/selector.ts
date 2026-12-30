@@ -251,6 +251,7 @@ export async function selectGroomingCandidate(
       issue.groomedIssueFingerprint != null &&
       issue.groomingStaleAt == null;
     const soleLaneGap = isSoleMissingLaneGap({
+      targeted: options.issueNumber !== undefined,
       hasLane,
       hasStatus,
       hasPriority,
@@ -382,7 +383,7 @@ export async function selectGroomingCandidate(
 
       const groomedRunId = issue.groomedRunId;
       const laneFill: LaneFill | undefined =
-        c.soleLaneGap && groomedRunId
+        c.soleLaneGap && !admissionWithheld && groomedRunId
           ? (() => {
               const lane = storedVerdictLaneForFill(
                 issue,
