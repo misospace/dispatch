@@ -327,8 +327,20 @@ export async function markPrFixItem(
 
   if (nextStatus === "WAITING_EXTERNAL") {
     const result = await client.$transaction(async (tx) => {
+      // #1980: pin the claimant pair the gate stamp above was computed
+      // from. A claimant transfer landing between the read and this write
+      // must no-op the wait instead of recording it against the new,
+      // eligible pair — an unmarked wait no later refuse→eligible flip
+      // could wake. The caller gets a generation-mismatch and may retry
+      // against the transferred pair; a live dispatch is never touched.
       const { count } = await tx.prFixQueueItem.updateMany({
-        where: { id: existing.id, status: "QUEUED", generation: expectedGeneration },
+        where: {
+          id: existing.id,
+          status: "QUEUED",
+          generation: expectedGeneration,
+          claimant: existing.claimant ?? null,
+          claimantSource: existing.claimantSource ?? null,
+        },
         data,
       });
       if (count !== 1) return null;

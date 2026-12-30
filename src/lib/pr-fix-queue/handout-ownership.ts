@@ -357,11 +357,12 @@ function hasLiveDispatch(row: any): boolean {
  *
  * WAITING_EXTERNAL row: woken only through
  * `wakeCooldownWaitAfterClaimantChange`, which requires the wait to carry
- * the `ownershipRefusal` marker stamped at wait time and a
- * `cooldown_recheck` trigger (plus a satisfied live predicate for
- * forge-checkable kinds). Every other wait — recorded while the gate
- * authorized the claimant pair, live-predicate, `service_ready`, legacy —
- * is preserved until `reactivateDueExternalWaits` at `retryAt`.
+ * the `ownershipRefusal` marker stamped at wait time, a
+ * `cooldown_recheck` trigger, and a satisfied live predicate (merged /
+ * closed / check_success). `external_service` waits have no verifier and
+ * never wake on a claimant change. Every other wait — recorded while the
+ * gate authorized the claimant pair, live-predicate, `service_ready`,
+ * legacy — is preserved until `reactivateDueExternalWaits` at `retryAt`.
  * Best-effort: a failure here never rolls back the committed claimant
  * mutation.
  */
@@ -431,11 +432,11 @@ async function maybeFenceStaleRefusalsAfterClaimantWrite(
             generation: row.generation,
             claimant: row.claimant ?? null,
             claimantSource: row.claimantSource ?? null,
-            agentHandouts: row.agentHandouts ?? [],
-            handoutReceipts: row.handoutReceipts ?? [],
-            handoutAcks: row.handoutAcks ?? [],
-            handoutAckTimes: row.handoutAckTimes ?? [],
-            postDispatchEvidenceKeys: row.postDispatchEvidenceKeys ?? [],
+            agentHandouts: { equals: row.agentHandouts ?? [] },
+            handoutReceipts: { equals: row.handoutReceipts ?? [] },
+            handoutAcks: { equals: row.handoutAcks ?? [] },
+            handoutAckTimes: { equals: row.handoutAckTimes ?? [] },
+            postDispatchEvidenceKeys: { equals: row.postDispatchEvidenceKeys ?? [] },
             dispatchedGeneration: row.dispatchedGeneration ?? null,
             dispatchedAt: row.dispatchedAt ?? null,
           },

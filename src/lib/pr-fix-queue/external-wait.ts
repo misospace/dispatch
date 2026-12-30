@@ -101,11 +101,14 @@ export async function reactivateDueExternalWaits(client: PrFixQueueClient, now: 
  * authorized the claimant pair names a dependency — a parseable
  * `cooldown_recheck` with an upstream ref proves nothing about the
  * mismatch — so it is preserved, as are live-predicate, `service_ready`,
- * and legacy waits. For a forge-checkable dependency kind, the underlying
- * live predicate (merged / closed / check_success) must additionally
- * evaluate `satisfied` before waking; an unsatisfied or unknown dependency
- * stays held. `external_service` has no verifier and relies on the marker
- * alone. The status/generation/`retryAt`/claimant-pair pins, together with
+ * and legacy waits. The underlying live predicate (merged / closed /
+ * check_success) must additionally evaluate `satisfied` before waking; an
+ * unsatisfied or unknown dependency stays held. `external_service` has no
+ * verifier, so a marker alone never wakes it: a wait recorded while the
+ * gate refused may be a genuine service dependency (the worker was
+ * handed out while eligible, then the claimant changed), and waking it
+ * would discard that cooldown. Only forge-checkable kinds wake.
+ * The status/generation/`retryAt`/claimant-pair pins, together with
  * the exact dispatch arrays and dispatch stamp, make a concurrent hand-out,
  * wait change, or second claimant write a no-op. Returns whether the wake
  * landed.
@@ -139,10 +142,11 @@ export async function wakeCooldownWaitAfterClaimantChange(
   if (!wait || wait.trigger.kind !== "cooldown_recheck" || !wait.ownershipRefusal) return false;
   const liveTrigger =
     wait.kind === "upstream_pr" ? "merged" : wait.kind === "upstream_issue" ? "closed" : wait.kind === "ci_check" ? "check_success" : null;
-  if (liveTrigger) {
-    const evaluation = await evaluateExternalWaitTrigger({ ...wait, trigger: { kind: liveTrigger } }, row.repo, deps);
-    if (evaluation !== "satisfied") return false;
-  }
+  // Unverifiable (`external_service`): no live predicate can prove the
+  // dependency resolved, so the marker alone never wakes the wait.
+  if (!liveTrigger) return false;
+  const evaluation = await evaluateExternalWaitTrigger({ ...wait, trigger: { kind: liveTrigger } }, row.repo, deps);
+  if (evaluation !== "satisfied") return false;
   return client.$transaction(async (tx) => {
     const { count } = await tx.prFixQueueItem.updateMany({
       where: {
@@ -152,11 +156,11 @@ export async function wakeCooldownWaitAfterClaimantChange(
         retryAt: row.retryAt,
         claimant: row.claimant ?? null,
         claimantSource: row.claimantSource ?? null,
-        agentHandouts: Array.isArray(row.agentHandouts) ? row.agentHandouts : [],
-        handoutReceipts: Array.isArray(row.handoutReceipts) ? row.handoutReceipts : [],
-        handoutAcks: Array.isArray(row.handoutAcks) ? row.handoutAcks : [],
-        handoutAckTimes: Array.isArray(row.handoutAckTimes) ? row.handoutAckTimes : [],
-        postDispatchEvidenceKeys: Array.isArray(row.postDispatchEvidenceKeys) ? row.postDispatchEvidenceKeys : [],
+        agentHandouts: { equals: Array.isArray(row.agentHandouts) ? row.agentHandouts : [] },
+        handoutReceipts: { equals: Array.isArray(row.handoutReceipts) ? row.handoutReceipts : [] },
+        handoutAcks: { equals: Array.isArray(row.handoutAcks) ? row.handoutAcks : [] },
+        handoutAckTimes: { equals: Array.isArray(row.handoutAckTimes) ? row.handoutAckTimes : [] },
+        postDispatchEvidenceKeys: { equals: Array.isArray(row.postDispatchEvidenceKeys) ? row.postDispatchEvidenceKeys : [] },
         dispatchedGeneration: row.dispatchedGeneration ?? null,
         dispatchedAt: row.dispatchedAt ?? null,
       },
