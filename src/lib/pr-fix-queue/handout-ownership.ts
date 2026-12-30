@@ -337,6 +337,49 @@ function hasLiveDispatch(row: any): boolean {
   return false;
 }
 
+/** The claimant pair a claimant-write audit note overrode, parsed from the
+ * exact notes `setPrFixClaimant` / `mutatePrFixClaimant` write. A stamp
+ * lands only on a NULL claimant, so its previous pair is always NULL. */
+export function parseClaimantWriteNote(note: unknown): { previousClaimant: string | null; previousSource: string | null } | null {
+  if (typeof note !== "string") return null;
+  if (/^#1569 operator claimant stamp: \(unset\) ->/.test(note)) return { previousClaimant: null, previousSource: null };
+  const match = /^#1695 operator claimant (?:transfer|clear): (.+) \(provenance "([^"]*)"\) ->/.exec(note);
+  if (!match) return null;
+  return {
+    previousClaimant: match[1] === "(unset)" ? null : match[1],
+    previousSource: match[2] === "none" ? null : match[2],
+  };
+}
+
+const FENCE_HISTORY_MARKER = "fencing stale refusals from the previous generation";
+const WAKE_HISTORY_MARKER = "waking the cooldown wait";
+
+/** Whether a refuse→eligible claimant write is still waiting on a fence
+ * that never landed (e.g. a transient fence-write failure after the
+ * claimant commit). Durable: `PrFixHistory` is the witness, so a later
+ * eligible→eligible transfer — which establishes no new flip — can still
+ * complete the pending fence instead of reporting success and stranding
+ * the row. Returns false when the surface is absent (no pending proof can
+ * exist) or a landed fence/wake note bounds the scan; throws when a
+ * present surface is unreadable, so the caller retries and reports a
+ * retryable `fenceFailed` instead of masking an unrecovered fence. */
+async function hasPendingFence(client: PrFixQueueClient, row: any): Promise<boolean> {
+  if (!client.prFixHistory?.findMany) return false;
+  const entries = await client.prFixHistory.findMany({ where: { itemId: row.id }, orderBy: { at: "desc" }, take: 50 });
+  if (!Array.isArray(entries)) throw new Error("prFixHistory.findMany returned a non-array");
+  const gateRow = (claimant: string | null, claimantSource: string | null): PrFixOwnershipRow => ({
+    id: row.id, repo: row.repo, pr: row.pr, generation: row.generation, lane: row.lane ?? null,
+    issue: row.issue ?? null, author: row.author ?? null, claimant, claimantSource,
+    fixType: row.attemptType ?? row.type ?? null,
+  });
+  for (const entry of entries) {
+    if (typeof entry?.note === "string" && (entry.note.includes(FENCE_HISTORY_MARKER) || entry.note.includes(WAKE_HISTORY_MARKER))) return false;
+    const previous = parseClaimantWriteNote(entry?.note);
+    if (previous && evaluatePrFixHandoutOwnership(gateRow(previous.previousClaimant, previous.previousSource), undefined, undefined, { quiet: true }).decision === "refuse") return true;
+  }
+  return false;
+}
+
 /**
  * #1980: after a successful operator claimant write, resolve a lane
  * mismatch the write removed, judged solely on the row's recorded claimant
@@ -353,7 +396,10 @@ function hasLiveDispatch(row: any): boolean {
  * stamp and allow a successor while the original worker still runs; that
  * worker's settlement at the current generation is legitimate work, not a
  * stale refusal. A second claimant write landing between the evaluation
- * and the fence write misses the claimant-pair pin and no-ops.
+ * and the fence write misses the claimant-pair pin and no-ops. A fence
+ * that failed after an earlier claimant write is recovered from the
+ * durable claimant-write audit history (`hasPendingFence`), so a retry
+ * completes it even when it establishes no new refuse→eligible flip.
  *
  * WAITING_EXTERNAL row: woken only through
  * `wakeCooldownWaitAfterClaimantChange`, which requires the wait to carry
@@ -362,8 +408,10 @@ function hasLiveDispatch(row: any): boolean {
  * wait's dispatch) and a `cooldown_recheck` trigger. Forge-checkable kinds additionally require
  * a satisfied live predicate (merged / closed / check_success);
  * `external_service` names no forge-checkable dependency, so the marker
- * plus the verified flip wakes it. Every other wait — recorded while the
- * gate authorized the claimant pair, live-predicate, `service_ready`,
+ * plus current eligibility wakes it. The wake is keyed on the marker and
+ * the current pair, not on this write's flip, so a retry after a failed
+ * wake completes it. Every other wait — recorded while the gate
+ * authorized the claimant pair, live-predicate, `service_ready`,
  * legacy — is preserved until `reactivateDueExternalWaits` at `retryAt`.
  * A superseding eligible→eligible write that no-ops the wake pin is
  * retried against the fresh pair, as on the QUEUED branch.
@@ -371,14 +419,16 @@ function hasLiveDispatch(row: any): boolean {
  * and escalation demotion re-resolve claimants on their own pinned paths
  * and leave a wait held until `retryAt`, where reactivation re-checks
  * eligibility at hand-out.
- * Best-effort: a failure here never rolls back the committed claimant
- * mutation.
+ * A failure here never rolls back the committed claimant mutation, but
+ * the caller learns about it: `maybeFenceStaleRefusalsAfterClaimantWrite`
+ * retries the fence on transient errors and reports `fenceFailed` when
+ * the fence could not be completed, so the claimant route answers 503
+ * and a retry can actually complete the pending fence.
  */
-async function maybeFenceStaleRefusalsAfterClaimantWrite(
+async function fenceStaleRefusalsAfterClaimantWrite(
   client: PrFixQueueClient,
   input: { repo: string; pr: number; previousClaimant: string | null; previousSource: string | null },
 ): Promise<void> {
-  try {
     const repo = normalizeQueueRepo(input.repo);
     const readRow = () =>
       client.prFixQueueItem.findUnique({ where: { repo_pr: { repo, pr: input.pr } } });
@@ -397,13 +447,15 @@ async function maybeFenceStaleRefusalsAfterClaimantWrite(
         claimantSource,
         fixType: row.attemptType ?? row.type ?? null,
       });
-      if (evaluatePrFixHandoutOwnership(gateRow(initial, input.previousClaimant, input.previousSource), undefined, undefined, { quiet: true }).decision !== "refuse") return;
+      // Keyed on the current pair, not this write's flip: the wait's
+      // marker is the provenance, and a retry after a failed wake (or a
+      // flip completed by an earlier write) must be able to complete it.
       // Bounded retry, mirroring the QUEUED branch: a superseding
       // eligible→eligible write between the evaluation and the wake pin
-      // no-ops the wake, but the overall refuse→eligible flip still stands.
-      // Retry only when the claimant pair moved and the wait itself did
-      // not; an unsatisfied live predicate or a preservation decision
-      // leaves the pair unchanged and stops here.
+      // no-ops the wake, but the current eligibility still stands. Retry
+      // only when the claimant pair moved and the wait itself did not; an
+      // unsatisfied live predicate or a preservation decision leaves the
+      // pair unchanged and stops here.
       const baselineGeneration = initial.generation;
       const sameWaitState = (a: any, b: any): boolean =>
         JSON.stringify(a.externalWait ?? null) === JSON.stringify(b.externalWait ?? null) &&
@@ -428,6 +480,18 @@ async function maybeFenceStaleRefusalsAfterClaimantWrite(
       return;
     }
     if (initial.status !== "QUEUED" || hasLiveDispatch(initial)) return;
+    // Direct flip for this write, or a fence left pending by an earlier
+    // write whose fence failed — the latter is what makes a retry
+    // (eligible→eligible) actually complete the recovery.
+    const gateRowForDecision = (row: any, claimant: string | null, claimantSource: string | null): PrFixOwnershipRow => ({
+      id: row.id, repo: row.repo, pr: row.pr, generation: row.generation, lane: row.lane ?? null,
+      issue: row.issue ?? null, author: row.author ?? null, claimant, claimantSource,
+      fixType: row.attemptType ?? row.type ?? null,
+    });
+    const directFlip =
+      evaluatePrFixHandoutOwnership(gateRowForDecision(initial, input.previousClaimant, input.previousSource), undefined, undefined, { quiet: true }).decision === "refuse" &&
+      evaluatePrFixHandoutOwnership(gateRowForDecision(initial, initial.claimant ?? null, initial.claimantSource ?? null), undefined, undefined, { quiet: true }).decision === "eligible";
+    if (!directFlip && !(await hasPendingFence(client, initial))) return;
     // The fence targets the attempt generation the claimant write landed on:
     // a generation change means another writer already fenced this row.
     const baselineGeneration = initial.generation;
@@ -454,7 +518,9 @@ async function maybeFenceStaleRefusalsAfterClaimantWrite(
     let row: any = initial;
     for (let attempt = 0; attempt < 3; attempt++) {
       if (row.status !== "QUEUED" || row.generation !== baselineGeneration || hasLiveDispatch(row)) return;
-      if (evaluatePrFixHandoutOwnership(gateRow(row, input.previousClaimant, input.previousSource), undefined, undefined, { quiet: true }).decision !== "refuse") return;
+      // A pending-fence recovery re-decides on current eligibility alone;
+      // only a direct flip pins the decision on this write's previous pair.
+      if (directFlip && evaluatePrFixHandoutOwnership(gateRow(row, input.previousClaimant, input.previousSource), undefined, undefined, { quiet: true }).decision !== "refuse") return;
       if (evaluatePrFixHandoutOwnership(gateRow(row, row.claimant ?? null, row.claimantSource ?? null), undefined, undefined, { quiet: true }).decision !== "eligible") return;
       let landed = false;
       await client.$transaction(async (tx) => {
@@ -492,12 +558,29 @@ async function maybeFenceStaleRefusalsAfterClaimantWrite(
       if (fresh.claimant === row.claimant && fresh.claimantSource === row.claimantSource) return;
       row = fresh;
     }
-  } catch (error) {
-    console.warn(
-      `[pr-fix-queue] #1980 stale-refusal fence failed for ${input.repo} #${input.pr}:`,
-      error instanceof Error ? error.message : error,
-    );
+}
+
+/** Runs the fence, retrying transient failures. Returns whether a needed
+ * fence/wake still could not be completed after the retries — the
+ * claimant mutation stays committed, but the caller must report a
+ * retryable failure instead of success. */
+async function maybeFenceStaleRefusalsAfterClaimantWrite(
+  client: PrFixQueueClient,
+  input: { repo: string; pr: number; previousClaimant: string | null; previousSource: string | null },
+): Promise<boolean> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await fenceStaleRefusalsAfterClaimantWrite(client, input);
+      return false;
+    } catch (error) {
+      console.warn(
+        `[pr-fix-queue] #1980 stale-refusal fence failed for ${input.repo} #${input.pr}:`,
+        error instanceof Error ? error.message : error,
+      );
+      if (attempt === 2) return true;
+    }
   }
+  return true;
 }
 
 /**
@@ -517,7 +600,7 @@ async function maybeFenceStaleRefusalsAfterClaimantWrite(
 export async function setPrFixClaimant(
   client: PrFixQueueClient,
   input: { repo: string; pr: number; claimant: string },
-): Promise<{ updated: boolean; reason?: "not_found" | "already_set" }> {
+): Promise<{ updated: boolean; reason?: "not_found" | "already_set"; fenceFailed?: boolean }> {
   const repo = normalizeQueueRepo(input.repo);
   const claimant = input.claimant.trim();
   if (claimant === "") return { updated: false, reason: "not_found" };
@@ -545,7 +628,8 @@ export async function setPrFixClaimant(
     // A stamp only lands on a NULL claimant, so the pre-write gate decision
     // is always refuse (unresolved); the fence fires only if the new
     // operator-sourced claimant is eligible (#1980).
-    await maybeFenceStaleRefusalsAfterClaimantWrite(client, { ...input, previousClaimant: null, previousSource: null });
+    const fenceFailed = await maybeFenceStaleRefusalsAfterClaimantWrite(client, { ...input, previousClaimant: null, previousSource: null });
+    if (fenceFailed) return { updated: true, fenceFailed: true };
   }
   return result;
 }
@@ -555,6 +639,11 @@ export type PrFixClaimantMutationResult = {
   previousClaimant: string | null;
   previousSource: string | null;
   reason?: "not_found" | "contended";
+  /** The claimant write committed, but the #1980 stale-refusal fence
+   * could not be completed after retries; a retry (transfer to the same
+   * claimant, or a new transfer) recovers the pending fence from the
+   * durable claimant-write history. */
+  fenceFailed?: boolean;
 };
 
 async function mutatePrFixClaimant(
@@ -634,11 +723,12 @@ export async function transferPrFixClaimant(
 ): Promise<PrFixClaimantMutationResult> {
   const result = await mutatePrFixClaimant(client, input);
   if (result.updated) {
-    await maybeFenceStaleRefusalsAfterClaimantWrite(client, {
+    const fenceFailed = await maybeFenceStaleRefusalsAfterClaimantWrite(client, {
       ...input,
       previousClaimant: result.previousClaimant,
       previousSource: result.previousSource,
     });
+    if (fenceFailed) return { ...result, fenceFailed: true };
   }
   return result;
 }

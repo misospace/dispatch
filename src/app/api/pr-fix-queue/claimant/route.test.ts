@@ -329,6 +329,18 @@ describe("POST /api/pr-fix-queue/claimant", () => {
     expect((await postRequest({ repo: "org/repo", pr: 42, action: "transfer", claimant: "smurf" })).status).toBe(503);
   });
 
+  it("returns retryable 503 when the claimant write commits but the #1980 fence fails", async () => {
+    mocks.transferPrFixClaimant.mockResolvedValue({ updated: true, previousClaimant: "old", previousSource: "agent-label", fenceFailed: true });
+    const transferred = await postRequest({ repo: "org/repo", pr: 42, action: "transfer", claimant: "smurf" });
+    expect(transferred.status).toBe(503);
+    expect((await transferred.json()).error).toMatch(/stale-refusal fence failed/);
+
+    mocks.setPrFixClaimant.mockResolvedValue({ updated: true, fenceFailed: true });
+    const stamped = await postRequest({ repo: "org/repo", pr: 42, claimant: "smurf" });
+    expect(stamped.status).toBe(503);
+    expect((await stamped.json()).error).toMatch(/transfer to the same claimant/);
+  });
+
   it("returns 500 when the stamp throws", async () => {
     mocks.setPrFixClaimant.mockRejectedValue(new Error("db connection lost"));
 

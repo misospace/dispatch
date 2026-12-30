@@ -452,11 +452,91 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
 
     const result = await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
 
-    expect(result.updated).toBe(true);
+    // The claimant commit stands, but the fence did not land after the
+    // internal retries: the caller must see a retryable failure, not
+    // success — and a retry must complete the pending fence.
+    expect(result).toMatchObject({ updated: true, fenceFailed: true });
     expect(warn).toHaveBeenCalled();
     expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 4, claimant: "fix-bot" });
     expect(fenceHistory(fake.history)).toHaveLength(0);
     warn.mockRestore();
+  });
+
+  it("recovers a pending QUEUED fence on a retry that establishes no new flip", async () => {
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, ...noDispatch })]);
+    const updateMany = fake.client.prFixQueueItem.updateMany;
+    let failing = true;
+    fake.client.prFixQueueItem.updateMany = async (args: any) => {
+      if (failing && args.where.status === "QUEUED" && args.data.generation?.increment === 1) {
+        throw new Error("simulated fence write failure");
+      }
+      return updateMany(args);
+    };
+
+    const first = await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+    expect(first).toMatchObject({ updated: true, fenceFailed: true });
+    expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 4 });
+
+    failing = false;
+    const retry = await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "other-fix" });
+    expect(retry).toMatchObject({ updated: true });
+    expect(retry).not.toHaveProperty("fenceFailed");
+    expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, claimant: "other-fix" });
+    expect(fenceHistory(fake.history)).toHaveLength(1);
+  });
+
+  it("completes a QUEUED fence when the fence write fails once and then succeeds", async () => {
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, ...noDispatch })]);
+    const updateMany = fake.client.prFixQueueItem.updateMany;
+    let failuresLeft = 1;
+    fake.client.prFixQueueItem.updateMany = async (args: any) => {
+      if (failuresLeft > 0 && args.where.status === "QUEUED" && args.data.generation?.increment === 1) {
+        failuresLeft -= 1;
+        throw new Error("simulated transient fence write failure");
+      }
+      return updateMany(args);
+    };
+
+    const result = await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+    expect(result).toMatchObject({ updated: true });
+    expect(result).not.toHaveProperty("fenceFailed");
+    expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, claimant: "fix-bot" });
+    expect(fenceHistory(fake.history)).toHaveLength(1);
+  });
+
+  it("recovers a marked WAITING_EXTERNAL wake on a retry that establishes no new flip", async () => {
+    const fake = makeClient([makeRow({ externalWait: markedCooldownWait, ...noDispatch })]);
+    const updateMany = fake.client.prFixQueueItem.updateMany;
+    let failing = true;
+    fake.client.prFixQueueItem.updateMany = async (args: any) => {
+      if (failing && args.where.status === "WAITING_EXTERNAL" && args.data.generation?.increment === 1) {
+        throw new Error("simulated wake failure");
+      }
+      return updateMany(args);
+    };
+
+    const first = await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+    expect(first).toMatchObject({ updated: true, fenceFailed: true });
+    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, claimant: "fix-bot" });
+
+    failing = false;
+    const retry = await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "other-fix" });
+    expect(retry).toMatchObject({ updated: true });
+    expect(retry).not.toHaveProperty("fenceFailed");
+    expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, claimant: "other-fix", retryAt: null });
+    expect(fenceHistory(fake.history)).toHaveLength(1);
+  });
+
+  it("never wakes a marked external_service wait whose trigger is service_ready", async () => {
+    const serviceReady = { ...markedCooldownWait, trigger: { kind: "service_ready" } };
+    const fake = makeClient([makeRow({ externalWait: serviceReady, ...noDispatch })]);
+
+    await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, claimant: "fix-bot" });
+    expect(fake.rows[0].externalWait).toEqual(serviceReady);
+    expect(fenceHistory(fake.history)).toHaveLength(0);
   });
 
   it("leaves exactly one dispatchable QUEUED row with eligible ownership after a QUEUED fence", async () => {
@@ -688,6 +768,31 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
       itemId: "pf1",
       action: "mark",
       note: '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> fix-bot (provenance "operator").',
+      at: new Date(Date.now() - 30_000),
+    });
+
+    const result = await markPrFixItem(fake.client, {
+      repo: "org/repo",
+      pr: 90,
+      status: "WAITING_EXTERNAL",
+      expectedGeneration: 4,
+      externalWait: { kind: "external_service", ref: "claimant-lane", evidence: "hand-out declined: claimant belongs to another lane", trigger: { kind: "cooldown_recheck" } },
+    });
+
+    expect(result.mutated).toBe(true);
+    expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, claimant: "fix-bot", retryAt: null });
+    expect(fenceHistory(fake.history)).toHaveLength(1);
+  });
+
+  it("wakes a late refusal after a post-dispatch stamp over a cleared (NULL) claimant", async () => {
+    // Clear-then-stamp: the stamp's previous pair is NULL, which the gate
+    // always refuses, so a stamp landing after the dispatch is stale
+    // ownership evidence even though its note carries no provenance pair.
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, claimant: "fix-bot", claimantSource: "operator", dispatchedAt: new Date(Date.now() - 60_000) })]);
+    fake.history.push({
+      itemId: "pf1",
+      action: "mark",
+      note: '#1569 operator claimant stamp: (unset) -> fix-bot (provenance "operator").',
       at: new Date(Date.now() - 30_000),
     });
 

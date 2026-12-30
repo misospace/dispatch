@@ -21,7 +21,7 @@ import { attemptHeadAdvanced, externalWaitCooldownMs, maxPrFixStagnation, wakeCo
 import { retractNeedsHuman } from "./enqueue";
 import { assertPrHeadMovedForFix } from "./queue-read";
 import { findHandoutReceipt, freshAttemptGeneration, parseAgentHandoutToken } from "./handout";
-import { evaluatePrFixHandoutOwnership } from "./handout-ownership";
+import { evaluatePrFixHandoutOwnership, parseClaimantWriteNote } from "./handout-ownership";
 
 /**
  * Result of `markPrFixItem` (#1074). A mark either mutated the row
@@ -48,22 +48,19 @@ function hasDecisionQuestion(decision: PrFixDecisionContext | null | undefined):
   return typeof decision?.question === "string" && decision.question.trim().length > 0;
 }
 
-const CLAIMANT_WRITE_NOTE_RE =
-  /^#(?:1569 operator claimant stamp|1695 operator claimant (?:transfer|clear)): (.+) \(provenance "([^"]*)"\) ->/;
-
 /**
- * #1980: whether a claimant write (transfer / clear — the operator
- * writers that audit a claimant change in `PrFixHistory`; a stamp lands
- * only on a NULL claimant, which the hand-out gate never dispatches under,
- * so a stamp cannot be the refusal a handed-out worker acted on; other
- * writers such as invalidation and backfill do not produce a matched
- * note, so their changes defer to `retryAt`) landed after the dispatch
- * this wait settles was issued, overriding a pair the gate refused, while
- * the gate now authorizes the current pair. Only then is the worker's
- * ownership evidence provably stale: the wait may be a refusal recorded
- * against the refused pair that has since been replaced. An eligible →
- * eligible write during the dispatch proves nothing about causation and
- * never stamps this marker, so a genuine dependency wait is preserved.
+ * #1980: whether a claimant write (transfer / clear / stamp — the
+ * operator writers that audit a claimant change in `PrFixHistory`; a
+ * stamp lands only on a NULL claimant, whose pair the gate always
+ * refuses, so a post-dispatch clear-then-stamp qualifies; other writers
+ * such as invalidation and backfill do not produce a matched note, so
+ * their changes defer to `retryAt`) landed after the dispatch this wait
+ * settles was issued, overriding a pair the gate refused, while the gate
+ * now authorizes the current pair. Only then is the worker's ownership
+ * evidence provably stale: the wait may be a refusal recorded against
+ * the refused pair that has since been replaced. An eligible → eligible
+ * write during the dispatch proves nothing about causation and never
+ * stamps this marker, so a genuine dependency wait is preserved.
  * Fails closed (false) when the history surface is absent or unreadable
  * or a note cannot be parsed — the wait is then stored unmarked and
  * reactivated at `retryAt`, the pre-#1980 behavior.
@@ -79,18 +76,21 @@ async function staleDispatchRefusal(
   const dispatchedAtMs = new Date(existing.dispatchedAt).getTime();
   if (Number.isNaN(dispatchedAtMs)) return false;
   try {
+    // Only post-dispatch entries can witness this dispatch's staleness;
+    // scoping the query to them keeps an unrelated history flood from
+    // pushing the claimant write out of the bounded scan.
     const entries = await client.prFixHistory.findMany({
-      where: { itemId: existing.id },
+      where: { itemId: existing.id, at: { gt: new Date(dispatchedAtMs) } },
       orderBy: { at: "desc" },
-      take: 25,
+      take: 50,
     });
     if (!Array.isArray(entries)) return false;
     for (const entry of entries) {
       const atMs = new Date(entry?.at).getTime();
-      if (Number.isNaN(atMs) || atMs <= dispatchedAtMs || typeof entry?.note !== "string") continue;
-      const match = CLAIMANT_WRITE_NOTE_RE.exec(entry.note);
-      if (!match) continue;
-      const previous = evaluatePrFixHandoutOwnership(
+      if (Number.isNaN(atMs) || atMs <= dispatchedAtMs) continue;
+      const previous = parseClaimantWriteNote(entry?.note);
+      if (!previous) continue;
+      const decision = evaluatePrFixHandoutOwnership(
         {
           id: existing.id,
           repo: existing.repo,
@@ -99,15 +99,15 @@ async function staleDispatchRefusal(
           lane: existing.lane ?? null,
           issue: existing.issue ?? null,
           author: existing.author ?? null,
-          claimant: match[1] === "(unset)" ? null : match[1],
-          claimantSource: match[2] === "none" ? null : match[2],
+          claimant: previous.previousClaimant,
+          claimantSource: previous.previousSource,
           fixType: existing.attemptType ?? existing.type ?? null,
         },
         undefined,
         undefined,
         { quiet: true },
       );
-      if (previous.decision === "refuse") return true;
+      if (decision.decision === "refuse") return true;
     }
     return false;
   } catch {
