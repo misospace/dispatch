@@ -612,6 +612,108 @@ describe("selectGroomingCandidate", () => {
     });
   });
 
+  describe("sole missing lane gap (#1982)", () => {
+    const soleLabels = ["status/ready", "priority/p1"];
+    const fingerprint = computeGroomingIssueFingerprint({
+      title: "Ready issue",
+      body: "Body",
+      state: "open",
+      labels: soleLabels,
+    });
+    const soleGap = {
+      id: "i1",
+      number: 1,
+      title: "Ready issue",
+      body: "Body",
+      state: "open",
+      url: "https://github.com/org/repo/issues/1",
+      labels: soleLabels,
+      currentLane: null,
+      blockedReason: null,
+      groomedRunId: "run-1",
+      groomedIssueFingerprint: fingerprint,
+      groomedEvidenceDigest: "d",
+      groomedEvidenceScope: "none",
+      groomingStaleAt: null,
+      groomingStaleReasons: [],
+      groomingVerifiedSha: null,
+      admissionOverrideId: null,
+      commentsCount: 0,
+      repository: { fullName: "org/repo" },
+    };
+    const readyRun = (over: Record<string, unknown> = {}) => ({
+      id: "run-1",
+      status: "completed",
+      stage: "applied",
+      dryRun: false,
+      validatedOutput: {
+        readiness: { ready: true, admission: "implementation", lane: "local", evidenceDigest: "d", reasons: [] },
+        verdict: { lane: { id: "local" } },
+      },
+      ...over,
+    });
+
+    beforeEach(() => {
+      setLaneConfig({
+        lanes: [
+          { id: "local", title: "Local", claimable: true, role: "default" },
+          { id: "backlog", title: "Backlog", claimable: false },
+        ],
+      });
+    });
+
+    afterEach(() => {
+      delete process.env.DISPATCH_QUEUE_ADMISSION_MODE;
+      resetLaneConfig();
+    });
+
+    it("attaches laneFill from the baseline run's stored verdict", async () => {
+      mocks.issueFindMany.mockResolvedValue([soleGap]);
+      mocks.groomingRunFindMany.mockResolvedValue([readyRun()]);
+      expect(await selectGroomingCandidate()).toMatchObject({ number: 1, laneFill: { lane: "local", runId: "run-1" } });
+    });
+
+    it("attaches no laneFill when the baseline run is partial", async () => {
+      mocks.issueFindMany.mockResolvedValue([soleGap]);
+      mocks.groomingRunFindMany.mockResolvedValue([readyRun({ status: "partial" })]);
+      const result = await selectGroomingCandidate();
+      expect(result).toMatchObject({ number: 1, selectionReason: "classification" });
+      expect(result!.laneFill).toBeUndefined();
+    });
+
+    it("attaches no laneFill when priority is also missing", async () => {
+      mocks.issueFindMany.mockResolvedValue([{ ...soleGap, labels: ["status/ready"] }]);
+      mocks.groomingRunFindMany.mockResolvedValue([readyRun()]);
+      const result = await selectGroomingCandidate();
+      expect(result).toMatchObject({ number: 1 });
+      expect(result!.laneFill).toBeUndefined();
+    });
+
+    it("attaches no laneFill when admission withholds the not-ready baseline", async () => {
+      process.env.DISPATCH_QUEUE_ADMISSION_MODE = "enforce";
+      mocks.issueFindMany.mockResolvedValue([soleGap]);
+      mocks.groomingRunFindMany.mockResolvedValue([
+        readyRun({
+          validatedOutput: {
+            readiness: { ready: false, admission: null, lane: null, evidenceDigest: "d", reasons: ["not ready"] },
+            verdict: { lane: { id: "local" } },
+          },
+        }),
+      ]);
+      const result = await selectGroomingCandidate({ freshnessBackfill: true, admissionRegroom: true });
+      expect(result).toMatchObject({ number: 1 });
+      expect(result!.laneFill).toBeUndefined();
+    });
+
+    it("attaches no laneFill for a targeted selection", async () => {
+      mocks.issueFindMany.mockResolvedValue([soleGap]);
+      mocks.groomingRunFindMany.mockResolvedValue([readyRun()]);
+      const result = await selectGroomingCandidate({ issueNumber: 1 });
+      expect(result).toMatchObject({ number: 1, selectionReason: "targeted" });
+      expect(result!.laneFill).toBeUndefined();
+    });
+  });
+
   describe("a missing agent claim is not a grooming trigger (#1771)", () => {
     const labels = ["status/ready", "priority/p1"];
     const fingerprint = computeGroomingIssueFingerprint({ title: "Ready issue", body: "Body", state: "open", labels });

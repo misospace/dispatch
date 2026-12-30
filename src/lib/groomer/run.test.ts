@@ -62,7 +62,7 @@ const { mocks } = vi.hoisted(() => ({
       $transaction: vi.fn(),
       $queryRaw: vi.fn(),
       automationRepo: { findUnique: vi.fn() },
-      groomingRun: { create: vi.fn(), update: vi.fn(), findFirst: vi.fn(), findMany: vi.fn() },
+      groomingRun: { create: vi.fn(), update: vi.fn(), findFirst: vi.fn(), findMany: vi.fn(), findUnique: vi.fn() },
       groomingApplication: { findUnique: vi.fn(), create: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
       groomingChildClaim: { findUnique: vi.fn(), create: vi.fn(), update: vi.fn() },
       groomingUndoSnapshot: {
@@ -74,7 +74,7 @@ const { mocks } = vi.hoisted(() => ({
       /** Simulated GroomingUndoSnapshot table, shared by both snapshot writers. */
       undoRows: [] as Array<Record<string, any>>,
       groomerPendingReply: { updateMany: vi.fn(), upsert: vi.fn() },
-      issue: { update: vi.fn(), findUnique: vi.fn(), findMany: vi.fn() },
+      issue: { update: vi.fn(), updateMany: vi.fn(), findUnique: vi.fn(), findMany: vi.fn() },
       issueLifecycleEvent: { create: vi.fn(), upsert: vi.fn() },
       issueLane: { create: vi.fn() },
       agentRun: { create: vi.fn() },
@@ -499,6 +499,8 @@ describe("runHostedGroomer", () => {
       },
     );
     mocks.prisma.issue.update.mockResolvedValue({ id: "issue-42" });
+    mocks.prisma.issue.updateMany.mockResolvedValue({ count: 1 });
+    mocks.prisma.groomingRun.findUnique.mockResolvedValue(null);
     // The Issue.releaseSignal column is simulated: an issue.update whose data
     // carries the field sets or clears it; one without leaves it untouched.
     mocks.issueProjection = null;
@@ -6519,6 +6521,138 @@ Investigate session handling in auth module.`;
       expect(mocks.callGroomerLLM).toHaveBeenCalledWith(
         expect.objectContaining({ stage: "planning", report: expect.any(Function) }),
       );
+    });
+  });
+
+  describe("deterministic lane fill (#1982)", () => {
+    const fillLabels = ["status/ready", "priority/p1"];
+    const fillCandidate: GroomingCandidate = {
+      ...mockCandidate,
+      labels: fillLabels,
+      currentLane: null,
+      laneFill: { lane: "local", runId: "run-1" },
+    };
+    const freshIssue = {
+      title: mockCandidate.title,
+      body: mockCandidate.body,
+      state: "open",
+      labels: fillLabels,
+      currentLane: null,
+      groomedIssueFingerprint: computeGroomingIssueFingerprint({
+        title: mockCandidate.title,
+        body: mockCandidate.body as string,
+        state: "open",
+        labels: fillLabels,
+      }),
+      groomedEvidenceDigest: "d",
+      groomedEvidenceScope: "none",
+      groomedRunId: "run-1",
+      groomingStaleAt: null,
+      groomingVerifiedSha: null,
+    };
+    const freshRun = (over: Record<string, unknown> = {}) => ({
+      id: "run-1",
+      status: "completed",
+      stage: "applied",
+      dryRun: false,
+      validatedOutput: {
+        readiness: { ready: true, admission: "implementation", lane: "local", evidenceDigest: "d", reasons: [] },
+        verdict: { lane: { id: "local" } },
+      },
+      ...over,
+    });
+
+    beforeEach(() => {
+      setLaneConfig({
+        lanes: [
+          { id: "local", title: "Local", claimable: true, role: "default" },
+          { id: "backlog", title: "Backlog", claimable: false },
+        ],
+      });
+      mocks.selectGroomingCandidate.mockResolvedValue(fillCandidate);
+      mocks.prisma.issue.findUnique.mockImplementation(async () => freshIssue);
+      mocks.prisma.groomingRun.findUnique.mockResolvedValue(freshRun());
+    });
+
+    afterEach(() => {
+      // Reset to the default lane set used by the rest of this file.
+      setLaneConfig({
+        lanes: [
+          { id: "default", title: "Default", claimable: true, role: "default" },
+          { id: "backlog", title: "Backlog", claimable: false },
+        ],
+      });
+    });
+
+    it("fills the lane from the stored verdict without a model call", async () => {
+      const result = await runHostedGroomer();
+
+      expect(result).toMatchObject({
+        candidateNumber: 42,
+        groomingRunId: "gr-1",
+        output: { lane: { id: "local" } },
+        appliedMutations: { outcome: "lane_fill", sourceRunId: "run-1" },
+      });
+      expect(mocks.prisma.issue.updateMany).toHaveBeenCalledTimes(1);
+      expect(mocks.prisma.issue.updateMany).toHaveBeenCalledWith({
+        where: {
+          id: "issue-42",
+          currentLane: null,
+          title: freshIssue.title,
+          body: freshIssue.body,
+          state: "open",
+          labels: { equals: fillLabels },
+          groomedRunId: "run-1",
+          groomedIssueFingerprint: freshIssue.groomedIssueFingerprint,
+          groomedEvidenceDigest: "d",
+          groomedEvidenceScope: "none",
+          groomingStaleAt: null,
+          groomingVerifiedSha: null,
+        },
+        data: { currentLane: "local" },
+      });
+      expect(mocks.callGroomerLLM).not.toHaveBeenCalled();
+      expect(mocks.buildIssueContext).not.toHaveBeenCalled();
+      expect(mocks.prisma.issueLane.create).not.toHaveBeenCalled();
+      expect(mocks.prisma.groomingRun.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ status: "completed", stage: "applied", applyOutcome: "lane_fill", laneAfter: "local" }),
+        }),
+      );
+    });
+
+    it("falls through to the normal path when the CAS write races", async () => {
+      mocks.prisma.issue.updateMany.mockResolvedValue({ count: 0 });
+
+      const result = await runHostedGroomer();
+
+      expect(result).not.toBeNull();
+      expect(result!.appliedMutations?.outcome).not.toBe("lane_fill");
+      expect(mocks.buildIssueContext).toHaveBeenCalled();
+      expect(mocks.callGroomerLLM).toHaveBeenCalled();
+    });
+
+    it("falls through to the normal path when the re-read run is partial", async () => {
+      mocks.prisma.groomingRun.findUnique.mockResolvedValue(freshRun({ status: "partial" }));
+
+      const result = await runHostedGroomer();
+
+      expect(result).not.toBeNull();
+      expect(result!.appliedMutations?.outcome).not.toBe("lane_fill");
+      expect(mocks.prisma.issue.updateMany).not.toHaveBeenCalled();
+      expect(mocks.buildIssueContext).toHaveBeenCalled();
+      expect(mocks.callGroomerLLM).toHaveBeenCalled();
+    });
+
+    it("does not fill in observe mode", async () => {
+      mocks.getHostedGroomerConfig.mockReturnValue({ ...mockConfig, mode: "observe" } as HostedGroomerConfig);
+
+      const result = await runHostedGroomer();
+
+      expect(result).not.toBeNull();
+      expect(mocks.prisma.issue.updateMany).not.toHaveBeenCalled();
+      expect(mocks.prisma.groomingRun.findUnique).not.toHaveBeenCalled();
+      expect(mocks.callGroomerLLM).toHaveBeenCalled();
     });
   });
 });

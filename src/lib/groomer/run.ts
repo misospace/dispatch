@@ -33,6 +33,7 @@ import {
 } from "./evidence-snapshot";
 import type { RepositoryContextInput, RepositoryContextConfig } from "./repository-context";
 import { createGroomingRunRecord, completeGroomingRunRecord, updateGroomingRunRecord, type UpdateGroomingRunData } from "./history";
+import { storedVerdictLaneForFill } from "./lane-fill";
 import { createInferenceLedger, type GroomerInferenceCall } from "./inference-ledger";
 import { explorationCallsForFreshness } from "./freshness";
 import { freshnessBaselineIssueData } from "./freshness-invalidation";
@@ -415,6 +416,112 @@ async function executeGroomerRun(
       });
       lease = leaseReceipt.lease;
       leaseMintedByThisRun = leaseReceipt.mintedToken === true;
+    }
+    if (mode === "auto" && !options.issueNumber && candidate.laneFill) {
+      const runId = candidate.laneFill.runId;
+      let lane: string | null = null;
+      let freshIssue: {
+        title: string;
+        body: string | null;
+        state: string;
+        labels: string[];
+        currentLane: string | null;
+        groomedIssueFingerprint: string | null;
+        groomedEvidenceDigest: string | null;
+        groomedEvidenceScope: string | null;
+        groomedRunId: string | null;
+        groomingStaleAt: Date | null;
+        groomingVerifiedSha: string | null;
+      } | null = null;
+      try {
+        freshIssue = await deps.prisma.issue.findUnique({
+          where: { id: candidate.id },
+          select: {
+            title: true, body: true, state: true, labels: true, currentLane: true,
+            groomedIssueFingerprint: true, groomedEvidenceDigest: true, groomedEvidenceScope: true,
+            groomedRunId: true, groomingStaleAt: true, groomingVerifiedSha: true,
+          },
+        });
+        const freshRun = await deps.prisma.groomingRun.findUnique({
+          where: { id: runId },
+          select: { id: true, status: true, stage: true, dryRun: true, validatedOutput: true },
+        });
+        lane = freshIssue && freshRun ? storedVerdictLaneForFill(freshIssue, freshRun) : null;
+      } catch (err) {
+        console.warn(`[groomer] lane-fill re-read failed for ${candidate.repoFullName}#${candidate.number}; falling through to normal groom:`, err);
+      }
+      if (lane && freshIssue) {
+        let cas: { count: number };
+        try {
+          cas = await deps.prisma.issue.updateMany({
+            where: {
+              id: candidate.id,
+              currentLane: null,
+              title: freshIssue.title,
+              body: freshIssue.body,
+              state: freshIssue.state,
+              labels: { equals: freshIssue.labels },
+              groomedRunId: freshIssue.groomedRunId,
+              groomedIssueFingerprint: freshIssue.groomedIssueFingerprint,
+              groomedEvidenceDigest: freshIssue.groomedEvidenceDigest,
+              groomedEvidenceScope: freshIssue.groomedEvidenceScope,
+              groomingStaleAt: null,
+              groomingVerifiedSha: freshIssue.groomingVerifiedSha,
+            },
+            data: { currentLane: lane },
+          });
+        } catch (err) {
+          // No write landed: fall through to a normal groom rather than failing the run.
+          console.warn(`[groomer] lane-fill write failed for ${candidate.repoFullName}#${candidate.number}; falling through to normal groom:`, err);
+          cas = { count: 0 };
+        }
+        if (cas.count === 1) {
+          const appliedMutations = { outcome: "lane_fill", sourceRunId: runId };
+          const agentRun = await deps.prisma.agentRun.create({
+            data: {
+              agentName: "hosted-groomer",
+              runType: "groom",
+              status: "completed",
+              startedAt: new Date(),
+              finishedAt: new Date(),
+              summary: `Lane filled deterministically from stored verdict of grooming run ${runId}`,
+              issueId: candidate.id,
+              touchedIssueUrls: [candidate.url],
+            },
+          });
+          await deps.prisma.auditLog.create({
+            data: {
+              actor: "hosted-groomer",
+              action: "groom",
+              repoFullName: candidate.repoFullName,
+              issueNumber: candidate.number,
+              beforeLabels: candidate.labels,
+              afterLabels: candidate.labels,
+              success: true,
+              notes: JSON.stringify({ outcome: "lane_fill", sourceRunId: runId }),
+            },
+          });
+          await completeRun({
+            status: "completed",
+            stage: "applied",
+            laneAfter: lane,
+            applyOutcome: "lane_fill",
+            appliedMutations,
+            agentRunId: agentRun.id,
+          });
+          return {
+            candidateNumber: candidate.number,
+            repoFullName: candidate.repoFullName,
+            dryRun,
+            mode,
+            output: { lane: { id: lane } },
+            plannedLabels: candidate.labels,
+            groomingRunId: groomingRun.id,
+            contextWarnings: [],
+            appliedMutations,
+          };
+        }
+      }
     }
     stage = "selected";
     let comments: Awaited<ReturnType<typeof fetchIssueComments>> = [];
