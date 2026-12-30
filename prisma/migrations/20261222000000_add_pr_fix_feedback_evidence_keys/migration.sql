@@ -1,0 +1,12 @@
+-- #1922 review: evidence-identity binding for PR-fix feedback bodies. The
+-- successor-evidence reconciliation may only dispose of a queued row when
+-- every stored finding body belongs to a cleared durable ledger identity.
+-- Enqueue deduplicates identical bodies, so a raw count cannot prove that:
+-- two cleared review identities can collapse onto one stored body while an
+-- inline comment with unreadable thread state (no ledger row of its own)
+-- adds a second, unaccounted body. This column records the evidence key that
+-- produced each body, index-aligned with `feedback`. Empty entry =
+-- unrecorded: legacy rows, dispatch-generated instruction walls, and
+-- operator enqueues with no evidence identity. Unbound bodies prove nothing
+-- and fail closed — the row keeps its work.
+ALTER TABLE "PrFixQueueItem" ADD COLUMN IF NOT EXISTS "feedbackEvidenceKeys" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];

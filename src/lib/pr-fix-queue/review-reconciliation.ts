@@ -38,6 +38,12 @@ export interface ReviewEvidenceLedgerIdentity {
   kind: string;
   /** The ledger's stored actionability for the CURRENT version. */
   actionable: boolean;
+  /** The ledger's canonical version string (#1922 review): encodes the
+   * state-bearing fields, e.g. `state=CHANGES_REQUESTED|commit=...` for a
+   * review. Used to distinguish a feedback-producing review (CHANGES_REQUESTED)
+   * from a record-only observation (APPROVED/DISMISSED/COMMENTED/PENDING) that
+   * writes a ledger row but no feedback body. */
+  version?: string;
 }
 
 /** One live review, projected to what the reconciliation reads. */
@@ -100,8 +106,9 @@ function parseSubmittedAt(value: string | null | undefined): number {
 /**
  * The forge object id an evidence identity names: its trailing segment
  * (`review:<repo>#<pr>:<reviewId>` → `<reviewId>`). Empty when the identity
- * carries no id at all. Exported (#1871): the review-owned wait proof binds a
- * recorded entry to its live review to decide supersession.
+ * carries no id at all. Exported (#1871) for the review-owned wait proof,
+ * and (#1922) so the successor reconciliation reads a recorded review's
+ * id from the SAME identity shape instead of mirroring the parsing rule.
  */
 export function identityObjectId(identity: string): string {
   const separator = identity.lastIndexOf(":");
@@ -153,9 +160,9 @@ export function isNewerReview(
  * reviewer's outstanding finding on an inference, nor clear it on a state
  * that is not an affirmative disposition (#1817 review).
  *
- * Exported (#1871): the review-owned wait proof reuses this exact convention
- * to decide which recorded review identities are authoritatively superseded,
- * so the wait never treats head inequality as proof of consumption.
+ * Exported (#1871) for the review-owned wait proof, and (#1922) so the
+ * successor reconciliation asks the same question about a live review the
+ * row's recorded evidence never carried.
  */
 export function supersededByOwnersLaterReview(
   live: ReviewEvidenceLiveReview,
