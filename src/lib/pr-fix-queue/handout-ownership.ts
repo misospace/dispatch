@@ -3,7 +3,7 @@ import { normalizePrFixType } from "@/types";
 import { rebaseExecutorAgentNames, rebaseExecutorClaimantExclusion } from "./lane-admission";
 import { type PrFixQueueClient } from "./client";
 import { normalizeQueueRepo } from "./shared";
-import { wakeCooldownWaitAfterClaimantChange } from "./external-wait";
+import { freshAttemptGeneration } from "./handout";
 
 // ─── PR-fix ownership enforcement (#1569) ──────────────────────────────────
 /**
@@ -144,7 +144,7 @@ export function evaluatePrFixHandoutOwnership(
    */
   workerAgents: ReadonlySet<string> = prFixWorkerAgentIdentitySet(),
   /**
-   * #1980: internal re-evaluations (the claimant-write wake check) pass
+   * #1980: internal re-evaluations (the claimant-write fence check) pass
    * `quiet` so the expected previous-pair refusal does not emit a
    * next-task refusal log (or an AUDIT marker) from an unrelated route.
    */
@@ -325,24 +325,42 @@ export async function backfillPrFixClaimant(
 }
 
 /**
- * #1980: after a successful operator claimant write, wake a stranded
- * `cooldown_recheck` wait when — and only when — the ownership gate flipped
- * refuse → eligible across the write, judged solely on the row's recorded
- * claimant pair (previous pair vs. re-read pair) through
- * `evaluatePrFixHandoutOwnership`. Best-effort: a failure here never rolls
- * back the committed mutation; the row keeps its wait until cooldown.
+ * #1980: after a successful operator claimant write, fence stale refusals
+ * when the ownership gate flipped refuse → eligible across the write,
+ * judged solely on the row's recorded claimant pair (previous pair vs.
+ * re-read pair) through `evaluatePrFixHandoutOwnership`.
+ *
+ * A QUEUED row gets a fresh attempt generation, pinned on status,
+ * generation, and the re-read claimant pair: an in-flight refusal carrying
+ * the old generation (including one that writes after the claimant commit
+ * but before any wait existed) then fails the generation pin in
+ * `markPrFixItem` instead of stranding the now-eligible claimant in a
+ * wait. A second claimant write landing between the evaluation and the
+ * fence write misses the claimant-pair pin and no-ops.
+ *
+ * WAITING_EXTERNAL rows are deliberately NOT woken: a parseable
+ * `cooldown_recheck` wait always names a verifiable dependency
+ * (kind/ref/evidence) that a hand-out-era worker reported, so the claimant
+ * flip proves eligibility only — never dependency satisfaction — and
+ * waking it would discard an unrelated cooldown early. Those waits wake
+ * through `reactivateDueExternalWaits` at `retryAt`, with eligibility
+ * rechecked at hand-out. Best-effort: a failure here never rolls
+ * back the committed claimant mutation.
  */
-async function maybeWakeCooldownWaitAfterClaimantWrite(
+async function maybeFenceStaleRefusalsAfterClaimantWrite(
   client: PrFixQueueClient,
   input: { repo: string; pr: number; previousClaimant: string | null; previousSource: string | null },
 ): Promise<void> {
   try {
     const repo = normalizeQueueRepo(input.repo);
-    const row = await client.prFixQueueItem.findUnique({
-      where: { repo_pr: { repo, pr: input.pr } },
-    });
-    if (!row) return;
-    const gateRow = (claimant: string | null, claimantSource: string | null): PrFixOwnershipRow => ({
+    const readRow = () =>
+      client.prFixQueueItem.findUnique({ where: { repo_pr: { repo, pr: input.pr } } });
+    const initial = await readRow();
+    if (!initial || initial.status !== "QUEUED") return;
+    // The fence targets the attempt generation the claimant write landed on:
+    // a generation change means another writer already fenced this row.
+    const baselineGeneration = initial.generation;
+    const gateRow = (row: any, claimant: string | null, claimantSource: string | null): PrFixOwnershipRow => ({
       id: row.id,
       repo: row.repo,
       pr: row.pr,
@@ -354,12 +372,58 @@ async function maybeWakeCooldownWaitAfterClaimantWrite(
       claimantSource,
       fixType: row.attemptType ?? row.type ?? null,
     });
-    if (evaluatePrFixHandoutOwnership(gateRow(input.previousClaimant, input.previousSource), undefined, undefined, { quiet: true }).decision !== "refuse") return;
-    if (evaluatePrFixHandoutOwnership(gateRow(row.claimant ?? null, row.claimantSource ?? null), undefined, undefined, { quiet: true }).decision !== "eligible") return;
-    await wakeCooldownWaitAfterClaimantChange(client, row);
+    const sameDispatchState = (a: any, b: any): boolean =>
+      JSON.stringify(a.agentHandouts ?? []) === JSON.stringify(b.agentHandouts ?? []) &&
+      JSON.stringify(a.handoutReceipts ?? []) === JSON.stringify(b.handoutReceipts ?? []) &&
+      JSON.stringify(a.handoutAcks ?? []) === JSON.stringify(b.handoutAcks ?? []) &&
+      JSON.stringify(a.handoutAckTimes ?? []) === JSON.stringify(b.handoutAckTimes ?? []) &&
+      JSON.stringify(a.postDispatchEvidenceKeys ?? []) === JSON.stringify(b.postDispatchEvidenceKeys ?? []) &&
+      (a.dispatchedGeneration ?? null) === (b.dispatchedGeneration ?? null) &&
+      (a.dispatchedAt ?? null)?.toISOString?.() === (b.dispatchedAt ?? null)?.toISOString?.();
+    let row: any = initial;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (row.status !== "QUEUED" || row.generation !== baselineGeneration) return;
+      if (evaluatePrFixHandoutOwnership(gateRow(row, input.previousClaimant, input.previousSource), undefined, undefined, { quiet: true }).decision !== "refuse") return;
+      if (evaluatePrFixHandoutOwnership(gateRow(row, row.claimant ?? null, row.claimantSource ?? null), undefined, undefined, { quiet: true }).decision !== "eligible") return;
+      let landed = false;
+      await client.$transaction(async (tx) => {
+        const { count } = await tx.prFixQueueItem.updateMany({
+          where: {
+            id: row.id,
+            status: "QUEUED",
+            generation: row.generation,
+            claimant: row.claimant ?? null,
+            claimantSource: row.claimantSource ?? null,
+            agentHandouts: row.agentHandouts ?? [],
+            handoutReceipts: row.handoutReceipts ?? [],
+            handoutAcks: row.handoutAcks ?? [],
+            handoutAckTimes: row.handoutAckTimes ?? [],
+            postDispatchEvidenceKeys: row.postDispatchEvidenceKeys ?? [],
+            dispatchedGeneration: row.dispatchedGeneration ?? null,
+            dispatchedAt: row.dispatchedAt ?? null,
+          },
+          data: { ...freshAttemptGeneration(), postDispatchEvidenceKeys: [], agentHandouts: [], handoutAcks: [], handoutAckTimes: [], handoutReceipts: [], attemptHeadSha: row.headSha ?? row.attemptHeadSha ?? null, outcome: null, decisionDetail: null },
+        });
+        if (count === 1) {
+          await tx.prFixHistory.create({
+            data: { itemId: row.id, action: "mark", status: "QUEUED", lane: row.lane ?? null, note: "Claimant write resolved the ownership lane mismatch; fencing stale refusals from the previous generation (#1980)." },
+          });
+          landed = true;
+        }
+      });
+      if (landed) return;
+      // Pin missed. Re-decide against the ORIGINAL previous pair only when
+      // the claimant pair moved but dispatch state did not: a superseding
+      // eligible→eligible transfer must not cancel the fence, but a hand-out
+      // landing in the gap is live work and must not be wiped by a retry.
+      const fresh = await readRow();
+      if (!fresh || fresh.generation !== baselineGeneration || !sameDispatchState(row, fresh)) return;
+      if (fresh.claimant === row.claimant && fresh.claimantSource === row.claimantSource) return;
+      row = fresh;
+    }
   } catch (error) {
     console.warn(
-      `[pr-fix-queue] #1980 cooldown-wait wake failed for ${input.repo} #${input.pr}:`,
+      `[pr-fix-queue] #1980 stale-refusal fence failed for ${input.repo} #${input.pr}:`,
       error instanceof Error ? error.message : error,
     );
   }
@@ -408,9 +472,9 @@ export async function setPrFixClaimant(
   });
   if (result.updated) {
     // A stamp only lands on a NULL claimant, so the pre-write gate decision
-    // is always refuse (unresolved); the wake fires only if the new
+    // is always refuse (unresolved); the fence fires only if the new
     // operator-sourced claimant is eligible (#1980).
-    await maybeWakeCooldownWaitAfterClaimantWrite(client, { ...input, previousClaimant: null, previousSource: null });
+    await maybeFenceStaleRefusalsAfterClaimantWrite(client, { ...input, previousClaimant: null, previousSource: null });
   }
   return result;
 }
@@ -499,7 +563,7 @@ export async function transferPrFixClaimant(
 ): Promise<PrFixClaimantMutationResult> {
   const result = await mutatePrFixClaimant(client, input);
   if (result.updated) {
-    await maybeWakeCooldownWaitAfterClaimantWrite(client, {
+    await maybeFenceStaleRefusalsAfterClaimantWrite(client, {
       ...input,
       previousClaimant: result.previousClaimant,
       previousSource: result.previousSource,

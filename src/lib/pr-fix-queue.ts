@@ -16,7 +16,7 @@ export { demoteEscalatedIssueForOpenPr, escalationDemotionAuditNote } from "./pr
 export type { EscalationDemotionInput, EscalationDemotionResult } from "./pr-fix-queue/escalation-demotion";
 export { buildPrFixBlockedContext, readReviewEvidenceRows } from "./pr-fix-queue/evidence";
 export type { EvidenceObservation } from "./pr-fix-queue/evidence";
-export { maxPrFixStagnation, attemptHeadAdvanced, externalWaitCooldownMs, reconcileExternalWaitTriggers, wakeCooldownWaitAfterClaimantChange } from "./pr-fix-queue/external-wait";
+export { maxPrFixStagnation, attemptHeadAdvanced, externalWaitCooldownMs, reconcileExternalWaitTriggers } from "./pr-fix-queue/external-wait";
 export { ackPrFixHandout, reclaimStalePrFixHandouts, approvedAdvisoryRowHold } from "./pr-fix-queue/claim-handout";
 export type { ReclaimStalePrFixHandoutsOptions, ReclaimStalePrFixHandoutsReport } from "./pr-fix-queue/claim-handout";
 export {

@@ -1,11 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { Prisma } from "@prisma/client";
 import {
   evaluatePrFixHandoutOwnership,
   markPrFixItem,
   setPrFixClaimant,
   transferPrFixClaimant,
-  wakeCooldownWaitAfterClaimantChange,
   type PrFixQueueClient,
 } from "@/lib/pr-fix-queue";
 
@@ -160,7 +158,7 @@ function gate(row: Row) {
   });
 }
 
-const wakeHistory = (history: Array<{ note?: string | null }>) => history.filter((entry) => entry.note?.includes("#1980"));
+const fenceHistory = (history: Array<{ note?: string | null }>) => history.filter((entry) => entry.note?.includes("#1980"));
 
 beforeEach(() => {
   vi.stubEnv("DISPATCH_PR_FIX_OWNERSHIP_MODE", "enforce");
@@ -173,8 +171,8 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-describe("#1980 claimant transfer wakes a cooldown wait", () => {
-  it("wakes a cooldown wait when transfer flips the gate from refuse to eligible", async () => {
+describe("#1980 claimant transfer preserves waits and fences stale refusals", () => {
+  it("preserves an unrelated upstream-PR cooldown when transfer flips the gate from refuse to eligible", async () => {
     const fake = makeClient([makeRow()]);
     expect(gate(fake.rows[0]).decision).toBe("refuse");
 
@@ -182,189 +180,44 @@ describe("#1980 claimant transfer wakes a cooldown wait", () => {
 
     expect(result).toMatchObject({ updated: true, previousClaimant: "rebase-bot", previousSource: "agent-label" });
     expect(fake.rows[0]).toMatchObject({
-      status: "QUEUED",
-      generation: 5,
+      status: "WAITING_EXTERNAL",
+      generation: 4,
       claimant: "fix-bot",
       claimantSource: "operator",
-      retryAt: null,
-      dispatchedGeneration: null,
-      dispatchedAt: null,
-      postDispatchEvidenceKeys: [],
-      agentHandouts: [],
-      handoutAcks: [],
-      handoutAckTimes: [],
-      handoutReceipts: [],
-      externalWaitBy: null,
-      outcome: null,
-      decisionDetail: null,
-      attemptHeadSha: "head-1",
     });
-    expect(fake.rows[0].externalWait).toBe(Prisma.DbNull);
+    expect(fake.rows[0].externalWait).toEqual(cooldownWait);
+    expect(fenceHistory(fake.history)).toHaveLength(0);
     expect(gate(fake.rows[0]).decision).toBe("eligible");
-    expect(wakeHistory(fake.history)).toHaveLength(1);
-    expect(wakeHistory(fake.history)[0].note).toContain("#1980");
   });
 
-  it("wakes a human-owned cooldown wait transferred to an eligible claimant", async () => {
+  it("preserves a human-owned cooldown wait transferred to an eligible claimant", async () => {
     const fake = makeClient([makeRow({ claimant: "alice", claimantSource: "agent-label" })]);
     expect(gate(fake.rows[0]).decision).toBe("refuse");
 
     await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
 
-    expect(fake.rows[0].status).toBe("QUEUED");
-    expect(fake.rows[0].generation).toBe(5);
-    expect(fake.rows[0].externalWait).toBe(Prisma.DbNull);
-    expect(wakeHistory(fake.history)).toHaveLength(1);
+    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, claimant: "fix-bot" });
+    expect(fake.rows[0].externalWait).toEqual(cooldownWait);
+    expect(fenceHistory(fake.history)).toHaveLength(0);
   });
 
-  it("wakes a cooldown wait stamped from a NULL claimant", async () => {
+  it("preserves a cooldown wait stamped from a NULL claimant", async () => {
     const fake = makeClient([makeRow({ claimant: null, claimantSource: "missing" })]);
 
     const result = await setPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
 
     expect(result).toEqual({ updated: true });
-    expect(fake.rows[0].status).toBe("QUEUED");
-    expect(fake.rows[0].generation).toBe(5);
-    expect(wakeHistory(fake.history)).toHaveLength(1);
-  });
-
-  it("refuses a late refusal at the old generation and leaves the woken row QUEUED", async () => {
-    const fake = makeClient([makeRow()]);
-    const stale = { ...fake.rows[0] };
-    await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
-    expect(fake.rows[0].status).toBe("QUEUED");
-
-    const landed = await wakeCooldownWaitAfterClaimantChange(fake.client, stale);
-
-    expect(landed).toBe(false);
-    expect(fake.rows[0].status).toBe("QUEUED");
-    expect(fake.rows[0].generation).toBe(5);
-    expect(wakeHistory(fake.history)).toHaveLength(1);
-  });
-
-  it("no-ops the pinned wake write when the wait moved between the decision read and the write", async () => {
-    const fake = makeClient([makeRow()]);
-    const updateMany = fake.client.prFixQueueItem.updateMany;
-    let moved = false;
-    fake.client.prFixQueueItem.updateMany = async (args: any) => {
-      if (!moved && args.where.status === "WAITING_EXTERNAL" && args.data.status === "QUEUED") {
-        moved = true;
-        Object.assign(fake.rows[0], { generation: 99, retryAt: new Date(Date.now() + 60 * 60 * 1000) });
-      }
-      return updateMany(args);
-    };
-
-    const result = await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
-
-    expect(result.updated).toBe(true);
-    expect(moved).toBe(true);
-    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 99, claimant: "fix-bot" });
-    expect(fake.rows[0].externalWait).toEqual(cooldownWait);
-    expect(wakeHistory(fake.history)).toHaveLength(0);
-  });
-
-  it("is idempotent on a repeated transfer after the wake", async () => {
-    const fake = makeClient([makeRow()]);
-    await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
-    expect(fake.rows[0].status).toBe("QUEUED");
-
-    const second = await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "other-fix" });
-
-    expect(second).toMatchObject({ updated: true });
-    expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, claimant: "other-fix" });
-    expect(wakeHistory(fake.history)).toHaveLength(1);
-  });
-
-  it("does not wake when the transfer still fails the gate", async () => {
-    const fake = makeClient([makeRow()]);
-
-    await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "rebase-bot-2" });
-
-    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, claimant: "rebase-bot-2" });
-    expect(fake.rows[0].externalWait).toEqual(cooldownWait);
-    expect(wakeHistory(fake.history)).toHaveLength(0);
-  });
-
-  it("does not wake an unrelated cooldown whose gate was already eligible", async () => {
-    const fake = makeClient([makeRow({ claimant: "fix-bot", claimantSource: "operator" })]);
-    expect(gate(fake.rows[0]).decision).toBe("eligible");
-
-    await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "other-fix" });
-
-    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4 });
-    expect(fake.rows[0].externalWait).toEqual(cooldownWait);
-    expect(wakeHistory(fake.history)).toHaveLength(0);
-  });
-
-  it("never wakes a live-predicate wait even when the gate transitions", async () => {
-    const fake = makeClient([makeRow({ externalWait: mergedWait })]);
-    expect(gate(fake.rows[0]).decision).toBe("refuse");
-
-    await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
-
     expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, claimant: "fix-bot" });
-    expect(fake.rows[0].externalWait).toEqual(mergedWait);
-    expect(wakeHistory(fake.history)).toHaveLength(0);
-  });
-
-  it("never wakes a service_ready wait", async () => {
-    const serviceWait = { kind: "external_service", ref: "svc", evidence: "service down", trigger: { kind: "service_ready" } };
-    const fake = makeClient([makeRow({ externalWait: serviceWait })]);
-
-    await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
-
-    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4 });
-    expect(fake.rows[0].externalWait).toEqual(serviceWait);
-    expect(wakeHistory(fake.history)).toHaveLength(0);
-  });
-
-  it("never wakes a legacy unparseable wait", async () => {
-    const fake = makeClient([makeRow({ externalWait: "legacy free-text wait" })]);
-
-    await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
-
-    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4 });
-    expect(fake.rows[0].externalWait).toBe("legacy free-text wait");
-    expect(wakeHistory(fake.history)).toHaveLength(0);
-  });
-
-  it("never wakes a BLOCKED human hold", async () => {
-    const fake = makeClient([makeRow({ status: "BLOCKED" })]);
-
-    const result = await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
-
-    expect(result.updated).toBe(true);
-    expect(fake.rows[0]).toMatchObject({ status: "BLOCKED", generation: 4, claimant: "fix-bot" });
-    expect(wakeHistory(fake.history)).toHaveLength(0);
-  });
-
-  it("does not wake when a stamp lands on an ineligible claimant", async () => {
-    const fake = makeClient([makeRow({ claimant: null, claimantSource: "missing" })]);
-
-    const result = await setPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "rebase-bot" });
-
-    expect(result).toEqual({ updated: true });
-    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, claimant: "rebase-bot" });
     expect(fake.rows[0].externalWait).toEqual(cooldownWait);
-    expect(wakeHistory(fake.history)).toHaveLength(0);
+    expect(fenceHistory(fake.history)).toHaveLength(0);
   });
 
-  it("wakes when a transfer from a NULL claimant resolves the mismatch", async () => {
-    const fake = makeClient([makeRow({ claimant: null, claimantSource: "missing" })]);
+  it("fences a late refusal at the old generation when a QUEUED transfer flips the gate", async () => {
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null })]);
     expect(gate(fake.rows[0]).decision).toBe("refuse");
 
-    const result = await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
-
-    expect(result).toMatchObject({ updated: true, previousClaimant: null });
-    expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, claimant: "fix-bot" });
-    expect(gate(fake.rows[0]).decision).toBe("eligible");
-    expect(wakeHistory(fake.history)).toHaveLength(1);
-  });
-
-  it("fences a late refusal through the production settlement path", async () => {
-    const fake = makeClient([makeRow()]);
     await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
-    expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5 });
+    expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, claimant: "fix-bot" });
 
     const late = await markPrFixItem(fake.client, {
       repo: "org/repo",
@@ -376,15 +229,35 @@ describe("#1980 claimant transfer wakes a cooldown wait", () => {
 
     expect(late).toEqual({ mutated: false, reason: "generation-mismatch" });
     expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5 });
-    expect(wakeHistory(fake.history)).toHaveLength(1);
+    expect(fenceHistory(fake.history)).toHaveLength(1);
   });
 
-  it("no-ops the wake when a second claimant write lands between the evaluation and the wake write", async () => {
-    const fake = makeClient([makeRow()]);
+  it("fences a QUEUED stamp from a NULL claimant", async () => {
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, claimant: null, claimantSource: "missing" })]);
+
+    const result = await setPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+    expect(result).toEqual({ updated: true });
+    expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, claimant: "fix-bot" });
+    expect(fenceHistory(fake.history)).toHaveLength(1);
+  });
+
+  it("does not fence a QUEUED row whose previous claimant was already eligible", async () => {
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, claimant: "fix-bot", claimantSource: "operator" })]);
+    expect(gate(fake.rows[0]).decision).toBe("eligible");
+
+    await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "other-fix" });
+
+    expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 4, claimant: "other-fix" });
+    expect(fenceHistory(fake.history)).toHaveLength(0);
+  });
+
+  it("no-ops the fence when a second claimant write lands between the evaluation and the fence write", async () => {
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null })]);
     const updateMany = fake.client.prFixQueueItem.updateMany;
     let raced = false;
     fake.client.prFixQueueItem.updateMany = async (args: any) => {
-      if (!raced && args.where.status === "WAITING_EXTERNAL" && args.data.status === "QUEUED") {
+      if (!raced && args.where.status === "QUEUED" && args.data.generation?.increment === 1) {
         raced = true;
         Object.assign(fake.rows[0], { claimant: "rebase-bot-2", claimantSource: "operator" });
       }
@@ -395,42 +268,151 @@ describe("#1980 claimant transfer wakes a cooldown wait", () => {
 
     expect(result.updated).toBe(true);
     expect(raced).toBe(true);
-    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, claimant: "rebase-bot-2" });
-    expect(fake.rows[0].externalWait).toEqual(cooldownWait);
-    expect(wakeHistory(fake.history)).toHaveLength(0);
+    expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 4, claimant: "rebase-bot-2" });
+    expect(fenceHistory(fake.history)).toHaveLength(0);
   });
 
-  it("wakes exactly once per resolved mismatch across repeated refuse-eligible cycles", async () => {
+  it("re-fences when a superseding eligible-to-eligible transfer lands during the fence write", async () => {
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null })]);
+    const updateMany = fake.client.prFixQueueItem.updateMany;
+    let superseded = false;
+    fake.client.prFixQueueItem.updateMany = async (args: any) => {
+      if (!superseded && args.where.status === "QUEUED" && args.data.generation?.increment === 1) {
+        superseded = true;
+        Object.assign(fake.rows[0], { claimant: "other-fix", claimantSource: "operator" });
+      }
+      return updateMany(args);
+    };
+
+    const result = await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+    expect(result.updated).toBe(true);
+    expect(superseded).toBe(true);
+    expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, claimant: "other-fix" });
+    expect(fenceHistory(fake.history)).toHaveLength(1);
+  });
+
+  it("keeps the wait and generation on repeated transfers of a WAITING_EXTERNAL row", async () => {
     const fake = makeClient([makeRow()]);
+    await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, claimant: "fix-bot" });
+
+    const second = await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "other-fix" });
+
+    expect(second).toMatchObject({ updated: true });
+    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, claimant: "other-fix" });
+    expect(fake.rows[0].externalWait).toEqual(cooldownWait);
+    expect(fenceHistory(fake.history)).toHaveLength(0);
+  });
+
+  it("does not wake when the transfer still fails the gate", async () => {
+    const fake = makeClient([makeRow()]);
+
+    await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "rebase-bot-2" });
+
+    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, claimant: "rebase-bot-2" });
+    expect(fake.rows[0].externalWait).toEqual(cooldownWait);
+    expect(fenceHistory(fake.history)).toHaveLength(0);
+  });
+
+  it("does not wake an unrelated cooldown whose gate was already eligible", async () => {
+    const fake = makeClient([makeRow({ claimant: "fix-bot", claimantSource: "operator" })]);
+    expect(gate(fake.rows[0]).decision).toBe("eligible");
+
+    await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "other-fix" });
+
+    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4 });
+    expect(fake.rows[0].externalWait).toEqual(cooldownWait);
+    expect(fenceHistory(fake.history)).toHaveLength(0);
+  });
+
+  it("never wakes a live-predicate wait even when the gate transitions", async () => {
+    const fake = makeClient([makeRow({ externalWait: mergedWait })]);
+    expect(gate(fake.rows[0]).decision).toBe("refuse");
+
+    await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, claimant: "fix-bot" });
+    expect(fake.rows[0].externalWait).toEqual(mergedWait);
+    expect(fenceHistory(fake.history)).toHaveLength(0);
+  });
+
+  it("never wakes a service_ready wait", async () => {
+    const serviceWait = { kind: "external_service", ref: "svc", evidence: "service down", trigger: { kind: "service_ready" } };
+    const fake = makeClient([makeRow({ externalWait: serviceWait })]);
+
+    await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4 });
+    expect(fake.rows[0].externalWait).toEqual(serviceWait);
+    expect(fenceHistory(fake.history)).toHaveLength(0);
+  });
+
+  it("never wakes a legacy unparseable wait", async () => {
+    const fake = makeClient([makeRow({ externalWait: "legacy free-text wait" })]);
+
+    await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4 });
+    expect(fake.rows[0].externalWait).toBe("legacy free-text wait");
+    expect(fenceHistory(fake.history)).toHaveLength(0);
+  });
+
+  it("never wakes a BLOCKED human hold", async () => {
+    const fake = makeClient([makeRow({ status: "BLOCKED" })]);
+
+    const result = await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+    expect(result.updated).toBe(true);
+    expect(fake.rows[0]).toMatchObject({ status: "BLOCKED", generation: 4, claimant: "fix-bot" });
+    expect(fenceHistory(fake.history)).toHaveLength(0);
+  });
+
+  it("does not wake when a stamp lands on an ineligible claimant", async () => {
+    const fake = makeClient([makeRow({ claimant: null, claimantSource: "missing" })]);
+
+    const result = await setPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "rebase-bot" });
+
+    expect(result).toEqual({ updated: true });
+    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, claimant: "rebase-bot" });
+    expect(fake.rows[0].externalWait).toEqual(cooldownWait);
+    expect(fenceHistory(fake.history)).toHaveLength(0);
+  });
+
+  it("preserves the wait when a transfer from a NULL claimant resolves the mismatch", async () => {
+    const fake = makeClient([makeRow({ claimant: null, claimantSource: "missing" })]);
+    expect(gate(fake.rows[0]).decision).toBe("refuse");
+
+    const result = await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+    expect(result).toMatchObject({ updated: true, previousClaimant: null });
+    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, claimant: "fix-bot" });
+    expect(fake.rows[0].externalWait).toEqual(cooldownWait);
+    expect(gate(fake.rows[0]).decision).toBe("eligible");
+    expect(fenceHistory(fake.history)).toHaveLength(0);
+  });
+
+  it("fences once per resolved mismatch across repeated refuse-eligible cycles", async () => {
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null })]);
     await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
     expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5 });
 
-    const rewaited = await markPrFixItem(fake.client, {
-      repo: "org/repo",
-      pr: 90,
-      status: "WAITING_EXTERNAL",
-      expectedGeneration: 5,
-      externalWait: cooldownWait,
-    });
-    expect(rewaited.mutated).toBe(true);
-    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 5 });
-
     await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "rebase-bot-2" });
-    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 5, claimant: "rebase-bot-2" });
-    expect(wakeHistory(fake.history)).toHaveLength(1);
+    expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, claimant: "rebase-bot-2" });
+    expect(fenceHistory(fake.history)).toHaveLength(1);
 
     await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
     expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 6, claimant: "fix-bot" });
-    expect(wakeHistory(fake.history)).toHaveLength(2);
+    expect(fenceHistory(fake.history)).toHaveLength(2);
   });
 
-  it("keeps the claimant commit and the wait when the wake write fails", async () => {
-    const fake = makeClient([makeRow()]);
+  it("keeps the claimant commit and generation when the fence write fails", async () => {
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null })]);
     const updateMany = fake.client.prFixQueueItem.updateMany;
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     fake.client.prFixQueueItem.updateMany = async (args: any) => {
-      if (args.where.status === "WAITING_EXTERNAL" && args.data.status === "QUEUED") {
-        throw new Error("simulated wake write failure");
+      if (args.where.status === "QUEUED" && args.data.generation?.increment === 1) {
+        throw new Error("simulated fence write failure");
       }
       return updateMany(args);
     };
@@ -439,14 +421,13 @@ describe("#1980 claimant transfer wakes a cooldown wait", () => {
 
     expect(result.updated).toBe(true);
     expect(warn).toHaveBeenCalled();
-    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, claimant: "fix-bot" });
-    expect(fake.rows[0].externalWait).toEqual(cooldownWait);
-    expect(wakeHistory(fake.history)).toHaveLength(0);
+    expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 4, claimant: "fix-bot" });
+    expect(fenceHistory(fake.history)).toHaveLength(0);
     warn.mockRestore();
   });
 
-  it("leaves exactly one dispatchable QUEUED row with eligible ownership after the wake", async () => {
-    const fake = makeClient([makeRow()]);
+  it("leaves exactly one dispatchable QUEUED row with eligible ownership after a QUEUED fence", async () => {
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null })]);
     await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
 
     const queued = await fake.client.prFixQueueItem.findMany({ where: { status: "QUEUED" } });
@@ -454,17 +435,17 @@ describe("#1980 claimant transfer wakes a cooldown wait", () => {
     expect(queued).toHaveLength(1);
     expect(queued[0]).toMatchObject({ id: "pf1", generation: 5, claimant: "fix-bot" });
     expect(gate(queued[0] as Row).decision).toBe("eligible");
-    expect(wakeHistory(fake.history)).toHaveLength(1);
+    expect(fenceHistory(fake.history)).toHaveLength(1);
   });
 
   it("does not log a refusal for the internal previous-pair evaluation", async () => {
-    const fake = makeClient([makeRow()]);
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null })]);
     const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
 
     await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
 
     expect(info).not.toHaveBeenCalled();
-    expect(fake.rows[0].status).toBe("QUEUED");
+    expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5 });
     info.mockRestore();
   });
 });
