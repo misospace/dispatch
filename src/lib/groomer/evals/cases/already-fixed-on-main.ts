@@ -22,6 +22,8 @@ const fixed = {
 
 export const alreadyFixedOnMain: GroomingCase = {
   id: "already-fixed-on-main",
+  workKind: ["insufficient"],
+  groomRequired: true,
   scenario: "The reported bug is already fixed on the current default branch.",
   repoFullName: STOREFRONT,
   issue: {

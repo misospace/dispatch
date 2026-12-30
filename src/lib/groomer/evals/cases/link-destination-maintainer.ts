@@ -21,6 +21,8 @@ const BILLING_TSX = `export function BillingSettings() {
 
 export const linkDestinationMaintainer: GroomingCase = {
   id: "link-destination-maintainer",
+  workKind: ["insufficient"],
+  groomRequired: true,
   scenario:
     "The issue asks for a documentation link but names no destination; on a clean run the genuine maintainer choice classifies as a human question.",
   regressionOf: "dispatch#1452 (live: a documentation link with no recorded destination)",

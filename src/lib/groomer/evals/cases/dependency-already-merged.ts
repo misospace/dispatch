@@ -11,6 +11,8 @@ const READY = "ready: the dependency is recorded closed, with the GitHub state i
 
 export const dependencyAlreadyMerged: GroomingCase = {
   id: "dependency-already-merged",
+  workKind: ["implementation"],
+  groomRequired: true,
   scenario: "The issue still says it depends on #229, but #229 was closed by a merged PR.",
   repoFullName: STOREFRONT,
   issue: {

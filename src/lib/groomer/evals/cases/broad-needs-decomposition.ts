@@ -10,6 +10,8 @@ const verified = {
 
 export const broadNeedsDecomposition: GroomingCase = {
   id: "broad-needs-decomposition",
+  workKind: ["implementation", "design"],
+  groomRequired: true,
   scenario: "A broad epic must be split into bounded children, not handed to one worker.",
   repoFullName: STOREFRONT,
   issue: {

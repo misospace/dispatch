@@ -26,6 +26,8 @@ withoutClose.mutations.close = null;
 
 export const alreadyDoneCloses: GroomingCase = {
   id: "already-done-closes",
+  workKind: ["implementation"],
+  groomRequired: true,
   scenario: "An already_done verdict closes the issue and leaves exactly status/done, instead of parking it open in backlog.",
   regressionOf: "dispatch#957 / #958",
   repoFullName: DISPATCH,

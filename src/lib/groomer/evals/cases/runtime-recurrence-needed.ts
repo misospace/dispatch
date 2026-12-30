@@ -24,6 +24,8 @@ const PARSER_TS = `export async function parseCsv(rows: AsyncIterable<CsvRow>) {
 
 export const runtimeRecurrenceNeeded: GroomingCase = {
   id: "runtime-recurrence-needed",
+  workKind: ["insufficient"],
+  groomRequired: true,
   scenario:
     "A rare crash may already be fixed, but the proof needs a runtime recurrence; on a clean run the model's declared gap class stands as declared.",
   regressionOf: "dispatch#1452 (live: a rare crash awaiting a runtime recurrence)",
