@@ -6,6 +6,7 @@ import {
   transferPrFixClaimant,
   type PrFixQueueClient,
 } from "@/lib/pr-fix-queue";
+import { wakeCooldownWaitAfterClaimantChange } from "@/lib/pr-fix-queue/external-wait";
 
 vi.mock("../pr-fix-surfacing", () => ({
   surfacePrFixBlocked: vi.fn().mockResolvedValue({ labelApplied: false, commentPosted: false, errors: [] }),
@@ -96,6 +97,26 @@ function makeRow(overrides: Partial<Row> = {}): Row {
     ...overrides,
   };
 }
+
+/** A QUEUED row with no dispatch at any generation — the only shape a
+ * stale-refusal fence may bump (a live dispatch must be preserved). */
+const noDispatch = {
+  dispatchedGeneration: null,
+  dispatchedAt: null,
+  agentHandouts: [],
+  handoutReceipts: [],
+  handoutAcks: [],
+  handoutAckTimes: [],
+  postDispatchEvidenceKeys: [],
+};
+
+const markedCooldownWait = {
+  kind: "external_service",
+  ref: "claimant-lane",
+  evidence: "hand-out declined: claimant belongs to another lane",
+  trigger: { kind: "cooldown_recheck" },
+  ownershipRefusal: "rebase-executor-claimant",
+};
 
 function valuesEqual(a: unknown, b: unknown): boolean {
   if (a instanceof Date && b instanceof Date) return a.getTime() === b.getTime();
@@ -213,7 +234,7 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
   });
 
   it("fences a late refusal at the old generation when a QUEUED transfer flips the gate", async () => {
-    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null })]);
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, ...noDispatch })]);
     expect(gate(fake.rows[0]).decision).toBe("refuse");
 
     await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
@@ -233,7 +254,7 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
   });
 
   it("fences a QUEUED stamp from a NULL claimant", async () => {
-    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, claimant: null, claimantSource: "missing" })]);
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, claimant: null, claimantSource: "missing", ...noDispatch })]);
 
     const result = await setPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
 
@@ -243,7 +264,7 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
   });
 
   it("does not fence a QUEUED row whose previous claimant was already eligible", async () => {
-    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, claimant: "fix-bot", claimantSource: "operator" })]);
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, claimant: "fix-bot", claimantSource: "operator", ...noDispatch })]);
     expect(gate(fake.rows[0]).decision).toBe("eligible");
 
     await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "other-fix" });
@@ -253,7 +274,7 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
   });
 
   it("no-ops the fence when a second claimant write lands between the evaluation and the fence write", async () => {
-    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null })]);
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, ...noDispatch })]);
     const updateMany = fake.client.prFixQueueItem.updateMany;
     let raced = false;
     fake.client.prFixQueueItem.updateMany = async (args: any) => {
@@ -273,7 +294,7 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
   });
 
   it("re-fences when a superseding eligible-to-eligible transfer lands during the fence write", async () => {
-    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null })]);
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, ...noDispatch })]);
     const updateMany = fake.client.prFixQueueItem.updateMany;
     let superseded = false;
     fake.client.prFixQueueItem.updateMany = async (args: any) => {
@@ -393,7 +414,7 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
   });
 
   it("fences once per resolved mismatch across repeated refuse-eligible cycles", async () => {
-    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null })]);
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, ...noDispatch })]);
     await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
     expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5 });
 
@@ -407,7 +428,7 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
   });
 
   it("keeps the claimant commit and generation when the fence write fails", async () => {
-    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null })]);
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, ...noDispatch })]);
     const updateMany = fake.client.prFixQueueItem.updateMany;
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     fake.client.prFixQueueItem.updateMany = async (args: any) => {
@@ -427,7 +448,7 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
   });
 
   it("leaves exactly one dispatchable QUEUED row with eligible ownership after a QUEUED fence", async () => {
-    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null })]);
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, ...noDispatch })]);
     await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
 
     const queued = await fake.client.prFixQueueItem.findMany({ where: { status: "QUEUED" } });
@@ -438,8 +459,123 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
     expect(fenceHistory(fake.history)).toHaveLength(1);
   });
 
-  it("does not log a refusal for the internal previous-pair evaluation", async () => {
+  it("wakes a marker-carrying cooldown wait when the flip resolves the recorded refusal", async () => {
+    const fake = makeClient([makeRow({ externalWait: markedCooldownWait, ...noDispatch })]);
+    expect(gate(fake.rows[0]).decision).toBe("refuse");
+
+    const result = await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+    expect(result).toMatchObject({ updated: true });
+    expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, claimant: "fix-bot", retryAt: null });
+    expect(fake.rows[0].externalWait).not.toEqual(markedCooldownWait);
+    expect(fenceHistory(fake.history)).toHaveLength(1);
+  });
+
+  it("preserves a marker-carrying cooldown wait when the transfer still fails the gate", async () => {
+    const fake = makeClient([makeRow({ externalWait: markedCooldownWait, ...noDispatch })]);
+
+    await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "rebase-bot-2" });
+
+    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, claimant: "rebase-bot-2" });
+    expect(fake.rows[0].externalWait).toEqual(markedCooldownWait);
+    expect(fenceHistory(fake.history)).toHaveLength(0);
+  });
+
+  it("preserves a marker-carrying upstream-PR cooldown whose dependency is still open", async () => {
+    const fake = makeClient([makeRow({ externalWait: { ...cooldownWait, ownershipRefusal: "rebase-executor-claimant" as const }, ...noDispatch })]);
+
+    await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, claimant: "fix-bot" });
+    expect(fake.rows[0].externalWait).toMatchObject({ kind: "upstream_pr", trigger: { kind: "cooldown_recheck" } });
+    expect(fenceHistory(fake.history)).toHaveLength(0);
+  });
+
+  it("does not fence a QUEUED row with a live dispatch at the current generation", async () => {
     const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null })]);
+    expect(gate(fake.rows[0]).decision).toBe("refuse");
+
+    const result = await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+    expect(result).toMatchObject({ updated: true });
+    expect(fake.rows[0]).toMatchObject({
+      status: "QUEUED",
+      generation: 4,
+      claimant: "fix-bot",
+      dispatchedGeneration: 4,
+      agentHandouts: ["worker@4"],
+      handoutReceipts: ["receipt@4"],
+    });
+    expect(fenceHistory(fake.history)).toHaveLength(0);
+  });
+
+  it("does not fence when a live dispatch lands between the evaluation and the fence write", async () => {
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, ...noDispatch })]);
+    const updateMany = fake.client.prFixQueueItem.updateMany;
+    let raced = false;
+    fake.client.prFixQueueItem.updateMany = async (args: any) => {
+      if (!raced && args.where.status === "QUEUED" && args.data.generation?.increment === 1) {
+        raced = true;
+        Object.assign(fake.rows[0], { dispatchedGeneration: 4, dispatchedAt: new Date(), agentHandouts: ["worker@4"], handoutReceipts: ["receipt@4"] });
+      }
+      return updateMany(args);
+    };
+
+    const result = await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+    expect(result.updated).toBe(true);
+    expect(raced).toBe(true);
+    expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 4, claimant: "fix-bot", dispatchedGeneration: 4, agentHandouts: ["worker@4"] });
+    expect(fenceHistory(fake.history)).toHaveLength(0);
+  });
+
+  it("records the ownership refusal on a wait created while the gate refuses, and none when it authorizes", async () => {
+    const refusing = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, ...noDispatch })]);
+    const marked = await markPrFixItem(refusing.client, {
+      repo: "org/repo",
+      pr: 90,
+      status: "WAITING_EXTERNAL",
+      expectedGeneration: 4,
+      externalWait: { kind: "upstream_pr", ref: "org/deps#77", evidence: "upstream PR open", trigger: { kind: "cooldown_recheck" } },
+    });
+    expect(marked.mutated).toBe(true);
+    expect(refusing.rows[0].externalWait).toMatchObject({ ownershipRefusal: "rebase-executor-claimant" });
+
+    const eligible = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, claimant: "fix-bot", claimantSource: "operator", ...noDispatch })]);
+    const unmarked = await markPrFixItem(eligible.client, {
+      repo: "org/repo",
+      pr: 90,
+      status: "WAITING_EXTERNAL",
+      expectedGeneration: 4,
+      externalWait: { kind: "upstream_pr", ref: "org/deps#77", evidence: "upstream PR open", trigger: { kind: "cooldown_recheck" } },
+    });
+    expect(unmarked.mutated).toBe(true);
+    expect(eligible.rows[0].externalWait).not.toHaveProperty("ownershipRefusal");
+  });
+
+  it("drops a caller-supplied ownershipRefusal on a wait recorded while the gate authorizes", async () => {
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, claimant: "fix-bot", claimantSource: "operator", ...noDispatch })]);
+
+    const result = await markPrFixItem(fake.client, {
+      repo: "org/repo",
+      pr: 90,
+      status: "WAITING_EXTERNAL",
+      expectedGeneration: 4,
+      externalWait: {
+        kind: "external_service",
+        ref: "claimant-lane",
+        evidence: "hand-out declined: claimant belongs to another lane",
+        trigger: { kind: "cooldown_recheck" },
+        ownershipRefusal: "rebase-executor-claimant",
+      },
+    });
+
+    expect(result.mutated).toBe(true);
+    expect(fake.rows[0].externalWait).not.toHaveProperty("ownershipRefusal");
+  });
+
+  it("does not log a refusal for the internal previous-pair evaluation", async () => {
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, ...noDispatch })]);
     const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
 
     await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
@@ -447,5 +583,37 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
     expect(info).not.toHaveBeenCalled();
     expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5 });
     info.mockRestore();
+  });
+});
+
+describe("wakeCooldownWaitAfterClaimantChange (#1980 forge-checkable waits)", () => {
+  it("wakes a marked upstream-PR cooldown only when the dependency is merged", async () => {
+    const wait = { ...cooldownWait, ownershipRefusal: "rebase-executor-claimant" as const };
+    const merged = makeClient([makeRow({ externalWait: wait, claimant: "fix-bot", claimantSource: "operator", ...noDispatch })]);
+    const landed = await wakeCooldownWaitAfterClaimantChange(merged.client, merged.rows[0], {
+      fetchPullRequestState: async () => ({ state: "merged", mergedAt: "2026-12-30T00:00:00.000Z" }),
+    });
+    expect(landed).toBe(true);
+    expect(merged.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, retryAt: null });
+
+    const open = makeClient([makeRow({ externalWait: wait, claimant: "fix-bot", claimantSource: "operator", ...noDispatch })]);
+    const preserved = await wakeCooldownWaitAfterClaimantChange(open.client, open.rows[0], {
+      fetchPullRequestState: async () => ({ state: "open", mergedAt: null }),
+    });
+    expect(preserved).toBe(false);
+    expect(open.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, claimant: "fix-bot" });
+    expect(open.rows[0].externalWait).toEqual(wait);
+  });
+
+  it("does not wake a marked cooldown wait when the dependency read is unknown", async () => {
+    const wait = { ...cooldownWait, ownershipRefusal: "unresolved" as const };
+    const fake = makeClient([makeRow({ externalWait: wait, claimant: "fix-bot", claimantSource: "operator", ...noDispatch })]);
+
+    const landed = await wakeCooldownWaitAfterClaimantChange(fake.client, fake.rows[0], {
+      fetchPullRequestState: async () => ({ state: null, mergedAt: null }),
+    });
+
+    expect(landed).toBe(false);
+    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4 });
   });
 });

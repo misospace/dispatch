@@ -3,7 +3,8 @@ import { normalizePrFixType } from "@/types";
 import { rebaseExecutorAgentNames, rebaseExecutorClaimantExclusion } from "./lane-admission";
 import { type PrFixQueueClient } from "./client";
 import { normalizeQueueRepo } from "./shared";
-import { freshAttemptGeneration } from "./handout";
+import { freshAttemptGeneration, parseAgentHandoutToken, parseHandoutReceipt } from "./handout";
+import { wakeCooldownWaitAfterClaimantChange } from "./external-wait";
 
 // ─── PR-fix ownership enforcement (#1569) ──────────────────────────────────
 /**
@@ -324,28 +325,45 @@ export async function backfillPrFixClaimant(
   }
 }
 
+/** A live dispatch at the row's current generation: a hand-out, receipt, or
+ * ack naming this generation, or a dispatch stamp on it. Stale-generation
+ * entries are inert and never make a row live. */
+function hasLiveDispatch(row: any): boolean {
+  if (typeof row.dispatchedGeneration === "number" && row.dispatchedGeneration === row.generation) return true;
+  const entries = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
+  if (entries(row.agentHandouts).some((entry) => parseAgentHandoutToken(entry)?.generation === row.generation)) return true;
+  if (entries(row.handoutAcks).some((entry) => parseAgentHandoutToken(entry)?.generation === row.generation)) return true;
+  if (entries(row.handoutReceipts).some((entry) => parseHandoutReceipt(entry)?.generation === row.generation)) return true;
+  return false;
+}
+
 /**
- * #1980: after a successful operator claimant write, fence stale refusals
- * when the ownership gate flipped refuse → eligible across the write,
- * judged solely on the row's recorded claimant pair (previous pair vs.
- * re-read pair) through `evaluatePrFixHandoutOwnership`.
+ * #1980: after a successful operator claimant write, resolve a lane
+ * mismatch the write removed, judged solely on the row's recorded claimant
+ * pair (previous pair vs. re-read pair) through
+ * `evaluatePrFixHandoutOwnership`.
  *
- * A QUEUED row gets a fresh attempt generation, pinned on status,
- * generation, and the re-read claimant pair: an in-flight refusal carrying
- * the old generation (including one that writes after the claimant commit
- * but before any wait existed) then fails the generation pin in
- * `markPrFixItem` instead of stranding the now-eligible claimant in a
- * wait. A second claimant write landing between the evaluation and the
- * fence write misses the claimant-pair pin and no-ops.
+ * QUEUED row: a fresh attempt generation, pinned on status, generation,
+ * the re-read claimant pair, and the exact dispatch arrays — so an
+ * in-flight refusal carrying the old generation (including one that writes
+ * after the claimant commit but before any wait existed) fails the
+ * generation pin in `markPrFixItem` instead of stranding the now-eligible
+ * claimant in a wait. A row with a LIVE dispatch at its current generation
+ * is never fenced: the fence would clear the live worker's hand-out and
+ * stamp and allow a successor while the original worker still runs; that
+ * worker's settlement at the current generation is legitimate work, not a
+ * stale refusal. A second claimant write landing between the evaluation
+ * and the fence write misses the claimant-pair pin and no-ops.
  *
- * WAITING_EXTERNAL rows are deliberately NOT woken: a parseable
- * `cooldown_recheck` wait always names a verifiable dependency
- * (kind/ref/evidence) that a hand-out-era worker reported, so the claimant
- * flip proves eligibility only — never dependency satisfaction — and
- * waking it would discard an unrelated cooldown early. Those waits wake
- * through `reactivateDueExternalWaits` at `retryAt`, with eligibility
- * rechecked at hand-out. Best-effort: a failure here never rolls
- * back the committed claimant mutation.
+ * WAITING_EXTERNAL row: woken only through
+ * `wakeCooldownWaitAfterClaimantChange`, which requires the wait to carry
+ * the `ownershipRefusal` marker stamped at wait time and a
+ * `cooldown_recheck` trigger (plus a satisfied live predicate for
+ * forge-checkable kinds). Every other wait — recorded while the gate
+ * authorized the claimant pair, live-predicate, `service_ready`, legacy —
+ * is preserved until `reactivateDueExternalWaits` at `retryAt`.
+ * Best-effort: a failure here never rolls back the committed claimant
+ * mutation.
  */
 async function maybeFenceStaleRefusalsAfterClaimantWrite(
   client: PrFixQueueClient,
@@ -356,7 +374,26 @@ async function maybeFenceStaleRefusalsAfterClaimantWrite(
     const readRow = () =>
       client.prFixQueueItem.findUnique({ where: { repo_pr: { repo, pr: input.pr } } });
     const initial = await readRow();
-    if (!initial || initial.status !== "QUEUED") return;
+    if (!initial) return;
+    if (initial.status === "WAITING_EXTERNAL") {
+      const gateRow = (row: any, claimant: string | null, claimantSource: string | null): PrFixOwnershipRow => ({
+        id: row.id,
+        repo: row.repo,
+        pr: row.pr,
+        generation: row.generation,
+        lane: row.lane ?? null,
+        issue: row.issue ?? null,
+        author: row.author ?? null,
+        claimant,
+        claimantSource,
+        fixType: row.attemptType ?? row.type ?? null,
+      });
+      if (evaluatePrFixHandoutOwnership(gateRow(initial, input.previousClaimant, input.previousSource), undefined, undefined, { quiet: true }).decision !== "refuse") return;
+      if (evaluatePrFixHandoutOwnership(gateRow(initial, initial.claimant ?? null, initial.claimantSource ?? null), undefined, undefined, { quiet: true }).decision !== "eligible") return;
+      await wakeCooldownWaitAfterClaimantChange(client, initial);
+      return;
+    }
+    if (initial.status !== "QUEUED" || hasLiveDispatch(initial)) return;
     // The fence targets the attempt generation the claimant write landed on:
     // a generation change means another writer already fenced this row.
     const baselineGeneration = initial.generation;
@@ -382,7 +419,7 @@ async function maybeFenceStaleRefusalsAfterClaimantWrite(
       (a.dispatchedAt ?? null)?.toISOString?.() === (b.dispatchedAt ?? null)?.toISOString?.();
     let row: any = initial;
     for (let attempt = 0; attempt < 3; attempt++) {
-      if (row.status !== "QUEUED" || row.generation !== baselineGeneration) return;
+      if (row.status !== "QUEUED" || row.generation !== baselineGeneration || hasLiveDispatch(row)) return;
       if (evaluatePrFixHandoutOwnership(gateRow(row, input.previousClaimant, input.previousSource), undefined, undefined, { quiet: true }).decision !== "refuse") return;
       if (evaluatePrFixHandoutOwnership(gateRow(row, row.claimant ?? null, row.claimantSource ?? null), undefined, undefined, { quiet: true }).decision !== "eligible") return;
       let landed = false;
@@ -417,7 +454,7 @@ async function maybeFenceStaleRefusalsAfterClaimantWrite(
       // eligible→eligible transfer must not cancel the fence, but a hand-out
       // landing in the gap is live work and must not be wiped by a retry.
       const fresh = await readRow();
-      if (!fresh || fresh.generation !== baselineGeneration || !sameDispatchState(row, fresh)) return;
+      if (!fresh || fresh.generation !== baselineGeneration || hasLiveDispatch(fresh) || !sameDispatchState(row, fresh)) return;
       if (fresh.claimant === row.claimant && fresh.claimantSource === row.claimantSource) return;
       row = fresh;
     }

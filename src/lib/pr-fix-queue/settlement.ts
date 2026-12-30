@@ -21,6 +21,7 @@ import { attemptHeadAdvanced, externalWaitCooldownMs, maxPrFixStagnation } from 
 import { retractNeedsHuman } from "./enqueue";
 import { assertPrHeadMovedForFix } from "./queue-read";
 import { findHandoutReceipt, freshAttemptGeneration, parseAgentHandoutToken } from "./handout";
+import { evaluatePrFixHandoutOwnership } from "./handout-ownership";
 
 /**
  * Result of `markPrFixItem` (#1074). A mark either mutated the row
@@ -203,8 +204,37 @@ export async function markPrFixItem(
       }
       return { mutated: false, reason: "generation-mismatch" };
     }
+    // #1980: stamp, authoritatively, whether the ownership gate refused
+    // the row's recorded claimant pair at wait time. A later claimant
+    // write that resolves exactly this refusal may wake the wait; a wait
+    // recorded while the gate authorized the pair names a dependency, not
+    // a lane mismatch, and is preserved on claimant changes. Quiet: the
+    // expected refusal is provenance, not a next-task refusal log.
+    const waitGate = evaluatePrFixHandoutOwnership(
+      {
+        id: existing.id,
+        repo: existing.repo,
+        pr: existing.pr,
+        generation: existing.generation,
+        lane: existing.lane ?? null,
+        issue: existing.issue ?? null,
+        author: existing.author ?? null,
+        claimant: existing.claimant ?? null,
+        claimantSource: existing.claimantSource ?? null,
+        fixType: existing.attemptType ?? existing.type ?? null,
+      },
+      undefined,
+      undefined,
+      { quiet: true },
+    );
+    // A caller-supplied `ownershipRefusal` is never trusted: only the gate
+    // evaluation above may stamp the marker, so a wait recorded while the
+    // gate authorized the pair can never carry a forged mismatch claim.
+    const { ownershipRefusal: _callerStamp, ...callerWait } = parsedWait.wait;
     data.retryAt = new Date(Date.now() + externalWaitCooldownMs());
-    data.externalWait = parsedWait.wait;
+    data.externalWait = waitGate.decision === "refuse" && waitGate.refusal
+      ? { ...callerWait, ownershipRefusal: waitGate.refusal }
+      : callerWait;
     data.outcome = null;
     data.decisionDetail = null;
     data.postDispatchEvidenceKeys = [];

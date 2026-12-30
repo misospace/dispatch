@@ -60,6 +60,16 @@ export interface ExternalWaitContract {
   evidence: string;
   /** Recovery predicate: { kind, note? }. The kind must be a defined evaluator predicate for this dependency kind. */
   trigger: { kind: ExternalWaitTriggerKind; note?: string };
+  /**
+   * #1980: the hand-out ownership arm that refused the row's recorded
+   * claimant pair at wait-creation time, stamped by `markPrFixItem` — the
+   * only place a wait is written — from `evaluatePrFixHandoutOwnership`.
+   * Absent when the gate authorized the claimant pair at wait time. This is
+   * authoritative provenance (derived from the claimant pair, never from
+   * diagnostic text) that a later claimant write resolving the refusal may
+   * wake the wait; a wait without it is preserved on claimant changes.
+   */
+  ownershipRefusal?: "unresolved" | "human-owned" | "rebase-executor-claimant";
 }
 
 export type ExternalWaitEvaluation = "satisfied" | "unsatisfied" | "unknown";
@@ -151,6 +161,11 @@ export function parseExternalWaitInput(raw: unknown): ParsedExternalWait {
   }
   const refError = validateRefForKind(kind as ExternalWaitKind, ref as string);
   if (refError) return { ok: false, reason: refError };
+  // #1980: preserve only a well-formed ownership-refusal stamp; any other
+  // value is ignored, never a rejection. Callers may not set this
+  // authoritatively — `markPrFixItem` recomputes it from the gate and drops
+  // any caller-supplied value; parse only carries a stored stamp through.
+  const ownershipRefusal = raw.ownershipRefusal;
   return {
     ok: true,
     wait: {
@@ -161,6 +176,9 @@ export function parseExternalWaitInput(raw: unknown): ParsedExternalWait {
         kind: triggerKind as ExternalWaitTriggerKind,
         ...(typeof note === "string" && note.trim() ? { note: note.trim() } : {}),
       },
+      ...((ownershipRefusal === "unresolved" || ownershipRefusal === "human-owned" || ownershipRefusal === "rebase-executor-claimant")
+        ? { ownershipRefusal: ownershipRefusal as ExternalWaitContract["ownershipRefusal"] }
+        : {}),
     },
   };
 }

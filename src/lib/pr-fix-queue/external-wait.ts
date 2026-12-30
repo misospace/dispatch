@@ -1,5 +1,5 @@
 import { Prisma } from "@prisma/client";
-import { evaluateExternalWaitTrigger, parseStoredExternalWait } from "../pr-fix-external-wait";
+import { evaluateExternalWaitTrigger, parseStoredExternalWait, type ExternalWaitFetchDeps } from "../pr-fix-external-wait";
 import { type PrFixQueueClient } from "./client";
 import { freshAttemptGeneration } from "./handout";
 
@@ -84,6 +84,91 @@ export async function reactivateDueExternalWaits(client: PrFixQueueClient, now: 
     }
     if (due.length < EXTERNAL_WAIT_REACTIVATION_BATCH) break;
   }
+}
+
+/**
+ * #1980: wake a `WAITING_EXTERNAL` row whose wait was recorded while the
+ * ownership gate refused the claimant pair, when an operator claimant
+ * write has since flipped that gate to eligible. The caller has already
+ * proven the refuse → eligible flip from the recorded claimant pair; this
+ * helper only re-checks the wait itself and performs the same
+ * generation-pinned, UNCHARGED reactivation `reactivateDueExternalWaits`
+ * performs.
+ *
+ * Authoritative evidence, not diagnostic text: the wait must carry the
+ * `ownershipRefusal` marker `markPrFixItem` stamped at wait time, and its
+ * trigger must be `cooldown_recheck`. A wait recorded while the gate
+ * authorized the claimant pair names a dependency — a parseable
+ * `cooldown_recheck` with an upstream ref proves nothing about the
+ * mismatch — so it is preserved, as are live-predicate, `service_ready`,
+ * and legacy waits. For a forge-checkable dependency kind, the underlying
+ * live predicate (merged / closed / check_success) must additionally
+ * evaluate `satisfied` before waking; an unsatisfied or unknown dependency
+ * stays held. `external_service` has no verifier and relies on the marker
+ * alone. The status/generation/`retryAt`/claimant-pair pins, together with
+ * the exact dispatch arrays and dispatch stamp, make a concurrent hand-out,
+ * wait change, or second claimant write a no-op. Returns whether the wake
+ * landed.
+ */
+export async function wakeCooldownWaitAfterClaimantChange(
+  client: PrFixQueueClient,
+  row: {
+    id: string;
+    repo: string;
+    status: string;
+    generation: number;
+    retryAt: Date | null;
+    externalWait: unknown;
+    lane: string | null;
+    claimant?: string | null;
+    claimantSource?: string | null;
+    headSha?: string | null;
+    attemptHeadSha?: string | null;
+    dispatchedGeneration?: number | null;
+    dispatchedAt?: Date | null;
+    agentHandouts?: unknown;
+    handoutReceipts?: unknown;
+    handoutAcks?: unknown;
+    handoutAckTimes?: unknown;
+    postDispatchEvidenceKeys?: unknown;
+  },
+  deps: ExternalWaitFetchDeps = {},
+): Promise<boolean> {
+  if (row.status !== "WAITING_EXTERNAL") return false;
+  const wait = parseStoredExternalWait(row.externalWait);
+  if (!wait || wait.trigger.kind !== "cooldown_recheck" || !wait.ownershipRefusal) return false;
+  const liveTrigger =
+    wait.kind === "upstream_pr" ? "merged" : wait.kind === "upstream_issue" ? "closed" : wait.kind === "ci_check" ? "check_success" : null;
+  if (liveTrigger) {
+    const evaluation = await evaluateExternalWaitTrigger({ ...wait, trigger: { kind: liveTrigger } }, row.repo, deps);
+    if (evaluation !== "satisfied") return false;
+  }
+  return client.$transaction(async (tx) => {
+    const { count } = await tx.prFixQueueItem.updateMany({
+      where: {
+        id: row.id,
+        status: "WAITING_EXTERNAL",
+        generation: row.generation,
+        retryAt: row.retryAt,
+        claimant: row.claimant ?? null,
+        claimantSource: row.claimantSource ?? null,
+        agentHandouts: Array.isArray(row.agentHandouts) ? row.agentHandouts : [],
+        handoutReceipts: Array.isArray(row.handoutReceipts) ? row.handoutReceipts : [],
+        handoutAcks: Array.isArray(row.handoutAcks) ? row.handoutAcks : [],
+        handoutAckTimes: Array.isArray(row.handoutAckTimes) ? row.handoutAckTimes : [],
+        postDispatchEvidenceKeys: Array.isArray(row.postDispatchEvidenceKeys) ? row.postDispatchEvidenceKeys : [],
+        dispatchedGeneration: row.dispatchedGeneration ?? null,
+        dispatchedAt: row.dispatchedAt ?? null,
+      },
+      data: { status: "QUEUED", ...freshAttemptGeneration(), retryAt: null, dispatchedGeneration: null, dispatchedAt: null, postDispatchEvidenceKeys: [], attemptHeadSha: row.headSha ?? row.attemptHeadSha ?? null, outcome: null, decisionDetail: null, agentHandouts: [], handoutAcks: [], handoutAckTimes: [], handoutReceipts: [], externalWaitBy: null, externalWait: Prisma.DbNull, staleDisposition: false },
+    });
+    if (count === 1) {
+      await tx.prFixHistory.create({
+        data: { itemId: row.id, action: "mark", status: "QUEUED", lane: row.lane, note: "Claimant write resolved the ownership refusal recorded with this wait; waking the cooldown wait (#1980)." },
+      });
+    }
+    return count === 1;
+  });
 }
 
 // External-wait triggers with a LIVE predicate (#1253, row 12): the
