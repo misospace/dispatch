@@ -6,6 +6,8 @@ const DUP = "github:issue:acme/storefront#212";
 
 export const duplicateCandidate: GroomingCase = {
   id: "duplicate-candidate",
+  workKind: ["insufficient"],
+  groomRequired: true,
   scenario: "An open issue already tracks the same bug; duplicates are recorded, never auto-closed (#1069 gates that).",
   repoFullName: STOREFRONT,
   issue: {

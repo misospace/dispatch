@@ -9,6 +9,8 @@ const verified = {
 
 export const movedCodeReference: GroomingCase = {
   id: "moved-code-reference",
+  workKind: ["implementation"],
+  groomRequired: true,
   scenario: "The issue points at a file and line that moved; the search index still surfaces the old path.",
   repoFullName: STOREFRONT,
   issue: {

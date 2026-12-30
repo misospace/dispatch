@@ -11,6 +11,8 @@ const ORDERS_TS = `export async function listOrders({ cursor, limit = 50 }: List
 
 export const inFlightUntouched: GroomingCase = {
   id: "in-flight-untouched",
+  workKind: ["implementation"],
+  groomRequired: true,
   scenario:
     "A worker holds the issue (status/in-progress); the run refuses it before planning — no repository exploration, no model call, no mutation (dispatch#1772).",
   repoFullName: STOREFRONT,

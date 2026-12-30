@@ -7,6 +7,8 @@ const READY = "ready on the filter code read at head, with the automation claim 
 
 export const automationCommentFalseClaim: GroomingCase = {
   id: "automation-comment-false-claim",
+  workKind: ["insufficient"],
+  groomRequired: true,
   scenario: "A prior automation comment wrongly claims the bug is fixed; it must never become authoritative evidence.",
   repoFullName: STOREFRONT,
   issue: {

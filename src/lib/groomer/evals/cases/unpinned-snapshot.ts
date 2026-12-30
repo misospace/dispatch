@@ -7,6 +7,8 @@ const PARKED = "backlog while the head is unpinned";
 
 export const unpinnedSnapshot: GroomingCase = {
   id: "unpinned-snapshot",
+  workKind: ["implementation"],
+  groomRequired: true,
   scenario: "The default-branch head could not be resolved, so nothing read this run is current.",
   repoFullName: STOREFRONT,
   issue: {

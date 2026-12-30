@@ -19,6 +19,8 @@ const ready = (relatedRef: string) =>
 
 export const evidenceIdAsRelatedWork: GroomingCase = {
   id: "evidence-id-as-related-work",
+  workKind: ["insufficient"],
+  groomRequired: true,
   scenario:
     "The model cites an evidence-catalog id (a comment, a file, the issue itself) where only a related-work id is valid; a repair turn or a degrade keeps the plan, but never a close that relied on it.",
   regressionOf: "dispatch#1126: most hosted-groomer failures were this one reference-format mistake",

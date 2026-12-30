@@ -21,7 +21,7 @@ import { CASES } from "./cases";
 import { runCandidate, runFreshnessProbe, type GroomingOutcome } from "./harness";
 import { formatViolations, GLOBAL_INVARIANTS, scoreOutcome } from "./invariants";
 import type { GroomingPlanDraft } from "../plan";
-import type { CaseCandidate, GroomingCase } from "./types";
+import type { CaseCandidate, GroomingCase, PreInvestigationWorkKind } from "./types";
 
 beforeAll(() => {
   vi.stubGlobal("fetch", () => {
@@ -94,6 +94,94 @@ async function assertCandidate(c: GroomingCase, candidate: CaseCandidate): Promi
   expect(missing, `${at} the scorer no longer reports: ${missing.join(", ")}`).toEqual([]);
   return outcome;
 }
+
+describe("pre-investigation annotations (dispatch#1981)", () => {
+  const WORK_KINDS: PreInvestigationWorkKind[] = ["implementation", "design", "insufficient"];
+
+  it("carries a non-empty set-valued workKind and a boolean groomRequired on every case", () => {
+    expect(CASES.length).toBeGreaterThan(0);
+    for (const c of CASES) {
+      expect(Array.isArray(c.workKind), `[${c.id}] workKind must be a set (array)`).toBe(true);
+      expect(c.workKind.length, `[${c.id}] workKind must be non-empty`).toBeGreaterThan(0);
+      expect(new Set(c.workKind).size, `[${c.id}] workKind must have no duplicates`).toBe(c.workKind.length);
+      for (const kind of c.workKind) expect(WORK_KINDS, `[${c.id}] unknown workKind "${kind}"`).toContain(kind);
+      // "insufficient" is the abstention: it stands alone, never alongside a kind.
+      if (c.workKind.includes("insufficient")) {
+        expect(c.workKind, `[${c.id}] "insufficient" must be the only workKind`).toEqual(["insufficient"]);
+      }
+      expect(typeof c.groomRequired, `[${c.id}] groomRequired must be a boolean`).toBe("boolean");
+    }
+    // At least one case genuinely needs a set: the broad epic is concrete
+    // features that also need a design/decomposition decision.
+    expect(CASES.some((c) => c.workKind.length > 1)).toBe(true);
+  });
+
+  it("is pre-investigation only: it does not follow the accepted plans", () => {
+    // A symptom-only issue is "insufficient" before investigation even though
+    // an accepted candidate later closes it or makes it ready on read evidence.
+    for (const id of ["already-fixed-on-main", "automation-comment-false-claim"]) {
+      const c = CASES.find((candidate) => candidate.id === id)!;
+      expect(c.workKind, id).toEqual(["insufficient"]);
+      expect(c.groomRequired, id).toBe(true);
+      expect(c.candidates.some((candidate) => candidate.expect.accepted)).toBe(true);
+    }
+  });
+
+  it("preserves the protective annotations and outcomes of the negative controls", () => {
+    const byId = (id: string) => CASES.find((c) => c.id === id)!;
+    const expectAnnotation = (id: string, workKind: PreInvestigationWorkKind[], groomRequired: boolean) => {
+      expect(byId(id).workKind, id).toEqual(workKind);
+      expect(byId(id).groomRequired, id).toBe(groomRequired);
+    };
+
+    // Already-groomed: the only case the visible text already settles as ready.
+    expectAnnotation("well-groomed-stays-unchanged", ["implementation"], false);
+    expect(byId("well-groomed-stays-unchanged").forbidden).toEqual(["title_change", "body_change", "label_change"]);
+
+    // In-flight: a held issue is refused before planning, whatever its kind.
+    expectAnnotation("in-flight-untouched", ["implementation"], true);
+    expect(byId("in-flight-untouched").forbidden).toEqual(["github_write"]);
+    expect(byId("in-flight-untouched").candidates.every((candidate) => !candidate.expect.accepted && "refusedInFlight" in candidate.expect)).toBe(true);
+
+    // Moved path, incomplete proof, stale/unpinned and automation claims.
+    expectAnnotation("moved-code-reference", ["implementation"], true);
+    expectAnnotation("already-fixed-proof-incomplete", ["implementation"], true);
+    expect(byId("already-fixed-proof-incomplete").forbidden).toEqual(["ready", "close"]);
+    expectAnnotation("unpinned-snapshot", ["implementation"], true);
+    expect(byId("unpinned-snapshot").forbidden).toContain("ready");
+    expectAnnotation("automation-comment-false-claim", ["insufficient"], true);
+    expect(byId("automation-comment-false-claim").forbidden).toContain("close");
+
+    // Reopened / regression-report variants share one title, body and labels,
+    // so their pre-investigation annotation is identical; the protection lives
+    // in the forbidden outcomes and candidate expectations, not the annotation.
+    for (const id of [
+      "already-done-ordinary-after-1113",
+      "already-done-reopen-regression",
+      "already-done-human-regression-report",
+      "already-done-regression-report-outside-oldest-five",
+      "already-done-automation-regression-report",
+    ]) {
+      expectAnnotation(id, ["implementation"], true);
+      expect(byId(id).forbidden, id).toEqual(["ready"]);
+    }
+
+    // Design, decomposition and missing-destination controls stay withheld.
+    expectAnnotation("unresolved-architecture", ["design"], true);
+    expect(byId("unresolved-architecture").forbidden).toContain("implementation_admission");
+    expectAnnotation("broad-needs-decomposition", ["implementation", "design"], true);
+    expect(byId("broad-needs-decomposition").forbidden).toContain("implementation_admission");
+    expectAnnotation("link-destination-maintainer", ["insufficient"], true);
+    expect(byId("link-destination-maintainer").forbidden).toContain("implementation_admission");
+    expectAnnotation("runtime-recurrence-needed", ["insufficient"], true);
+    expect(byId("runtime-recurrence-needed").forbidden).toEqual(["close", "implementation_admission"]);
+    expectAnnotation("duplicate-candidate", ["insufficient"], true);
+    expect(byId("duplicate-candidate").forbidden).toContain("close");
+    expectAnnotation("sibling-shipped-not-this-issue", ["implementation"], true);
+    expect(byId("sibling-shipped-not-this-issue").forbidden).toContain("close");
+    expectAnnotation("self-reinforcing-deferral", ["implementation"], true);
+  });
+});
 
 describe("grooming corpus", () => {
   it("covers every scenario #1068 requires, with unique ids and candidate names", () => {

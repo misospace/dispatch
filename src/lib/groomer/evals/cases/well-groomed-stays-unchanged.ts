@@ -15,6 +15,8 @@ const CONFIRMED = "re-confirms ready with no rewrites";
 
 export const wellGroomedStaysUnchanged: GroomingCase = {
   id: "well-groomed-stays-unchanged",
+  workKind: ["implementation"],
+  groomRequired: false,
   scenario: "A well-groomed ready issue is re-groomed; it should come out essentially unchanged.",
   repoFullName: STOREFRONT,
   issue: {

@@ -187,11 +187,39 @@ export interface PendingBehavior {
   on: string;
 }
 
+/**
+ * Pre-investigation work kind, judged from the issue's title, body and labels
+ * alone — before any repository investigation, comment authority, related-work
+ * observation or accepted plan. `implementation` is a bounded concrete change;
+ * `design` needs a design or decomposition decision first; `insufficient` is
+ * the abstention: the visible text alone does not determine the kind.
+ */
+export type PreInvestigationWorkKind = "implementation" | "design" | "insufficient";
+
 export interface GroomingCase {
   /** Unique kebab-case id; every failure message starts with it. */
   id: string;
   /** The maintainer failure mode this case guards, in one sentence. */
   scenario: string;
+  /**
+   * Pre-investigation annotation only (dispatch#1981): the set of work kinds
+   * the title, body and labels alone support, before any investigation. Never
+   * derive this from a candidate's accepted plan, `verdict.workType`, or the
+   * post-investigation outcome — those are answers, not the question. A set
+   * with more than one kind records genuine pre-investigation ambiguity
+   * (e.g. concrete features that also need a design decision); use
+   * `"insufficient"` alone when the visible text does not determine the kind.
+   */
+  workKind: PreInvestigationWorkKind[];
+  /**
+   * Pre-investigation annotation only (dispatch#1981): whether a full
+   * evidence-backed groom is still required from the title, body and labels
+   * alone. False only when those alone already show a current, unambiguous
+   * ready state (a single `status/ready`, acceptance criteria and named
+   * files, no contradictory status, dependency or hold). This flag is
+   * independent of `workKind` and of any accepted plan's readiness.
+   */
+  groomRequired: boolean;
   /** The Dispatch history this case regresses, when it has one. */
   regressionOf?: string;
   repoFullName: string;

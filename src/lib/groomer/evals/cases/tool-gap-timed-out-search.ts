@@ -22,6 +22,8 @@ const MATCHER_TS = `export function matchAlert(alert: Alert, rules: AlertRule[])
 
 export const toolGapTimedOutSearch: GroomingCase = {
   id: "tool-gap-timed-out-search",
+  workKind: ["insufficient"],
+  groomRequired: true,
   scenario:
     "The run's investigation broke — a code search timed out and the loop aborted — so any needs_info verdict on top of it classifies as an incomplete investigation, whatever kind the model declares.",
   regressionOf: "dispatch#1452 (live: a timed-out search parked as a maintainer question)",
