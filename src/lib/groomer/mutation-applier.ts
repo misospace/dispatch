@@ -133,20 +133,79 @@ export function shouldRewriteTitle(title: string): boolean {
  * Whether the body still needs enrichment. Length is not the test: a body
  * naming files and a change but missing any of the four signals still gets
  * the missing detail, and a complete body — human-written or already in the
- * Dispatch-managed section — stays unchanged on every later pass.
+ * Dispatch-managed section — stays unchanged on every later pass. A signal
+ * counts only when its section is populated: a heading needs a non-empty
+ * line before the next heading, and a label needs content after the colon
+ * or a non-empty following line (until the next heading or label, or a
+ * blank line after content). Acceptance criteria additionally need a list
+ * item, so prose alone does not count as a check.
  */
+const ENRICH_HEADING = /^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$/;
+const ENRICH_LABEL_LINE =
+  /^\s*(?:\*\*|__)?([A-Za-z][A-Za-z0-9 /()'-]{0,60}?)\s*(?::\s*(?:\*\*|__)|(?:\*\*|__)\s*:|:)\s*(.*)$/;
+const ENRICH_LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.*\S)\s*$/;
+
+function enrichHeadingTitle(line: string): string | null {
+  const match = ENRICH_HEADING.exec(line);
+  return match ? match[1].replace(/[*_`:]/g, "").trim() : null;
+}
+
+function enrichLabel(line: string): { title: string; remainder: string } | null {
+  const match = ENRICH_LABEL_LINE.exec(line.replace(/^\s*[-*+]\s+/, ""));
+  return match ? { title: match[1].trim(), remainder: match[2] } : null;
+}
+
+const ENRICH_SIGNAL_TITLES: readonly RegExp[] = [
+  /^ask\b/i,
+  /^expected\s+files\b/i,
+  /^build\b/i,
+  /^(?:how\s+to\s+)?verif(?:y|ication)\b/i,
+  /^acceptance(?:\s+criteria)?\b/i,
+];
+
+function isEnrichSignalLabel(line: string): boolean {
+  const label = enrichLabel(line);
+  return label !== null && ENRICH_SIGNAL_TITLES.some((title) => title.test(label.title));
+}
+
+function hasPopulatedEnrichSection(lines: string[], title: RegExp, requireListItem: boolean): boolean {
+  for (let i = 0; i < lines.length; i++) {
+    const heading = enrichHeadingTitle(lines[i]);
+    if (heading !== null && title.test(heading)) {
+      for (let j = i + 1; j < lines.length; j++) {
+        if (enrichHeadingTitle(lines[j]) !== null || isEnrichSignalLabel(lines[j])) break;
+        if (lines[j].trim() && (!requireListItem || ENRICH_LIST_ITEM.test(lines[j]))) return true;
+      }
+      continue;
+    }
+    const label = enrichLabel(lines[i]);
+    if (label && title.test(label.title)) {
+      if (label.remainder.trim()) return true;
+      let seenContent = false;
+      for (let j = i + 1; j < lines.length; j++) {
+        if (enrichHeadingTitle(lines[j]) !== null || enrichLabel(lines[j]) !== null) break;
+        if (!lines[j].trim()) {
+          if (seenContent) break;
+          continue;
+        }
+        seenContent = true;
+        if (!requireListItem || ENRICH_LIST_ITEM.test(lines[j])) return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function shouldEnrichBody(body: string | null): boolean {
   if (body === null || body.trim().length === 0) return true;
-  const stripped = body.replace(/<!--[\s\S]*?-->/g, "");
-  const prefix = "(?:^|\\n)[ \\t]*(?:#{1,6}[ \\t]+)?(?:[-*+][ \\t]+)?";
-  const ask = new RegExp(`${prefix}ask\\b`, "i");
-  const expectedFiles = new RegExp(`${prefix}expected[ \\t]+files\\b`, "i");
-  const build = new RegExp(`${prefix}build\\b`, "i");
-  const verify = new RegExp(
-    `${prefix}(?:how to[ \\t]+)?verif(?:y|ication)\\b|${prefix}acceptance[ \\t]+criteria\\b`,
-    "i",
+  const lines = body.replace(/<!--[\s\S]*?-->/g, "").split(/\r?\n/);
+  return !(
+    hasPopulatedEnrichSection(lines, /^ask\b/i, false) &&
+    hasPopulatedEnrichSection(lines, /^expected\s+files\b/i, false) &&
+    hasPopulatedEnrichSection(lines, /^build\b/i, false) &&
+    (hasPopulatedEnrichSection(lines, /^(?:how\s+to\s+)?verif(?:y|ication)\b/i, false) ||
+      hasPopulatedEnrichSection(lines, /^acceptance(?:\s+criteria)?\b/i, true))
   );
-  return !(ask.test(stripped) && expectedFiles.test(stripped) && build.test(stripped) && verify.test(stripped));
 }
 
 // ─── Managed body section ─────────────────────────────────────────────────────

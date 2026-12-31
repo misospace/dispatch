@@ -297,6 +297,55 @@ describe("shouldEnrichBody", () => {
   it("sees the managed section's content once HTML comment markers are stripped", () => {
     expect(shouldEnrichBody(`Broken.\n\n${MANAGED_BODY_START}\n${four}\n${MANAGED_BODY_END}`)).toBe(false);
   });
+
+  it("does not count an empty heading section", () => {
+    const emptyAsk = ["## Ask", "", "## Expected files", "- src/auth/login.ts", "", "## Build", "- Preserve the session.", "", "## Verify", "- Run the login test."].join(
+      "\n",
+    );
+    expect(shouldEnrichBody(emptyAsk)).toBe(true);
+    expect(shouldEnrichBody(four.replace("Ask: Fix the redirect in src/auth/login.ts.", "## Ask"))).toBe(true);
+  });
+
+  it("does not count a label line with no content after the colon", () => {
+    expect(shouldEnrichBody(four.replace("Ask: Fix the redirect in src/auth/login.ts.", "Ask:").concat("\n"))).toBe(true);
+    expect(shouldEnrichBody(four.replace("Expected files: src/auth/login.ts", "Expected files:"))).toBe(true);
+    expect(shouldEnrichBody(four.replace("Build: Preserve the session.", "Build:").concat("\n"))).toBe(true);
+  });
+
+  it("counts a label with content on the following lines", () => {
+    const body = ["Ask:", "Fix the redirect.", "Expected files:", "src/auth/login.ts", "Build:", "Preserve the session.", "Verify:", "Run the login test."].join(
+      "\n",
+    );
+    expect(shouldEnrichBody(body)).toBe(false);
+  });
+
+  it("enriches the reviewer's example: keywords present but the verification section has no checks", () => {
+    const body = [
+      "Ask: fix login",
+      "Expected files: src/login.ts",
+      "Build: use existing setup",
+      "## Acceptance criteria",
+      "Some result but no verification checks",
+    ].join("\n");
+    expect(shouldEnrichBody(body)).toBe(true);
+  });
+
+  it("skips a fully populated heading-form body", () => {
+    const body = [
+      "## Ask",
+      "Fix the redirect in src/auth/login.ts.",
+      "",
+      "## Expected files",
+      "- src/auth/login.ts",
+      "",
+      "## Build",
+      "- Preserve the session.",
+      "",
+      "## Verify",
+      "- Run the login test and confirm the return URL is kept.",
+    ].join("\n");
+    expect(shouldEnrichBody(body)).toBe(false);
+  });
 });
 
 describe("computeMutationDiff", () => {
