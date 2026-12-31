@@ -103,6 +103,11 @@ describe("buildGroomerSystemPrompt", () => {
     expect(prompt).toContain("Do NOT clobber existing body content");
   });
 
+  it("does not count acceptance criteria alone as verification", () => {
+    const prompt = buildGroomerSystemPrompt(baseParams);
+    expect(prompt).toContain("Acceptance criteria alone are not verification steps");
+  });
+
   it("structures enrichment as plain-English Ask, Expected files, Build and Verify sections", () => {
     const prompt = buildGroomerSystemPrompt(baseParams);
     expect(prompt).toContain("plain-English");

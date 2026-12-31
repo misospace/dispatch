@@ -289,9 +289,12 @@ describe("shouldEnrichBody", () => {
 
   it("tolerates extra whitespace inside multi-word signals", () => {
     expect(shouldEnrichBody(four.replace("Expected files:", "Expected  files:"))).toBe(false);
+  });
+
+  it("does not count an Acceptance criteria section as the Verify signal", () => {
     expect(
       shouldEnrichBody(four.replace("Verify: run the login test.", "## Acceptance   criteria\n- [ ] the login test passes.")),
-    ).toBe(false);
+    ).toBe(true);
   });
 
   it("sees the managed section's content once HTML comment markers are stripped", () => {
@@ -347,12 +350,12 @@ describe("shouldEnrichBody", () => {
     expect(shouldEnrichBody(body)).toBe(false);
   });
 
-  it("requires a list item for an inline Acceptance criteria label", () => {
+  it("does not count an inline Acceptance criteria label as the Verify signal, list item or not", () => {
     const others = ["Ask: fix login", "Expected files: src/login.ts", "Build: use existing setup"].join("\n");
     expect(shouldEnrichBody(`${others}\nAcceptance criteria: Some result but no checks`)).toBe(true);
     expect(shouldEnrichBody(`${others}\nAcceptance criteria: - [ ]`)).toBe(true);
-    expect(shouldEnrichBody(`${others}\nAcceptance criteria: - [ ] the login test passes`)).toBe(false);
-    expect(shouldEnrichBody(`${others}\nAcceptance criteria: - the login test passes`)).toBe(false);
+    expect(shouldEnrichBody(`${others}\nAcceptance criteria: - [ ] the login test passes`)).toBe(true);
+    expect(shouldEnrichBody(`${others}\nAcceptance criteria: - the login test passes`)).toBe(true);
   });
 });
 
@@ -430,12 +433,15 @@ describe("computeMutationDiff", () => {
     expect(diff.bodySkippedReason).toBe("the body already carries all four implementation-instruction sections");
   });
 
-  it("skips enrichment when the managed section already carries all four signals", () => {
-    const body = `Broken.\n\n${MANAGED_BODY_START}\nAsk: Fix the redirect.\nExpected files: src/auth/login.ts\nBuild: Preserve the session.\nVerify: Run the login test.\n${MANAGED_BODY_END}`;
+  it("replaces a complete managed section when the human text has changed", () => {
+    const body = `Fix the redirect on the new login page.\n\n${MANAGED_BODY_START}\nAsk: Fix the redirect.\nExpected files: src/auth/login.ts\nBuild: Preserve the session.\nVerify: Run the login test.\n${MANAGED_BODY_END}`;
+    const proposedBody = "Ask: Fix the redirect on the new login page.\nExpected files: src/auth/login.ts\nBuild: Preserve the session.\nVerify: Run the new login test.";
     const snap = snapshot({ issue: { ...snapshot().issue, body } });
-    const diff = diffFor(draft({}, { proposedBody: "Different notes." }), snap);
-    expect(diff.body).toBeNull();
-    expect(diff.bodySkippedReason).toBe("the body already carries all four implementation-instruction sections");
+    const diff = diffFor(draft({}, { proposedBody }), snap);
+    expect(diff.body).not.toBeNull();
+    expect(diff.body).toContain(proposedBody);
+    expect(diff.body).not.toContain("Ask: Fix the redirect.\n");
+    expect(diff.bodySkippedReason).toBeNull();
   });
 
   it("enriches a terse body with the four sections in the managed section, preserving the human text first", () => {
@@ -470,7 +476,6 @@ describe("computeMutationDiff", () => {
     for (const verifyForm of [
       "- Verify: run the login test and confirm the return URL is kept.",
       "## How to verify the change\n- Run the login test.",
-      "## Acceptance criteria\n- [ ] The login test passes and the return URL is kept.",
     ]) {
       const body = `${others}\n${verifyForm}`;
       const snap = snapshot({ issue: { ...snapshot().issue, body } });
@@ -478,6 +483,10 @@ describe("computeMutationDiff", () => {
       expect(diff.body, verifyForm).toBeNull();
       expect(diff.bodySkippedReason).toBe("the body already carries all four implementation-instruction sections");
     }
+    // Acceptance criteria state outcomes; they are not a Verify section.
+    const acceptanceBody = `${others}\n## Acceptance criteria\n- [ ] The login test passes and the return URL is kept.`;
+    const acceptanceSnap = snapshot({ issue: { ...snapshot().issue, body: acceptanceBody } });
+    expect(diffFor(draft({}, { proposedBody: "Notes." }), acceptanceSnap).body).not.toBeNull();
   });
 
   it("does not rewrite the managed section when it already holds the proposed content", () => {

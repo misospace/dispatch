@@ -132,18 +132,17 @@ export function shouldRewriteTitle(title: string): boolean {
 /**
  * Whether the body still needs enrichment. Length is not the test: a body
  * naming files and a change but missing any of the four signals still gets
- * the missing detail, and a complete body — human-written or already in the
- * Dispatch-managed section — stays unchanged on every later pass. A signal
- * counts only when its section is populated: a heading needs a non-empty
- * line before the next heading, and a label needs content after the colon
- * or a non-empty following line (until the next heading or label, or a
- * blank line after content). Acceptance criteria additionally need a list
- * item, so prose alone does not count as a check.
+ * the missing detail, and a complete body stays unchanged on every later
+ * pass. A signal counts only when its section is populated: a heading needs
+ * a non-empty line before the next heading, and a label needs content after
+ * the colon or a non-empty following line (until the next heading or label,
+ * or a blank line after content). The four signals are distinct: an
+ * Acceptance criteria section states outcomes, it does not substitute for a
+ * populated Verify section of checks and expected results.
  */
 const ENRICH_HEADING = /^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$/;
 const ENRICH_LABEL_LINE =
   /^\s*(?:\*\*|__)?([A-Za-z][A-Za-z0-9 /()'-]{0,60}?)\s*(?::\s*(?:\*\*|__)|(?:\*\*|__)\s*:|:)\s*(.*)$/;
-const ENRICH_LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s+(?!(?:\[[ xX]\]\s*$))(?:\[[ xX]\]\s+)?(.*\S)\s*$/;
 
 function enrichHeadingTitle(line: string): string | null {
   const match = ENRICH_HEADING.exec(line);
@@ -168,19 +167,19 @@ function isEnrichSignalLabel(line: string): boolean {
   return label !== null && ENRICH_SIGNAL_TITLES.some((title) => title.test(label.title));
 }
 
-function hasPopulatedEnrichSection(lines: string[], title: RegExp, requireListItem: boolean): boolean {
+function hasPopulatedEnrichSection(lines: string[], title: RegExp): boolean {
   for (let i = 0; i < lines.length; i++) {
     const heading = enrichHeadingTitle(lines[i]);
     if (heading !== null && title.test(heading)) {
       for (let j = i + 1; j < lines.length; j++) {
         if (enrichHeadingTitle(lines[j]) !== null || isEnrichSignalLabel(lines[j])) break;
-        if (lines[j].trim() && (!requireListItem || ENRICH_LIST_ITEM.test(lines[j]))) return true;
+        if (lines[j].trim()) return true;
       }
       continue;
     }
     const label = enrichLabel(lines[i]);
     if (label && title.test(label.title)) {
-      if (label.remainder.trim() && (!requireListItem || ENRICH_LIST_ITEM.test(label.remainder))) return true;
+      if (label.remainder.trim()) return true;
       let seenContent = false;
       for (let j = i + 1; j < lines.length; j++) {
         if (enrichHeadingTitle(lines[j]) !== null || enrichLabel(lines[j]) !== null) break;
@@ -189,7 +188,7 @@ function hasPopulatedEnrichSection(lines: string[], title: RegExp, requireListIt
           continue;
         }
         seenContent = true;
-        if (!requireListItem || ENRICH_LIST_ITEM.test(lines[j])) return true;
+        return true;
       }
     }
   }
@@ -200,11 +199,10 @@ export function shouldEnrichBody(body: string | null): boolean {
   if (body === null || body.trim().length === 0) return true;
   const lines = body.replace(/<!--[\s\S]*?-->/g, "").split(/\r?\n/);
   return !(
-    hasPopulatedEnrichSection(lines, /^ask\b/i, false) &&
-    hasPopulatedEnrichSection(lines, /^expected\s+files\b/i, false) &&
-    hasPopulatedEnrichSection(lines, /^build\b/i, false) &&
-    (hasPopulatedEnrichSection(lines, /^(?:how\s+to\s+)?verif(?:y|ication)\b/i, false) ||
-      hasPopulatedEnrichSection(lines, /^acceptance(?:\s+criteria)?\b/i, true))
+    hasPopulatedEnrichSection(lines, /^ask\b/i) &&
+    hasPopulatedEnrichSection(lines, /^expected\s+files\b/i) &&
+    hasPopulatedEnrichSection(lines, /^build\b/i) &&
+    hasPopulatedEnrichSection(lines, /^(?:how\s+to\s+)?verif(?:y|ication)\b/i)
   );
 }
 
@@ -553,7 +551,11 @@ export function computeMutationDiff(input: MutationDiffInput): GroomingMutationD
     const parsed = parseManagedBody(live.body);
     if (!parsed.ok) {
       bodySkippedReason = parsed.reason;
-    } else if (!shouldEnrichBody(live.body)) {
+    } else if (!shouldEnrichBody(parsed.human)) {
+      // Gate on the human-authored text only: the managed section was
+      // derived from an earlier version of that text, so counting it would
+      // freeze a stale enrichment in place after a human edit. A proposed
+      // enrichment that matches the managed section still no-ops below.
       bodySkippedReason = "the body already carries all four implementation-instruction sections";
     } else {
       // A marker the model wrote into its enrichment is stripped before it
