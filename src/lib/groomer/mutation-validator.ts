@@ -25,7 +25,7 @@ import {
   type ExplorationToolCallLike,
   type NegativeSearchRecheckProbe,
 } from "./freshness";
-import { evaluateReadiness, type ChildBrief, type GroomingPlan } from "./plan";
+import { evaluateChildBriefReadiness, evaluateReadiness, type ChildBrief, type GroomingPlan } from "./plan";
 import type { EvidenceCatalog } from "./plan-evidence";
 import { evaluateCloseGrounding, reopenRegressionReasons } from "./close-grounding";
 import { errorMessage } from "./sanitize";
@@ -596,6 +596,8 @@ export function evaluateDecompositionPolicy(plan: GroomingPlan): string[] {
     if (gaps.length > 0) {
       reasons.push(`child brief[${i}] is not a complete bounded implementation brief (missing: ${gaps.join(", ")})`);
     }
+    // Apply-time re-check of the child readiness validateGroomingPlan enforces.
+    reasons.push(...evaluateChildBriefReadiness(brief, i));
   });
   return reasons;
 }

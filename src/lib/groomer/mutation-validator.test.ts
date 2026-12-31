@@ -86,6 +86,8 @@ function readyDraft(): GroomingPlanDraft {
       dependencies: [],
       acceptanceCriteria: [{ criterion: "reset-then-login test passes", verification: "automated_test" }],
       tests: [],
+      setupStatus: "not_needed",
+      steps: [{ kind: "verify", text: "Inspect the redirect", manual: true, proves: "the saved return URL is honoured" }],
     },
     mutations: { labelsToAdd: [], labelsToRemove: [], proposedTitle: null, proposedBody: null, githubComment: null, close: null },
     decomposition: { required: false, reason: null, childBriefs: [] },
@@ -139,6 +141,8 @@ function decomposeDraft(): GroomingPlanDraft {
           dependencies: ["child B: the migration"],
           acceptanceCriteria: ["A works"],
           tests: ["reset-then-login test"],
+          setupStatus: "not_needed",
+          steps: [{ kind: "verify", text: "Inspect child A", manual: true, proves: "A works" }],
         },
       ],
     },
@@ -726,6 +730,13 @@ describe("evaluateDecompositionPolicy", () => {
   it("does not treat empty dependencies as a gap", () => {
     const forged = withChildBrief(plan, { dependencies: [] });
     expect(evaluateDecompositionPolicy(forged)).toEqual([]);
+  });
+
+  it("refuses a forged child with no setupStatus or qualifying verify step", () => {
+    const forged = withChildBrief(plan, { setupStatus: undefined, steps: undefined });
+    expect(evaluateDecompositionPolicy(forged)).toContain(
+      "decomposition.childBriefs[0].setupStatus: a ready brief must declare setupStatus (\"needed\", \"not_needed\" or \"unknown\")",
+    );
   });
 
   it("treats whitespace-only entries as absent", () => {

@@ -243,15 +243,65 @@ export function evidencePath(identifier: string): string {
   return repo.split(":")[0] ?? "";
 }
 
-/** Sources the catalog saw this run, as evidence identifiers and bare paths (#1992). */
+/** Only pinned repository sources: the ids and bare paths a step may cite. */
 export function catalogConfirmedSources(catalog: EvidenceCatalog): Set<string> {
   const sources = new Set<string>();
   for (const entry of catalog.entries) {
+    if (entry.subject !== "repository" || !entry.pinned) continue;
     sources.add(entry.id);
     const path = evidencePath(entry.id);
     if (path) sources.add(path);
   }
   return sources;
+}
+
+export interface StepGroundingIndex {
+  /** `repo:<path>` ids and bare paths of repository entries read at the pinned head. */
+  pinnedPaths: Set<string>;
+  /** Path to the pinned-content segments read at the pinned head. */
+  pinnedFiles: Map<string, string[]>;
+}
+
+export function buildStepGrounding(catalog: EvidenceCatalog): StepGroundingIndex {
+  return {
+    pinnedPaths: catalogConfirmedSources(catalog),
+    pinnedFiles: new Map(catalog.grounding.pinnedContent.files),
+  };
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Whether an evidence identifier is confirmed against pinned repository
+ * content: the path must be pinned, and a `:<suffix>` must be present in the
+ * pinned file's content (`package.json:scripts.<name>` needs the script key,
+ * `.env.example:<VAR>` needs the variable token). Fail closed without content.
+ */
+export function stepEvidenceConfirmed(index: StepGroundingIndex, identifier: string): boolean {
+  const trimmed = identifier.trim();
+  if (!trimmed) return false;
+  const bare = trimmed.startsWith("repo:") ? trimmed.slice("repo:".length) : trimmed;
+  const colon = bare.indexOf(":");
+  const path = colon === -1 ? bare : bare.slice(0, colon);
+  const suffix = colon === -1 ? "" : bare.slice(colon + 1);
+  if (!path || !index.pinnedPaths.has(path) || !index.pinnedPaths.has(`repo:${path}`)) return false;
+  if (!suffix) return true;
+  const segments = index.pinnedFiles.get(path);
+  if (!segments || segments.length === 0) return false;
+  if (path.split("/").pop() === "package.json" && suffix.startsWith("scripts.")) {
+    const name = suffix.slice("scripts.".length);
+    if (!name) return false;
+    const pattern = new RegExp(`"${escapeRegExp(name)}"\\s*:`);
+    return segments.some((segment) => pattern.test(segment));
+  }
+  if (path.endsWith(".env.example")) {
+    const token = new RegExp(`(^|[^A-Za-z0-9_])${escapeRegExp(suffix)}([^A-Za-z0-9_]|$)`);
+    return segments.some((segment) => token.test(segment));
+  }
+  const needle = suffix.toLowerCase();
+  return segments.some((segment) => segment.toLowerCase().includes(needle));
 }
 
 /**

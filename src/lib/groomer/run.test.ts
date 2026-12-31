@@ -213,6 +213,8 @@ const mockOutput: GroomingPlanDraft = {
     dependencies: [],
     acceptanceCriteria: [{ criterion: "reset-then-login test passes", verification: "automated_test" }],
     tests: ["login after reset"],
+    setupStatus: "not_needed",
+    steps: [{ kind: "verify", text: "Inspect the redirect", manual: true, proves: "the saved return URL is honoured" }],
   },
   mutations: {
     labelsToAdd: [],
@@ -5064,6 +5066,8 @@ Investigate session handling in auth module.`;
         dependencies: [],
         acceptanceCriteria: [`Child ${n} works end to end`],
         tests: [`Child ${n} is covered by an automated test`],
+        setupStatus: "not_needed" as const,
+        steps: [{ kind: "verify" as const, text: `Inspect child ${n}`, manual: true, proves: `Child ${n} works end to end` }],
       });
 
       /** A non-ready (backlog) verdict that splits the issue into `count` bounded children. */

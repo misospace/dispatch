@@ -62,6 +62,8 @@ export function brief(o: BriefOptions): ImplementationBrief {
       ([criterion, verification]) => ({ criterion, verification }),
     ),
     tests: o.tests ?? [],
+    setupStatus: "not_needed",
+    steps: [{ kind: "verify", text: "Run the acceptance criteria by hand", manual: true, proves: (o.criteria ?? [["a regression test covers the fix", "automated_test"]])[0][0] }],
   };
 }
 
@@ -165,5 +167,7 @@ export function children(titles: string[]): ChildBrief[] {
     dependencies: [],
     acceptanceCriteria: [`${title} works end to end`],
     tests: [`${title} is covered by an automated test`],
+    setupStatus: "not_needed",
+    steps: [{ kind: "verify", text: `Verify ${title} by hand`, manual: true, proves: `${title} works end to end` }],
   }));
 }

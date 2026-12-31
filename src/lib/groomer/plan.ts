@@ -33,7 +33,7 @@ import type {
   EvidenceSubject,
   GroomingPlanEvidenceBinding,
 } from "./plan-evidence";
-import { ISSUE_EVIDENCE_ID } from "./plan-evidence";
+import { ISSUE_EVIDENCE_ID, stepEvidenceConfirmed, type StepGroundingIndex } from "./plan-evidence";
 import { evaluateCloseGrounding } from "./close-grounding";
 import type { GroomerOutput } from "./schema";
 import { isObj, type Obj } from "@/lib/json-guards";
@@ -70,6 +70,8 @@ export const RELATION_VALUES = ["duplicate_of", "superseded_by", "related"] as c
 export const RELEASE_SIGNAL_KIND_VALUES = ["feature", "fix", "architecture", "internal"] as const;
 export const RELEASE_SIGNAL_SIGNIFICANCE_VALUES = ["routine", "notable", "major"] as const;
 export const PLAN_STEP_KIND_VALUES = ["setup", "verify"] as const;
+export const PLAN_STEP_ORIGIN_VALUES = ["found", "run"] as const;
+export const SETUP_STATUS_VALUES = ["needed", "not_needed", "unknown"] as const;
 
 export type Actionability = (typeof ACTIONABILITY_VALUES)[number];
 export type Confidence = (typeof CONFIDENCE_VALUES)[number];
@@ -83,6 +85,8 @@ export type RelatedWorkRelation = (typeof RELATION_VALUES)[number];
 export type ReleaseSignalKind = (typeof RELEASE_SIGNAL_KIND_VALUES)[number];
 export type ReleaseSignalSignificance = (typeof RELEASE_SIGNAL_SIGNIFICANCE_VALUES)[number];
 export type PlanStepKind = (typeof PLAN_STEP_KIND_VALUES)[number];
+export type PlanStepOrigin = (typeof PLAN_STEP_ORIGIN_VALUES)[number];
+export type SetupStatus = (typeof SETUP_STATUS_VALUES)[number];
 
 /**
  * Labels the plan may add or remove directly. Status is not here: it is
@@ -153,10 +157,24 @@ export interface GroomingVerdict {
   infoGap?: InfoGap | null;
 }
 
-/** One advisory setup/verify step (#1992); evidence names repository sources, never URLs. */
+/**
+ * One setup/verify step (#1992). `text` is the description/procedure summary;
+ * `command`/`cwd` are the literal command and its relative working directory
+ * when the step is command-backed; `origin` is "found" when the command was
+ * found in a read source (the groomer never executes issue text) and "run"
+ * only when it was actually executed; `proves` is the behavior the step
+ * proves; `manual` marks a non-command procedure whose expected result is
+ * in `proves`. Absent/null new fields parse as absent, so pre-#1992 steps
+ * (kind/text/evidence only) still parse.
+ */
 export interface PlanStep {
   kind: PlanStepKind;
   text: string;
+  command?: string | null;
+  cwd?: string | null;
+  origin?: PlanStepOrigin;
+  proves?: string | null;
+  manual?: boolean;
   evidence?: string[];
 }
 
@@ -172,9 +190,11 @@ export interface ImplementationBrief {
   outOfScope: string[];
   /** Descriptive only: Dispatch's `depends on #N` gate owns claimability. */
   dependencies: Array<{ ref: string; state: DependencyState; evidenceRef: string | null }>;
-  acceptanceCriteria: Array<{ criterion: string; verification: Verification }>;
+  acceptanceCriteria: Array<{ criterion: string; verification: Verification; command?: string | null; cwd?: string | null }>;
   tests: string[];
-  /** Advisory setup/verify steps; omitted (undefined) when the plan names none. */
+  /** Whether setup is needed, not needed, or unknown; absent on pre-#1992 briefs. */
+  setupStatus?: SetupStatus;
+  /** Setup/verify steps; omitted (undefined) when the plan names none. */
   steps?: PlanStep[];
 }
 
@@ -235,7 +255,9 @@ export interface ChildBrief {
   dependencies: string[];
   acceptanceCriteria: string[];
   tests: string[];
-  /** Advisory setup/verify steps; when omitted, a child inherits the parent brief's steps. */
+  /** Whether setup is needed, not needed, or unknown; absent on pre-#1992 briefs. */
+  setupStatus?: SetupStatus;
+  /** Setup/verify steps; when omitted, a child inherits the parent brief's steps for rendering only. */
   steps?: PlanStep[];
 }
 
@@ -248,40 +270,53 @@ export interface GroomingDecomposition {
 export const SETUP_VERIFICATION_UNAVAILABLE_NOTE =
   "Setup/verification evidence unavailable — confirm from repository docs before starting.";
 
+export type StepGrounding = StepGroundingIndex | ReadonlySet<string>;
+
+function isGroundingIndex(grounding: StepGrounding): grounding is StepGroundingIndex {
+  return typeof grounding === "object" && grounding !== null && "pinnedPaths" in grounding && "pinnedFiles" in grounding;
+}
+
 /**
- * Ungrounded: no non-empty evidence entry, or — when confirmedSources is
- * given (the catalog's sources at apply time) — none naming a source the run
- * actually saw. Advisory only; never invalidates a plan.
+ * Ungrounded: no non-empty evidence entry, or — when grounding is given —
+ * none confirmed against it. A Set keeps the legacy path-matching behavior
+ * (back-compat); a StepGroundingIndex confirms each entry against pinned
+ * repository content. Advisory only; never invalidates a plan.
  */
-export function isUngroundedStep(step: PlanStep, confirmedSources?: ReadonlySet<string>): boolean {
+export function isUngroundedStep(step: PlanStep, grounding?: StepGrounding): boolean {
   const entries = (step.evidence ?? []).filter((entry) => typeof entry === "string" && entry.trim().length > 0);
   if (entries.length === 0) return true;
-  if (!confirmedSources) return false;
+  if (!grounding) return false;
+  if (isGroundingIndex(grounding)) return !entries.some((entry) => stepEvidenceConfirmed(grounding, entry));
   return !entries.some((entry) => {
     const trimmed = entry.trim();
     const bare = trimmed.startsWith("repo:") ? trimmed.slice("repo:".length) : trimmed;
-    return confirmedSources.has(trimmed) || confirmedSources.has(bare.split(":")[0] ?? "");
+    return grounding.has(trimmed) || grounding.has(bare.split(":")[0] ?? "");
   });
 }
 
-export function formatPlanStep(step: PlanStep, index: number, confirmedSources?: ReadonlySet<string>): string {
-  const marker = isUngroundedStep(step, confirmedSources)
+export function formatPlanStep(step: PlanStep, index: number, grounding?: StepGrounding): string {
+  const marker = isUngroundedStep(step, grounding)
     ? "(evidence not confirmed)"
     : `(evidence: ${step.evidence!.map((entry) => entry.trim()).filter(Boolean).join(", ")})`;
-  return `${index + 1}. ${step.text} ${marker}`;
+  let line = `${index + 1}. ${step.text}`;
+  if (step.command) line += ` — ${step.command}${step.cwd ? ` (in ${step.cwd})` : ""}`;
+  if (step.manual) line += " — manual procedure";
+  if (step.proves) line += ` (proves: ${step.proves})`;
+  if (step.origin) line += step.origin === "found" ? " [found in source]" : " [run]";
+  return `${line} ${marker}`;
 }
 
 /** Ordered Setup/Verification sections for a step list; empty when there are no steps. */
 export function setupVerificationSections(
   steps: readonly PlanStep[] | undefined,
-  confirmedSources?: ReadonlySet<string>,
+  grounding?: StepGrounding,
 ): Array<{ heading: string; lines: string[] }> {
   if (!steps || steps.length === 0) return [];
   const sections: Array<{ heading: string; lines: string[] }> = [];
   for (const kind of PLAN_STEP_KIND_VALUES) {
     const filtered = steps.filter((step) => step.kind === kind);
     if (filtered.length > 0) {
-      sections.push({ heading: kind === "setup" ? "Setup" : "Verification", lines: filtered.map((step, i) => formatPlanStep(step, i, confirmedSources)) });
+      sections.push({ heading: kind === "setup" ? "Setup" : "Verification", lines: filtered.map((step, i) => formatPlanStep(step, i, grounding)) });
     }
   }
   return sections;
@@ -522,6 +557,33 @@ class Reader {
   }
 }
 
+/** Optional enum: absent/null is undefined; an out-of-vocabulary value is a reader error. */
+function optionalEnum<T extends string>(value: unknown, path: string, allowed: readonly T[], r: Reader): T | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === "string" && (allowed as readonly string[]).includes(value)) return value as T;
+  r.error(path, `must be one of ${allowed.join("|")}, got ${JSON.stringify(value)}`);
+  return undefined;
+}
+
+/** Optional boolean: absent/null is undefined; a non-boolean is a reader error. */
+function optionalBoolean(value: unknown, path: string, r: Reader): boolean | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === "boolean") return value;
+  r.error(path, "must be a boolean or null");
+  return undefined;
+}
+
+/** Relative working directory: non-empty, no absolute path, no `..` escape. */
+function parseCwd(value: unknown, path: string, r: Reader): string | undefined {
+  const cwd = r.optionalText(value, path, PLAN_LIMITS.shortText);
+  if (cwd === null) return undefined;
+  if (cwd.startsWith("/") || /^[A-Za-z]:[\\/]/.test(cwd) || cwd.split("/").some((segment) => segment === ".." || segment === "")) {
+    r.error(path, "must be a non-empty relative path without absolute or \"..\" segments");
+    return undefined;
+  }
+  return cwd;
+}
+
 function parseDraft(data: Obj, r: Reader): GroomingPlanDraft {
   const L = PLAN_LIMITS;
 
@@ -556,6 +618,7 @@ function parseDraft(data: Obj, r: Reader): GroomingPlanDraft {
     const b = r.object(data.implementationBrief, "implementationBrief");
     const vcb = r.object(b.verifiedCurrentBehavior, "implementationBrief.verifiedCurrentBehavior");
     const steps = parsePlanSteps(b.steps, "implementationBrief.steps", r);
+    const setupStatus = optionalEnum(b.setupStatus, "implementationBrief.setupStatus", SETUP_STATUS_VALUES, r);
     implementationBrief = {
       problem: r.text(b.problem, "implementationBrief.problem", L.text),
       verifiedCurrentBehavior: {
@@ -593,12 +656,17 @@ function parseDraft(data: Obj, r: Reader): GroomingPlanDraft {
         .map((item, i) => {
           const path = `implementationBrief.acceptanceCriteria[${i}]`;
           const a = r.object(item, path);
+          const command = r.optionalText(a.command, `${path}.command`, L.shortText);
+          const cwd = parseCwd(a.cwd, `${path}.cwd`, r);
           return {
             criterion: r.text(a.criterion, `${path}.criterion`, L.shortText),
             verification: r.enumValue(a.verification, `${path}.verification`, VERIFICATION_VALUES, "subjective"),
+            ...(command !== null ? { command } : {}),
+            ...(cwd !== undefined ? { cwd } : {}),
           };
         }),
       tests: r.textList(b.tests, "implementationBrief.tests", L.listItems, L.shortText),
+      ...(setupStatus !== undefined ? { setupStatus } : {}),
       ...(steps ? { steps } : {}),
     };
   }
@@ -641,6 +709,7 @@ function parseDraft(data: Obj, r: Reader): GroomingPlanDraft {
         const path = `decomposition.childBriefs[${i}]`;
         const c = r.object(item, path);
         const steps = parsePlanSteps(c.steps, `${path}.steps`, r);
+        const setupStatus = optionalEnum(c.setupStatus, `${path}.setupStatus`, SETUP_STATUS_VALUES, r);
         return {
           title: r.text(c.title, `${path}.title`, L.titleMax, L.titleMin),
           problem: r.text(c.problem, `${path}.problem`, L.text),
@@ -652,6 +721,7 @@ function parseDraft(data: Obj, r: Reader): GroomingPlanDraft {
           dependencies: r.textList(c.dependencies, `${path}.dependencies`, L.listItems, L.shortText),
           acceptanceCriteria: r.textList(c.acceptanceCriteria, `${path}.acceptanceCriteria`, L.childCriteria, L.shortText),
           tests: r.textList(c.tests, `${path}.tests`, L.listItems, L.shortText),
+          ...(setupStatus !== undefined ? { setupStatus } : {}),
           ...(steps ? { steps } : {}),
         };
       }),
@@ -672,10 +742,12 @@ function parseDraft(data: Obj, r: Reader): GroomingPlanDraft {
 }
 
 /**
- * Advisory setup/verify steps (#1992): absent/null/empty is undefined, so
+ * Setup/verify steps (#1992): absent/null/empty is undefined, so
  * "unspecified" and "none" share one shape and child fallback works. A bad
  * kind, empty text or non-string evidence is a reader error (the plan is
  * rejected); a step with no evidence is kept and flagged at render time.
+ * New fields are optional: absent/null parses as absent, so old step shapes
+ * still parse (readiness, not parsing, requires the enriched fields).
  */
 function parsePlanSteps(value: unknown, path: string, r: Reader): PlanStep[] | undefined {
   if (value === undefined || value === null) return undefined;
@@ -690,9 +762,20 @@ function parsePlanSteps(value: unknown, path: string, r: Reader): PlanStep[] | u
     const stepPath = `${path}[${i}]`;
     const s = r.object(item, stepPath);
     const evidence = s.evidence === undefined || s.evidence === null ? undefined : parseStepEvidence(s.evidence, `${stepPath}.evidence`, r);
+    const command = r.optionalText(s.command, `${stepPath}.command`, PLAN_LIMITS.shortText);
+    const cwd = parseCwd(s.cwd, `${stepPath}.cwd`, r);
+    const origin = optionalEnum(s.origin, `${stepPath}.origin`, PLAN_STEP_ORIGIN_VALUES, r);
+    const proves = r.optionalText(s.proves, `${stepPath}.proves`, PLAN_LIMITS.shortText);
+    const manual = optionalBoolean(s.manual, `${stepPath}.manual`, r);
+    if (manual === true && command !== null) r.error(`${stepPath}.command`, "a manual step must not carry a command");
     return {
       kind: r.enumValue(s.kind, `${stepPath}.kind`, PLAN_STEP_KIND_VALUES, "setup"),
       text: r.text(s.text, `${stepPath}.text`, PLAN_LIMITS.shortText),
+      ...(command !== null ? { command } : {}),
+      ...(cwd !== undefined ? { cwd } : {}),
+      ...(origin !== undefined ? { origin } : {}),
+      ...(proves !== null ? { proves } : {}),
+      ...(manual !== undefined ? { manual } : {}),
       ...(evidence !== undefined ? { evidence } : {}),
     };
   });
@@ -810,6 +893,68 @@ function explicitEscalationLane(): LaneConfig | undefined {
   return getClaimableLanes().find((lane) => lane.role === "escalation");
 }
 
+const GENERIC_COMMANDS = new Set([
+  "tests pass", "run tests", "run the tests", "run all tests", "all tests pass",
+  "tests passing", "passing tests", "run test", "run the test", "test passes",
+  "tests", "test", "verify tests pass", "run unit tests", "run the unit tests",
+]);
+
+/** Bare phrases that describe testing without naming a literal command. */
+export function isGenericCommand(command: string): boolean {
+  const normalized = command.trim().toLowerCase().replace(/[.!]+$/, "");
+  return GENERIC_COMMANDS.has(normalized);
+}
+
+function stepHasEvidence(step: PlanStep): boolean {
+  return (step.evidence ?? []).some((entry) => entry.trim().length > 0);
+}
+
+/** A verify step qualifies only as command-backed (command+proves+origin) or manual (proves, no command). */
+function verifyStepReasons(step: PlanStep, at: string): string[] {
+  const reasons: string[] = [];
+  if (step.manual) {
+    if (step.command) reasons.push(`${at}.command: a manual step must not carry a command`);
+    if (!step.proves) reasons.push(`${at}.proves: a manual verify step must state the expected result (proves)`);
+    return reasons;
+  }
+  if (!step.command) reasons.push(`${at}.command: a verify step must carry a literal command or be manual with proves`);
+  else if (isGenericCommand(step.command)) reasons.push(`${at}.command: "${step.command}" is generic, not a literal command`);
+  if (!step.proves) reasons.push(`${at}.proves: a command-backed verify step must state the behavior it proves (proves)`);
+  if (!step.origin) reasons.push(`${at}.origin: a command-backed verify step must declare origin ("found" or "run")`);
+  return reasons;
+}
+
+/** Shared step checks for a ready implementation brief and a required child. */
+function stepReadinessReasons(
+  brief: { setupStatus?: SetupStatus; steps?: PlanStep[] },
+  prefix: string,
+): string[] {
+  const reasons: string[] = [];
+  const steps = brief.steps ?? [];
+  if (!brief.setupStatus) reasons.push(`${prefix}.setupStatus: a ready brief must declare setupStatus ("needed", "not_needed" or "unknown")`);
+  else if (brief.setupStatus === "needed" && !steps.some((step) => step.kind === "setup")) {
+    reasons.push(`${prefix}.steps: setupStatus "needed" requires at least one setup step`);
+  } else if (brief.setupStatus !== "needed" && steps.some((step) => step.kind === "setup")) {
+    reasons.push(`${prefix}.steps: setupStatus "${brief.setupStatus}" forbids setup steps`);
+  }
+  steps.forEach((step, i) => {
+    const at = `${prefix}.steps[${i}]`;
+    if (step.command && !step.origin) reasons.push(`${at}.origin: a step carrying a command must declare origin ("found" or "run")`);
+    if (step.origin === "run" && !stepHasEvidence(step)) reasons.push(`${at}.evidence: a "run" step must cite evidence`);
+    if (step.kind === "verify") reasons.push(...verifyStepReasons(step, at));
+  });
+  if (!steps.some((step) => step.kind === "verify")) {
+    reasons.push(`${prefix}.steps: at least one verify step is required (command-backed with command, proves and origin, or manual with proves)`);
+  }
+  return reasons;
+}
+
+/** Readiness for one child of a required decomposition; empty means the child is ready. */
+export function evaluateChildBriefReadiness(brief: ChildBrief, index?: number): string[] {
+  const prefix = index === undefined ? "decomposition.childBriefs[?]" : `decomposition.childBriefs[${index}]`;
+  return stepReadinessReasons(brief, prefix);
+}
+
 // ─── Readiness invariant ──────────────────────────────────────────────────────
 
 /**
@@ -900,7 +1045,15 @@ export function evaluateReadiness(draft: GroomingPlanDraft, catalog: EvidenceCat
         if (a.verification === "subjective") {
           reasons.push(`implementationBrief.acceptanceCriteria[${i}] is not deterministic (verification: subjective)`);
         }
+        if (a.verification === "command") {
+          if (!a.command) {
+            reasons.push(`implementationBrief.acceptanceCriteria[${i}].command: a command verification must carry a literal command`);
+          } else if (isGenericCommand(a.command)) {
+            reasons.push(`implementationBrief.acceptanceCriteria[${i}].command: "${a.command}" is generic, not a literal command`);
+          }
+        }
       });
+      reasons.push(...stepReadinessReasons(brief, "implementationBrief"));
     }
   }
 
@@ -1071,9 +1224,13 @@ export function validateGroomingPlan(data: unknown, context: GroomingPlanValidat
     }
   }
 
-  // Decomposition: required means children are described.
+  // Decomposition: required means children are described, and each child
+  // carries its own setupStatus/steps readiness (no parent inheritance).
   if (draft.decomposition.required && draft.decomposition.childBriefs.length === 0) {
     errors.push("decomposition.childBriefs: required decomposition must describe at least one child");
+  }
+  if (draft.decomposition.required) {
+    draft.decomposition.childBriefs.forEach((child, i) => errors.push(...evaluateChildBriefReadiness(child, i)));
   }
 
   if (errors.length > 0) return { valid: false, errors, resolutions };

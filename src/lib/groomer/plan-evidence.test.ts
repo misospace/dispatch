@@ -2,11 +2,14 @@ import { describe, expect, it } from "vitest";
 import type { GroomingEvidenceSnapshot } from "./evidence-snapshot";
 import {
   buildEvidenceCatalog,
+  buildStepGrounding,
   catalogConfirmedSources,
   catalogIds,
   renderEvidenceCatalog,
+  stepEvidenceConfirmed,
   typedVerdictDependencyKeys,
 } from "./plan-evidence";
+import { collectPinnedReadContent } from "./close-grounding";
 import { isUngroundedStep } from "./plan";
 import { MAX_BASELINE_DEPENDENCIES } from "./freshness";
 import type { GroomingPlan } from "./plan";
@@ -96,22 +99,52 @@ describe("renderEvidenceCatalog", () => {
 });
 
 describe("setup/verify grounding (#1992)", () => {
-  const confirmed = catalogConfirmedSources(
-    buildEvidenceCatalog({
-      ...base,
-      sources: [
-        { path: "package.json", provenance: "repository", via: "read", ref: "abc123def4567890" },
-        { path: ".github/workflows/ci.yml", provenance: "repository", via: "read", ref: "abc123def4567890" },
-      ],
-    }),
-  );
+  const pinnedSnap: GroomingEvidenceSnapshot = {
+    ...base,
+    sources: [
+      { path: "package.json", provenance: "repository", via: "read", ref: "abc123def4567890" },
+      { path: ".github/workflows/ci.yml", provenance: "repository", via: "read", ref: "abc123def4567890" },
+      { path: ".env.example", provenance: "repository", via: "read", ref: "abc123def4567890" },
+      { path: "README.md", provenance: "repository", via: "surfaced", ref: null },
+    ],
+  };
+  const pinnedContent = collectPinnedReadContent("abc123def4567890", [
+    { path: "package.json", ref: "abc123def4567890", content: '{"scripts": {"test": "vitest run", "check": "tsc --noEmit"}}' },
+    { path: ".github/workflows/ci.yml", ref: "abc123def4567890", content: "name: CI\non: push" },
+    { path: ".env.example", ref: "abc123def4567890", content: "DISPATCH_URL=https://example.test" },
+  ]);
+  const groundedCatalog = buildEvidenceCatalog(pinnedSnap, pinnedContent);
+  const index = buildStepGrounding(groundedCatalog);
 
-  it("grounds identifiers naming a catalog source, flags others and empty evidence", () => {
-    expect(isUngroundedStep({ kind: "setup", text: "npm test", evidence: ["package.json:scripts.test"] }, confirmed)).toBe(false);
-    expect(isUngroundedStep({ kind: "verify", text: "CI passes", evidence: ["repo:.github/workflows/ci.yml"] }, confirmed)).toBe(false);
-    expect(isUngroundedStep({ kind: "setup", text: "npm test", evidence: ["README.md"] }, confirmed)).toBe(true);
-    expect(isUngroundedStep({ kind: "setup", text: "npm test" }, confirmed)).toBe(true);
-    expect(isUngroundedStep({ kind: "setup", text: "npm test", evidence: [] }, confirmed)).toBe(true);
+  it("confirms only pinned repository paths, never issue/comment/surfaced entries", () => {
+    expect(catalogConfirmedSources(groundedCatalog)).toEqual(new Set(["repo:package.json", "package.json", "repo:.github/workflows/ci.yml", ".github/workflows/ci.yml", "repo:.env.example", ".env.example"]));
+    expect(stepEvidenceConfirmed(index, "package.json:scripts.test")).toBe(true);
+    expect(stepEvidenceConfirmed(index, "package.json:scripts.check")).toBe(true);
+    expect(stepEvidenceConfirmed(index, "repo:package.json:scripts.missing")).toBe(false);
+    expect(stepEvidenceConfirmed(index, "README.md")).toBe(false);
+    expect(stepEvidenceConfirmed(index, "issue")).toBe(false);
+    expect(stepEvidenceConfirmed(index, "comment:1")).toBe(false);
+    expect(stepEvidenceConfirmed(index, "repo:.github/workflows/ci.yml")).toBe(true);
+    expect(stepEvidenceConfirmed(index, ".env.example:DISPATCH_URL")).toBe(true);
+    expect(stepEvidenceConfirmed(index, ".env.example:UNSET_VAR")).toBe(false);
+    expect(stepEvidenceConfirmed(index, ".github/workflows/ci.yml:CI")).toBe(true);
+    expect(stepEvidenceConfirmed(index, ".github/workflows/ci.yml:nope")).toBe(false);
+  });
+
+  it("fails closed on a suffixed identifier with no pinned content", () => {
+    const noContent = buildStepGrounding(buildEvidenceCatalog(pinnedSnap));
+    expect(stepEvidenceConfirmed(noContent, "package.json:scripts.test")).toBe(false);
+    expect(stepEvidenceConfirmed(noContent, "package.json")).toBe(true);
+  });
+
+  it("grounds steps through the index, flags others and empty evidence", () => {
+    expect(isUngroundedStep({ kind: "setup", text: "npm test", evidence: ["package.json:scripts.test"] }, index)).toBe(false);
+    expect(isUngroundedStep({ kind: "setup", text: "npm test", evidence: ["package.json:scripts.missing"] }, index)).toBe(true);
+    expect(isUngroundedStep({ kind: "verify", text: "CI passes", evidence: ["repo:.github/workflows/ci.yml"] }, index)).toBe(false);
+    expect(isUngroundedStep({ kind: "setup", text: "npm test" }, index)).toBe(true);
+    expect(isUngroundedStep({ kind: "setup", text: "npm test", evidence: [] }, index)).toBe(true);
+    // Legacy Set form keeps path matching.
+    expect(isUngroundedStep({ kind: "setup", text: "npm test", evidence: ["package.json:scripts.test"] }, new Set(["package.json"]))).toBe(false);
   });
 });
 

@@ -33,8 +33,8 @@ import { getBacklogLane } from "@/lib/lane-config";
 import { isUniqueViolation } from "@/lib/prisma-errors";
 import { isAutomationAuthor } from "./context";
 import { errorMessage, neutralizeMentions } from "./sanitize";
-import { inFlightStatus, toGroomerOutput, type ChildBrief, type GroomingPlan, type PlanStep, type ReleaseSignal } from "./plan";
-import { catalogConfirmedSources, type EvidenceCatalog } from "./plan-evidence";
+import { inFlightStatus, toGroomerOutput, type ChildBrief, type GroomingPlan, type PlanStep, type ReleaseSignal, type StepGrounding } from "./plan";
+import { buildStepGrounding, type EvidenceCatalog } from "./plan-evidence";
 import type { GroomerOutput } from "./schema";
 import {
   evaluateClosePolicy,
@@ -296,8 +296,8 @@ export interface DecompositionIntent {
   reason: string | null;
   /** Parent implementation brief's steps, inherited by children that name none (#1992). */
   parentSteps?: PlanStep[];
-  /** Catalog sources seen this run, for grounding step evidence (#1992). */
-  confirmedSources?: ReadonlySet<string>;
+  /** Pinned grounding for step evidence (#1992). */
+  confirmedSources?: StepGrounding;
 }
 
 export interface GroomingMutationDiff {
@@ -432,7 +432,7 @@ export function computeMutationDiff(input: MutationDiffInput): GroomingMutationD
   // close or ready policy did.
   let children: DecompositionIntent | null =
     plan.decomposition.required && plan.decomposition.childBriefs.length > 0
-      ? { briefs: plan.decomposition.childBriefs, reason: plan.decomposition.reason, parentSteps: plan.implementationBrief?.steps, confirmedSources: catalogConfirmedSources(catalog) }
+      ? { briefs: plan.decomposition.childBriefs, reason: plan.decomposition.reason, parentSteps: plan.implementationBrief?.steps, confirmedSources: buildStepGrounding(catalog) }
       : null;
   if (children) {
     const reasons = evaluateDecompositionPolicy(plan);

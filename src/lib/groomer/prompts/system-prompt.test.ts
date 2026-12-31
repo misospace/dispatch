@@ -180,6 +180,16 @@ describe("buildGroomerSystemPrompt", () => {
       expect(prompt).toContain("inherits the parent brief's steps");
     });
 
+    it("requires setupStatus, literal commands, proves and found-only origin", () => {
+      const prompt = buildGroomerSystemPrompt(baseParams);
+      expect(prompt).toContain('"setupStatus": "needed|not_needed|unknown"');
+      expect(prompt).toContain('origin: "found"');
+      expect(prompt).toContain("never executes commands");
+      expect(prompt).toContain("`manual: true`");
+      expect(prompt).toContain("readiness does not inherit");
+      expect(prompt).toContain('never a generic phrase like "tests pass"');
+    });
+
     it("lets unknowns be recorded instead of guessed", () => {
       const prompt = buildGroomerSystemPrompt(baseParams);
       expect(prompt).toContain("Unknown is an answer.");

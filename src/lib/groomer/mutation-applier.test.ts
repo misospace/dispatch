@@ -104,6 +104,8 @@ function draft(patch: Partial<GroomingPlanDraft["verdict"]> = {}, mutations: Par
       dependencies: [],
       acceptanceCriteria: [{ criterion: "test passes", verification: "automated_test" }],
       tests: [],
+      setupStatus: "not_needed",
+      steps: [{ kind: "verify", text: "Inspect the redirect", manual: true, proves: "the saved return URL is honoured" }],
     },
     mutations: {
       labelsToAdd: ["type/bug"],
@@ -174,6 +176,8 @@ function decomposeDraft(count = 2): GroomingPlanDraft {
           dependencies: [],
           acceptanceCriteria: [`Child ${l} works`],
           tests: [`Child ${l} is covered by an automated test`],
+          setupStatus: "not_needed" as const,
+          steps: [{ kind: "verify" as const, text: `Inspect child ${l}`, manual: true, proves: `Child ${l} works` }],
         };
       }),
     },

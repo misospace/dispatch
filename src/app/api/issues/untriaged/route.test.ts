@@ -28,6 +28,7 @@ vi.mock("@/lib/prisma", () => ({
 
 vi.mock("@/types", () => ({
   STATUS_LABELS,
+  PRIORITY_LABELS: ["priority/p0", "priority/p1", "priority/p2", "priority/p3"],
   AGENT_PREFIX: "agent/",
   OWNER_PREFIX: "owner/",
   isAgentLabel: (label: string) => label.startsWith("agent/"),

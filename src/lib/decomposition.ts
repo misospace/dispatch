@@ -14,6 +14,7 @@ import {
   setupVerificationSections,
   type ChildBrief,
   type PlanStep,
+  type StepGrounding,
 } from "./groomer/plan";
 import { neutralizeMentions } from "./groomer/sanitize";
 
@@ -28,11 +29,10 @@ export const CHILD_ISSUE_LABELS: readonly string[] = ["status/backlog"];
  * order, strings trimmed, nulls and missing list items kept as null/empty.
  * Missing optional fields therefore hash identically to explicit nulls/empty
  * arrays, so a child stored before the brief was widened keeps its identity
- * (dispatch#1066); `steps` joins only when present (#1992).
+ * (dispatch#1066). Steps are excluded: a partial-retry re-plan that only
+ * changes steps must reuse the existing child claim, not create a duplicate.
  */
 function canonicalChildBrief(brief: ChildBrief): Record<string, unknown> {
-  // A field stored before the brief was widened is `undefined`, not null;
-  // both canonicalize to null so old briefs keep their identity.
   const text = (value: string | null | undefined): string | null =>
     value === null || value === undefined ? null : String(value).trim();
   const list = (value: readonly string[] | null | undefined): string[] => (value ?? []).map((item) => String(item).trim());
@@ -47,16 +47,6 @@ function canonicalChildBrief(brief: ChildBrief): Record<string, unknown> {
     dependencies: list(brief.dependencies),
     acceptanceCriteria: list(brief.acceptanceCriteria),
     tests: list(brief.tests),
-    // Only when present: old briefs without steps keep their pre-#1992 identity.
-    ...(brief.steps?.length
-      ? {
-          steps: brief.steps.map((step) => ({
-            kind: step.kind,
-            text: String(step.text).trim(),
-            ...(step.evidence ? { evidence: step.evidence.map((entry) => String(entry).trim()) } : {}),
-          })),
-        }
-      : {}),
   };
 }
 
@@ -101,8 +91,8 @@ export function renderChildIssueBody(input: {
   childKey: string;
   /** Parent brief's steps, used when the child brief names none of its own. */
   parentSteps?: PlanStep[];
-  /** Catalog sources seen this run; steps citing anything else render unconfirmed. */
-  confirmedSources?: ReadonlySet<string>;
+  /** Pinned grounding for step evidence; steps citing anything else render unconfirmed. */
+  confirmedSources?: StepGrounding;
 }): string {
   const { brief, parent, decompositionReason, childKey } = input;
   const steps = brief.steps?.length ? brief.steps : input.parentSteps;
@@ -123,9 +113,18 @@ export function renderChildIssueBody(input: {
   section("Dependencies", bullets(brief.dependencies));
   section("Acceptance criteria", brief.acceptanceCriteria.map((criterion) => `- [ ] ${criterion}`));
   section("Tests", bullets(brief.tests));
+  const statusLine =
+    brief.setupStatus === "not_needed"
+      ? "No setup required."
+      : brief.setupStatus === "unknown"
+        ? "Setup unknown — confirm from repository docs before starting."
+        : null;
   const stepSections = setupVerificationSections(steps, input.confirmedSources);
   if (stepSections.length > 0) {
+    if (statusLine) section("Setup status", [statusLine]);
     for (const stepSection of stepSections) section(stepSection.heading, stepSection.lines);
+  } else if (statusLine) {
+    section("Setup and verification", [statusLine]);
   } else {
     section("Setup and verification", [SETUP_VERIFICATION_UNAVAILABLE_NOTE]);
   }

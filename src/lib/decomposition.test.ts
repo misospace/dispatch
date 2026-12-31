@@ -229,11 +229,23 @@ This child starts as \`status/backlog\`: it needs its own evidence-backed groomi
     );
   });
 
-  it("keys children with steps differently, but keeps step-less identity", () => {
+  it("keys children identically across step changes, so a re-plan reuses the claim", () => {
     const withSteps: ChildBrief = { ...minimal, steps: [{ kind: "setup", text: "npm ci", evidence: ["package.json:scripts.test"] }] };
-    expect(childBriefKey(parent.repoFullName, parent.number, withSteps)).not.toBe(
+    const withOtherSteps: ChildBrief = { ...minimal, steps: [{ kind: "verify", text: "npm test", command: "npm test", origin: "found", proves: "login works" }] };
+    expect(childBriefKey(parent.repoFullName, parent.number, withSteps)).toBe(
       childBriefKey(parent.repoFullName, parent.number, minimal),
     );
+    expect(childBriefKey(parent.repoFullName, parent.number, withOtherSteps)).toBe(
+      childBriefKey(parent.repoFullName, parent.number, minimal),
+    );
+  });
+
+  it("renders setupStatus not_needed and unknown distinctly", () => {
+    const notNeeded = renderChildIssueBody({ brief: { ...minimal, setupStatus: "not_needed" }, parent, decompositionReason: null, childKey: "k" });
+    expect(notNeeded).toContain("## Setup and verification\nNo setup required.");
+    expect(notNeeded).not.toContain("Setup unknown");
+    const unknown = renderChildIssueBody({ brief: { ...minimal, setupStatus: "unknown" }, parent, decompositionReason: null, childKey: "k" });
+    expect(unknown).toContain("## Setup and verification\nSetup unknown — confirm from repository docs before starting.");
   });
 
   it("neutralizes @-mentions so model text never carries a live mention", () => {
