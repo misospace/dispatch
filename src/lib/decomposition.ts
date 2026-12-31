@@ -100,7 +100,9 @@ export function renderChildIssueBody(input: {
   section("Settled design decision", brief.designDecision === null ? [] : [brief.designDecision]);
   section("In scope", bullets(brief.inScope));
   section("Out of scope", bullets(brief.outOfScope));
-  section("Build", bullets(brief.dependencies));
+  // `dependencies` may legitimately be empty, but Build is one of the four
+  // instruction sections: state "no prerequisites" rather than omitting it.
+  section("Build", brief.dependencies.length > 0 ? bullets(brief.dependencies) : ["- No prerequisites or dependencies."]);
   section("Verify", [...brief.acceptanceCriteria.map((criterion) => `- [ ] ${criterion}`), ...bullets(brief.tests)]);
 
   const footer: string[] = ["", "---", `Created by the Dispatch hosted groomer when it decomposed ${parent.url}.`];

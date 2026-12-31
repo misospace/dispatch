@@ -114,12 +114,19 @@ describe("renderChildIssueBody", () => {
       "## Settled design decision",
       "## In scope",
       "## Out of scope",
-      "## Build",
       "Decomposition reason:",
     ]) {
       expect(body).not.toContain(heading);
     }
+    // Build is always present: empty dependencies render an explicit
+    // no-prerequisites line instead of omitting the section.
+    expect(body).toContain("## Build\n- No prerequisites or dependencies.");
     expect(body).toContain("## Verify");
+  });
+
+  it("renders an explicit no-prerequisites Build section when dependencies are empty", () => {
+    const body = renderChildIssueBody({ brief: { ...fullChild, dependencies: [] }, parent, decompositionReason: null, childKey: "k" });
+    expect(body).toContain("## Build\n- No prerequisites or dependencies.");
   });
 
   it("renders a full brief deterministically, with checklist acceptance criteria", () => {

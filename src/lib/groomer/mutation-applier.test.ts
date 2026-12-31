@@ -350,6 +350,46 @@ describe("shouldEnrichBody", () => {
     expect(shouldEnrichBody(body)).toBe(false);
   });
 
+  it("does not count placeholder-only content as a populated section, heading or label form", () => {
+    for (const body of [
+      four.replace("Verify: run the login test.", "Verify: TBD"),
+      four.replace("Verify: run the login test.", "Verify: TODO"),
+      four.replace("Verify: run the login test.", "Verify: to be determined"),
+      four.replace("Verify: run the login test.", "Verify: unknown"),
+      four.replace("Verify: run the login test.", "Verify: TBA"),
+      four.replace("Verify: run the login test.", "Verify: **TBD**"),
+      four.replace("Verify: run the login test.", "Verify: to be determined:"),
+      ["Ask: Fix the redirect.", "Expected files: src/auth/login.ts", "Build: Preserve the session.", "Verify:", "TBD"].join(
+        "\n",
+      ),
+      four.replace("Ask: Fix the redirect in src/auth/login.ts.", "Ask: TBD"),
+      four.replace("Expected files: src/auth/login.ts", "Expected files: to be determined"),
+      four.replace("Build: Preserve the session.", "Build: TODO"),
+      ["Ask: Fix the redirect.", "Expected files: src/auth/login.ts", "Build: Preserve the session.", "## Verify", "TBD"].join("\n"),
+      ["Ask: Fix the redirect.", "Expected files: src/auth/login.ts", "Build: Preserve the session.", "## Verify", "## Build"].join("\n"),
+    ]) {
+      expect(shouldEnrichBody(body), body).toBe(true);
+    }
+  });
+
+  it("counts a real check after a placeholder line in a heading-form section", () => {
+    const body = [
+      "## Ask",
+      "Fix the redirect.",
+      "",
+      "## Expected files",
+      "- src/auth/login.ts",
+      "",
+      "## Build",
+      "- Preserve the session.",
+      "",
+      "## Verify",
+      "TBD",
+      "- Run the login test and confirm the return URL is kept.",
+    ].join("\n");
+    expect(shouldEnrichBody(body)).toBe(false);
+  });
+
   it("does not count an inline Acceptance criteria label as the Verify signal, list item or not", () => {
     const others = ["Ask: fix login", "Expected files: src/login.ts", "Build: use existing setup"].join("\n");
     expect(shouldEnrichBody(`${others}\nAcceptance criteria: Some result but no checks`)).toBe(true);

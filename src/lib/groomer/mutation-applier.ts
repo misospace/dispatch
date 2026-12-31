@@ -134,11 +134,14 @@ export function shouldRewriteTitle(title: string): boolean {
  * naming files and a change but missing any of the four signals still gets
  * the missing detail, and a complete body stays unchanged on every later
  * pass. A signal counts only when its section is populated: a heading needs
- * a non-empty line before the next heading, and a label needs content after
- * the colon or a non-empty following line (until the next heading or label,
- * or a blank line after content). The four signals are distinct: an
+ * a substantive line before the next heading, and a label needs substantive
+ * content after the colon or on a following line (until the next heading or
+ * label). The four signals are distinct: an
  * Acceptance criteria section states outcomes, it does not substitute for a
- * populated Verify section of checks and expected results.
+ * populated Verify section of checks and expected results. Placeholder-only
+ * content (`TBD`, `TODO`, `to be determined`, …) is not populated, in either
+ * form: a heading or label whose only content is a placeholder still needs
+ * enrichment.
  */
 const ENRICH_HEADING = /^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$/;
 const ENRICH_LABEL_LINE =
@@ -167,28 +170,70 @@ function isEnrichSignalLabel(line: string): boolean {
   return label !== null && ENRICH_SIGNAL_TITLES.some((title) => title.test(label.title));
 }
 
+// Whole-content placeholders: a section whose only content is one of these
+// states nothing, however non-empty the line is.
+const ENRICH_PLACEHOLDER_PHRASES = new Set([
+  "tbd",
+  "todo",
+  "tba",
+  "tbc",
+  "n/a",
+  "n.a",
+  "unknown",
+  "unknown yet",
+  "yet unknown",
+  "unspecified",
+  "placeholder",
+  "none",
+  "to be determined",
+  "to be decided",
+  "to be specified",
+  "not yet known",
+  "not yet determined",
+  "not yet specified",
+  "not specified yet",
+  "not known yet",
+  "fill in",
+  "fill me in",
+  "see above",
+  "see below",
+  "as above",
+  "as noted",
+  "ditto",
+]);
+const ENRICH_PLACEHOLDER_TOKENS = new Set(["tbd", "todo", "tba", "tbc", "unknown", "unspecified", "placeholder", "none"]);
+
+function enrichContentIsSubstantive(content: string): boolean {
+  const raw = content
+    .toLowerCase()
+    .replace(/[*_~`]/g, "")
+    .replace(/^\s*(?:[-*+]|\d+[.)])\s*/, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/[.!?:;]+$/, "")
+    .trim();
+  if (!raw) return false;
+  if (ENRICH_PLACEHOLDER_PHRASES.has(raw)) return false;
+  const tokens = raw.replace(/[^a-z0-9\s]/g, " ").split(" ").filter(Boolean);
+  return tokens.length > 0 && !tokens.every((token) => ENRICH_PLACEHOLDER_TOKENS.has(token));
+}
+
 function hasPopulatedEnrichSection(lines: string[], title: RegExp): boolean {
   for (let i = 0; i < lines.length; i++) {
     const heading = enrichHeadingTitle(lines[i]);
     if (heading !== null && title.test(heading)) {
       for (let j = i + 1; j < lines.length; j++) {
         if (enrichHeadingTitle(lines[j]) !== null || isEnrichSignalLabel(lines[j])) break;
-        if (lines[j].trim()) return true;
+        if (enrichContentIsSubstantive(lines[j])) return true;
       }
       continue;
     }
     const label = enrichLabel(lines[i]);
     if (label && title.test(label.title)) {
-      if (label.remainder.trim()) return true;
-      let seenContent = false;
+      if (enrichContentIsSubstantive(label.remainder)) return true;
       for (let j = i + 1; j < lines.length; j++) {
         if (enrichHeadingTitle(lines[j]) !== null || enrichLabel(lines[j]) !== null) break;
-        if (!lines[j].trim()) {
-          if (seenContent) break;
-          continue;
-        }
-        seenContent = true;
-        return true;
+        if (enrichContentIsSubstantive(lines[j])) return true;
       }
     }
   }
