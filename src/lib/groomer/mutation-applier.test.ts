@@ -346,6 +346,14 @@ describe("shouldEnrichBody", () => {
     ].join("\n");
     expect(shouldEnrichBody(body)).toBe(false);
   });
+
+  it("requires a list item for an inline Acceptance criteria label", () => {
+    const others = ["Ask: fix login", "Expected files: src/login.ts", "Build: use existing setup"].join("\n");
+    expect(shouldEnrichBody(`${others}\nAcceptance criteria: Some result but no checks`)).toBe(true);
+    expect(shouldEnrichBody(`${others}\nAcceptance criteria: - [ ]`)).toBe(true);
+    expect(shouldEnrichBody(`${others}\nAcceptance criteria: - [ ] the login test passes`)).toBe(false);
+    expect(shouldEnrichBody(`${others}\nAcceptance criteria: - the login test passes`)).toBe(false);
+  });
 });
 
 describe("computeMutationDiff", () => {

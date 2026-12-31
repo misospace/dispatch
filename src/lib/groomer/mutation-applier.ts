@@ -143,7 +143,7 @@ export function shouldRewriteTitle(title: string): boolean {
 const ENRICH_HEADING = /^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$/;
 const ENRICH_LABEL_LINE =
   /^\s*(?:\*\*|__)?([A-Za-z][A-Za-z0-9 /()'-]{0,60}?)\s*(?::\s*(?:\*\*|__)|(?:\*\*|__)\s*:|:)\s*(.*)$/;
-const ENRICH_LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.*\S)\s*$/;
+const ENRICH_LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s+(?!(?:\[[ xX]\]\s*$))(?:\[[ xX]\]\s+)?(.*\S)\s*$/;
 
 function enrichHeadingTitle(line: string): string | null {
   const match = ENRICH_HEADING.exec(line);
@@ -180,7 +180,7 @@ function hasPopulatedEnrichSection(lines: string[], title: RegExp, requireListIt
     }
     const label = enrichLabel(lines[i]);
     if (label && title.test(label.title)) {
-      if (label.remainder.trim()) return true;
+      if (label.remainder.trim() && (!requireListItem || ENRICH_LIST_ITEM.test(label.remainder))) return true;
       let seenContent = false;
       for (let j = i + 1; j < lines.length; j++) {
         if (enrichHeadingTitle(lines[j]) !== null || enrichLabel(lines[j]) !== null) break;
