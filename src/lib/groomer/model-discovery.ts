@@ -19,7 +19,7 @@ const INPUT_FIELDS = ["max_input_tokens", "max_prompt_tokens", "input_token_limi
 const TOTAL_FIELDS = ["max_model_len", "context_window", "max_context_length", "context_length"] as const;
 
 function validLimit(value: unknown): number | null {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1024 ? value : null;
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 ? value : null;
 }
 
 function minValid(row: Record<string, unknown>, fields: readonly string[]): number | null {

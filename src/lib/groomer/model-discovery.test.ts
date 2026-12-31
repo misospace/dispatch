@@ -87,9 +87,9 @@ describe("parseModelLimitsPayload", () => {
       ],
     });
     expect(parsed.get("a")?.inputTokens).toBe(4096);
-    expect(parsed.get("b")?.inputTokens).toBe(8192);
+    expect(parsed.get("b")?.inputTokens).toBe(512);
     expect(parsed.get("c")?.totalTokens).toBe(4096);
-    expect(parsed.get("d")?.totalTokens).toBe(8192);
+    expect(parsed.get("d")?.totalTokens).toBe(512);
     expect(parsed.get("e")?.inputTokens).toBe(4096);
     expect(parsed.get("f")?.totalTokens).toBe(4096);
   });
@@ -118,6 +118,41 @@ describe("parseModelLimitsPayload", () => {
     expect(parsed.get("n")).toEqual({ inputTokens: 4096, totalTokens: 8192, effectiveTokens: 4096 });
   });
 
+  it("preserves the smallest positive cap across duplicate rows for input and total separately", () => {
+    const parsed = parseModelLimitsPayload({
+      data: [
+        { id: "input", max_input_tokens: 8192 },
+        { id: "input", max_input_tokens: 512 },
+        { id: "total", max_model_len: 8192 },
+        { id: "total", max_model_len: 512 },
+      ],
+    });
+    expect(parsed.get("input")).toEqual({ inputTokens: 512, totalTokens: null, effectiveTokens: 512 });
+    expect(parsed.get("total")).toEqual({ inputTokens: null, totalTokens: 512, effectiveTokens: 512 });
+  });
+
+  it("preserves the smallest positive alias cap within a single row", () => {
+    const parsed = parseModelLimitsPayload({
+      data: [
+        { id: "input", max_input_tokens: 512, max_prompt_tokens: 8192 },
+        { id: "total", max_model_len: 512, context_window: 8192 },
+      ],
+    });
+    expect(parsed.get("input")).toEqual({ inputTokens: 512, totalTokens: null, effectiveTokens: 512 });
+    expect(parsed.get("total")).toEqual({ inputTokens: null, totalTokens: 512, effectiveTokens: 512 });
+  });
+
+  it("preserves very small positive caps", () => {
+    const parsed = parseModelLimitsPayload({
+      data: [
+        { id: "one", max_input_tokens: 1 },
+        { id: "small", max_model_len: 512 },
+      ],
+    });
+    expect(parsed.get("one")).toEqual({ inputTokens: 1, totalTokens: null, effectiveTokens: 1 });
+    expect(parsed.get("small")).toEqual({ inputTokens: null, totalTokens: 512, effectiveTokens: 512 });
+  });
+
   it("ignores max_tokens and output caps", () => {
     const parsed = parseModelLimitsPayload({
       data: [
@@ -140,7 +175,6 @@ describe("parseModelLimitsPayload", () => {
         { id: "negative", max_input_tokens: -5 },
         { id: "fraction", max_input_tokens: 1024.5 },
         { id: "string", max_input_tokens: "8192" },
-        { id: "below-floor", max_input_tokens: 1023 },
         { id: "neither" },
       ],
     });
@@ -196,6 +230,21 @@ describe("applyDiscoveredModelLimits", () => {
     expect(next.planWindow.declaredBy).toBe("DISPATCH_GROOMER_MODEL_LIMIT_DISCOVERY");
     expect(next.exploreWindow).toBe(config.exploreWindow);
     expect(next.exploration).toBe(config.exploration);
+  });
+
+  it("tightens both stage windows to a very small discovered cap of 512", () => {
+    const config = baseConfig();
+    const next = applyDiscoveredModelLimits(
+      config,
+      new Map([
+        ["plan-model", limits({ inputTokens: 512, effectiveTokens: 512 })],
+        ["explore-model", limits({ totalTokens: 512, effectiveTokens: 512 })],
+      ]),
+    );
+    expect(next.planWindow.tokens).toBe(512);
+    expect(next.planWindow.declaredBy).toBe("DISPATCH_GROOMER_MODEL_LIMIT_DISCOVERY");
+    expect(next.exploreWindow.tokens).toBe(512);
+    expect(next.exploreWindow.declaredBy).toBe("DISPATCH_GROOMER_MODEL_LIMIT_DISCOVERY");
   });
 
   it("clamps the exploration budget from a smaller discovered window", () => {
