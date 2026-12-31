@@ -61,6 +61,14 @@ export function buildGroomingPlanResponseSchema(catalog?: EvidenceCatalog): Sche
   const ref = (ids: string[] | null) => (ids ? enumOf(ids) : str(L.shortText));
   const confidence = enumOf(CONFIDENCE_VALUES);
   const labels = list(enumOf(PLAN_LABELS), L.labels);
+  const steps = list(
+    obj({
+      kind: enumOf(["setup", "verify"]),
+      text: str(L.shortText),
+      evidence: list(str(L.shortText), L.stepEvidence),
+    }),
+    L.planSteps,
+  );
 
   return obj({
     verdict: obj({
@@ -120,6 +128,7 @@ export function buildGroomingPlanResponseSchema(catalog?: EvidenceCatalog): Sche
           L.listItems,
         ),
         tests: list(str(L.shortText), L.listItems),
+        steps,
       }),
     ),
     mutations: obj({
@@ -160,6 +169,7 @@ export function buildGroomingPlanResponseSchema(catalog?: EvidenceCatalog): Sche
           dependencies: list(str(L.shortText), L.listItems),
           acceptanceCriteria: list(str(L.shortText), L.childCriteria),
           tests: list(str(L.shortText), L.listItems),
+          steps,
         }),
         L.childBriefs,
       ),

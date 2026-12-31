@@ -69,6 +69,7 @@ export const CLOSE_REASON_VALUES = ["already_done", "duplicate", "superseded"] a
 export const RELATION_VALUES = ["duplicate_of", "superseded_by", "related"] as const;
 export const RELEASE_SIGNAL_KIND_VALUES = ["feature", "fix", "architecture", "internal"] as const;
 export const RELEASE_SIGNAL_SIGNIFICANCE_VALUES = ["routine", "notable", "major"] as const;
+export const PLAN_STEP_KIND_VALUES = ["setup", "verify"] as const;
 
 export type Actionability = (typeof ACTIONABILITY_VALUES)[number];
 export type Confidence = (typeof CONFIDENCE_VALUES)[number];
@@ -81,6 +82,7 @@ export type CloseReason = (typeof CLOSE_REASON_VALUES)[number];
 export type RelatedWorkRelation = (typeof RELATION_VALUES)[number];
 export type ReleaseSignalKind = (typeof RELEASE_SIGNAL_KIND_VALUES)[number];
 export type ReleaseSignalSignificance = (typeof RELEASE_SIGNAL_SIGNIFICANCE_VALUES)[number];
+export type PlanStepKind = (typeof PLAN_STEP_KIND_VALUES)[number];
 
 /**
  * Labels the plan may add or remove directly. Status is not here: it is
@@ -116,6 +118,11 @@ export const PLAN_LIMITS = {
   /** Before whitespace normalisation; the grounding check applies MIN_EXCERPT_CHARS after it. */
   excerptMin: 24,
   excerpt: 300,
+  /** Advisory setup/verify steps (#1992): at most this many per kind, this many overall. */
+  setupSteps: 5,
+  verifySteps: 5,
+  planSteps: 10,
+  stepEvidence: 4,
 } as const;
 
 // ─── Contract types ───────────────────────────────────────────────────────────
@@ -146,6 +153,13 @@ export interface GroomingVerdict {
   infoGap?: InfoGap | null;
 }
 
+/** One advisory setup/verify step (#1992); evidence names repository sources, never URLs. */
+export interface PlanStep {
+  kind: PlanStepKind;
+  text: string;
+  evidence?: string[];
+}
+
 export interface ImplementationBrief {
   problem: string;
   verifiedCurrentBehavior: { statement: string; evidenceRefs: string[] };
@@ -160,6 +174,8 @@ export interface ImplementationBrief {
   dependencies: Array<{ ref: string; state: DependencyState; evidenceRef: string | null }>;
   acceptanceCriteria: Array<{ criterion: string; verification: Verification }>;
   tests: string[];
+  /** Advisory setup/verify steps; omitted (undefined) when the plan names none. */
+  steps?: PlanStep[];
 }
 
 /**
@@ -219,12 +235,56 @@ export interface ChildBrief {
   dependencies: string[];
   acceptanceCriteria: string[];
   tests: string[];
+  /** Advisory setup/verify steps; when omitted, a child inherits the parent brief's steps. */
+  steps?: PlanStep[];
 }
 
 export interface GroomingDecomposition {
   required: boolean;
   reason: string | null;
   childBriefs: ChildBrief[];
+}
+
+export const SETUP_VERIFICATION_UNAVAILABLE_NOTE =
+  "Setup/verification evidence unavailable — confirm from repository docs before starting.";
+
+/**
+ * Ungrounded: no non-empty evidence entry, or — when confirmedSources is
+ * given (the catalog's sources at apply time) — none naming a source the run
+ * actually saw. Advisory only; never invalidates a plan.
+ */
+export function isUngroundedStep(step: PlanStep, confirmedSources?: ReadonlySet<string>): boolean {
+  const entries = (step.evidence ?? []).filter((entry) => typeof entry === "string" && entry.trim().length > 0);
+  if (entries.length === 0) return true;
+  if (!confirmedSources) return false;
+  return !entries.some((entry) => {
+    const trimmed = entry.trim();
+    const bare = trimmed.startsWith("repo:") ? trimmed.slice("repo:".length) : trimmed;
+    return confirmedSources.has(trimmed) || confirmedSources.has(bare.split(":")[0] ?? "");
+  });
+}
+
+export function formatPlanStep(step: PlanStep, index: number, confirmedSources?: ReadonlySet<string>): string {
+  const marker = isUngroundedStep(step, confirmedSources)
+    ? "(evidence not confirmed)"
+    : `(evidence: ${step.evidence!.map((entry) => entry.trim()).filter(Boolean).join(", ")})`;
+  return `${index + 1}. ${step.text} ${marker}`;
+}
+
+/** Ordered Setup/Verification sections for a step list; empty when there are no steps. */
+export function setupVerificationSections(
+  steps: readonly PlanStep[] | undefined,
+  confirmedSources?: ReadonlySet<string>,
+): Array<{ heading: string; lines: string[] }> {
+  if (!steps || steps.length === 0) return [];
+  const sections: Array<{ heading: string; lines: string[] }> = [];
+  for (const kind of PLAN_STEP_KIND_VALUES) {
+    const filtered = steps.filter((step) => step.kind === kind);
+    if (filtered.length > 0) {
+      sections.push({ heading: kind === "setup" ? "Setup" : "Verification", lines: filtered.map((step, i) => formatPlanStep(step, i, confirmedSources)) });
+    }
+  }
+  return sections;
 }
 
 export interface RelatedWorkCandidate {
@@ -495,6 +555,7 @@ function parseDraft(data: Obj, r: Reader): GroomingPlanDraft {
   if (data.implementationBrief !== undefined && data.implementationBrief !== null) {
     const b = r.object(data.implementationBrief, "implementationBrief");
     const vcb = r.object(b.verifiedCurrentBehavior, "implementationBrief.verifiedCurrentBehavior");
+    const steps = parsePlanSteps(b.steps, "implementationBrief.steps", r);
     implementationBrief = {
       problem: r.text(b.problem, "implementationBrief.problem", L.text),
       verifiedCurrentBehavior: {
@@ -538,6 +599,7 @@ function parseDraft(data: Obj, r: Reader): GroomingPlanDraft {
           };
         }),
       tests: r.textList(b.tests, "implementationBrief.tests", L.listItems, L.shortText),
+      ...(steps ? { steps } : {}),
     };
   }
 
@@ -578,6 +640,7 @@ function parseDraft(data: Obj, r: Reader): GroomingPlanDraft {
       childBriefs: r.array(d.childBriefs, "decomposition.childBriefs", L.childBriefs).map((item, i) => {
         const path = `decomposition.childBriefs[${i}]`;
         const c = r.object(item, path);
+        const steps = parsePlanSteps(c.steps, `${path}.steps`, r);
         return {
           title: r.text(c.title, `${path}.title`, L.titleMax, L.titleMin),
           problem: r.text(c.problem, `${path}.problem`, L.text),
@@ -589,6 +652,7 @@ function parseDraft(data: Obj, r: Reader): GroomingPlanDraft {
           dependencies: r.textList(c.dependencies, `${path}.dependencies`, L.listItems, L.shortText),
           acceptanceCriteria: r.textList(c.acceptanceCriteria, `${path}.acceptanceCriteria`, L.childCriteria, L.shortText),
           tests: r.textList(c.tests, `${path}.tests`, L.listItems, L.shortText),
+          ...(steps ? { steps } : {}),
         };
       }),
     };
@@ -605,6 +669,51 @@ function parseDraft(data: Obj, r: Reader): GroomingPlanDraft {
   });
 
   return { verdict, implementationBrief, mutations, decomposition, relatedWork, releaseSignal: parseReleaseSignal(data.releaseSignal, r) };
+}
+
+/**
+ * Advisory setup/verify steps (#1992): absent/null/empty is undefined, so
+ * "unspecified" and "none" share one shape and child fallback works. A bad
+ * kind, empty text or non-string evidence is a reader error (the plan is
+ * rejected); a step with no evidence is kept and flagged at render time.
+ */
+function parsePlanSteps(value: unknown, path: string, r: Reader): PlanStep[] | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value)) {
+    r.error(path, "must be an array");
+    return undefined;
+  }
+  if (value.length > PLAN_LIMITS.planSteps) {
+    r.error(path, `must have at most ${PLAN_LIMITS.planSteps} items, got ${value.length}`);
+  }
+  const steps = value.slice(0, PLAN_LIMITS.planSteps).map((item, i) => {
+    const stepPath = `${path}[${i}]`;
+    const s = r.object(item, stepPath);
+    const evidence = s.evidence === undefined || s.evidence === null ? undefined : parseStepEvidence(s.evidence, `${stepPath}.evidence`, r);
+    return {
+      kind: r.enumValue(s.kind, `${stepPath}.kind`, PLAN_STEP_KIND_VALUES, "setup"),
+      text: r.text(s.text, `${stepPath}.text`, PLAN_LIMITS.shortText),
+      ...(evidence !== undefined ? { evidence } : {}),
+    };
+  });
+  for (const kind of PLAN_STEP_KIND_VALUES) {
+    const count = steps.filter((step) => step.kind === kind).length;
+    const cap = kind === "setup" ? PLAN_LIMITS.setupSteps : PLAN_LIMITS.verifySteps;
+    if (count > cap) r.error(path, `must have at most ${cap} ${kind} steps, got ${count}`);
+  }
+  return steps.length > 0 ? steps : undefined;
+}
+
+function parseStepEvidence(value: unknown, path: string, r: Reader): string[] | undefined {
+  if (!Array.isArray(value)) {
+    r.error(path, "must be an array");
+    return undefined;
+  }
+  if (value.length > PLAN_LIMITS.stepEvidence) {
+    r.error(path, `must have at most ${PLAN_LIMITS.stepEvidence} items, got ${value.length}`);
+  }
+  const entries = value.slice(0, PLAN_LIMITS.stepEvidence).map((item, i) => r.text(item, `${path}[${i}]`, PLAN_LIMITS.shortText)).filter((entry) => entry.length > 0);
+  return entries.length > 0 ? entries : undefined;
 }
 
 /**

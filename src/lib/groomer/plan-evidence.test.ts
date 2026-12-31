@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { GroomingEvidenceSnapshot } from "./evidence-snapshot";
-import { buildEvidenceCatalog, catalogIds, renderEvidenceCatalog, typedVerdictDependencyKeys } from "./plan-evidence";
+import {
+  buildEvidenceCatalog,
+  catalogConfirmedSources,
+  catalogIds,
+  renderEvidenceCatalog,
+  typedVerdictDependencyKeys,
+} from "./plan-evidence";
+import { isUngroundedStep } from "./plan";
 import { MAX_BASELINE_DEPENDENCIES } from "./freshness";
 import type { GroomingPlan } from "./plan";
 
@@ -85,6 +92,26 @@ describe("renderEvidenceCatalog", () => {
   it("says when repository reads are unpinned", () => {
     const text = renderEvidenceCatalog(buildEvidenceCatalog({ ...base, headSha: null, pinnedRef: null }));
     expect(text).toContain("NOT pinned");
+  });
+});
+
+describe("setup/verify grounding (#1992)", () => {
+  const confirmed = catalogConfirmedSources(
+    buildEvidenceCatalog({
+      ...base,
+      sources: [
+        { path: "package.json", provenance: "repository", via: "read", ref: "abc123def4567890" },
+        { path: ".github/workflows/ci.yml", provenance: "repository", via: "read", ref: "abc123def4567890" },
+      ],
+    }),
+  );
+
+  it("grounds identifiers naming a catalog source, flags others and empty evidence", () => {
+    expect(isUngroundedStep({ kind: "setup", text: "npm test", evidence: ["package.json:scripts.test"] }, confirmed)).toBe(false);
+    expect(isUngroundedStep({ kind: "verify", text: "CI passes", evidence: ["repo:.github/workflows/ci.yml"] }, confirmed)).toBe(false);
+    expect(isUngroundedStep({ kind: "setup", text: "npm test", evidence: ["README.md"] }, confirmed)).toBe(true);
+    expect(isUngroundedStep({ kind: "setup", text: "npm test" }, confirmed)).toBe(true);
+    expect(isUngroundedStep({ kind: "setup", text: "npm test", evidence: [] }, confirmed)).toBe(true);
   });
 });
 

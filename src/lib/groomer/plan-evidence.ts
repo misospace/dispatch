@@ -236,6 +236,24 @@ export function typedVerdictDependencyKeys(plan: GroomingPlan, catalog: Evidence
   return keys;
 }
 
+/** The repository path an evidence identifier names, e.g. `package.json:scripts.test` -> `package.json`. */
+export function evidencePath(identifier: string): string {
+  const trimmed = identifier.trim();
+  const repo = trimmed.startsWith("repo:") ? trimmed.slice("repo:".length) : trimmed;
+  return repo.split(":")[0] ?? "";
+}
+
+/** Sources the catalog saw this run, as evidence identifiers and bare paths (#1992). */
+export function catalogConfirmedSources(catalog: EvidenceCatalog): Set<string> {
+  const sources = new Set<string>();
+  for (const entry of catalog.entries) {
+    sources.add(entry.id);
+    const path = evidencePath(entry.id);
+    if (path) sources.add(path);
+  }
+  return sources;
+}
+
 /**
  * Render the catalog for the grooming prompt. Bounded by the catalog itself
  * (the snapshot caps sources and comments), one line per entry.

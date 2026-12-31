@@ -255,6 +255,13 @@ describe("computeMutationDiff", () => {
     expect(diff.labelsStep).toEqual(diff.labelsAfter);
   });
 
+  it("carries the parent brief's steps as the decomposition intent's parentSteps (#1992)", () => {
+    const steps = [{ kind: "setup" as const, text: "npm ci", evidence: ["package.json:scripts.test"] }];
+    const d = { ...decomposeDraft(1), implementationBrief: { ...draft().implementationBrief!, steps } };
+    expect(diffFor(d).children?.parentSteps).toEqual(steps);
+    expect(diffFor(decomposeDraft(1)).children?.parentSteps).toBeUndefined();
+  });
+
   it("defers status/done to after the close", () => {
     const diff = diffFor(alreadyDone());
     expect(diff.close).toBe(true);

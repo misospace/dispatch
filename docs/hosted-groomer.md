@@ -428,12 +428,16 @@ The model returns a versioned `GroomingPlan` (`src/lib/groomer/plan.ts`, schema 
 | Section | Holds |
 | --- | --- |
 | `verdict` | `actionability` (`ready`, `needs_info`, `blocked`, `backlog`, `already_done`), `workType` (`implementation` or `design`), confidence, lane, summary, rationale, `evidenceRefs`, and `uncertainties` (each with a kind and whether it is material). |
-| `implementationBrief` | The bounded worker brief, or `null`: problem, verified current behavior with its evidence, relevant paths (cited as evidence), files to create, invariants, in/out of scope, dependencies, acceptance criteria with how each is verified, and tests. |
+| `implementationBrief` | The bounded worker brief, or `null`: problem, verified current behavior with its evidence, relevant paths (cited as evidence), files to create, invariants, in/out of scope, dependencies, acceptance criteria with how each is verified, tests, and advisory setup/verify steps (see below). |
 | `mutations` | Priority/type labels to add or remove, proposed title/body, one comment, and an optional close recommendation (`already_done`, `duplicate`, `superseded`) with its evidence. |
 | `decomposition` | Whether the issue must be split, and bounded child briefs. |
 | `relatedWork` | Related issues/PRs/commits cited as `duplicate_of`, `superseded_by`, or `related`. |
 
 The response schema sent as `json_schema` enum-constrains lanes (from the lane config), labels (priority/type allowlist), and every evidence id (from the run's catalog), and bounds every string and array. It names no provider or model.
+
+### Setup and verification steps (#1992)
+
+`implementationBrief.steps` and each child brief's `steps` carry advisory setup/verify steps: `{ kind: "setup" | "verify", text, evidence? }`, at most five per kind, in the order a worker should run them. `evidence` names repository sources the run actually saw — `package.json:scripts.<name>`, a README/docs file, a `.env.example` entry, or a `.github/workflows/...` file — never a URL. A step with no evidence is kept but rendered as `(evidence not confirmed)`; a step with a bad kind, empty text, or non-string evidence is a validation error. Steps never affect readiness, admission, or pickup, and a plan with zero steps applies exactly as before. Child issue bodies render the child's own steps, or the parent brief's steps when the child names none; when neither names any, the body carries an explicit "setup/verification evidence unavailable" note instead of invented commands. At apply time, `computeMutationDiff` derives the run's confirmed sources from the evidence catalog (`catalogConfirmedSources` in `src/lib/groomer/plan-evidence.ts`); a step citing a source the catalog did not see renders as `(evidence not confirmed)`, same as a step with no evidence.
 
 ### Evidence
 

@@ -9,7 +9,12 @@
  */
 
 import { createHash } from "crypto";
-import type { ChildBrief } from "./groomer/plan";
+import {
+  SETUP_VERIFICATION_UNAVAILABLE_NOTE,
+  setupVerificationSections,
+  type ChildBrief,
+  type PlanStep,
+} from "./groomer/plan";
 import { neutralizeMentions } from "./groomer/sanitize";
 
 /** Label that marks an issue as an audit/umbrella parent. */
@@ -19,11 +24,11 @@ export const UMBRELLA_LABEL = "umbrella";
 export const CHILD_ISSUE_LABELS: readonly string[] = ["status/backlog"];
 
 /**
- * The brief in canonical hashing form: exactly the ten ChildBrief fields in
- * interface order, strings trimmed, nulls and missing list items kept as
- * null/empty. Missing optional fields therefore hash identically to explicit
- * nulls/empty arrays, so a child stored before the brief was widened keeps
- * its identity (dispatch#1066).
+ * The brief in canonical hashing form: the ChildBrief fields in interface
+ * order, strings trimmed, nulls and missing list items kept as null/empty.
+ * Missing optional fields therefore hash identically to explicit nulls/empty
+ * arrays, so a child stored before the brief was widened keeps its identity
+ * (dispatch#1066); `steps` joins only when present (#1992).
  */
 function canonicalChildBrief(brief: ChildBrief): Record<string, unknown> {
   // A field stored before the brief was widened is `undefined`, not null;
@@ -42,6 +47,16 @@ function canonicalChildBrief(brief: ChildBrief): Record<string, unknown> {
     dependencies: list(brief.dependencies),
     acceptanceCriteria: list(brief.acceptanceCriteria),
     tests: list(brief.tests),
+    // Only when present: old briefs without steps keep their pre-#1992 identity.
+    ...(brief.steps?.length
+      ? {
+          steps: brief.steps.map((step) => ({
+            kind: step.kind,
+            text: String(step.text).trim(),
+            ...(step.evidence ? { evidence: step.evidence.map((entry) => String(entry).trim()) } : {}),
+          })),
+        }
+      : {}),
   };
 }
 
@@ -84,8 +99,13 @@ export function renderChildIssueBody(input: {
   parent: ChildIssueTarget;
   decompositionReason: string | null;
   childKey: string;
+  /** Parent brief's steps, used when the child brief names none of its own. */
+  parentSteps?: PlanStep[];
+  /** Catalog sources seen this run; steps citing anything else render unconfirmed. */
+  confirmedSources?: ReadonlySet<string>;
 }): string {
   const { brief, parent, decompositionReason, childKey } = input;
+  const steps = brief.steps?.length ? brief.steps : input.parentSteps;
   const lines: string[] = [childBodyMarker(childKey), "", `Parent: ${parent.url}`];
 
   const section = (heading: string, bodyLines: string[]): void => {
@@ -103,6 +123,12 @@ export function renderChildIssueBody(input: {
   section("Dependencies", bullets(brief.dependencies));
   section("Acceptance criteria", brief.acceptanceCriteria.map((criterion) => `- [ ] ${criterion}`));
   section("Tests", bullets(brief.tests));
+  const stepSections = setupVerificationSections(steps, input.confirmedSources);
+  if (stepSections.length > 0) {
+    for (const stepSection of stepSections) section(stepSection.heading, stepSection.lines);
+  } else {
+    section("Setup and verification", [SETUP_VERIFICATION_UNAVAILABLE_NOTE]);
+  }
 
   const footer: string[] = ["", "---", `Created by the Dispatch hosted groomer when it decomposed ${parent.url}.`];
   if (decompositionReason !== null) footer.push(`Decomposition reason: ${decompositionReason}`);

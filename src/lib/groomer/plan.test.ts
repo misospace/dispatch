@@ -9,7 +9,9 @@ import {
   RELEASE_SIGNAL_KIND_VALUES,
   clearedReleaseSignalProjection,
   evaluateReadiness,
+  formatPlanStep,
   isClearedReleaseSignalProjection,
+  setupVerificationSections,
   normalizeStoredReleaseSignal,
   toGroomerOutput,
   validateGroomingPlan,
@@ -640,6 +642,61 @@ describe("GroomingPlan validation failures", () => {
         notReady("backlog", { decomposition: { required: true, reason: "umbrella", childBriefs: [overText] } }),
         `decomposition.childBriefs[0].designDecision: must be at most ${PLAN_LIMITS.text} characters`,
       );
+    });
+  });
+
+  describe("setup/verify steps (#1992)", () => {
+    const steps = [
+      { kind: "setup" as const, text: "npm ci", evidence: ["package.json:scripts.test"] },
+      { kind: "setup" as const, text: "Copy .env.example to .env", evidence: [".env.example"] },
+      { kind: "verify" as const, text: "npm test -- login", evidence: ["package.json:scripts.test"] },
+    ];
+
+    it("preserves grounded setup/verify steps in order and keeps zero-step plans valid", () => {
+      expect(validPlan(readyDraft()).implementationBrief?.steps).toBeUndefined();
+      const plan = validPlan(draft({ implementationBrief: { steps } }));
+      expect(plan.implementationBrief?.steps).toEqual(steps);
+      expect(plan.readiness.ready).toBe(true);
+    });
+
+    it("keeps ungrounded steps and renders them as unconfirmed, without blocking readiness", () => {
+      const plan = validPlan(draft({ implementationBrief: { steps: [{ kind: "verify", text: "npm run verify" }] } }));
+      expect(plan.readiness.ready).toBe(true);
+      expect(setupVerificationSections(plan.implementationBrief?.steps)).toEqual([
+        { heading: "Verification", lines: ["1. npm run verify (evidence not confirmed)"] },
+      ]);
+      expect(formatPlanStep(steps[0], 0)).toContain("(evidence: package.json:scripts.test)");
+    });
+
+    it("rejects empty text, bad kinds and non-string evidence", () => {
+      expectInvalid(draft({ implementationBrief: { steps: [{ kind: "setup", text: "  " }] } }), "implementationBrief.steps[0].text: must not be empty");
+      expectInvalid(draft({ implementationBrief: { steps: [{ kind: "run", text: "npm test" }] as never } }), "implementationBrief.steps[0].kind: must be one of setup|verify");
+      expectInvalid(draft({ implementationBrief: { steps: [{ kind: "setup", text: "npm ci", evidence: [42] }] as never } }), "implementationBrief.steps[0].evidence[0]: must be a string");
+    });
+
+    it("bounds steps at five per kind", () => {
+      const tooManySetup = Array.from({ length: 6 }, (_, i) => ({ kind: "setup" as const, text: `setup ${i}` }));
+      expectInvalid(draft({ implementationBrief: { steps: tooManySetup } }), "at most 5 setup steps");
+      const tooManyVerify = Array.from({ length: 6 }, (_, i) => ({ kind: "verify" as const, text: `verify ${i}` }));
+      expectInvalid(draft({ implementationBrief: { steps: tooManyVerify } }), "at most 5 verify steps");
+    });
+
+    it("parses child brief steps and defaults them to undefined", () => {
+      const child = {
+        title: "Add order search to the admin dashboard",
+        problem: "Admins cannot search orders from the dashboard.",
+        designDecision: "Search lives in a dedicated admin sub-route.",
+        verifiedCurrentBehavior: "Dashboard.tsx renders four legacy widgets.",
+        relevantPaths: ["src/admin/Dashboard.tsx"],
+        inScope: ["the order search query"],
+        outOfScope: ["moving the dashboard"],
+        dependencies: [],
+        acceptanceCriteria: ["an admin can search orders by id"],
+        tests: ["src/admin/orders-search.test.ts"],
+        steps,
+      };
+      const plan = validPlan(notReady("backlog", { decomposition: { required: true, reason: "umbrella", childBriefs: [child] } }));
+      expect(plan.decomposition.childBriefs[0].steps).toEqual(steps);
     });
   });
 
