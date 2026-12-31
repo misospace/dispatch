@@ -45,6 +45,7 @@ const { mocks } = vi.hoisted(() => ({
     heartbeatGroomerLock: vi.fn(),
     releaseGroomerLock: vi.fn(),
     compareCommits: vi.fn(),
+    discoverModelLimits: vi.fn(),
     applications: new Map<string, Record<string, any>>(),
     childClaims: new Map<string, Record<string, any>>(),
     /** Simulated Issue.releaseSignal column state, written by issue.update. */
@@ -99,6 +100,11 @@ vi.mock("./context", async (importOriginal) => {
 vi.mock("./config", () => ({
   getHostedGroomerConfig: mocks.getHostedGroomerConfig,
 }));
+
+vi.mock("./model-discovery", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./model-discovery")>();
+  return { ...actual, discoverModelLimits: mocks.discoverModelLimits };
+});
 
 vi.mock("@/lib/github-issues", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/github-issues")>();
@@ -170,6 +176,7 @@ import {
   PLAN_FINDINGS_SHARE,
   resolveStageWindow,
 } from "./stage-window";
+import { deriveFromContextTokens } from "./exploration-budget";
 
 const mockCandidate: GroomingCandidate = {
   id: "issue-42",
@@ -395,6 +402,7 @@ describe("runHostedGroomer", () => {
     mocks.findActiveLeasesForIssue.mockResolvedValue([]);
     mocks.upsertLease.mockResolvedValue({ created: true, lease: { id: "lease-1" }, mintedToken: true });
     mocks.releaseLeaseIfUnchanged.mockResolvedValue(1);
+    mocks.discoverModelLimits.mockResolvedValue(new Map());
     mocks.acquireGroomerLock.mockResolvedValue({ locked: true, token: "lock-token" });
     mocks.heartbeatGroomerLock.mockResolvedValue(undefined);
     mocks.releaseGroomerLock.mockResolvedValue(undefined);
@@ -1274,6 +1282,87 @@ describe("runHostedGroomer", () => {
           explore: { model: "explore-model", windowTokens: 8192 },
           plan: { model: "planner-model", windowTokens: 4096 },
         });
+      });
+
+      it("tightens stage budgets from discovered model limits (#1987)", async () => {
+        mocks.getHostedGroomerConfig.mockReturnValue({
+          ...mockConfig,
+          dryRun: true,
+          toolLoopEnabled: true,
+          model: "planner-model",
+          exploreModel: "explore-model",
+          modelLimitDiscovery: { enabled: true, timeoutMs: 5000 },
+          planWindow: resolveStageWindow({
+            tokens: 131_072,
+            declaredBy: "DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS",
+            legacyContextBytes: 8192,
+            legacyFindingsBytes: MAX_FINDINGS_BYTES,
+            contextShare: PLAN_CONTEXT_SHARE,
+            findingsShare: PLAN_FINDINGS_SHARE,
+          }),
+          exploreWindow: resolveStageWindow({
+            tokens: 131_072,
+            declaredBy: "DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS",
+            legacyContextBytes: 8192,
+            contextShare: EXPLORE_CONTEXT_SHARE,
+          }),
+        });
+        mocks.discoverModelLimits.mockResolvedValue(
+          new Map<string, { inputTokens: number | null; totalTokens: number | null; effectiveTokens: number }>([
+            ["planner-model", { inputTokens: 8192, totalTokens: null, effectiveTokens: 8192 }],
+            ["explore-model", { inputTokens: 4096, totalTokens: null, effectiveTokens: 4096 }],
+          ]),
+        );
+        mocks.exploreRepository.mockResolvedValue(mockExploration);
+
+        await runHostedGroomer();
+
+        expect(mocks.discoverModelLimits).toHaveBeenCalledTimes(1);
+        expect(mocks.callGroomerLLM).toHaveBeenCalledWith(
+          expect.objectContaining({ stageWindow: expect.objectContaining({ tokens: 8192 }) }),
+        );
+        const derived = deriveFromContextTokens(4096);
+        expect(mocks.exploreRepository).toHaveBeenCalledWith(
+          expect.objectContaining({
+            stageWindow: expect.objectContaining({ tokens: 4096 }),
+            maxTotalBytes: derived.maxTotalBytes,
+            maxFileBytes: derived.maxFileBytes,
+            timeoutMs: derived.timeoutMs,
+          }),
+        );
+      });
+
+      it("continues with configured budgets when discovery throws (#1987)", async () => {
+        mocks.getHostedGroomerConfig.mockReturnValue({
+          ...mockConfig,
+          dryRun: true,
+          modelLimitDiscovery: { enabled: true, timeoutMs: 5000 },
+        });
+        mocks.discoverModelLimits.mockRejectedValue(new Error("gateway down"));
+        mocks.callGroomerLLM.mockResolvedValue(notReadyDraft("backlog", { verdict: { evidenceRefs: [] } }));
+
+        const result = await runHostedGroomer();
+
+        expect(result).not.toBeNull();
+        expect(mocks.discoverModelLimits).toHaveBeenCalledTimes(1);
+        expect(mocks.callGroomerLLM).toHaveBeenCalled();
+      });
+
+      it("does not discover model limits for an off-mode run (#1987)", async () => {
+        mocks.getHostedGroomerConfig.mockReturnValue({
+          ...mockConfig,
+          dryRun: true,
+          model: "planner-model",
+          exploreModel: "explore-model",
+          llmBaseUrl: "https://llm.example.com/v1",
+          apiKey: "test-key",
+          modelLimitDiscovery: { enabled: true, timeoutMs: 5000 },
+        });
+
+        const result = await runHostedGroomer({ mode: "off" });
+
+        expect(result).toBeNull();
+        expect(mocks.discoverModelLimits).not.toHaveBeenCalled();
       });
     });
 

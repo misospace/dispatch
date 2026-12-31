@@ -47,6 +47,8 @@ The feature is disabled by default.
 | `DISPATCH_GROOMER_TRUSTED_LOGINS` | empty | Comma- or newline-separated GitHub logins treated as trusted participants for the external-participant reply gate. |
 | `DISPATCH_GROOMER_EXTERNAL_REPLIES` | `pending` | `pending` queues externally-engaged comments for operator approval; `off` suppresses them without queueing. |
 | `DISPATCH_GROOMER_INTERVAL_MS` | 600000 | Interval for the in-process scheduler's `groomer` job. Dispatch still processes at most one issue per run. |
+| `DISPATCH_GROOMER_MODEL_LIMIT_DISCOVERY` | `false` | Opt-in gateway model-limit discovery (#1987). When `true`, each run first queries `GET /models` on the configured base URL with the configured key and tightens stage budgets from the reported limits. It never increases an operator-declared budget. See [Model-limit discovery](#model-limit-discovery). |
+| `DISPATCH_GROOMER_MODEL_LIMIT_DISCOVERY_TIMEOUT_MS` | `5000` | Timeout for the `GET /models` discovery request. Floored at 1000ms and capped at 30000ms; a malformed, zero, or negative value falls back to `5000`. |
 
 ## External-participant reply gate
 
@@ -213,6 +215,36 @@ the response schema take about 26 KB on their own, so a window below about
 A stage without a declared window keeps the legacy budgets, and Dispatch does
 not measure its requests. The effective windows are recorded on every run
 under `contextSummary.stages`.
+
+## Model-limit discovery
+
+Discovery is opt-in only (`DISPATCH_GROOMER_MODEL_LIMIT_DISCOVERY=true`, default
+`false`). When enabled, a run first calls `GET /models` on the existing
+`DISPATCH_LLM_BASE_URL` with the existing `DISPATCH_LLM_API_KEY` and a bounded
+timeout (`DISPATCH_GROOMER_MODEL_LIMIT_DISCOVERY_TIMEOUT_MS`, default 5000ms,
+capped at 30000ms), before candidate selection, and tightens the plan and
+exploration stage budgets from the gateway's reported limits. The plan and
+exploration models are discovered separately, so a smaller exploration model
+never inherits the plan model's limit. Discovery reuses only the existing
+gateway and credentials; it makes no retries and never logs credentials or
+full gateway responses.
+
+Input caps (`max_input_tokens`, `max_prompt_tokens`, `input_token_limit`) and
+total context (`max_model_len`, `context_window`, `max_context_length`,
+`context_length`) are distinguished: a model's effective limit is the smaller
+of the input and total caps it reports, and output caps such as `max_tokens`
+are ignored. Duplicate rows for the same model id combine by taking the
+minimum of each field separately, so a repeated deployment row can only
+tighten a limit, never widen it. Discovered limits only ever tighten: a
+declared window or exploration budget smaller than the discovered limit is
+kept, and a discovered limit applies only where it is smaller than what the
+operator already declared.
+
+If discovery is unavailable or incomplete — a non-2xx response, a network
+error, a timeout, malformed JSON, or a row with no usable cap — the run keeps
+its existing budgets and continues; discovery never fails a run. A single
+warning names only the host/path and the status or error name. With discovery
+off, behavior is unchanged.
 
 ## Per-stage reasoning effort (#1972)
 
