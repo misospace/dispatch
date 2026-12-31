@@ -79,6 +79,14 @@ export interface HostedGroomerConfig {
   trustedLogins?: string[];
   /** Optional for legacy harness configs; getHostedGroomerConfig always populates it. */
   externalReplyPolicy?: "pending" | "off";
+  /**
+   * Opt-in gateway model-limit discovery (#1987). Default off; when enabled,
+   * a run may tighten stage budgets from `GET /models` metadata, never
+   * loosening an operator-declared budget. Fail-soft: unavailable metadata
+   * leaves the configured budgets untouched. Optional for legacy harness
+   * configs; getHostedGroomerConfig always populates it.
+   */
+  modelLimitDiscovery?: { enabled: boolean; timeoutMs: number };
 }
 
 const parseBool = (value: string | undefined, defaultValue = false): boolean => {
@@ -224,6 +232,7 @@ export function getHostedGroomerConfig(): HostedGroomerConfig {
       groomerToken: null,
       trustedLogins: [],
       externalReplyPolicy: "pending",
+      modelLimitDiscovery: { enabled: false, timeoutMs: 5000 },
     };
   }
 
@@ -267,6 +276,14 @@ export function getHostedGroomerConfig(): HostedGroomerConfig {
       );
     }
   }
+
+  const modelLimitDiscovery = {
+    enabled: parseBool(process.env.DISPATCH_GROOMER_MODEL_LIMIT_DISCOVERY, false),
+    timeoutMs: Math.min(
+      parseBoundedTimeoutMs(Number(process.env.DISPATCH_GROOMER_MODEL_LIMIT_DISCOVERY_TIMEOUT_MS)) ?? 5000,
+      30_000,
+    ),
+  };
 
   const config = {
     enabled: true,
@@ -350,5 +367,5 @@ export function getHostedGroomerConfig(): HostedGroomerConfig {
     );
   }
 
-  return { ...config, planWindow, exploreWindow };
+  return { ...config, planWindow, exploreWindow, modelLimitDiscovery };
 }

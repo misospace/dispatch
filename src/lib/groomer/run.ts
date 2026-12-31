@@ -12,7 +12,12 @@ import { sanitizeModelJson } from "./sanitize";
 import { inFlightStatus, validateGroomingPlan, clearedReleaseSignalProjection, type GroomingPlan } from "./plan";
 import { buildEvidenceCatalog, typedVerdictDependencyKeys } from "./plan-evidence";
 import { collectPinnedReadContent } from "./close-grounding";
-import { getHostedGroomerConfig } from "./config";
+import { getHostedGroomerConfig, type HostedGroomerConfig } from "./config";
+import {
+  applyDiscoveredModelLimits,
+  discoverModelLimits,
+  type DiscoveredModelLimits,
+} from "./model-discovery";
 import {
   deriveObserveDisposition,
   isGroomerMode,
@@ -175,8 +180,22 @@ export interface GroomerDeps {
   searchCode?: typeof searchRepositoryCode;
   /** Apply-time head-date read for the search-index grace window (#1116); defaults to the GitHub commits API. */
   fetchCommitDate?: typeof fetchCommitDate;
+  /** Model-limit discovery (#1987); defaults to a `GET /models` fetch of the stage models. */
+  discoverModelLimits?: (config: HostedGroomerConfig) => Promise<ReadonlyMap<string, DiscoveredModelLimits>>;
   /** Plan application claims (#1063); defaults to GroomingApplication via `prisma`. */
   applicationStore?: ApplicationStore;
+}
+
+async function defaultDiscoverModelLimits(
+  config: HostedGroomerConfig,
+): Promise<ReadonlyMap<string, DiscoveredModelLimits>> {
+  if (!config.llmBaseUrl || !config.apiKey) return new Map();
+  return discoverModelLimits({
+    baseUrl: config.llmBaseUrl,
+    apiKey: config.apiKey,
+    timeoutMs: config.modelLimitDiscovery?.timeoutMs ?? 5000,
+    models: [...new Set([config.model, config.exploreModel])],
+  });
 }
 
 const defaultDeps: GroomerDeps = {
@@ -204,6 +223,7 @@ const defaultDeps: GroomerDeps = {
   heartbeatGroomerLock,
   releaseGroomerLock,
   compareCommits,
+  discoverModelLimits: defaultDiscoverModelLimits,
 };
 
 export async function runHostedGroomer(
@@ -239,7 +259,7 @@ async function executeGroomerRun(
   options: RunHostedGroomerOptions = {},
   deps: GroomerDeps = defaultDeps,
 ): Promise<GroomerRunResult | null> {
-  const config = deps.getConfig();
+  let config = deps.getConfig();
   // Rollout mode (#1542): an explicit per-request mode wins, then an
   // explicit per-request dryRun (true → observe, false → auto), then the
   // configured mode. `dryRun` below stays the legacy write/no-write gate —
@@ -253,6 +273,17 @@ async function executeGroomerRun(
         ? "auto"
         : (config.mode ?? (config.dryRun ? "observe" : "auto"));
   if (mode === "off") return null;
+  // Model-limit discovery (#1987): after the mode gate (an off run makes no
+  // credentialed gateway call) and before candidate selection, so the
+  // tightened budgets flow to the ledger and every stage.
+  if (config.modelLimitDiscovery?.enabled && config.llmBaseUrl && config.apiKey) {
+    try {
+      const discovered = await (deps.discoverModelLimits ?? defaultDiscoverModelLimits)(config);
+      config = applyDiscoveredModelLimits(config, discovered);
+    } catch {
+      // Discovery is fail-soft: a broken injected dep must not fail the run.
+    }
+  }
   const observe = mode === "observe";
   const dryRun = mode !== "auto";
 

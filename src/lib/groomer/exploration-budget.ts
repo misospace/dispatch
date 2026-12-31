@@ -38,7 +38,7 @@ import { BYTES_PER_TOKEN } from "./stage-window";
 export type ContextMode = "small" | "medium" | "large";
 
 /** Which sizing path produced the total byte budget. */
-export type ExplorationBudgetSource = "env" | "explore-derived" | "derived" | ContextMode;
+export type ExplorationBudgetSource = "env" | "explore-derived" | "derived" | "discovered" | ContextMode;
 
 /** The operator-set variables that override parts of the exploration budget. */
 export type ExplorationBudgetOverrideName =
