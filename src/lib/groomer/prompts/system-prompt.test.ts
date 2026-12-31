@@ -103,6 +103,42 @@ describe("buildGroomerSystemPrompt", () => {
     expect(prompt).toContain("Do NOT clobber existing body content");
   });
 
+  it("structures enrichment as plain-English Ask, Expected files, Build and Verify sections", () => {
+    const prompt = buildGroomerSystemPrompt(baseParams);
+    expect(prompt).toContain("plain-English");
+    expect(prompt).toContain('"Ask:"');
+    expect(prompt).toContain('"Expected files:"');
+    expect(prompt).toContain('"Build:"');
+    expect(prompt).toContain('"Verify:"');
+    expect(prompt).toContain("one imperative ask");
+    expect(prompt).toContain("verification steps with expected results");
+  });
+
+  it("asks one specific question when two targets are equally plausible", () => {
+    const prompt = buildGroomerSystemPrompt(baseParams);
+    expect(prompt).toContain("equally plausible");
+    expect(prompt).toContain("ask one specific question");
+    const bullet = prompt.split("\n").find((line) => line.includes("equally plausible"));
+    expect(bullet).toContain("needs_info");
+    expect(bullet).toContain("infoGap");
+    expect(bullet).toContain("product_decision");
+    expect(bullet).toContain("ask one specific question");
+  });
+
+  it("never presents a check that was not run as a successful verification", () => {
+    const prompt = buildGroomerSystemPrompt(baseParams);
+    expect(prompt).toContain("Never present a check you did not run");
+  });
+
+  it("maps child brief fields onto the rendered child body sections", () => {
+    const prompt = buildGroomerSystemPrompt(baseParams);
+    expect(prompt).toContain("`problem` as the Ask");
+    expect(prompt).toContain("leading with one imperative sentence");
+    expect(prompt).toContain("`relevantPaths` as Expected files");
+    expect(prompt).toContain("`dependencies` as Build prerequisites");
+    expect(prompt).toContain("`acceptanceCriteria` plus `tests` as Verify checks");
+  });
+
   it("includes comment rules about @mentions", () => {
     const prompt = buildGroomerSystemPrompt(baseParams);
     expect(prompt).toContain("Comment rules:");

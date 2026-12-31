@@ -94,15 +94,14 @@ export function renderChildIssueBody(input: {
   };
   const bullets = (items: readonly string[]): string[] => items.map((item) => `- ${item}`);
 
-  section("Problem", [brief.problem]);
+  section("Ask", [brief.problem]);
   section("Verified current behavior", brief.verifiedCurrentBehavior === null ? [] : [brief.verifiedCurrentBehavior]);
-  section("Current relevant code paths", bullets(brief.relevantPaths));
+  section("Expected files", bullets(brief.relevantPaths));
   section("Settled design decision", brief.designDecision === null ? [] : [brief.designDecision]);
   section("In scope", bullets(brief.inScope));
   section("Out of scope", bullets(brief.outOfScope));
-  section("Dependencies", bullets(brief.dependencies));
-  section("Acceptance criteria", brief.acceptanceCriteria.map((criterion) => `- [ ] ${criterion}`));
-  section("Tests", bullets(brief.tests));
+  section("Build", bullets(brief.dependencies));
+  section("Verify", [...brief.acceptanceCriteria.map((criterion) => `- [ ] ${criterion}`), ...bullets(brief.tests)]);
 
   const footer: string[] = ["", "---", `Created by the Dispatch hosted groomer when it decomposed ${parent.url}.`];
   if (decompositionReason !== null) footer.push(`Decomposition reason: ${decompositionReason}`);

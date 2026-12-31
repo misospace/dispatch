@@ -29,6 +29,7 @@ import {
   nextLandingStamp,
   parseManagedBody,
   renderManagedBody,
+  shouldEnrichBody,
   resolveLatestLandingRunId,
   undoSnapshotAfterData,
   undoSnapshotCoalesces,
@@ -245,6 +246,59 @@ describe("parseDecompositionBody", () => {
   });
 });
 
+describe("shouldEnrichBody", () => {
+  const four = [
+    "Ask: Fix the redirect in src/auth/login.ts.",
+    "Expected files: src/auth/login.ts",
+    "Build: Preserve the session.",
+    "Verify: run the login test.",
+  ].join("\n");
+
+  it("enriches a missing or empty body", () => {
+    expect(shouldEnrichBody(null)).toBe(true);
+    expect(shouldEnrichBody("   ")).toBe(true);
+  });
+
+  it("skips a body that carries all four instruction sections", () => {
+    expect(shouldEnrichBody(four)).toBe(false);
+  });
+
+  it("enriches a body missing any one of the four sections", () => {
+    for (const body of [
+      "Fix the redirect in src/auth/login.ts.\n\nVerify: run the login test.",
+      four.replace("Ask: Fix the redirect in src/auth/login.ts.", "Do the redirect fix."),
+      four.replace("Expected files: src/auth/login.ts", "See the login flow."),
+      four.replace("Build: Preserve the session.", "No setup needed."),
+      four.replace("Verify: run the login test.", "See above."),
+    ]) {
+      expect(shouldEnrichBody(body), body).toBe(true);
+    }
+  });
+
+  it("does not count near-miss keywords as signals", () => {
+    for (const body of [
+      four.replace("Verify: run the login test.", "## Verified current behavior\nThe redirect drops the URL."),
+      four.replace("Build: Preserve the session.", "Building the app takes a while."),
+      four.replace("Ask: Fix the redirect in src/auth/login.ts.", "Asked @user for input."),
+      four.replace("Ask: Fix the redirect in src/auth/login.ts.", "Asking the maintainer to choose."),
+      four.replace("Verify: run the login test.", "How to acceptance criteria are unclear."),
+    ]) {
+      expect(shouldEnrichBody(body), body).toBe(true);
+    }
+  });
+
+  it("tolerates extra whitespace inside multi-word signals", () => {
+    expect(shouldEnrichBody(four.replace("Expected files:", "Expected  files:"))).toBe(false);
+    expect(
+      shouldEnrichBody(four.replace("Verify: run the login test.", "## Acceptance   criteria\n- [ ] the login test passes.")),
+    ).toBe(false);
+  });
+
+  it("sees the managed section's content once HTML comment markers are stripped", () => {
+    expect(shouldEnrichBody(`Broken.\n\n${MANAGED_BODY_START}\n${four}\n${MANAGED_BODY_END}`)).toBe(false);
+  });
+});
+
 describe("computeMutationDiff", () => {
   it("diffs labels from the live issue and leaves the derived status as the only status", () => {
     const snap = snapshot({ issue: { ...snapshot().issue, labels: ["priority/p1", "status/backlog", "status/needs-review"] } });
@@ -287,13 +341,86 @@ describe("computeMutationDiff", () => {
     expect(diff.body).toContain("cc `@bob`");
   });
 
-  it("keeps good titles and non-sparse bodies, and records why the body was skipped", () => {
-    const long = "A".repeat(150);
+  it("enriches a long body that names paths and states verification but lacks the other signals, and keeps a good title", () => {
+    const long =
+      "Fix the redirect in src/auth/login.ts after a password reset. The return URL is dropped when the session expires and the user signs in again.\n\nVerify: run the login test and confirm the return URL is kept.";
+    expect(long.length).toBeGreaterThanOrEqual(100);
+    const proposedBody = "Ask: Fix the redirect.\nExpected files: src/auth/login.ts\nBuild: Preserve the session.\nVerify: Run the login test.";
     const snap = snapshot({ issue: { ...snapshot().issue, body: long } });
-    const diff = diffFor(draft({}, { proposedTitle: "A better title for this", proposedBody: "Notes." }), snap);
+    const diff = diffFor(draft({}, { proposedTitle: "A better title for this", proposedBody }), snap);
     expect(diff.title).toBeNull();
+    expect(diff.body).not.toBeNull();
+    expect(diff.body).toContain(long);
+    expect(diff.body).toContain(proposedBody);
+    const start = diff.body!.indexOf(MANAGED_BODY_START);
+    const end = diff.body!.indexOf(MANAGED_BODY_END);
+    expect(start).toBeGreaterThan(-1);
+    expect(diff.body!.indexOf(proposedBody)).toBeGreaterThan(start);
+    expect(diff.body!.indexOf(proposedBody)).toBeLessThan(end);
+    expect(diff.bodySkippedReason).toBeNull();
+  });
+
+  it("skips enrichment when the body already carries all four implementation-instruction sections", () => {
+    const body = [
+      "Ask: Fix the redirect in src/auth/login.ts after a password reset.",
+      "Expected files: src/auth/login.ts",
+      "Build: Preserve the session so the return URL survives.",
+      "Verify: run the login test and confirm the return URL is kept.",
+    ].join("\n");
+    const snap = snapshot({ issue: { ...snapshot().issue, body } });
+    const diff = diffFor(draft({}, { proposedBody: "Notes." }), snap);
     expect(diff.body).toBeNull();
-    expect(diff.bodySkippedReason).toBe("the human-authored body is not sparse");
+    expect(diff.bodySkippedReason).toBe("the body already carries all four implementation-instruction sections");
+  });
+
+  it("skips enrichment when the managed section already carries all four signals", () => {
+    const body = `Broken.\n\n${MANAGED_BODY_START}\nAsk: Fix the redirect.\nExpected files: src/auth/login.ts\nBuild: Preserve the session.\nVerify: Run the login test.\n${MANAGED_BODY_END}`;
+    const snap = snapshot({ issue: { ...snapshot().issue, body } });
+    const diff = diffFor(draft({}, { proposedBody: "Different notes." }), snap);
+    expect(diff.body).toBeNull();
+    expect(diff.bodySkippedReason).toBe("the body already carries all four implementation-instruction sections");
+  });
+
+  it("enriches a terse body with the four sections in the managed section, preserving the human text first", () => {
+    const human = "Put the app icon beside the title (src/components/Header.tsx renders the current header)";
+    const proposedBody = [
+      "Ask: Put the app icon beside the title.",
+      "Expected files: src/components/Header.tsx",
+      "Build: Reuse the existing icon asset.",
+      "Verify: Open the header and confirm the icon sits beside the title.",
+    ].join("\n");
+    const snap = snapshot({ issue: { ...snapshot().issue, body: human } });
+    const diff = diffFor(draft({}, { proposedBody }), snap);
+    expect(diff.body).not.toBeNull();
+    expect(diff.body!.startsWith(human)).toBe(true);
+    const start = diff.body!.indexOf(MANAGED_BODY_START);
+    const end = diff.body!.indexOf(MANAGED_BODY_END);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    for (const section of ["Ask:", "Expected files:", "Build:", "Verify:"]) {
+      expect(diff.body!.indexOf(section)).toBeGreaterThan(start);
+      expect(diff.body!.indexOf(section)).toBeLessThan(end);
+    }
+    expect(diff.body).toContain(proposedBody);
+  });
+
+  it("counts verify signal variants when the other three signals are present", () => {
+    const others = [
+      "Ask: Fix the redirect in src/auth/login.ts.",
+      "Expected files: src/auth/login.ts",
+      "Build: Preserve the session.",
+    ].join("\n");
+    for (const verifyForm of [
+      "- Verify: run the login test and confirm the return URL is kept.",
+      "## How to verify the change\n- Run the login test.",
+      "## Acceptance criteria\n- [ ] The login test passes and the return URL is kept.",
+    ]) {
+      const body = `${others}\n${verifyForm}`;
+      const snap = snapshot({ issue: { ...snapshot().issue, body } });
+      const diff = diffFor(draft({}, { proposedBody: "Notes." }), snap);
+      expect(diff.body, verifyForm).toBeNull();
+      expect(diff.bodySkippedReason).toBe("the body already carries all four implementation-instruction sections");
+    }
   });
 
   it("does not rewrite the managed section when it already holds the proposed content", () => {

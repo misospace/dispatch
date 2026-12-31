@@ -129,11 +129,24 @@ export function shouldRewriteTitle(title: string): boolean {
   return false;
 }
 
-/** A sparse body the groomer may enrich: missing, or under 100 chars once HTML comments are stripped. */
+/**
+ * Whether the body still needs enrichment. Length is not the test: a body
+ * naming files and a change but missing any of the four signals still gets
+ * the missing detail, and a complete body — human-written or already in the
+ * Dispatch-managed section — stays unchanged on every later pass.
+ */
 export function shouldEnrichBody(body: string | null): boolean {
   if (body === null || body.trim().length === 0) return true;
   const stripped = body.replace(/<!--[\s\S]*?-->/g, "");
-  return stripped.trim().length < 100;
+  const prefix = "(?:^|\\n)[ \\t]*(?:#{1,6}[ \\t]+)?(?:[-*+][ \\t]+)?";
+  const ask = new RegExp(`${prefix}ask\\b`, "i");
+  const expectedFiles = new RegExp(`${prefix}expected[ \\t]+files\\b`, "i");
+  const build = new RegExp(`${prefix}build\\b`, "i");
+  const verify = new RegExp(
+    `${prefix}(?:how to[ \\t]+)?verif(?:y|ication)\\b|${prefix}acceptance[ \\t]+criteria\\b`,
+    "i",
+  );
+  return !(ask.test(stripped) && expectedFiles.test(stripped) && build.test(stripped) && verify.test(stripped));
 }
 
 // ─── Managed body section ─────────────────────────────────────────────────────
@@ -481,8 +494,8 @@ export function computeMutationDiff(input: MutationDiffInput): GroomingMutationD
     const parsed = parseManagedBody(live.body);
     if (!parsed.ok) {
       bodySkippedReason = parsed.reason;
-    } else if (!shouldEnrichBody(parsed.human)) {
-      bodySkippedReason = "the human-authored body is not sparse";
+    } else if (!shouldEnrichBody(live.body)) {
+      bodySkippedReason = "the body already carries all four implementation-instruction sections";
     } else {
       // A marker the model wrote into its enrichment is stripped before it
       // lands (like the comment's, below): a decomposition marker in

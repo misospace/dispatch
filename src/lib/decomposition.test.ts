@@ -19,7 +19,7 @@ const parent: ChildIssueTarget = {
 
 const fullChild: ChildBrief = {
   title: "Add order search to the admin dashboard",
-  problem: "Admins cannot search orders from the dashboard.",
+  problem: "Add order search to the admin dashboard so admins can find orders without leaving the page.",
   designDecision: "Search lives in a dedicated admin sub-route.",
   verifiedCurrentBehavior: "Dashboard.tsx renders four unrelated legacy widgets.",
   relevantPaths: ["src/admin/Dashboard.tsx", "src/admin/routes.ts"],
@@ -110,16 +110,16 @@ describe("renderChildIssueBody", () => {
     const body = renderChildIssueBody({ brief: minimal, parent, decompositionReason: null, childKey: "k" });
     for (const heading of [
       "## Verified current behavior",
-      "## Current relevant code paths",
+      "## Expected files",
       "## Settled design decision",
       "## In scope",
       "## Out of scope",
-      "## Dependencies",
-      "## Tests",
+      "## Build",
       "Decomposition reason:",
     ]) {
       expect(body).not.toContain(heading);
     }
+    expect(body).toContain("## Verify");
   });
 
   it("renders a full brief deterministically, with checklist acceptance criteria", () => {
@@ -128,13 +128,13 @@ describe("renderChildIssueBody", () => {
 
 Parent: ${parent.url}
 
-## Problem
-Admins cannot search orders from the dashboard.
+## Ask
+Add order search to the admin dashboard so admins can find orders without leaving the page.
 
 ## Verified current behavior
 Dashboard.tsx renders four unrelated legacy widgets.
 
-## Current relevant code paths
+## Expected files
 - src/admin/Dashboard.tsx
 - src/admin/routes.ts
 
@@ -147,13 +147,11 @@ Search lives in a dedicated admin sub-route.
 ## Out of scope
 - moving the dashboard to the new design system
 
-## Dependencies
+## Build
 - the refund approval queue child
 
-## Acceptance criteria
+## Verify
 - [ ] an admin can search orders by id and see the match
-
-## Tests
 - src/admin/orders-search.test.ts
 
 ---
@@ -162,6 +160,12 @@ Decomposition reason: The dashboard bundles four independent features.
 This child starts as \`status/backlog\`: it needs its own evidence-backed grooming pass before it is worker-ready. Do not implement it directly from this brief.`;
     expect(renderChildIssueBody(input)).toBe(expected);
     expect(renderChildIssueBody(input)).toBe(expected);
+  });
+
+  it("renders the problem as the Ask section and dependencies as Build", () => {
+    const body = renderChildIssueBody({ brief: fullChild, parent, decompositionReason: null, childKey: "abc" });
+    expect(body).toContain(`## Ask\n${fullChild.problem}`);
+    expect(body).toContain(`## Build\n- ${fullChild.dependencies[0]}`);
   });
 
   it("neutralizes @-mentions so model text never carries a live mention", () => {
