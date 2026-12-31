@@ -1,10 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { createHash } from "crypto";
-import { childBriefKey } from "@/lib/decomposition";
+import { childBriefKey, renderChildIssueBody } from "@/lib/decomposition";
 import type { GroomingEvidenceSnapshot } from "./evidence-snapshot";
 import { buildEvidenceCatalog } from "./plan-evidence";
 import { collectPinnedReadContent } from "./close-grounding";
-import { validateGroomingPlan, type GroomingPlan, type GroomingPlanDraft, type ReleaseSignal } from "./plan";
+import { validateGroomingPlan, type ChildBrief, type GroomingPlan, type GroomingPlanDraft, type ReleaseSignal } from "./plan";
 import type { InfoGap } from "./investigation-gap";
 import type { LiveComment, LiveIssueState } from "./mutation-validator";
 import {
@@ -631,6 +631,23 @@ function v3ApplicationKey(input: {
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
 }
 
+/** Hash of the body the applier renders for a child, as a seeded claim would carry. */
+function seededBodyHash(diff: GroomingMutationDiff, brief: ChildBrief) {
+  if (!diff.children) throw new Error("no children in diff");
+  return createHash("sha256")
+    .update(
+      renderChildIssueBody({
+        brief,
+        parent: { repoFullName: "org/repo", number: 42, url: "https://github.com/org/repo/issues/42" },
+        decompositionReason: diff.children.reason,
+        childKey: childBriefKey("org/repo", 42, brief),
+        parentSteps: diff.children.parentSteps,
+        confirmedSources: diff.children.confirmedSources,
+      }),
+    )
+    .digest("hex");
+}
+
 function memoryStore(initial?: ApplicationRecord): ApplicationStore & {
   rows: Map<string, ApplicationRecord>;
   children: Map<string, ChildClaimRecord>;
@@ -706,14 +723,16 @@ function memoryStore(initial?: ApplicationRecord): ApplicationStore & {
           childUrl: null,
           applicationKey: input.applicationKey,
           updatedAt: new Date(),
+          bodyHash: null,
         });
       }
       return { existing: existing ? { ...existing } : null };
     },
     saveChild: async (childKey, data) => {
       const row = children.get(childKey)!;
-      row.childNumber = data.childNumber;
-      row.childUrl = data.childUrl;
+      if (data.childNumber !== undefined) row.childNumber = data.childNumber;
+      if (data.childUrl !== undefined) row.childUrl = data.childUrl;
+      if (data.bodyHash !== undefined) row.bodyHash = data.bodyHash;
     },
     // The shared helper's persistence is exercised by the route and
     // integration tests; the in-memory fake records the call only.
@@ -1517,6 +1536,59 @@ describe("applyGroomingMutations → decomposition", () => {
     expect(second.github.addLabel).toHaveBeenCalledTimes(1);
   });
 
+  it("refreshes a reused child's body when only its steps/setupStatus changed, then leaves it alone", async () => {
+    const store = memoryStore();
+    const first = distinctChildGitHub();
+    const applied = await applyGroomingMutations(applyInput(diffFor(decomposeDraft())), first.github, store);
+    expect(applied.outcome).toBe("applied");
+    expect(first.github.createIssue).toHaveBeenCalledTimes(2);
+
+    const base = decomposeDraft();
+    const replan: GroomingPlanDraft = {
+      ...base,
+      decomposition: {
+        ...base.decomposition,
+        childBriefs: base.decomposition.childBriefs.map((b, i) =>
+          i === 0
+            ? {
+                ...b,
+                setupStatus: "needed" as const,
+                steps: [
+                  { kind: "setup" as const, text: "Install dependencies", command: "npm ci", origin: "found" as const },
+                  { kind: "verify" as const, text: "Run child A tests", command: "npm test -- child-a", origin: "found" as const, proves: "Child A works" },
+                ],
+              }
+            : b,
+        ),
+      },
+    };
+    expect(childBriefKey("org/repo", 42, replan.decomposition.childBriefs[0])).toBe(childBriefKey("org/repo", 42, base.decomposition.childBriefs[0]));
+    const second = distinctChildGitHub();
+    const refreshed = await applyGroomingMutations(
+      applyInput(diffFor(replan), { applicationKey: "b".repeat(64), groomingRunId: "run-2" }),
+      second.github,
+      store,
+    );
+    expect(refreshed.outcome).toBe("applied");
+    expect(second.github.createIssue).not.toHaveBeenCalled();
+    expect(refreshed.steps.children?.children?.reused).toHaveLength(2);
+    expect(refreshed.steps.children?.detail).toContain("1 child body refreshed");
+    const childWrites = (second.github.updateTitleAndBody as ReturnType<typeof vi.fn>).mock.calls.filter((call: any[]) => call[1] === 43);
+    expect(childWrites).toHaveLength(1);
+    expect(childWrites[0][2].body).toContain("npm ci");
+    expect(childWrites[0][2].body).toContain("npm test -- child-a");
+
+    const third = distinctChildGitHub();
+    const unchanged = await applyGroomingMutations(
+      applyInput(diffFor(replan), { applicationKey: "c".repeat(64), groomingRunId: "run-3" }),
+      third.github,
+      store,
+    );
+    expect(unchanged.outcome).toBe("applied");
+    expect(third.github.createIssue).not.toHaveBeenCalled();
+    expect((third.github.updateTitleAndBody as ReturnType<typeof vi.fn>).mock.calls.filter((call: any[]) => call[1] === 43)).toHaveLength(0);
+  });
+
   it("computes an identical application key for the same children in a different brief order", () => {
     const base = decomposeDraft();
     const keyA = computeApplicationKey({
@@ -1628,19 +1700,20 @@ describe("applyGroomingMutations → decomposition body section", () => {
       { key: childBriefKey("org/repo", 42, briefs[0]), number: 99, url: "https://github.com/org/repo/issues/99" },
       { key: childBriefKey("org/repo", 42, briefs[1]), number: 100, url: "https://github.com/org/repo/issues/100" },
     ];
-    for (const link of links) {
-      store.children.set(link.key, {
-        childKey: link.key,
-        childNumber: link.number,
-        childUrl: link.url,
-        applicationKey: KEY,
-      });
-    }
     // The live body already carries the section rendered from those same links.
     const parsed = parseDecompositionBody("Broken.");
     if (!parsed.ok) throw new Error("unreachable");
     const liveBody = renderDecompositionBody(parsed, renderDecompositionSection(links));
     const diff = diffFor(decomposeDraft(), snapshot({ issue: { ...snapshot().issue, body: liveBody } }));
+    for (const [index, link] of links.entries()) {
+      store.children.set(link.key, {
+        childKey: link.key,
+        childNumber: link.number,
+        childUrl: link.url,
+        applicationKey: KEY,
+        bodyHash: seededBodyHash(diff, briefs[index]),
+      });
+    }
     const result = await applyGroomingMutations(applyInput(diff), github, store);
     expect(result.outcome).toBe("applied");
     // Re-rendering the same section is a fixed point: no body write at all.
@@ -1654,6 +1727,45 @@ describe("applyGroomingMutations → decomposition body section", () => {
     expect(store.decompositionStates).toHaveLength(1);
     expect(store.decompositionStates[0].followUpUrls).toEqual(["https://github.com/org/repo/issues/99", "https://github.com/org/repo/issues/100"]);
     expect(github.addLabel).toHaveBeenCalledWith("org/repo", 42, "umbrella");
+  });
+
+  it("refreshes reused children whose claim predates bodyHash (null), then leaves them alone", async () => {
+    const store = memoryStore();
+    const briefs = decomposeDraft().decomposition.childBriefs;
+    const links = [
+      { key: childBriefKey("org/repo", 42, briefs[0]), number: 99, url: "https://github.com/org/repo/issues/99" },
+      { key: childBriefKey("org/repo", 42, briefs[1]), number: 100, url: "https://github.com/org/repo/issues/100" },
+    ];
+    const parsed = parseDecompositionBody("Broken.");
+    if (!parsed.ok) throw new Error("unreachable");
+    const liveBody = renderDecompositionBody(parsed, renderDecompositionSection(links));
+    const diff = diffFor(decomposeDraft(), snapshot({ issue: { ...snapshot().issue, body: liveBody } }));
+    for (const link of links) {
+      store.children.set(link.key, {
+        childKey: link.key,
+        childNumber: link.number,
+        childUrl: link.url,
+        applicationKey: KEY,
+        bodyHash: null,
+      });
+    }
+    const first = distinctChildGitHub();
+    const result = await applyGroomingMutations(applyInput(diff), first.github, store);
+    expect(result.outcome).toBe("applied");
+    expect(first.github.createIssue).not.toHaveBeenCalled();
+    expect(result.steps.children?.detail).toContain("2 child body refreshed");
+    const childWrites = (first.github.updateTitleAndBody as ReturnType<typeof vi.fn>).mock.calls.filter(
+      (call: unknown[]) => call[1] === 99 || call[1] === 100,
+    );
+    expect(childWrites).toHaveLength(2);
+    const second = distinctChildGitHub();
+    const again = await applyGroomingMutations(
+      applyInput(diff, { applicationKey: "b".repeat(64), groomingRunId: "run-2" }),
+      second.github,
+      store,
+    );
+    expect(again.outcome).toBe("applied");
+    expect((second.github.updateTitleAndBody as ReturnType<typeof vi.fn>).mock.calls.filter((call: unknown[]) => call[1] === 99 || call[1] === 100)).toHaveLength(0);
   });
 
   it("refuses a malformed section (two start markers): no body write, the umbrella still lands, and the detail says so", async () => {
@@ -1697,23 +1809,21 @@ describe("applyGroomingMutations → decomposition body section", () => {
       { key: childBriefKey("org/repo", 42, briefs[0]), number: 99, url: "https://github.com/org/repo/issues/99" },
       { key: childBriefKey("org/repo", 42, briefs[1]), number: 100, url: "https://github.com/org/repo/issues/100" },
     ];
-    for (const link of links) {
+    const parsed = parseDecompositionBody("Broken.");
+    if (!parsed.ok) throw new Error("unreachable");
+    const liveBody = renderDecompositionBody(parsed, renderDecompositionSection(links));
+    const snap = snapshot({ issue: { ...snapshot().issue, body: liveBody } });
+    const diff = diffFor(decomposeDraft(), snap);
+    for (const [index, link] of links.entries()) {
       store.children.set(link.key, {
         childKey: link.key,
         childNumber: link.number,
         childUrl: link.url,
         applicationKey: KEY,
+        bodyHash: seededBodyHash(diff, briefs[index]),
       });
     }
-    const parsed = parseDecompositionBody("Broken.");
-    if (!parsed.ok) throw new Error("unreachable");
-    const liveBody = renderDecompositionBody(parsed, renderDecompositionSection(links));
-    const snap = snapshot({ issue: { ...snapshot().issue, body: liveBody } });
-    const unchanged = await applyGroomingMutations(
-      applyInput(diffFor(decomposeDraft(), snap)),
-      distinctChildGitHub().github,
-      store,
-    );
+    const unchanged = await applyGroomingMutations(applyInput(diff), distinctChildGitHub().github, store);
     expect(unchanged.steps.children?.detail).toBe("0 created, 2 reused; decomposition section unchanged");
     // Refused: malformed markers in the live body.
     const broken = `${DECOMPOSITION_BODY_START}\nx\n${DECOMPOSITION_BODY_START}\ny`;

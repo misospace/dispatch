@@ -716,6 +716,7 @@ export interface ChildClaimRecord {
   applicationKey: string | null;
   /** When the claim row was last written; the prisma store returns it. */
   updatedAt?: Date | string | null;
+  bodyHash?: string | null;
 }
 
 /** The three mutually exclusive persisted-reason columns on `Issue`. */
@@ -963,8 +964,8 @@ export interface ApplicationStore {
     title: string;
     applicationKey: string;
   }): Promise<{ existing: ChildClaimRecord | null }>;
-  /** Record the created child's number and URL on its claim. */
-  saveChild(childKey: string, data: { childNumber: number; childUrl: string }): Promise<void>;
+  /** Record the created child's number/URL, or refresh its body hash, on its claim. */
+  saveChild(childKey: string, data: { childNumber?: number; childUrl?: string; bodyHash?: string }): Promise<void>;
   /**
    * Persist a parent's decomposition state and its audit entry (dispatch#1066),
    * sharing the operator route's persistence path.
@@ -1199,6 +1200,10 @@ export function buildUndoSnapshots(
   ];
 }
 
+function childBodyHash(body: string): string {
+  return createHash("sha256").update(body).digest("hex");
+}
+
 /**
  * Apply a diff under its application key. Never throws for a GitHub write
  * failure: the failure is recorded on its step and later steps are not
@@ -1406,6 +1411,7 @@ export async function applyGroomingMutations(
       const parentTarget: ChildIssueTarget = { repoFullName, number: issueNumber, url: input.parentUrl };
       const created: ChildIssueLink[] = [];
       const reused: ChildIssueLink[] = [];
+      let refreshed = 0;
       const links: ChildIssueLink[] = [];
       try {
         for (const brief of children.briefs) {
@@ -1423,6 +1429,20 @@ export async function applyGroomingMutations(
             const link: ChildIssueLink = { key: childKey, number: existing.childNumber, url: existing.childUrl };
             reused.push(link);
             links.push(link);
+            const rendered = renderChildIssueBody({
+              brief,
+              parent: parentTarget,
+              decompositionReason: children.reason,
+              childKey,
+              parentSteps: children.parentSteps,
+              confirmedSources: children.confirmedSources,
+            });
+            const hash = childBodyHash(rendered);
+            if (existing.bodyHash !== hash) {
+              await github.updateTitleAndBody(repoFullName, existing.childNumber, { body: rendered });
+              await store.saveChild(childKey, { bodyHash: hash });
+              refreshed += 1;
+            }
           } else {
             // A null claim under a DIFFERENT application key with a fresh
             // updatedAt is held by another in-flight attempt claiming the same
@@ -1458,7 +1478,7 @@ export async function applyGroomingMutations(
               body,
               labels: [...CHILD_ISSUE_LABELS],
             });
-            await store.saveChild(childKey, { childNumber: issue.number, childUrl: issue.url });
+            await store.saveChild(childKey, { childNumber: issue.number, childUrl: issue.url, bodyHash: childBodyHash(body) });
             const link: ChildIssueLink = { key: childKey, number: issue.number, url: issue.url };
             created.push(link);
             links.push(link);
@@ -1501,6 +1521,7 @@ export async function applyGroomingMutations(
         // so the run record shows what the body write did without re-reading
         // the issue.
         let detail = `${created.length} created, ${reused.length} reused`;
+        if (refreshed > 0) detail += `; ${refreshed} child body refreshed`;
         const parsedSection = parseDecompositionBody(baseBody);
         if (!parsedSection.ok) {
           detail += `; decomposition section write refused: ${parsedSection.reason}`;

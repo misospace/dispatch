@@ -1374,6 +1374,7 @@ model GroomingChildClaim {
   title          String   @db.Text
   childNumber    Int?
   childUrl       String?  @db.Text
+  bodyHash       String?  @db.Text
   /// The application that claimed this child. Same-key attempts are not
   /// expected to run concurrently (the GroomingApplication resume CAS
   /// serializes fresh claims, and the groomer is confined to a single

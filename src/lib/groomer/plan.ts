@@ -924,6 +924,20 @@ function verifyStepReasons(step: PlanStep, at: string): string[] {
   return reasons;
 }
 
+/** A setup step qualifies only as command-backed (literal command + origin) or manual with proves. */
+function setupStepReasons(step: PlanStep, at: string): string[] {
+  const reasons: string[] = [];
+  if (step.manual) {
+    if (step.command) reasons.push(`${at}.command: a manual step must not carry a command`);
+    if (!step.proves) reasons.push(`${at}.proves: a manual setup step must state the expected result (proves)`);
+    return reasons;
+  }
+  if (!step.command) reasons.push(`${at}.command: a setup step must carry a literal command or be manual with proves`);
+  else if (isGenericCommand(step.command)) reasons.push(`${at}.command: "${step.command}" is generic, not a literal command`);
+  if (!step.origin) reasons.push(`${at}.origin: a command-backed setup step must declare origin ("found" or "run")`);
+  return reasons;
+}
+
 /** Shared step checks for a ready implementation brief and a required child. */
 function stepReadinessReasons(
   brief: { setupStatus?: SetupStatus; steps?: PlanStep[] },
@@ -939,9 +953,9 @@ function stepReadinessReasons(
   }
   steps.forEach((step, i) => {
     const at = `${prefix}.steps[${i}]`;
-    if (step.command && !step.origin) reasons.push(`${at}.origin: a step carrying a command must declare origin ("found" or "run")`);
     if (step.origin === "run" && !stepHasEvidence(step)) reasons.push(`${at}.evidence: a "run" step must cite evidence`);
     if (step.kind === "verify") reasons.push(...verifyStepReasons(step, at));
+    if (step.kind === "setup") reasons.push(...setupStepReasons(step, at));
   });
   if (!steps.some((step) => step.kind === "verify")) {
     reasons.push(`${prefix}.steps: at least one verify step is required (command-backed with command, proves and origin, or manual with proves)`);

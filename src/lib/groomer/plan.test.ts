@@ -662,7 +662,7 @@ describe("GroomingPlan validation failures", () => {
   describe("setup/verify steps (#1992)", () => {
     const steps = [
       { kind: "setup" as const, text: "Install dependencies", command: "npm ci", cwd: ".", origin: "found" as const, evidence: ["package.json:scripts.test"] },
-      { kind: "setup" as const, text: "Copy .env.example to .env", evidence: [".env.example"] },
+      { kind: "setup" as const, text: "Copy .env.example to .env", manual: true, proves: "the environment is configured from the example file", evidence: [".env.example"] },
       { kind: "verify" as const, text: "Run login tests", command: "npm test -- login", cwd: ".", origin: "found" as const, proves: "a reset-then-login lands on the return URL", evidence: ["package.json:scripts.test"] },
     ];
     const verifyOnly = [
@@ -714,6 +714,18 @@ describe("GroomingPlan validation failures", () => {
       expectInvalid(draft({ implementationBrief: { steps: [{ kind: "verify", text: "Run tests", command: "npm test" }] } }), "implementationBrief.steps[0].proves");
       expectInvalid(draft({ implementationBrief: { steps: [{ kind: "verify", text: "Run tests", command: "npm test", proves: "login works" }] } }), "implementationBrief.steps[0].origin");
       expectInvalid(draft({ implementationBrief: { steps: [{ kind: "verify", text: "Run tests", command: "tests pass", proves: "login works", origin: "found" }] } }), "is generic, not a literal command");
+    });
+
+    it("rejects text-only setup steps, even with setupStatus needed and a valid verify", () => {
+      const textOnly = { kind: "setup" as const, text: "Copy .env.example to .env", evidence: [".env.example"] };
+      expectInvalid(draft({ implementationBrief: { steps: [textOnly] } }), "implementationBrief.steps[0].command: a setup step must carry a literal command or be manual with proves");
+      expectInvalid(draft({ implementationBrief: { steps: [textOnly, ...verifyOnly], setupStatus: "needed" } }), "implementationBrief.steps[0].command: a setup step must carry a literal command or be manual with proves");
+    });
+
+    it("rejects manual setup without proves, command setup without origin, and generic-command setup", () => {
+      expectInvalid(draft({ implementationBrief: { steps: [{ kind: "setup", text: "Copy .env.example to .env", manual: true }, ...verifyOnly] } }), "implementationBrief.steps[0].proves");
+      expectInvalid(draft({ implementationBrief: { steps: [{ kind: "setup", text: "Install dependencies", command: "npm ci" }, ...verifyOnly] } }), "implementationBrief.steps[0].origin");
+      expectInvalid(draft({ implementationBrief: { steps: [{ kind: "setup", text: "Run tests", command: "tests pass", origin: "found" }, ...verifyOnly] } }), "is generic, not a literal command");
     });
 
     it("requires a literal command on command criteria and rejects generic phrases", () => {
@@ -782,6 +794,30 @@ describe("GroomingPlan validation failures", () => {
       expectInvalid(
         notReady("backlog", { decomposition: { required: true, reason: "umbrella", childBriefs: [{ ...child, setupStatus: "not_needed" }] } }),
         "decomposition.childBriefs[0].steps: at least one verify step is required",
+      );
+    });
+
+    it("rejects a required child whose setup step is text-only", () => {
+      const child = {
+        title: "Add order search to the admin dashboard",
+        problem: "Admins cannot search orders from the dashboard.",
+        designDecision: "Search lives in a dedicated admin sub-route.",
+        verifiedCurrentBehavior: "Dashboard.tsx renders four legacy widgets.",
+        relevantPaths: ["src/admin/Dashboard.tsx"],
+        inScope: ["the order search query"],
+        outOfScope: ["moving the dashboard"],
+        dependencies: [],
+        acceptanceCriteria: ["an admin can search orders by id"],
+        tests: ["src/admin/orders-search.test.ts"],
+        setupStatus: "needed" as const,
+        steps: [
+          { kind: "setup" as const, text: "Install dependencies", evidence: ["package.json:scripts.test"] },
+          { kind: "verify" as const, text: "Run order search tests", command: "npm test -- orders-search", origin: "found" as const, proves: "an admin can search orders by id" },
+        ],
+      };
+      expectInvalid(
+        notReady("backlog", { decomposition: { required: true, reason: "umbrella", childBriefs: [child] } }),
+        "decomposition.childBriefs[0].steps[0].command: a setup step must carry a literal command or be manual with proves",
       );
     });
   });
