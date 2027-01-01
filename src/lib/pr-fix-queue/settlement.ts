@@ -61,9 +61,10 @@ function parseClaimantInvalidationNote(note: unknown): { previousClaimant: strin
 /**
  * #1980: dispatch-time ownership decision for the wait being written.
  * `refuse`/`eligible` prove the gate decision for the pair in effect at
- * dispatch; `no-dispatch` means no dispatch is recorded at all, so the
- * caller falls back to the wait-time gate; `unknown` fails closed (stamp
- * neither marker).
+ * dispatch; `no-dispatch` means no dispatch is recorded at all, so no
+ * dispatch-time proof links the wait to the gate, and the caller stamps
+ * only forge-checkable kinds (whose wake independently proves the
+ * dependency); `unknown` fails closed (stamp neither marker).
  *
  * The dispatch-time pair is the pair recorded at hand-out issuance
  * (`dispatchedClaimant`/`dispatchedClaimantSource`), when present. The
@@ -458,7 +459,11 @@ export async function markPrFixItem(
       // wait-time refusal when the gate still refuses, or the
       // stale-dispatch marker (woken immediately below) when it now
       // authorizes. An eligible or unknown dispatch-time decision stamps
-      // neither; with no dispatch recorded, fall back to the wait-time gate.
+      // neither. With no dispatch recorded there is no proof the refusal
+      // caused this wait, so stamp only forge-checkable kinds — the wake
+      // proves their dependency independently — and never stamp
+      // `external_service`, whose `cooldown_recheck` wake would otherwise
+      // discard a genuine service cooldown on an unrelated eligible flip.
       const dispatchDecision = await dispatchTimeOwnership(client, row, expectedGeneration, waitGate.decision);
       const stamp: { ownershipRefusal?: string; staleDispatchRefusal?: boolean } = {};
       let stale = false;
@@ -469,7 +474,12 @@ export async function markPrFixItem(
           stamp.staleDispatchRefusal = true;
           stale = true;
         }
-      } else if (dispatchDecision === "no-dispatch" && waitGate.decision === "refuse" && waitGate.refusal) {
+      } else if (
+        dispatchDecision === "no-dispatch" &&
+        waitGate.decision === "refuse" &&
+        waitGate.refusal &&
+        ["upstream_pr", "upstream_issue", "ci_check"].includes(waitCallerWait?.kind as string)
+      ) {
         stamp.ownershipRefusal = waitGate.refusal;
       }
       return { stamp, stale };

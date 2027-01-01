@@ -648,6 +648,29 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
     expect(fenceHistory(fake.history)).toHaveLength(1);
   });
 
+  it("preserves an external_service cooldown with no dispatch recorded, even when the gate refuses", async () => {
+    // No dispatch-time pair: a wait-time refusal alone does not prove the
+    // refusal caused this wait, so no marker is stamped and a later
+    // eligible transfer does not wake a genuine service cooldown.
+    const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, ...noDispatch })]);
+    expect(gate(fake.rows[0]).decision).toBe("refuse");
+    const marked = await markPrFixItem(fake.client, {
+      repo: "org/repo",
+      pr: 90,
+      status: "WAITING_EXTERNAL",
+      expectedGeneration: 4,
+      externalWait: { kind: "external_service", ref: "claimant-lane", evidence: "hand-out declined: claimant belongs to another lane", trigger: { kind: "cooldown_recheck" } },
+    });
+    expect(marked.mutated).toBe(true);
+    expect(fake.rows[0].externalWait).not.toHaveProperty("ownershipRefusal");
+
+    await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, claimant: "fix-bot" });
+    expect(fake.rows[0].externalWait).not.toHaveProperty("ownershipRefusal");
+    expect(fenceHistory(fake.history)).toHaveLength(0);
+  });
+
   it("preserves a marker-carrying cooldown wait when the transfer still fails the gate", async () => {
     const fake = makeClient([makeRow({ externalWait: markedCooldownWait, ...noDispatch })]);
 
@@ -799,7 +822,9 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
       pr: 90,
       status: "WAITING_EXTERNAL",
       expectedGeneration: 4,
-      externalWait: { kind: "external_service", ref: "claimant-lane", evidence: "hand-out declined: claimant belongs to another lane", trigger: { kind: "cooldown_recheck" } },
+      // Forge-checkable kind: with no dispatch recorded, the stamp is
+      // safe because the wake independently proves the dependency.
+      externalWait: cooldownWait,
     });
 
     expect(raced).toBe(true);
