@@ -11,6 +11,7 @@ import {
   evaluateReadiness,
   formatPlanStep,
   isClearedReleaseSignalProjection,
+  renderImplementationStepsSection,
   setupVerificationSections,
   normalizeStoredReleaseSignal,
   toGroomerOutput,
@@ -700,6 +701,59 @@ describe("GroomingPlan validation failures", () => {
         { heading: "Verification", lines: ["1. Run login tests — manual procedure (proves: the redirect honours the saved return URL) (evidence not confirmed)"] },
       ]);
       expect(formatPlanStep(steps[0], 0)).toContain("(evidence: package.json:scripts.test)");
+    });
+
+    it("renders the implementation steps section with criteria, status line and steps", () => {
+      const brief = {
+        problem: "p",
+        verifiedCurrentBehavior: { statement: "s", evidenceRefs: [] },
+        relevantPaths: [],
+        filesToCreate: [],
+        invariants: [],
+        inScope: ["x"],
+        outOfScope: [],
+        dependencies: [],
+        acceptanceCriteria: [
+          { criterion: "tests pass", verification: "automated_test" as const },
+          { criterion: "lint is clean", verification: "command" as const, command: "npm run lint", cwd: "apps/web" },
+        ],
+        tests: [],
+        setupStatus: "needed" as const,
+        steps: [
+          { kind: "setup" as const, text: "Install dependencies", command: "npm ci", origin: "found" as const },
+          { kind: "verify" as const, text: "Run the suite", manual: true, proves: "the suite passes" },
+        ],
+      };
+      const section = renderImplementationStepsSection(brief);
+      expect(section).toContain("## Acceptance criteria");
+      expect(section).toContain("- [ ] tests pass");
+      expect(section).toContain("- [ ] lint is clean — `npm run lint` (in `apps/web`)");
+      expect(section).toContain("## Setup");
+      expect(section).toContain("npm ci");
+      expect(section).toContain("## Verification");
+      expect(section).toContain("manual procedure");
+      // "needed" carries no status line; not_needed and unknown do.
+      expect(section).not.toContain("## Setup status");
+      expect(renderImplementationStepsSection({ ...brief, setupStatus: "not_needed" })).toContain("No setup required.");
+      expect(renderImplementationStepsSection({ ...brief, setupStatus: "unknown" })).toContain("Setup unknown");
+      // A brief without any #1992 field renders nothing (historical plans).
+      expect(renderImplementationStepsSection({ ...brief, setupStatus: undefined, steps: undefined })).toBe("");
+    });
+
+    it("does not claim [found in source] on an unconfirmed step", () => {
+      const step = {
+        kind: "verify" as const,
+        text: "Run the suite",
+        command: "npm run nonexistent",
+        origin: "found" as const,
+        proves: "the suite passes",
+        evidence: ["README.md"],
+      };
+      const unconfirmed = formatPlanStep(step, 0, new Set(["package.json"]));
+      expect(unconfirmed).toContain("(evidence not confirmed)");
+      expect(unconfirmed).not.toContain("[found in source]");
+      const confirmed = formatPlanStep({ ...step, evidence: ["package.json"] }, 0, new Set(["package.json"]));
+      expect(confirmed).toContain("[found in source]");
     });
 
     it("rejects a ready plan without steps, and a setupStatus/steps mismatch", () => {

@@ -6,6 +6,7 @@ import {
   catalogConfirmedSources,
   catalogIds,
   renderEvidenceCatalog,
+  stepCommandConfirmed,
   stepEvidenceConfirmed,
   typedVerdictDependencyKeys,
 } from "./plan-evidence";
@@ -145,6 +146,57 @@ describe("setup/verify grounding (#1992)", () => {
     expect(isUngroundedStep({ kind: "setup", text: "npm test", evidence: [] }, index)).toBe(true);
     // Legacy Set form keeps path matching.
     expect(isUngroundedStep({ kind: "setup", text: "npm test", evidence: ["package.json:scripts.test"] }, new Set(["package.json"]))).toBe(false);
+  });
+
+  it("confirms a command only when a cited source supports it", () => {
+    // A package.json script citation supports the matching runner invocation.
+    expect(stepCommandConfirmed(index, { command: "npm test", evidence: ["package.json:scripts.test"] })).toBe(true);
+    expect(stepCommandConfirmed(index, { command: "npm run check", evidence: ["repo:package.json:scripts.check"] })).toBe(true);
+    expect(stepCommandConfirmed(index, { command: "pnpm test -- --watch", evidence: ["package.json:scripts.test"] })).toBe(true);
+    expect(stepCommandConfirmed(index, { command: "cd src && npm test", evidence: ["package.json:scripts.test"] })).toBe(true);
+    // npm builtins shadow scripts in the implicit form: `npm ci` installs,
+    // it never runs a `ci` script. The explicit run form always counts.
+    expect(stepCommandConfirmed(index, { command: "npm ci", evidence: ["package.json:scripts.ci"] })).toBe(false);
+    expect(stepCommandConfirmed(index, { command: "npm run ci", evidence: ["package.json:scripts.ci"] })).toBe(true);
+    // Other runners' builtins count the same way; bun requires `bun run`.
+    expect(stepCommandConfirmed(index, { command: "bun test", evidence: ["package.json:scripts.test"] })).toBe(false);
+    expect(stepCommandConfirmed(index, { command: "pnpm add", evidence: ["package.json:scripts.add"] })).toBe(false);
+    expect(stepCommandConfirmed(index, { command: "npm exec foo", evidence: ["package.json:scripts.exec"] })).toBe(false);
+    // npx runs a package, not a package.json script; a mention inside another
+    // command is not an invocation, even with quoted separators; non-IFS
+    // whitespace is not a word boundary.
+    expect(stepCommandConfirmed(index, { command: "npx test", evidence: ["package.json:scripts.test"] })).toBe(false);
+    expect(stepCommandConfirmed(index, { command: "echo npm test", evidence: ["package.json:scripts.test"] })).toBe(false);
+    expect(stepCommandConfirmed(index, { command: "echo 'x;npm test; y'", evidence: ["package.json:scripts.test"] })).toBe(false);
+    expect(stepCommandConfirmed(index, { command: "npm\u00A0test", evidence: ["package.json:scripts.test"] })).toBe(false);
+    // An invented command citing a pinned source it never appeared in is not supported.
+    expect(stepCommandConfirmed(index, { command: "npm run nonexistent", evidence: ["package.json:scripts.test"] })).toBe(false);
+    expect(stepCommandConfirmed(index, { command: "npm test", evidence: ["README.md"] })).toBe(false);
+    // Another suffix must be referenced by the command.
+    expect(stepCommandConfirmed(index, { command: "cat .env.example && echo $DISPATCH_URL", evidence: [".env.example:DISPATCH_URL"] })).toBe(true);
+    expect(stepCommandConfirmed(index, { command: "npm test", evidence: [".env.example:DISPATCH_URL"] })).toBe(false);
+    // A bare pinned path supports the command when it names the file.
+    expect(stepCommandConfirmed(index, { command: "gh workflow run ci.yml", evidence: ["repo:.github/workflows/ci.yml"] })).toBe(true);
+    // No command: nothing to verify. A command with no evidence: unsupported.
+    expect(stepCommandConfirmed(index, { command: null, evidence: [] })).toBe(true);
+    expect(stepCommandConfirmed(index, { command: "npm test", evidence: [] })).toBe(false);
+  });
+
+  it("requires every cited source and command support, not just one confirmed entry", () => {
+    // One confirmed identifier among several no longer confirms the step.
+    expect(
+      isUngroundedStep({ kind: "verify", text: "t", command: "npm test", origin: "found", evidence: ["package.json:scripts.test", "README.md"] }, index),
+    ).toBe(true);
+    // An invented command citing a pinned source is unconfirmed.
+    expect(
+      isUngroundedStep({ kind: "verify", text: "t", command: "npm run nonexistent", origin: "found", evidence: ["package.json:scripts.test"] }, index),
+    ).toBe(true);
+    // A supported command with all sources confirmed is grounded.
+    expect(
+      isUngroundedStep({ kind: "verify", text: "t", command: "npm test", origin: "found", evidence: ["package.json:scripts.test"] }, index),
+    ).toBe(false);
+    // A manual step (no command) needs only its sources confirmed.
+    expect(isUngroundedStep({ kind: "verify", text: "t", manual: true, evidence: ["package.json:scripts.test"] }, index)).toBe(false);
   });
 });
 

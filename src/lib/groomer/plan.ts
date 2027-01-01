@@ -33,7 +33,7 @@ import type {
   EvidenceSubject,
   GroomingPlanEvidenceBinding,
 } from "./plan-evidence";
-import { ISSUE_EVIDENCE_ID, stepEvidenceConfirmed, type StepGroundingIndex } from "./plan-evidence";
+import { ISSUE_EVIDENCE_ID, stepCommandConfirmed, stepEvidenceConfirmed, type StepGroundingIndex } from "./plan-evidence";
 import { evaluateCloseGrounding } from "./close-grounding";
 import type { GroomerOutput } from "./schema";
 import { isObj, type Obj } from "@/lib/json-guards";
@@ -278,15 +278,20 @@ function isGroundingIndex(grounding: StepGrounding): grounding is StepGroundingI
 
 /**
  * Ungrounded: no non-empty evidence entry, or — when grounding is given —
- * none confirmed against it. A Set keeps the legacy path-matching behavior
- * (back-compat); a StepGroundingIndex confirms each entry against pinned
- * repository content. Advisory only; never invalidates a plan.
+ * not confirmed against it. A Set keeps the legacy path-matching behavior
+ * (back-compat); a StepGroundingIndex requires every cited entry to be
+ * confirmed against pinned repository content and, for a command-backed
+ * step, the command to be supported by a cited source. Advisory only; never
+ * invalidates a plan.
  */
 export function isUngroundedStep(step: PlanStep, grounding?: StepGrounding): boolean {
   const entries = (step.evidence ?? []).filter((entry) => typeof entry === "string" && entry.trim().length > 0);
   if (entries.length === 0) return true;
   if (!grounding) return false;
-  if (isGroundingIndex(grounding)) return !entries.some((entry) => stepEvidenceConfirmed(grounding, entry));
+  if (isGroundingIndex(grounding)) {
+    if (!entries.every((entry) => stepEvidenceConfirmed(grounding, entry))) return true;
+    return !stepCommandConfirmed(grounding, step);
+  }
   return !entries.some((entry) => {
     const trimmed = entry.trim();
     const bare = trimmed.startsWith("repo:") ? trimmed.slice("repo:".length) : trimmed;
@@ -295,14 +300,17 @@ export function isUngroundedStep(step: PlanStep, grounding?: StepGrounding): boo
 }
 
 export function formatPlanStep(step: PlanStep, index: number, grounding?: StepGrounding): string {
-  const marker = isUngroundedStep(step, grounding)
+  const ungrounded = isUngroundedStep(step, grounding);
+  const marker = ungrounded
     ? "(evidence not confirmed)"
     : `(evidence: ${step.evidence!.map((entry) => entry.trim()).filter(Boolean).join(", ")})`;
   let line = `${index + 1}. ${step.text}`;
   if (step.command) line += ` — ${step.command}${step.cwd ? ` (in ${step.cwd})` : ""}`;
   if (step.manual) line += " — manual procedure";
   if (step.proves) line += ` (proves: ${step.proves})`;
-  if (step.origin) line += step.origin === "found" ? " [found in source]" : " [run]";
+  // An unconfirmed step never claims source-backing: the origin tag would
+  // contradict the unconfirmed marker.
+  if (step.origin && !ungrounded) line += step.origin === "found" ? " [found in source]" : " [run]";
   return `${line} ${marker}`;
 }
 
@@ -320,6 +328,49 @@ export function setupVerificationSections(
     }
   }
   return sections;
+}
+
+/**
+ * The Dispatch-rendered section an ordinary implementation issue's body
+ * carries below the model's own managed section: the brief's acceptance
+ * criteria (with their literal commands), the setup status line, and the
+ * setup/verification steps. Mirrors the child rendering in decomposition.ts
+ * so a worker picking up either issue shape receives the same brief content.
+ * Only meaningful for briefs carrying the #1992 contract fields; a brief
+ * without any of them renders nothing, so historical plans keep their bodies.
+ */
+export function renderImplementationStepsSection(brief: ImplementationBrief, grounding?: StepGrounding): string {
+  if (brief.steps === undefined && brief.setupStatus === undefined) return "";
+  const lines: string[] = [];
+  const section = (heading: string, bodyLines: string[]): void => {
+    if (bodyLines.length === 0) return;
+    if (lines.length > 0) lines.push("");
+    lines.push(`## ${heading}`, ...bodyLines);
+  };
+  section(
+    "Acceptance criteria",
+    brief.acceptanceCriteria.map((criterion) => {
+      const command =
+        criterion.verification === "command" && criterion.command
+          ? ` — \`${criterion.command}\`${criterion.cwd ? ` (in \`${criterion.cwd}\`)` : ""}`
+          : "";
+      return `- [ ] ${criterion.criterion}${command}`;
+    }),
+  );
+  const statusLine =
+    brief.setupStatus === "not_needed"
+      ? "No setup required."
+      : brief.setupStatus === "unknown"
+        ? "Setup unknown — confirm from repository docs before starting."
+        : null;
+  const stepSections = setupVerificationSections(brief.steps, grounding);
+  if (stepSections.length > 0) {
+    if (statusLine) section("Setup status", [statusLine]);
+    for (const stepSection of stepSections) section(stepSection.heading, stepSection.lines);
+  } else if (statusLine) {
+    section("Setup and verification", [statusLine]);
+  }
+  return lines.join("\n");
 }
 
 export interface RelatedWorkCandidate {

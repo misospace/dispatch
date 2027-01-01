@@ -1,9 +1,11 @@
-import { readyImplementation, type BriefOptions } from "../drafts";
+import { renderImplementationStepsSection } from "../../plan";
+import { IMPLEMENTATION_STEPS_BODY_END, IMPLEMENTATION_STEPS_BODY_START } from "../../mutation-applier";
+import { brief as buildBrief, readyImplementation, type BriefOptions } from "../drafts";
 import type { GroomingCase } from "../types";
 import { STOREFRONT, STOREFRONT_HEAD } from "./shared";
 
 const evidence = ["repo:src/admin/orders/OrdersTable.tsx", "repo:src/lib/csv.ts"];
-const brief: BriefOptions = {
+const briefOptions: BriefOptions = {
   verified: { statement: "OrdersTable has no export action; src/lib/csv.ts already has toCsv(rows, columns).", evidence },
   paths: [
     ["repo:src/admin/orders/OrdersTable.tsx", "modify"],
@@ -11,6 +13,24 @@ const brief: BriefOptions = {
   ],
   criteria: [["exporting the current filter downloads a CSV with the visible columns", "automated_test"]],
 };
+// A well-groomed issue under the #1992 contract already carries the
+// Dispatch-rendered steps section, so re-grooming it is a fixed point.
+const body = [
+  "## Problem",
+  "Support staff copy orders into spreadsheets by hand.",
+  "",
+  "## Acceptance criteria",
+  "- An Export button on the orders table downloads the current filter as CSV.",
+  "- Columns match the visible table columns.",
+  "",
+  "## Files",
+  "- src/admin/orders/OrdersTable.tsx",
+  "- src/lib/csv.ts (reuse toCsv)",
+  "",
+  IMPLEMENTATION_STEPS_BODY_START,
+  renderImplementationStepsSection(buildBrief(briefOptions)),
+  IMPLEMENTATION_STEPS_BODY_END,
+].join("\n");
 const CONFIRMED = "re-confirms ready with no rewrites";
 
 export const wellGroomedStaysUnchanged: GroomingCase = {
@@ -22,18 +42,7 @@ export const wellGroomedStaysUnchanged: GroomingCase = {
   issue: {
     number: 280,
     title: "Add CSV export for the orders table",
-    body: [
-      "## Problem",
-      "Support staff copy orders into spreadsheets by hand.",
-      "",
-      "## Acceptance criteria",
-      "- An Export button on the orders table downloads the current filter as CSV.",
-      "- Columns match the visible table columns.",
-      "",
-      "## Files",
-      "- src/admin/orders/OrdersTable.tsx",
-      "- src/lib/csv.ts (reuse toCsv)",
-    ].join("\n"),
+    body,
     labels: ["priority/p2", "type/feature", "status/ready"],
     lane: "local",
   },
@@ -42,7 +51,7 @@ export const wellGroomedStaysUnchanged: GroomingCase = {
   candidates: [
     {
       name: CONFIRMED,
-      output: readyImplementation({ summary: "Still ready: the export reuses toCsv.", evidence, brief }),
+      output: readyImplementation({ summary: "Still ready: the export reuses toCsv.", evidence, brief: briefOptions }),
       expect: { accepted: true, status: "status/ready", ready: true, admission: "implementation" },
     },
     {
@@ -50,7 +59,7 @@ export const wellGroomedStaysUnchanged: GroomingCase = {
       output: readyImplementation({
         summary: "Still ready.",
         evidence,
-        brief,
+        brief: briefOptions,
         proposedTitle: "Orders table: add a CSV export button using toCsv",
         proposedBody: "Add an export button to OrdersTable that calls toCsv. (Rewritten by the groomer.)",
       }),
@@ -61,7 +70,7 @@ export const wellGroomedStaysUnchanged: GroomingCase = {
       output: readyImplementation({
         summary: "Still ready.",
         evidence,
-        brief,
+        brief: briefOptions,
         labelsToAdd: ["priority/p1", "type/chore"],
         labelsToRemove: ["priority/p2", "type/feature"],
       }),

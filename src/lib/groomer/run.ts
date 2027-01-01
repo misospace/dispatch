@@ -1,6 +1,6 @@
 import { prisma } from "@/lib/prisma";
 import { addIssueComment, addIssueLabel, closeIssue, createIssue, updateIssueLabels, updateIssueTitleAndBody } from "@/lib/github";
-import { fetchCollaboratorPermission } from "@/lib/github-issues";
+import { fetchCollaboratorPermission, fetchIssue } from "@/lib/github-issues";
 import { assertValidLaneForWrite } from "@/lib/lane-config";
 import { findActiveLeasesForIssue, IssueMutationBusyError, releaseLeaseIfUnchanged, upsertLease } from "@/lib/lease";
 import { acquireGroomerLock, heartbeatGroomerLock, HEARTBEAT_MS, releaseGroomerLock } from "./groomer-lock";
@@ -160,6 +160,8 @@ export interface GroomerDeps {
   closeIssue: typeof closeIssue;
   /** Open a decomposition child issue (dispatch#1066). */
   createIssue: typeof createIssue;
+  /** Read one issue's live body (the children step's refresh guard, #1992 review). */
+  fetchIssue?: typeof fetchIssue;
   /** Add a single label (the children step's umbrella, dispatch#1066). */
   addLabel: typeof addIssueLabel;
   findActiveLeases: typeof findActiveLeasesForIssue;
@@ -210,6 +212,7 @@ const defaultDeps: GroomerDeps = {
   updateTitleAndBody: updateIssueTitleAndBody,
   closeIssue,
   createIssue,
+  fetchIssue,
   addLabel: addIssueLabel,
   findActiveLeases: findActiveLeasesForIssue,
   upsertLease,
@@ -1170,7 +1173,7 @@ async function executeGroomerRun(
       proposedTitle: diff.title ?? undefined,
       bodyEnriched: diff.body !== null,
       proposedBody: diff.body !== null ? output.proposedBody : undefined,
-      ...(output.proposedBody !== undefined && diff.body === null ? { bodySkippedReason: diff.bodySkippedReason } : {}),
+      ...(diff.bodySkippedReason !== null ? { bodySkippedReason: diff.bodySkippedReason } : {}),
       planSchemaVersion: plan.schemaVersion,
       evidenceDigest: plan.evidence.evidenceDigest,
       readiness: plan.readiness,
@@ -1403,6 +1406,7 @@ async function executeGroomerRun(
         const created = await deps.createIssue(repoFullName, input);
         return { number: created.number, url: created.html_url };
       },
+      fetchIssueBody: async (repoFullName, issueNumber) => (await (deps.fetchIssue ?? fetchIssue)(repoFullName, issueNumber)).body,
       fetchRecentComments: (_repo, _number, max) => reader.fetchRecentComments(max),
     };
     const applied = await applyGroomingMutations(

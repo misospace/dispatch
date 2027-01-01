@@ -304,6 +304,129 @@ export function stepEvidenceConfirmed(index: StepGroundingIndex, identifier: str
   return segments.some((segment) => segment.toLowerCase().includes(needle));
 }
 
+/** Package-manager runners that can invoke a package.json script by name. */
+const SCRIPT_RUNNERS = "npm|pnpm|yarn|bun";
+
+/**
+ * CLI builtin commands that shadow package.json scripts in the implicit
+ * `<runner> <name>` form (`npm ci` installs dependencies, it never runs a
+ * `ci` script; `bun test` is bun's test runner, not the `test` script).
+ * Lists err toward inclusion: a gap here is a false positive, and grounding
+ * is advisory rendering only. The explicit `run` form always runs a script.
+ */
+const IMPLICIT_RUNNER_BUILTINS: Record<"npm" | "pnpm" | "yarn", ReadonlySet<string>> = {
+  npm: new Set([
+    "access", "add", "adduser", "audit", "bin", "bugs", "c", "cache", "ci", "completion", "config", "dedupe", "deprecate",
+    "diff", "dist-tag", "docs", "doctor", "edit", "exec", "explore", "fund", "get", "help", "hook", "i", "init", "install",
+    "link", "ll", "list", "login", "logout", "ls", "outdated", "owner", "pack", "ping", "prefix", "profile", "prune",
+    "publish", "query", "rebuild", "remove", "repo", "restart", "rm", "root", "run", "run-script", "show", "search", "set",
+    "star", "stars", "uninstall", "unlink", "unpublish", "unstar", "update", "upgrade", "version", "view", "whoami",
+  ]),
+  pnpm: new Set([
+    "add", "audit", "cache", "config", "create", "dedupe", "deploy", "dlx", "exec", "filter", "i", "import", "init",
+    "install", "link", "list", "login", "logout", "ls", "outdated", "patch", "patch-commit", "publish", "rebuild",
+    "recursive", "remove", "rm", "root", "run", "show", "store", "sync", "unlink", "uninstall", "update", "upgrade",
+    "view", "why", "workspace", "whoami", "info",
+  ]),
+  yarn: new Set([
+    "add", "audit", "cache", "clean", "config", "create", "dlx", "errors", "exec", "import", "info", "init", "install",
+    "link", "list", "login", "logout", "ls", "outdated", "plugin", "policies", "publish", "remove", "run", "set", "show",
+    "telemetry", "unlink", "uninstall", "upgrade", "version", "view", "why", "workspace", "workspaces", "whoami",
+  ]),
+};
+
+/**
+ * Whether a command-backed step's command is supported by the repository
+ * content it cites: a `package.json:scripts.<name>` citation must name a
+ * script the command invokes (`npm test`, `npm run test`, …); any other
+ * suffixed citation must have its suffix token referenced by the command; a
+ * bare-path citation must contain the command text in its pinned content or
+ * be named by the command itself. Fail closed: an invented command citing a
+ * pinned file it never appeared in is not source-backed.
+ */
+export function stepCommandConfirmed(
+  index: StepGroundingIndex,
+  step: { command?: string | null; evidence?: string[] },
+): boolean {
+  const command = step.command?.trim();
+  if (!command) return true;
+  const entries = (step.evidence ?? [])
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  if (entries.length === 0) return false;
+  return entries.some((entry) => commandSupportedByCitation(command, entry, index));
+}
+
+/** Split a shell command at unquoted separators, so `echo 'x;npm test'` is one segment. */
+function shellSegments(command: string): string[] {
+  const segments: string[] = [];
+  let current = "";
+  let quote: string | null = null;
+  for (let i = 0; i < command.length; i++) {
+    const char = command[i];
+    if (quote !== null) {
+      current += char;
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      current += char;
+      continue;
+    }
+    if (char === "&" || char === "|" || char === ";" || char === "\n") {
+      segments.push(current);
+      current = "";
+      if ((char === "&" || char === "|") && command[i + 1] === char) i++;
+      continue;
+    }
+    current += char;
+  }
+  segments.push(current);
+  return segments;
+}
+
+/**
+ * Whether the command invokes the named package.json script: the runner must
+ * lead a shell command segment (a mention inside another command, like
+ * `echo npm test`, does not count), the explicit `run` form always counts,
+ * and the implicit form counts only when the name is not a builtin of that
+ * runner (bun requires `bun run <name>` for scripts at all).
+ */
+function commandInvokesScript(command: string, name: string): boolean {
+  for (const segment of shellSegments(command)) {
+    const match = new RegExp(`^(${SCRIPT_RUNNERS})[ \\t]+(run(?:-script)?[ \\t]+)?(\\S+)`).exec(segment.trim());
+    if (!match) continue;
+    const [, runner, runKeyword, invoked] = match;
+    if (!runKeyword && (runner === "bun" || IMPLICIT_RUNNER_BUILTINS[runner as "npm" | "pnpm" | "yarn"].has(invoked))) continue;
+    if (invoked === name) return true;
+  }
+  return false;
+}
+
+function commandSupportedByCitation(command: string, identifier: string, index: StepGroundingIndex): boolean {
+  const trimmed = identifier.trim();
+  const bare = trimmed.startsWith("repo:") ? trimmed.slice("repo:".length) : trimmed;
+  const colon = bare.indexOf(":");
+  const path = colon === -1 ? bare : bare.slice(0, colon);
+  const suffix = colon === -1 ? "" : bare.slice(colon + 1);
+  if (!path || !index.pinnedPaths.has(path)) return false;
+  const basename = path.split("/").pop() ?? path;
+  if (basename === "package.json" && suffix.startsWith("scripts.")) {
+    const name = suffix.slice("scripts.".length);
+    if (!name) return false;
+    return commandInvokesScript(command, name);
+  }
+  if (suffix) {
+    const token = new RegExp(`(^|[^A-Za-z0-9_])${escapeRegExp(suffix)}([^A-Za-z0-9_]|$)`);
+    return token.test(command);
+  }
+  if (command.includes(basename)) return true;
+  const needle = command.replace(/\s+/g, " ").trim().toLowerCase();
+  const segments = index.pinnedFiles.get(path) ?? [];
+  return segments.some((segment) => segment.replace(/\s+/g, " ").toLowerCase().includes(needle));
+}
+
 /**
  * Render the catalog for the grooming prompt. Bounded by the catalog itself
  * (the snapshot caps sources and comments), one line per entry.
