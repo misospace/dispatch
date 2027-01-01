@@ -249,7 +249,14 @@ const VERIFY_STOPWORDS = new Set([
 ]);
 // Bare "make"/"go" are excluded: they are ordinary verbs, so a check naming
 // only them and a test token ("make test") still needs a concrete object.
-const VERIFY_COMMANDS = new Set(["npm", "pnpm", "yarn", "node", "python", "python3", "pytest", "cargo", "docker", "kubectl"]);
+const VERIFY_COMMANDS = new Set([
+  "npm", "pnpm", "yarn", "node", "python", "python3", "pytest", "cargo", "docker", "kubectl",
+  "npx", "bun", "deno", "go", "make", "vitest", "jest",
+]);
+// A stated-unavailable or negated check ("npm test is unavailable",
+// "login.test.ts should not pass") states no check to run, however concrete.
+const VERIFY_NEGATED_CHECK =
+  /\b(unavailable|not available|not installed|not present|missing|broken|outdated)\b|\b(cannot|can't|can not|could not|unable to|should not|is not|isn't|does not|do not|never)\s+(?:pass(?:es|ing)?|run|runs|work(?:s|ing)?|be run)\b/;
 const VERIFY_IGNORANCE =
   /(?:don't know|do not know|didn't know|doesn't know|not sure|no idea|no clue|clueless|no concept|not the slightest|unsure|unclear|unknown how|not known|can't tell|cannot tell|no way to|never tested|not tested|haven'?t tested|have not tested|no checks?|no tests?|figure out how|work out how|still figuring|yet to (?:test|verify|check)|dunno|idk)/;
 // A deferral states no check, however many content words it carries:
@@ -297,18 +304,38 @@ function verifyContentIsCheck(content: string): boolean {
   if (tokens.length === 0 || tokens.every((token) => ENRICH_PLACEHOLDER_TOKENS.has(token))) return false;
   // Word count is on `raw` (bullet stripped): a lone command (`npm`) or
   // path names no check or expected result, and a bullet is not a word.
+  // An anchor counts only as part of an actionable check: a command
+  // invocation (`npm test`, `pytest tests/login.py`) or a test file with a
+  // stated outcome. A mere mention ("npm is unavailable", "src/... is
+  // mentioned") states no check, however concrete the anchor reads.
+  if (VERIFY_NEGATED_CHECK.test(raw)) return false;
   const wordCount = raw.split(/\s+/).filter(Boolean).length;
-  const strongAnchor =
+  const words = raw.split(/\s+/).filter(Boolean);
+  const VERIFY_OUTCOME_TOKENS = new Set(["passes", "passing", "pass", "passed", "fails", "failing", "fail", "failed", "succeeds", "succeeded"]);
+  const VERIFY_INVOCATION_ARGS = new Set(["test", "tests", "run", "lint", "build", "check", "ci", "dev", "exec", "apply"]);
+  const VERIFY_TEST_RUNNERS = new Set(["pytest", "python", "python3", "node", "cargo", "go", "npx", "bun", "deno", "vitest", "jest", "make"]);
+  const anchored =
     wordCount >= 2 &&
-    (/`[^`]+`/.test(content) ||
-      /\b[\w.-]+\/[\w./-]+\b/.test(content) ||
-      /\.(?:test|spec)\.[a-z]+/i.test(content) ||
-      tokens.some((token) => VERIFY_COMMANDS.has(token)));
-  if (strongAnchor) return true;
+    (words.some((word, i) => {
+      if (!VERIFY_COMMANDS.has(word) || i + 1 >= words.length) return false;
+      const next = words[i + 1].replace(/[.!?:;]+$/, "");
+      if (next.startsWith("-")) return true;
+      const arg = next.replace(/[^\w-]/g, "");
+      if ((word === "npx" || word === "bun") && VERIFY_TEST_RUNNERS.has(arg)) return true;
+      if (VERIFY_INVOCATION_ARGS.has(arg)) {
+        // `npm run`/`kubectl apply` name a subcommand, not a check,
+        // without a target; `vitest run` is complete on its own.
+        return !(arg === "run" || arg === "apply") || !["npm", "pnpm", "yarn", "kubectl"].includes(word) || (i + 2 < words.length && !VERIFY_STOPWORDS.has(words[i + 2]));
+      }
+      // A path or file target counts only for a test runner, or as a test
+      // file: `npm 8.0` is a version, `npm src/... is mentioned` a mention.
+      return (/[/]/.test(next) || /\.(?:test|spec)\.[a-z]+/i.test(next)) && (VERIFY_TEST_RUNNERS.has(word) || /\.(?:test|spec)\.[a-z]+/i.test(next));
+    }) ||
+      (/\.(?:test|spec)\.[a-z]+/i.test(content) && tokens.some((token) => VERIFY_OUTCOME_TOKENS.has(token))));
+  if (anchored) return true;
   // A named check with a stated outcome ("The login test passes") is a
   // check even with only one specific word; generic pass/fail wording
   // alone ("the tests pass") names no check.
-  const VERIFY_OUTCOME_TOKENS = new Set(["passes", "passing", "pass", "passed", "fails", "failing", "fail", "failed", "succeeds", "succeeded"]);
   if (
     wordCount >= 2 &&
     tokens.some((token) => isSpecificVerifyToken(token)) &&
@@ -327,10 +354,15 @@ function verifyContentIsCheck(content: string): boolean {
     "required", "needed", "necessary", "before", "after", "release", "deployment", "deploy",
     "tomorrow", "today", "later", "now", "then", "whenever", "always", "never", "next", "first", "no",
   ]);
+  const VERIFY_FILE_EXTENSIONS = new Set(["ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "json", "md", "css", "html", "go", "rs", "sh"]);
   for (let i = 0; i < tokens.length; i++) {
     if (!VERIFY_ACTIONS.has(tokens[i])) continue;
     for (let j = i + 1; j < tokens.length; j++) {
       if (VERIFY_STOPWORDS.has(tokens[j]) || VERIFY_FILLER_TOKENS.has(tokens[j])) continue;
+      // A filename component is not an object: "login.test.ts" names no
+      // check beyond the file itself (the test-file outcome branch above
+      // already covers a stated outcome for such a line).
+      if (VERIFY_FILE_EXTENSIONS.has(tokens[j])) break;
       if (isSpecificVerifyToken(tokens[j])) return true;
       break;
     }

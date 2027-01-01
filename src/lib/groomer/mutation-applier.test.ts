@@ -498,6 +498,22 @@ describe("shouldEnrichBody", () => {
       "Verify: Check the results",
       "Verify: npm",
       "Verify: src/auth/login.ts",
+      // A concrete anchor mentioned, not invoked, states no check.
+      "Verify: npm is unavailable",
+      "Verify: `npm` is unavailable",
+      "Verify: npm is missing",
+      "Verify: pytest is unavailable",
+      "Verify: src/auth/login.ts is mentioned",
+      "Verify: `login` is mentioned",
+      "Verify: src/auth/login.test.ts is present",
+      "## Verify\nnpm is unavailable",
+      "Verify: npm test is unavailable",
+      "Verify: pytest tests/login.py is unavailable",
+      "Verify: src/auth/login.test.ts should not pass",
+      "Verify: npm 8.0 is unavailable",
+      "Verify: npm install",
+      "Verify: npm run",
+      "Verify: npm src/auth/login.ts is mentioned",
       "## Verify\nManual testing is required",
     ]) {
       expect(shouldEnrichBody(four.replace("Verify: run the login test.", verify)), verify).toBe(true);
@@ -510,6 +526,23 @@ describe("shouldEnrichBody", () => {
     expect(shouldEnrichBody(four.replace("Verify: run the login test.", "Verify: Open the header and confirm the icon sits beside the title."))).toBe(false);
     expect(shouldEnrichBody(four.replace("Verify: run the login test.", "Verify: Run `npm test`."))).toBe(false);
     expect(shouldEnrichBody(four.replace("Verify: run the login test.", "Verify: Run the unit tests."))).toBe(false);
+    // A bare command invocation or a test file with an outcome is a check.
+    for (const verify of [
+      "Verify: `npm test`",
+      "Verify: pytest tests/login.py",
+      "Verify: npm run lint",
+      "Verify: cargo test",
+      "Verify: src/auth/login.test.ts passes",
+      "Verify: `npx jest`",
+      "Verify: python -m pytest",
+      "Verify: pytest -k login",
+      "Verify: go test ./...",
+      "Verify: make test",
+      "Verify: vitest run",
+      "Verify: kubectl apply -f deploy.yaml",
+    ]) {
+      expect(shouldEnrichBody(four.replace("Verify: run the login test.", verify)), verify).toBe(false);
+    }
     // A bullet is not a word: heading-form lone anchors fail closed too.
     for (const verify of ["- src/auth/login.ts", "- npm", "- `npm`"]) {
       expect(
