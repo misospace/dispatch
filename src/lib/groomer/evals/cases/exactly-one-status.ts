@@ -7,6 +7,8 @@ const issueBody = "IssueCard shows the agent label but not who holds the active 
 
 export const exactlyOneStatus: GroomingCase = {
   id: "exactly-one-status",
+  workKind: ["implementation"],
+  groomRequired: true,
   scenario: "An issue that drifted to two status labels comes out of any groom with exactly one.",
   regressionOf: "dispatch#941 / #943",
   repoFullName: DISPATCH,
@@ -52,6 +54,8 @@ export const exactlyOneStatus: GroomingCase = {
 
 export const exactlyOneStatusForeignLabel: GroomingCase = {
   id: "exactly-one-status-foreign-label",
+  workKind: ["implementation"],
+  groomRequired: true,
   scenario: "An issue carries a status/* label the groomer does not own; the derived status must still be the one that remains.",
   regressionOf: "dispatch#941 / #943 (the external groom route already strips every other status)",
   repoFullName: DISPATCH,

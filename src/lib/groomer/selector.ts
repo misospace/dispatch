@@ -15,6 +15,7 @@ import {
 } from "@/lib/queue-admission";
 import { getLaneRoutingContext } from "@/lib/lane-routing";
 import { isFreshnessTrackedStatus } from "./freshness";
+import { isSoleMissingLaneGap, storedVerdictLaneForFill, type LaneFill } from "./lane-fill";
 
 /**
  * Why a candidate was chosen. "stale" and "freshness_unknown" are the
@@ -53,6 +54,8 @@ export interface GroomingCandidate {
    * pins every lane write to `currentLane` for these candidates.
    */
   laneRoutedToBacklog?: boolean;
+  /** Deterministic fill from the baseline run's stored verdict; run re-validates before writing. */
+  laneFill?: LaneFill;
 }
 
 /** A stale result is re-groomed only after this long, so no trigger can spin the groomer on one issue. */
@@ -247,6 +250,20 @@ export async function selectGroomingCandidate(
       laneClaimable &&
       issue.groomedIssueFingerprint != null &&
       issue.groomingStaleAt == null;
+    const soleLaneGap = isSoleMissingLaneGap({
+      targeted: options.issueNumber !== undefined,
+      hasLane,
+      hasStatus,
+      hasPriority,
+      isUnlabeled,
+      isUnexplainedBlocked,
+      isBacklog,
+      groomable,
+      groomedIssueFingerprint: issue.groomedIssueFingerprint,
+      groomingStaleAt: issue.groomingStaleAt,
+      groomedRunId: issue.groomedRunId,
+      admissionOverrideId: issue.admissionOverrideId,
+    });
 
     return {
       issue,
@@ -263,6 +280,7 @@ export async function selectGroomingCandidate(
       freshnessUnknown,
       isReady,
       claimProbe,
+      soleLaneGap,
     };
   });
 
@@ -274,8 +292,18 @@ export async function selectGroomingCandidate(
     (c.claimProbe || (admissionMode !== "off" && c.groomable && c.isReady)) &&
     c.issue.groomedIssueFingerprint != null &&
     c.issue.groomingStaleAt == null;
-  const probed = scanned.filter(needsAdmissionRun);
+  const probed = scanned.filter((c) => needsAdmissionRun(c) || c.soleLaneGap);
   const admissionRuns = probed.length > 0 ? await loadAdmissionRuns(probed.map((c) => c.issue)) : null;
+  // loadAdmissionRuns only covers ready issues, so sole-gap fills load separately.
+  const fillGapRows = scanned.filter((c) => c.soleLaneGap && c.issue.groomedRunId);
+  const fillRuns = fillGapRows.length > 0
+    ? new Map(
+        (await prisma.groomingRun.findMany({
+          where: { id: { in: [...new Set(fillGapRows.map((c) => c.issue.groomedRunId as string))] } },
+          select: { id: true, status: true, stage: true, dryRun: true, validatedOutput: true },
+        })).map((row) => [row.id, row] as const),
+      )
+    : null;
 
   const candidates = scanned
     .filter((c) => !isRenovateIssue(c.issue))
@@ -353,7 +381,18 @@ export async function selectGroomingCandidate(
                   ? "classification"
                   : "freshness_unknown";
 
-      return { issue, eligible, score, selectionReason, isStale: c.isStale, laneRoutedToBacklog: c.laneRoutedToBacklog };
+      const groomedRunId = issue.groomedRunId;
+      const laneFill: LaneFill | undefined =
+        c.soleLaneGap && !admissionWithheld && groomedRunId
+          ? (() => {
+              const lane = storedVerdictLaneForFill(
+                issue,
+                fillRuns?.get(groomedRunId) ?? admissionRuns?.get(groomedRunId) ?? null,
+              );
+              return lane ? { lane, runId: groomedRunId } : undefined;
+            })()
+          : undefined;
+      return { issue, eligible, score, selectionReason, isStale: c.isStale, laneRoutedToBacklog: c.laneRoutedToBacklog, laneFill };
     })
     .filter((c) => c.eligible)
     .sort((a, b) => b.score - a.score || a.issue.number - b.issue.number);
@@ -362,7 +401,7 @@ export async function selectGroomingCandidate(
     return null;
   }
 
-  const { issue: best, selectionReason, isStale, laneRoutedToBacklog } = candidates[0];
+  const { issue: best, selectionReason, isStale, laneRoutedToBacklog, laneFill } = candidates[0];
   return {
     id: best.id,
     number: best.number,
@@ -382,5 +421,6 @@ export async function selectGroomingCandidate(
     selectionReason,
     staleReasons: isStale ? (best.groomingStaleReasons ?? []) : [],
     laneRoutedToBacklog,
+    ...(laneFill ? { laneFill } : {}),
   };
 }

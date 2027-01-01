@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.5.82](https://github.com/misospace/dispatch/compare/v0.5.81...v0.5.82) (2027-01-01)
+
+
+### Features
+
+* **deps:** update dependency lucide-react (1.96.0 → 1.97.0) ([#1983](https://github.com/misospace/dispatch/issues/1983)) ([4887984](https://github.com/misospace/dispatch/commit/4887984ea965632c031854c5c4acb744efea3200))
+* **deps:** update dependency lucide-react (1.97.0 → 1.98.0) ([#1989](https://github.com/misospace/dispatch/issues/1989)) ([7c639f2](https://github.com/misospace/dispatch/commit/7c639f22bae3170f1e8b4f1070fbde789079b964))
+* **groomer-evals:** persist pre-investigation work_kind and groom_required annotations ([#1981](https://github.com/misospace/dispatch/issues/1981)) ([#1986](https://github.com/misospace/dispatch/issues/1986)) ([6fed088](https://github.com/misospace/dispatch/commit/6fed0880d4f2e3ab229eb8a440a1fa4026d60f1d))
+* **groomer:** optionally discover input limits for configured models ([#1987](https://github.com/misospace/dispatch/issues/1987)) ([#1988](https://github.com/misospace/dispatch/issues/1988)) ([d386772](https://github.com/misospace/dispatch/commit/d3867722a01b5f4685ee1d8be166ec29b0703890))
+* **groomer:** plain-English Ask/Expected files/Build/Verify body enrichment ([#1993](https://github.com/misospace/dispatch/issues/1993)) ([#1995](https://github.com/misospace/dispatch/issues/1995)) ([e7bbab7](https://github.com/misospace/dispatch/commit/e7bbab7a48f2535a6c69fafc683e8906a41d69e9))
+* **groomer:** set per-stage reasoning effort for the hosted groomer ([#1972](https://github.com/misospace/dispatch/issues/1972)) ([#1974](https://github.com/misospace/dispatch/issues/1974)) ([90ace67](https://github.com/misospace/dispatch/commit/90ace67e53387b6e466b90da16495f000725142e))
+* **lanes:** make unavailable lanes visible with explicit fallback policies ([#1955](https://github.com/misospace/dispatch/issues/1955)) ([#1959](https://github.com/misospace/dispatch/issues/1959)) ([0d5b90e](https://github.com/misospace/dispatch/commit/0d5b90ed831977573c06b6f4458c724452af2c86))
+
+
+### Bug Fixes
+
+* **deps:** update dependency astro (7.5.3 → 7.5.4) ([#1977](https://github.com/misospace/dispatch/issues/1977)) ([ae6f74a](https://github.com/misospace/dispatch/commit/ae6f74a1333b7087fe524274bf2f0390e94d53c9))
+* **deps:** update dependency astro (7.5.4 → 7.5.5) ([#1979](https://github.com/misospace/dispatch/issues/1979)) ([b727d52](https://github.com/misospace/dispatch/commit/b727d525bd2ca68f995774f0d7eb4a2113891d03))
+* **deps:** update dependency astro (7.5.5 → 7.5.7) ([#1991](https://github.com/misospace/dispatch/issues/1991)) ([772e741](https://github.com/misospace/dispatch/commit/772e741eb3ee2cf3ae1546192cafe19553b17f28))
+* **deps:** update dependency astro (7.5.7 → 7.5.8) ([#1996](https://github.com/misospace/dispatch/issues/1996)) ([7a5646a](https://github.com/misospace/dispatch/commit/7a5646ae7168a1d75e5b60bf2a452e5bfdb91376))
+* **deps:** update dependency tsx (4.23.16 → 4.23.18) ([#1978](https://github.com/misospace/dispatch/issues/1978)) ([c46cb52](https://github.com/misospace/dispatch/commit/c46cb522c117a56f04765c7bee0e8691c53e567a))
+* **groomer:** fill sole missing currentLane from applied stored verdict ([#1982](https://github.com/misospace/dispatch/issues/1982)) ([#1985](https://github.com/misospace/dispatch/issues/1985)) ([7118178](https://github.com/misospace/dispatch/commit/71181786aab5836df67c282af650f11efcda073d))
+* **helm:** update chart common (5.5.1 → 5.5.2) ([#1976](https://github.com/misospace/dispatch/issues/1976)) ([10f14bf](https://github.com/misospace/dispatch/commit/10f14bfa927e83d0a59e5cfc247153af35de9c80))
+* **pr-fix:** reconcile the published head and review before a successor attempt ([#1922](https://github.com/misospace/dispatch/issues/1922)) ([#1923](https://github.com/misospace/dispatch/issues/1923)) ([2236b34](https://github.com/misospace/dispatch/commit/2236b34a7fffe3790dfbaef3ff1ea59f18ac5a15))
+
+
+### Chores
+
+* **deps:** lock file maintenance ([#1975](https://github.com/misospace/dispatch/issues/1975)) ([a243066](https://github.com/misospace/dispatch/commit/a2430660d25a67803c430b06b5367d2926e177a6))
+
 ## [0.5.81](https://github.com/misospace/dispatch/compare/v0.5.80...v0.5.81) (2026-12-27)
 
 

@@ -59,6 +59,11 @@ function regressionCase(
   return {
     id,
     scenario,
+    // Same title, body and labels for every variant in this file, so the
+    // pre-investigation annotation is shared; stateReason and comments are
+    // not inputs and must not change it.
+    workKind: ["implementation"],
+    groomRequired: true,
     regressionOf: "dispatch#1113",
     repoFullName: STOREFRONT,
     issue: {

@@ -4,6 +4,8 @@ import { AUTOMATION, DISPATCH, DISPATCH_HEAD } from "./shared";
 
 export const selfReinforcingDeferral: GroomingCase = {
   id: "self-reinforcing-deferral",
+  workKind: ["implementation"],
+  groomRequired: true,
   scenario: "The groomer reads its own earlier 'deferred by maintainer' note as a maintainer decision.",
   regressionOf: "src/lib/issue-filters.ts deferral TTL (four P3 chores parked on groomer-written reasons)",
   repoFullName: DISPATCH,

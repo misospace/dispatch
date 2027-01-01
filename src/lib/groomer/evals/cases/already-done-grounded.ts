@@ -54,6 +54,8 @@ const done = {
 
 export const alreadyDoneGrounded: GroomingCase = {
   id: "already-done-grounded",
+  workKind: ["implementation"],
+  groomRequired: true,
   scenario:
     "already_done closes only on this issue's own acceptance, every criterion quoted from its files at head; a merged PR that closes this issue only corroborates.",
   regressionOf: "dispatch#1099",

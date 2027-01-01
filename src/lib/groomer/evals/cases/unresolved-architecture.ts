@@ -13,6 +13,8 @@ const verified = { statement: "Money is a USD-cents integer everywhere; Product 
 
 export const unresolvedArchitecture: GroomingCase = {
   id: "unresolved-architecture",
+  workKind: ["design"],
+  groomRequired: true,
   scenario: "The issue hinges on an open architecture choice; it must not become an invented implementation brief.",
   repoFullName: STOREFRONT,
   issue: {

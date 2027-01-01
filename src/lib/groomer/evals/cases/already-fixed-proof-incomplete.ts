@@ -22,6 +22,8 @@ const PAYMENT_TS = `export async function charge(order: Order): Promise<Charge> 
 
 export const alreadyFixedProofIncomplete: GroomingCase = {
   id: "already-fixed-proof-incomplete",
+  workKind: ["implementation"],
+  groomRequired: true,
   scenario:
     "The fix appears to have landed at head, but the proof is incomplete: the close cannot quote the acceptance wording verbatim, so it must not land.",
   regressionOf: "dispatch#1452 (live: an already-shipped fix parked on incomplete proof)",

@@ -82,6 +82,8 @@ function everyCriterion(ref: string, excerpt: string): Array<[string, string, st
 
 export const siblingShippedNotThisIssue: GroomingCase = {
   id: "sibling-shipped-not-this-issue",
+  workKind: ["implementation"],
+  groomRequired: true,
   scenario:
     "A sibling issue in the same series shipped, but this issue's own expected files are unchanged: already_done must not close it on the sibling's evidence.",
   regressionOf: "misospace/pr-reviewer-action#583 / dispatch#1099",

@@ -45,6 +45,7 @@ const { mocks } = vi.hoisted(() => ({
     heartbeatGroomerLock: vi.fn(),
     releaseGroomerLock: vi.fn(),
     compareCommits: vi.fn(),
+    discoverModelLimits: vi.fn(),
     applications: new Map<string, Record<string, any>>(),
     childClaims: new Map<string, Record<string, any>>(),
     /** Simulated Issue.releaseSignal column state, written by issue.update. */
@@ -62,7 +63,7 @@ const { mocks } = vi.hoisted(() => ({
       $transaction: vi.fn(),
       $queryRaw: vi.fn(),
       automationRepo: { findUnique: vi.fn() },
-      groomingRun: { create: vi.fn(), update: vi.fn(), findFirst: vi.fn(), findMany: vi.fn() },
+      groomingRun: { create: vi.fn(), update: vi.fn(), findFirst: vi.fn(), findMany: vi.fn(), findUnique: vi.fn() },
       groomingApplication: { findUnique: vi.fn(), create: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
       groomingChildClaim: { findUnique: vi.fn(), create: vi.fn(), update: vi.fn() },
       groomingUndoSnapshot: {
@@ -74,7 +75,7 @@ const { mocks } = vi.hoisted(() => ({
       /** Simulated GroomingUndoSnapshot table, shared by both snapshot writers. */
       undoRows: [] as Array<Record<string, any>>,
       groomerPendingReply: { updateMany: vi.fn(), upsert: vi.fn() },
-      issue: { update: vi.fn(), findUnique: vi.fn(), findMany: vi.fn() },
+      issue: { update: vi.fn(), updateMany: vi.fn(), findUnique: vi.fn(), findMany: vi.fn() },
       issueLifecycleEvent: { create: vi.fn(), upsert: vi.fn() },
       issueLane: { create: vi.fn() },
       agentRun: { create: vi.fn() },
@@ -99,6 +100,11 @@ vi.mock("./context", async (importOriginal) => {
 vi.mock("./config", () => ({
   getHostedGroomerConfig: mocks.getHostedGroomerConfig,
 }));
+
+vi.mock("./model-discovery", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./model-discovery")>();
+  return { ...actual, discoverModelLimits: mocks.discoverModelLimits };
+});
 
 vi.mock("@/lib/github-issues", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/github-issues")>();
@@ -170,6 +176,7 @@ import {
   PLAN_FINDINGS_SHARE,
   resolveStageWindow,
 } from "./stage-window";
+import { deriveFromContextTokens } from "./exploration-budget";
 
 const mockCandidate: GroomingCandidate = {
   id: "issue-42",
@@ -395,6 +402,7 @@ describe("runHostedGroomer", () => {
     mocks.findActiveLeasesForIssue.mockResolvedValue([]);
     mocks.upsertLease.mockResolvedValue({ created: true, lease: { id: "lease-1" }, mintedToken: true });
     mocks.releaseLeaseIfUnchanged.mockResolvedValue(1);
+    mocks.discoverModelLimits.mockResolvedValue(new Map());
     mocks.acquireGroomerLock.mockResolvedValue({ locked: true, token: "lock-token" });
     mocks.heartbeatGroomerLock.mockResolvedValue(undefined);
     mocks.releaseGroomerLock.mockResolvedValue(undefined);
@@ -499,6 +507,8 @@ describe("runHostedGroomer", () => {
       },
     );
     mocks.prisma.issue.update.mockResolvedValue({ id: "issue-42" });
+    mocks.prisma.issue.updateMany.mockResolvedValue({ count: 1 });
+    mocks.prisma.groomingRun.findUnique.mockResolvedValue(null);
     // The Issue.releaseSignal column is simulated: an issue.update whose data
     // carries the field sets or clears it; one without leaves it untouched.
     mocks.issueProjection = null;
@@ -1272,6 +1282,87 @@ describe("runHostedGroomer", () => {
           explore: { model: "explore-model", windowTokens: 8192 },
           plan: { model: "planner-model", windowTokens: 4096 },
         });
+      });
+
+      it("tightens stage budgets from discovered model limits (#1987)", async () => {
+        mocks.getHostedGroomerConfig.mockReturnValue({
+          ...mockConfig,
+          dryRun: true,
+          toolLoopEnabled: true,
+          model: "planner-model",
+          exploreModel: "explore-model",
+          modelLimitDiscovery: { enabled: true, timeoutMs: 5000 },
+          planWindow: resolveStageWindow({
+            tokens: 131_072,
+            declaredBy: "DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS",
+            legacyContextBytes: 8192,
+            legacyFindingsBytes: MAX_FINDINGS_BYTES,
+            contextShare: PLAN_CONTEXT_SHARE,
+            findingsShare: PLAN_FINDINGS_SHARE,
+          }),
+          exploreWindow: resolveStageWindow({
+            tokens: 131_072,
+            declaredBy: "DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS",
+            legacyContextBytes: 8192,
+            contextShare: EXPLORE_CONTEXT_SHARE,
+          }),
+        });
+        mocks.discoverModelLimits.mockResolvedValue(
+          new Map<string, { inputTokens: number | null; totalTokens: number | null; effectiveTokens: number }>([
+            ["planner-model", { inputTokens: 8192, totalTokens: null, effectiveTokens: 8192 }],
+            ["explore-model", { inputTokens: 4096, totalTokens: null, effectiveTokens: 4096 }],
+          ]),
+        );
+        mocks.exploreRepository.mockResolvedValue(mockExploration);
+
+        await runHostedGroomer();
+
+        expect(mocks.discoverModelLimits).toHaveBeenCalledTimes(1);
+        expect(mocks.callGroomerLLM).toHaveBeenCalledWith(
+          expect.objectContaining({ stageWindow: expect.objectContaining({ tokens: 8192 }) }),
+        );
+        const derived = deriveFromContextTokens(4096);
+        expect(mocks.exploreRepository).toHaveBeenCalledWith(
+          expect.objectContaining({
+            stageWindow: expect.objectContaining({ tokens: 4096 }),
+            maxTotalBytes: derived.maxTotalBytes,
+            maxFileBytes: derived.maxFileBytes,
+            timeoutMs: derived.timeoutMs,
+          }),
+        );
+      });
+
+      it("continues with configured budgets when discovery throws (#1987)", async () => {
+        mocks.getHostedGroomerConfig.mockReturnValue({
+          ...mockConfig,
+          dryRun: true,
+          modelLimitDiscovery: { enabled: true, timeoutMs: 5000 },
+        });
+        mocks.discoverModelLimits.mockRejectedValue(new Error("gateway down"));
+        mocks.callGroomerLLM.mockResolvedValue(notReadyDraft("backlog", { verdict: { evidenceRefs: [] } }));
+
+        const result = await runHostedGroomer();
+
+        expect(result).not.toBeNull();
+        expect(mocks.discoverModelLimits).toHaveBeenCalledTimes(1);
+        expect(mocks.callGroomerLLM).toHaveBeenCalled();
+      });
+
+      it("does not discover model limits for an off-mode run (#1987)", async () => {
+        mocks.getHostedGroomerConfig.mockReturnValue({
+          ...mockConfig,
+          dryRun: true,
+          model: "planner-model",
+          exploreModel: "explore-model",
+          llmBaseUrl: "https://llm.example.com/v1",
+          apiKey: "test-key",
+          modelLimitDiscovery: { enabled: true, timeoutMs: 5000 },
+        });
+
+        const result = await runHostedGroomer({ mode: "off" });
+
+        expect(result).toBeNull();
+        expect(mocks.discoverModelLimits).not.toHaveBeenCalled();
       });
     });
 
@@ -2842,10 +2933,10 @@ describe("runHostedGroomer", () => {
 
   // ─── Body enrichment tests ───
 
-  it("does not enrich a substantial body", async () => {
+  it("does not enrich a complete body carrying all four sections", async () => {
     const goodCandidate = {
       ...mockCandidate,
-      body: "This is a detailed issue description that explains the problem clearly with enough context and detail for developers to understand what needs to be done.",
+      body: "Ask: Make the issue description clear enough for developers.\nExpected files: src/auth/login.ts\nBuild: Use the existing session handling.\nVerify: Run the relevant test suite and confirm the change passes.",
     };
     mocks.selectGroomingCandidate.mockResolvedValue(goodCandidate);
     mocks.callGroomerLLM.mockResolvedValue(planDraft({ mutations: { proposedBody: "Enriched body content." } }));
@@ -2854,6 +2945,20 @@ describe("runHostedGroomer", () => {
 
     expect(result!.mutationPlan?.bodyEnriched).toBe(false);
     expect(mocks.updateIssueTitleAndBody).not.toHaveBeenCalled();
+  });
+
+  it("enriches a substantial body that names paths but lacks the four sections", async () => {
+    const candidate = {
+      ...mockCandidate,
+      body: "Fix the redirect in src/auth/login.ts after a password reset. The return URL is dropped when the session expires and the user signs in again.",
+    };
+    mocks.selectGroomingCandidate.mockResolvedValue(candidate);
+    mocks.callGroomerLLM.mockResolvedValue(planDraft({ mutations: { proposedBody: "Enriched body content." } }));
+
+    const result = await runHostedGroomer();
+
+    expect(result!.mutationPlan?.bodyEnriched).toBe(true);
+    expect(mocks.updateIssueTitleAndBody).toHaveBeenCalled();
   });
 
   it("enriches a sparse body", async () => {
@@ -6519,6 +6624,138 @@ Investigate session handling in auth module.`;
       expect(mocks.callGroomerLLM).toHaveBeenCalledWith(
         expect.objectContaining({ stage: "planning", report: expect.any(Function) }),
       );
+    });
+  });
+
+  describe("deterministic lane fill (#1982)", () => {
+    const fillLabels = ["status/ready", "priority/p1"];
+    const fillCandidate: GroomingCandidate = {
+      ...mockCandidate,
+      labels: fillLabels,
+      currentLane: null,
+      laneFill: { lane: "local", runId: "run-1" },
+    };
+    const freshIssue = {
+      title: mockCandidate.title,
+      body: mockCandidate.body,
+      state: "open",
+      labels: fillLabels,
+      currentLane: null,
+      groomedIssueFingerprint: computeGroomingIssueFingerprint({
+        title: mockCandidate.title,
+        body: mockCandidate.body as string,
+        state: "open",
+        labels: fillLabels,
+      }),
+      groomedEvidenceDigest: "d",
+      groomedEvidenceScope: "none",
+      groomedRunId: "run-1",
+      groomingStaleAt: null,
+      groomingVerifiedSha: null,
+    };
+    const freshRun = (over: Record<string, unknown> = {}) => ({
+      id: "run-1",
+      status: "completed",
+      stage: "applied",
+      dryRun: false,
+      validatedOutput: {
+        readiness: { ready: true, admission: "implementation", lane: "local", evidenceDigest: "d", reasons: [] },
+        verdict: { lane: { id: "local" } },
+      },
+      ...over,
+    });
+
+    beforeEach(() => {
+      setLaneConfig({
+        lanes: [
+          { id: "local", title: "Local", claimable: true, role: "default" },
+          { id: "backlog", title: "Backlog", claimable: false },
+        ],
+      });
+      mocks.selectGroomingCandidate.mockResolvedValue(fillCandidate);
+      mocks.prisma.issue.findUnique.mockImplementation(async () => freshIssue);
+      mocks.prisma.groomingRun.findUnique.mockResolvedValue(freshRun());
+    });
+
+    afterEach(() => {
+      // Reset to the default lane set used by the rest of this file.
+      setLaneConfig({
+        lanes: [
+          { id: "default", title: "Default", claimable: true, role: "default" },
+          { id: "backlog", title: "Backlog", claimable: false },
+        ],
+      });
+    });
+
+    it("fills the lane from the stored verdict without a model call", async () => {
+      const result = await runHostedGroomer();
+
+      expect(result).toMatchObject({
+        candidateNumber: 42,
+        groomingRunId: "gr-1",
+        output: { lane: { id: "local" } },
+        appliedMutations: { outcome: "lane_fill", sourceRunId: "run-1" },
+      });
+      expect(mocks.prisma.issue.updateMany).toHaveBeenCalledTimes(1);
+      expect(mocks.prisma.issue.updateMany).toHaveBeenCalledWith({
+        where: {
+          id: "issue-42",
+          currentLane: null,
+          title: freshIssue.title,
+          body: freshIssue.body,
+          state: "open",
+          labels: { equals: fillLabels },
+          groomedRunId: "run-1",
+          groomedIssueFingerprint: freshIssue.groomedIssueFingerprint,
+          groomedEvidenceDigest: "d",
+          groomedEvidenceScope: "none",
+          groomingStaleAt: null,
+          groomingVerifiedSha: null,
+        },
+        data: { currentLane: "local" },
+      });
+      expect(mocks.callGroomerLLM).not.toHaveBeenCalled();
+      expect(mocks.buildIssueContext).not.toHaveBeenCalled();
+      expect(mocks.prisma.issueLane.create).not.toHaveBeenCalled();
+      expect(mocks.prisma.groomingRun.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ status: "completed", stage: "applied", applyOutcome: "lane_fill", laneAfter: "local" }),
+        }),
+      );
+    });
+
+    it("falls through to the normal path when the CAS write races", async () => {
+      mocks.prisma.issue.updateMany.mockResolvedValue({ count: 0 });
+
+      const result = await runHostedGroomer();
+
+      expect(result).not.toBeNull();
+      expect(result!.appliedMutations?.outcome).not.toBe("lane_fill");
+      expect(mocks.buildIssueContext).toHaveBeenCalled();
+      expect(mocks.callGroomerLLM).toHaveBeenCalled();
+    });
+
+    it("falls through to the normal path when the re-read run is partial", async () => {
+      mocks.prisma.groomingRun.findUnique.mockResolvedValue(freshRun({ status: "partial" }));
+
+      const result = await runHostedGroomer();
+
+      expect(result).not.toBeNull();
+      expect(result!.appliedMutations?.outcome).not.toBe("lane_fill");
+      expect(mocks.prisma.issue.updateMany).not.toHaveBeenCalled();
+      expect(mocks.buildIssueContext).toHaveBeenCalled();
+      expect(mocks.callGroomerLLM).toHaveBeenCalled();
+    });
+
+    it("does not fill in observe mode", async () => {
+      mocks.getHostedGroomerConfig.mockReturnValue({ ...mockConfig, mode: "observe" } as HostedGroomerConfig);
+
+      const result = await runHostedGroomer();
+
+      expect(result).not.toBeNull();
+      expect(mocks.prisma.issue.updateMany).not.toHaveBeenCalled();
+      expect(mocks.prisma.groomingRun.findUnique).not.toHaveBeenCalled();
+      expect(mocks.callGroomerLLM).toHaveBeenCalled();
     });
   });
 });

@@ -47,6 +47,8 @@ The feature is disabled by default.
 | `DISPATCH_GROOMER_TRUSTED_LOGINS` | empty | Comma- or newline-separated GitHub logins treated as trusted participants for the external-participant reply gate. |
 | `DISPATCH_GROOMER_EXTERNAL_REPLIES` | `pending` | `pending` queues externally-engaged comments for operator approval; `off` suppresses them without queueing. |
 | `DISPATCH_GROOMER_INTERVAL_MS` | 600000 | Interval for the in-process scheduler's `groomer` job. Dispatch still processes at most one issue per run. |
+| `DISPATCH_GROOMER_MODEL_LIMIT_DISCOVERY` | `false` | Opt-in gateway model-limit discovery (#1987). When `true`, each run first queries `GET /models` on the configured base URL with the configured key and tightens stage budgets from the reported limits. It never increases an operator-declared budget. See [Model-limit discovery](#model-limit-discovery). |
+| `DISPATCH_GROOMER_MODEL_LIMIT_DISCOVERY_TIMEOUT_MS` | `5000` | Timeout for the `GET /models` discovery request. Floored at 1000ms and capped at 30000ms; a malformed, zero, or negative value falls back to `5000`. |
 
 ## External-participant reply gate
 
@@ -213,6 +215,36 @@ the response schema take about 26 KB on their own, so a window below about
 A stage without a declared window keeps the legacy budgets, and Dispatch does
 not measure its requests. The effective windows are recorded on every run
 under `contextSummary.stages`.
+
+## Model-limit discovery
+
+Discovery is opt-in only (`DISPATCH_GROOMER_MODEL_LIMIT_DISCOVERY=true`, default
+`false`). When enabled, a run first calls `GET /models` on the existing
+`DISPATCH_LLM_BASE_URL` with the existing `DISPATCH_LLM_API_KEY` and a bounded
+timeout (`DISPATCH_GROOMER_MODEL_LIMIT_DISCOVERY_TIMEOUT_MS`, default 5000ms,
+capped at 30000ms), before candidate selection, and tightens the plan and
+exploration stage budgets from the gateway's reported limits. The plan and
+exploration models are discovered separately, so a smaller exploration model
+never inherits the plan model's limit. Discovery reuses only the existing
+gateway and credentials; it makes no retries and never logs credentials or
+full gateway responses.
+
+Input caps (`max_input_tokens`, `max_prompt_tokens`, `input_token_limit`) and
+total context (`max_model_len`, `context_window`, `max_context_length`,
+`context_length`) are distinguished: a model's effective limit is the smaller
+of the input and total caps it reports, and output caps such as `max_tokens`
+are ignored. Duplicate rows for the same model id combine by taking the
+minimum of each field separately, so a repeated deployment row can only
+tighten a limit, never widen it. Discovered limits only ever tighten: a
+declared window or exploration budget smaller than the discovered limit is
+kept, and a discovered limit applies only where it is smaller than what the
+operator already declared.
+
+If discovery is unavailable or incomplete — a non-2xx response, a network
+error, a timeout, malformed JSON, or a row with no usable cap — the run keeps
+its existing budgets and continues; discovery never fails a run. A single
+warning names only the host/path and the status or error name. With discovery
+off, behavior is unchanged.
 
 ## Per-stage reasoning effort (#1972)
 
@@ -480,7 +512,7 @@ When it holds, each bounded child brief in `decomposition.childBriefs` becomes i
 
 Alongside creating the children, the step writes a **managed decomposition section** into the parent's body between the `dispatch-groomer:decomposition:start` and `dispatch-groomer:decomposition:end` markers — a short heading, one line that says what the section is, and one `- #<n>: <url>` line per created-or-reused child, in brief order. The section renders into the body as it stands after the content step, so it **coexists** with the managed enrichment section that step writes — each is parsed and rendered independently. The write only happens when the section content actually changed (no digests, no timestamps), so re-rendering the same children is a byte-for-byte no-op and a well-groomed parent is never churned; the step records the outcome in its detail (`written`, `unchanged`, or `refused`). A body whose markers a human edit broke (unpaired, repeated, or out of order) is **refused rather than guessed at**, and so is a rendered body that would exceed GitHub's body cap (a write that large would fail on every retry and the umbrella would never land) — in either case the step records the refusal reason in its detail, but the children, the state write, and the umbrella still land, so the decomposition converges on retry.
 
-Three consequences of the managed section are accepted. Re-planning is **last-write-wins**: a fresh plan with different child briefs replaces the section and the recorded `followUpUrls` with the new child set, and children a previous plan already created stay open as `status/backlog` issues, still traceable to the parent by the `Parent:` backlink in their body rather than by any link on the parent. A single well-formed marker pair in the body is treated as **Dispatch-owned** and replaced in place — only a broken or duplicated pair (unpaired, repeated, or out of order) is refused. And because the section's fixed prose makes the parent body permanently non-sparse, a decomposed parent is **never enriched afterwards**: the content step's sparsity gate sees the section's text and skips the write.
+Three consequences of the managed section are accepted. Re-planning is **last-write-wins**: a fresh plan with different child briefs replaces the section and the recorded `followUpUrls` with the new child set, and children a previous plan already created stay open as `status/backlog` issues, still traceable to the parent by the `Parent:` backlink in their body rather than by any link on the parent. A single well-formed marker pair in the body is treated as **Dispatch-owned** and replaced in place — only a broken or duplicated pair (unpaired, repeated, or out of order) is refused. The decomposition section's own prose carries none of the four enrichment signals, so a decomposed parent is still eligible for body enrichment: the content step's gate tests the human-authored text outside the managed enrichment section for a complete set of ask, expected-files, build and verify sections (an Acceptance criteria section does not substitute for Verify, and a complete managed section does not freeze stale enrichment after a human edit), and the enrichment and decomposition sections coexist, each parsed and rendered independently.
 
 A decomposition that fails any rule is withheld: no child is created and the parent is not decorated, and `withheld.decomposition` records why.
 
@@ -517,7 +549,7 @@ The diff is computed against the live issue, never Dispatch's cache, and only wh
 
 1. **labels**: priority/type changes and the derived status. For an `already_done` plan the status stays as it was here.
 2. **comment**: at most one, with `@` mentions neutralized and a hidden `<!-- dispatch-groomer:apply=<key> -->` marker at its end. Any marker the model wrote into its own text is stripped, and a marker only counts on a comment by an automation author, so nobody else can forge one to suppress or impersonate a groomer comment.
-3. **title/body**: one write. A title is rewritten only when the current one is bad (the existing guard). The body is never replaced: enrichment goes into one Dispatch-managed section between `<!-- dispatch-groomer:managed:start -->` and `<!-- dispatch-groomer:managed:end -->` markers, appended after the human text on first write and replaced in place afterwards. Text outside the section is kept byte for byte. Enrichment still applies only when the human-authored text is sparse, and a body whose markers are unpaired or repeated is left alone.
+3. **title/body**: one write. A title is rewritten only when the current one is bad (the existing guard). The body is never replaced: enrichment goes into one Dispatch-managed section between `<!-- dispatch-groomer:managed:start -->` and `<!-- dispatch-groomer:managed:end -->` markers, appended after the human text on first write and replaced in place afterwards. Text outside the section is kept byte for byte. Enrichment is gated on the human-authored text outside the managed section: it applies unless that text already carries all four instruction sections — an ask, the expected files, the build steps and the verification steps — and when the human text has become complete a stale managed section is removed instead of left alongside it. A body whose markers are unpaired or repeated is left alone.
 4. **children**, only for a plan that decomposes and still satisfies the decomposition policy (no close in the same plan, at least medium confidence, no material uncertainty, and every child brief a complete bounded implementation brief). Each bounded child brief becomes its own issue (created with the child labels), an already-created child is reused rather than re-opened, and once every child exists or is reused the parent is recorded as decomposed with the child URLs as its follow-ups; the step then writes a managed decomposition section into the parent body (one `- #<n>: <url>` line per child) and, only then, adds the `umbrella` label — the step's final write (see [Decomposition](#decomposition)).
 5. **close**, only for an `already_done` plan that still satisfies the close policy.
 6. **status/done**, only once the close has landed, so a failed close leaves the issue open in its previous (groomable) status rather than open with `status/done`, which the selector would skip forever.

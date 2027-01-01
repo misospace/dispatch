@@ -173,16 +173,20 @@ export function getBacklogLane(): LaneConfig | undefined {
 
 /**
  * Check whether a lane id is configured.
+ *
+ * Read-only predicate: reads the config directly instead of going through
+ * `getConfiguredLanes()`, whose per-lane copies exist only to keep
+ * `LaneConfig`-returning callers from mutating the stored config.
  */
 export function isValidLane(id: string): boolean {
-  return getConfiguredLanes().some((lane) => lane.id === id);
+  return laneConfigSet.lanes.some((lane) => lane.id === id);
 }
 
 /**
  * Check whether a lane id is both configured and claimable.
  */
 export function isClaimableLane(id: string): boolean {
-  return getConfiguredLanes().some((lane) => lane.id === id && lane.claimable);
+  return laneConfigSet.lanes.some((lane) => lane.id === id && lane.claimable);
 }
 
 /**
@@ -196,7 +200,7 @@ export function getLaneById(id: string): LaneConfig | undefined {
  * Return all configured lane ids.
  */
 export function getLaneIds(): string[] {
-  return getConfiguredLanes().map((lane) => lane.id);
+  return laneConfigSet.lanes.map((lane) => lane.id);
 }
 
 /**
@@ -246,6 +250,19 @@ export function getLaneAliases(): Record<string, string> {
 }
 
 /**
+ * The configured-lane target of a stored lane id's alias, or `undefined`
+ * when there is no alias or the alias target is not a configured lane.
+ * Single resolution path for the alias-accepting callers below;
+ * `isKnownOrAliasedLane` and `laneMatchesConfigured` deliberately keep their
+ * own alias-presence / direct-target checks, which do not require the
+ * target to be configured.
+ */
+function aliasTarget(laneId: string): string | undefined {
+  const resolved = getLaneAliases()[laneId];
+  return resolved && isValidLane(resolved) ? resolved : undefined;
+}
+
+/**
  * Resolve a stored lane ID through the alias map.
  *
  * - Returns `null` for null/undefined/empty input.
@@ -260,12 +277,8 @@ export function resolveLaneId(laneId: string | null | undefined): string | null 
   if (!laneId) return null;
   // Already a configured lane
   if (isValidLane(laneId)) return laneId;
-  // Check aliases
-  const aliases = getLaneAliases();
-  const resolved = aliases[laneId];
-  if (resolved && isValidLane(resolved)) return resolved;
   // Unknown lane — return as-is so UI can show "Unknown: <id>"
-  return laneId;
+  return aliasTarget(laneId) ?? laneId;
 }
 
 /**
@@ -288,9 +301,8 @@ export function getUnconfiguredLaneInfo(
 ): { rawId: string; isAliased: boolean; resolvedId?: string } | null {
   if (!laneId) return null;
   if (isValidLane(laneId)) return null;
-  const aliases = getLaneAliases();
-  const resolved = aliases[laneId];
-  if (resolved && isValidLane(resolved)) {
+  const resolved = aliasTarget(laneId);
+  if (resolved) {
     return { rawId: laneId, isAliased: true, resolvedId: resolved };
   }
   return { rawId: laneId, isAliased: false };
@@ -333,9 +345,8 @@ export function laneMatchesConfigured(storedLane: string | null | undefined, con
 export function assertValidLaneForWrite(laneId: string | null | undefined): string | null | undefined {
   if (laneId === null || laneId === undefined) return laneId;
   if (isValidLane(laneId)) return laneId;
-  const aliases = getLaneAliases();
-  const resolved = aliases[laneId];
-  if (resolved && isValidLane(resolved)) return resolved;
+  const resolved = aliasTarget(laneId);
+  if (resolved) return resolved;
   throw new Error(
     `assertValidLaneForWrite: refusing to persist unknown lane id "${laneId}" (not configured and not resolvable via laneAliases)`,
   );
@@ -349,10 +360,7 @@ export function assertValidLaneForWrite(laneId: string | null | undefined): stri
 export function resolveRequestLane(lane: string | null | undefined): string | null {
   if (!lane) return null;
   if (isValidLane(lane)) return lane;
-  const aliases = getLaneAliases();
-  const resolved = aliases[lane];
-  if (resolved && isValidLane(resolved)) return resolved;
-  return null;
+  return aliasTarget(lane) ?? null;
 }
 
 /**
