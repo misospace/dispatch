@@ -3,7 +3,7 @@ import { createHash } from "crypto";
 import { childBriefKey, renderChildIssueBody } from "@/lib/decomposition";
 import type { GroomingEvidenceSnapshot } from "./evidence-snapshot";
 import { buildEvidenceCatalog } from "./plan-evidence";
-import { collectPinnedReadContent } from "./close-grounding";
+import { collectPinnedReadContent, type PinnedRead } from "./close-grounding";
 import { validateGroomingPlan, type ChildBrief, type GroomingPlan, type GroomingPlanDraft, type ReleaseSignal } from "./plan";
 import type { InfoGap } from "./investigation-gap";
 import type { LiveComment, LiveIssueState } from "./mutation-validator";
@@ -80,7 +80,7 @@ function snapshot(overrides: Partial<GroomingEvidenceSnapshot> = {}): GroomingEv
 const LOGIN_TS = "export function redirectAfterLogin(session: Session) {\n  return session.returnTo ?? \"/\";\n}\n";
 
 /** The run's catalog, with login.ts as read at the pinned head (dispatch#1099). */
-function catalogFor(snap: GroomingEvidenceSnapshot, extraReads: Array<{ path: string; ref: string; content: string }> = []) {
+function catalogFor(snap: GroomingEvidenceSnapshot, extraReads: PinnedRead[] = []) {
   return buildEvidenceCatalog(
     snap,
     collectPinnedReadContent(HEAD, [{ path: "src/auth/login.ts", ref: HEAD, content: LOGIN_TS }, ...extraReads]),
@@ -418,7 +418,7 @@ describe("computeMutationDiff", () => {
     const diff = computeMutationDiff({
       plan: planFor(d, snap),
       live: live(snap),
-      catalog: catalogFor(snap, [{ path: "package.json", ref: HEAD, content: PKG }]),
+      catalog: catalogFor(snap, [{ path: "package.json", ref: HEAD, content: PKG, startLine: 1, endLine: 1 }]),
     });
     expect(diff.body).toContain("## Acceptance criteria");
     expect(diff.body).toContain("- [ ] lint is clean — `npm run ci`");

@@ -79,6 +79,11 @@ function isTextLike(path: string): boolean {
   return TEXT_EXTENSIONS.has(ext);
 }
 
+/** Line count with the same trailing-newline semantics as the read_file tool. */
+function lineCount(text: string): number {
+  return (text.endsWith("\n") ? text.slice(0, -1) : text).split("\n").length;
+}
+
 /**
  * Derive unique search terms from issue title and body.
  * Returns lowercase words >= 4 chars, filtered of stop words.
@@ -203,6 +208,7 @@ export async function buildRepositoryContext(
 
       // Enforce per-file byte limit
       let shown = content;
+      let wasTruncated = false;
       const contentBytes = Buffer.byteLength(content, "utf8");
       if (contentBytes > config.maxFileBytes) {
         // Truncate to roughly the byte limit
@@ -212,6 +218,7 @@ export async function buildRepositoryContext(
         }
         shown = truncated;
         content = truncated + "\n...[truncated]";
+        wasTruncated = true;
       }
 
       // Enforce total byte limit
@@ -222,7 +229,14 @@ export async function buildRepositoryContext(
       }
 
       fileLines.push(fileText);
-      files.push({ path: result.path, ref: input.ref ?? null, content: shown });
+      // A whole-file fetch starts at line 1; a byte-truncated one may cut a
+      // line, so it carries no coordinates (no adjacent merge may bridge it).
+      files.push({
+        path: result.path,
+        ref: input.ref ?? null,
+        content: shown,
+        ...(wasTruncated ? {} : { startLine: 1, endLine: lineCount(shown) }),
+      });
       sources.push(result.path);
       totalBytes += fileBytes;
     }

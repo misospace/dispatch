@@ -110,7 +110,7 @@ describe("setup/verify grounding (#1992)", () => {
     ],
   };
   const pinnedContent = collectPinnedReadContent("abc123def4567890", [
-    { path: "package.json", ref: "abc123def4567890", content: '{"scripts": {"test": "vitest run", "check": "tsc --noEmit"}}' },
+    { path: "package.json", ref: "abc123def4567890", content: '{"scripts": {"test": "vitest run", "check": "tsc --noEmit"}}', startLine: 1, endLine: 1 },
     { path: ".github/workflows/ci.yml", ref: "abc123def4567890", content: "name: CI\non: push" },
     { path: ".env.example", ref: "abc123def4567890", content: "DISPATCH_URL=https://example.test" },
   ]);
@@ -136,6 +136,71 @@ describe("setup/verify grounding (#1992)", () => {
     const noContent = buildStepGrounding(buildEvidenceCatalog(pinnedSnap));
     expect(stepEvidenceConfirmed(noContent, "package.json:scripts.test")).toBe(false);
     expect(stepEvidenceConfirmed(noContent, "package.json")).toBe(true);
+  });
+
+  it("confirms a scripts citation only from the file's top-level scripts object", () => {
+    const snap: GroomingEvidenceSnapshot = {
+      ...base,
+      sources: [{ path: "package.json", provenance: "repository", via: "read", ref: "abc123def4567890" }],
+    };
+    const content = collectPinnedReadContent("abc123def4567890", [
+      {
+        path: "package.json",
+        ref: "abc123def4567890",
+        content: '{"scripts": {"test": "vitest run"}, "dependencies": {"vitest": "^1.0.0"}, "config": {"scripts": {"vitest": "x"}}}',
+        startLine: 1,
+        endLine: 1,
+      },
+    ]);
+    const index = buildStepGrounding(buildEvidenceCatalog(snap, content));
+    expect(stepEvidenceConfirmed(index, "package.json:scripts.test")).toBe(true);
+    // A dependency or a nested config key sharing the name does not confirm it.
+    expect(stepEvidenceConfirmed(index, "package.json:scripts.vitest")).toBe(false);
+    // A duplicate top-level `scripts` key is last-wins, as JSON.parse.
+    const duplicate = collectPinnedReadContent("abc123def4567890", [
+      {
+        path: "package.json",
+        ref: "abc123def4567890",
+        content: '{"scripts": {"test": "vitest run"}, "scripts": {"check": "tsc --noEmit"}}',
+        startLine: 1,
+        endLine: 1,
+      },
+    ]);
+    const duplicateIndex = buildStepGrounding(buildEvidenceCatalog(snap, duplicate));
+    expect(stepEvidenceConfirmed(duplicateIndex, "package.json:scripts.check")).toBe(true);
+    expect(stepEvidenceConfirmed(duplicateIndex, "package.json:scripts.test")).toBe(false);
+  });
+
+  it("fails closed on a scripts citation when a segment may start mid-file", () => {
+    const snap: GroomingEvidenceSnapshot = {
+      ...base,
+      sources: [{ path: "package.json", provenance: "repository", via: "read", ref: "abc123def4567890" }],
+    };
+    // A ranged read from a later line that opens inside a nested object: its
+    // depth is relative to the segment, so only root segments may confirm.
+    const nested = collectPinnedReadContent("abc123def4567890", [
+      { path: "package.json", ref: "abc123def4567890", content: '"config": { "scripts": { "vitest": "x" } } }', startLine: 5, endLine: 5 },
+    ]);
+    const nestedIndex = buildStepGrounding(buildEvidenceCatalog(snap, nested));
+    expect(stepEvidenceConfirmed(nestedIndex, "package.json:scripts.vitest")).toBe(false);
+    // A read with no coordinates is not proven to start at the file's first line.
+    const uncoordinated = collectPinnedReadContent("abc123def4567890", [
+      { path: "package.json", ref: "abc123def4567890", content: '{"scripts": {"test": "vitest run"}}' },
+    ]);
+    const uncoordinatedIndex = buildStepGrounding(buildEvidenceCatalog(snap, uncoordinated));
+    expect(stepEvidenceConfirmed(uncoordinatedIndex, "package.json:scripts.test")).toBe(false);
+    // A tail read without the file's opening brace confirms nothing either.
+    const tailOnly = collectPinnedReadContent("abc123def4567890", [
+      { path: "package.json", ref: "abc123def4567890", content: '"test": "vitest run" }', startLine: 4, endLine: 4 },
+    ]);
+    const tailIndex = buildStepGrounding(buildEvidenceCatalog(snap, tailOnly));
+    expect(stepEvidenceConfirmed(tailIndex, "package.json:scripts.test")).toBe(false);
+    // A head read that shows the whole scripts object still confirms it.
+    const headRead = collectPinnedReadContent("abc123def4567890", [
+      { path: "package.json", ref: "abc123def4567890", content: '{\n  "scripts": {\n    "test": "vitest run"\n  },\n  "name": "repo"\n}', startLine: 1, endLine: 5 },
+    ]);
+    const headIndex = buildStepGrounding(buildEvidenceCatalog(snap, headRead));
+    expect(stepEvidenceConfirmed(headIndex, "package.json:scripts.test")).toBe(true);
   });
 
   it("grounds steps through the index, flags others and empty evidence", () => {

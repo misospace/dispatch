@@ -260,12 +260,15 @@ export interface StepGroundingIndex {
   pinnedPaths: Set<string>;
   /** Path to the pinned-content segments read at the pinned head. */
   pinnedFiles: Map<string, string[]>;
+  /** Path to the segments that include the file's first line; only these prove a file's top level. */
+  pinnedRoots: Map<string, string[]>;
 }
 
 export function buildStepGrounding(catalog: EvidenceCatalog): StepGroundingIndex {
   return {
     pinnedPaths: catalogConfirmedSources(catalog),
     pinnedFiles: new Map(catalog.grounding.pinnedContent.files),
+    pinnedRoots: new Map(catalog.grounding.pinnedContent.roots),
   };
 }
 
@@ -274,10 +277,76 @@ function escapeRegExp(value: string): string {
 }
 
 /**
+ * Direct keys of the `scripts` object a package.json segment shows at its
+ * top level. The scan is string- and bracket-aware, so a dependency or
+ * config key that merely shares a script's name never confirms
+ * `package.json:scripts.<name>`; only keys the segment actually shows are
+ * collected, and a segment that never opens the file's top-level object
+ * collects nothing.
+ */
+function topLevelScriptKeys(segment: string): ReadonlySet<string> {
+  const keys = new Set<string>();
+  let depth = 0;
+  let scriptsKeyDepth = 0;
+  let collecting = false;
+  let i = 0;
+  while (i < segment.length) {
+    const char = segment[i];
+    if (char === '"') {
+      let value = "";
+      let j = i + 1;
+      let closed = false;
+      while (j < segment.length) {
+        const c = segment[j];
+        if (c === "\\") {
+          value += segment[j + 1] ?? "";
+          j += 2;
+          continue;
+        }
+        if (c === '"') {
+          closed = true;
+          j++;
+          break;
+        }
+        value += c;
+        j++;
+      }
+      if (!closed) return keys;
+      let k = j;
+      while (k < segment.length && /\s/.test(segment[k])) k++;
+      const isKey = segment[k] === ":";
+      if (isKey && depth === 1 && value === "scripts") {
+        let m = k + 1;
+        while (m < segment.length && /\s/.test(segment[m])) m++;
+        if (segment[m] === "{") {
+          // A duplicate top-level `scripts` key is last-wins, as JSON.parse.
+          keys.clear();
+          collecting = true;
+          scriptsKeyDepth = depth + 1;
+        }
+      } else if (isKey && collecting && depth === scriptsKeyDepth) {
+        keys.add(value);
+      }
+      i = j;
+      continue;
+    }
+    if (char === "{" || char === "[") depth++;
+    else if (char === "}" || char === "]") {
+      depth--;
+      if (collecting && depth < scriptsKeyDepth) collecting = false;
+    }
+    i++;
+  }
+  return keys;
+}
+
+/**
  * Whether an evidence identifier is confirmed against pinned repository
  * content: the path must be pinned, and a `:<suffix>` must be present in the
- * pinned file's content (`package.json:scripts.<name>` needs the script key,
- * `.env.example:<VAR>` needs the variable token). Fail closed without content.
+ * pinned file's content (`package.json:scripts.<name>` needs the script key
+ * as a direct key of the file's top-level `scripts` object, proven only from
+ * content that includes the file's first line; `.env.example:<VAR>` needs the
+ * variable token). Fail closed without content.
  */
 export function stepEvidenceConfirmed(index: StepGroundingIndex, identifier: string): boolean {
   const trimmed = identifier.trim();
@@ -293,8 +362,9 @@ export function stepEvidenceConfirmed(index: StepGroundingIndex, identifier: str
   if (path.split("/").pop() === "package.json" && suffix.startsWith("scripts.")) {
     const name = suffix.slice("scripts.".length);
     if (!name) return false;
-    const pattern = new RegExp(`"${escapeRegExp(name)}"\\s*:`);
-    return segments.some((segment) => pattern.test(segment));
+    // A segment that may start mid-file cannot prove the file's top level.
+    const roots = index.pinnedRoots.get(path) ?? [];
+    return roots.some((segment) => topLevelScriptKeys(segment).has(name));
   }
   if (path.endsWith(".env.example")) {
     const token = new RegExp(`(^|[^A-Za-z0-9_])${escapeRegExp(suffix)}([^A-Za-z0-9_]|$)`);

@@ -273,7 +273,7 @@ export const SETUP_VERIFICATION_UNAVAILABLE_NOTE =
 export type StepGrounding = StepGroundingIndex | ReadonlySet<string>;
 
 function isGroundingIndex(grounding: StepGrounding): grounding is StepGroundingIndex {
-  return typeof grounding === "object" && grounding !== null && "pinnedPaths" in grounding && "pinnedFiles" in grounding;
+  return typeof grounding === "object" && grounding !== null && "pinnedPaths" in grounding && "pinnedFiles" in grounding && "pinnedRoots" in grounding;
 }
 
 /**
@@ -309,8 +309,10 @@ export function formatPlanStep(step: PlanStep, index: number, grounding?: StepGr
   if (step.manual) line += " — manual procedure";
   if (step.proves) line += ` (proves: ${step.proves})`;
   // An unconfirmed step never claims source-backing: the origin tag would
-  // contradict the unconfirmed marker.
-  if (step.origin && !ungrounded) line += step.origin === "found" ? " [found in source]" : " [run]";
+  // contradict the unconfirmed marker. Citation evidence never proves
+  // execution and the groomer never runs commands, so only "found" earns a
+  // tag; a "run" origin renders without one rather than claim a run.
+  if (step.origin === "found" && !ungrounded) line += " [found in source]";
   return `${line} ${marker}`;
 }
 

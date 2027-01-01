@@ -756,6 +756,21 @@ describe("GroomingPlan validation failures", () => {
       expect(confirmed).toContain("[found in source]");
     });
 
+    it("withholds the origin tag on a \"run\" step: citation evidence never claims an execution", () => {
+      const step = {
+        kind: "verify" as const,
+        text: "Run the suite",
+        command: "npm test",
+        origin: "run" as const,
+        proves: "the suite passes",
+        evidence: ["package.json"],
+      };
+      const rendered = formatPlanStep(step, 0, new Set(["package.json"]));
+      expect(rendered).toContain("(evidence: package.json)");
+      expect(rendered).not.toContain("[run]");
+      expect(rendered).not.toContain("[found in source]");
+    });
+
     it("rejects a ready plan without steps, and a setupStatus/steps mismatch", () => {
       expectInvalid(draft({ implementationBrief: { steps: undefined, setupStatus: "needed" } }), "implementationBrief.steps: at least one verify step is required");
       expectInvalid(draft({ implementationBrief: { steps: verifyOnly, setupStatus: "needed" } }), 'setupStatus "needed" requires at least one setup step');
