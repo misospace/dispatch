@@ -13,19 +13,26 @@ const briefOptions: BriefOptions = {
   ],
   criteria: [["exporting the current filter downloads a CSV with the visible columns", "automated_test"]],
 };
-// A well-groomed issue under the #1992 contract already carries the
-// Dispatch-rendered steps section, so re-grooming it is a fixed point.
+// A well-groomed issue under both contracts already carries the four
+// plain-English sections and the Dispatch-rendered steps section, so
+// re-grooming it is a fixed point.
 const body = [
-  "## Problem",
-  "Support staff copy orders into spreadsheets by hand.",
+  "## Ask",
+  "Add a CSV export button to the orders table so support staff stop copying orders by hand.",
+  "",
+  "## Expected files",
+  "- src/admin/orders/OrdersTable.tsx",
+  "- src/lib/csv.ts (reuse toCsv)",
+  "",
+  "## Build",
+  "- Reuse toCsv(rows, columns) from src/lib/csv.ts; do not add a new CSV dependency.",
   "",
   "## Acceptance criteria",
   "- An Export button on the orders table downloads the current filter as CSV.",
   "- Columns match the visible table columns.",
   "",
-  "## Files",
-  "- src/admin/orders/OrdersTable.tsx",
-  "- src/lib/csv.ts (reuse toCsv)",
+  "## Verify",
+  "- Exporting the current filter downloads a CSV with the visible columns.",
   "",
   IMPLEMENTATION_STEPS_BODY_START,
   renderImplementationStepsSection(buildBrief(briefOptions)),

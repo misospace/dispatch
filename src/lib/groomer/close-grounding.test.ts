@@ -13,6 +13,8 @@ import {
   trivialExcerptReason,
 } from "./close-grounding";
 import { buildEvidenceCatalog } from "./plan-evidence";
+import { renderChildIssueBody, type ChildIssueTarget } from "../decomposition";
+import type { ChildBrief } from "./plan";
 
 const HEAD = "abc123def4567890";
 
@@ -108,6 +110,57 @@ describe("parseAcceptanceCriteria", () => {
   it("is empty when the issue states no enumerable criteria", () => {
     expect(parseAcceptanceCriteria("Login is broken.")).toEqual([]);
     expect(parseAcceptanceCriteria("## Acceptance criteria\n\nIt should just work.")).toEqual([]);
+  });
+
+  it("reads acceptance criteria from renderChildIssueBody's separate Acceptance criteria section, not its Verify test bullets", () => {
+    const parent: ChildIssueTarget = {
+      repoFullName: "acme/storefront",
+      number: 260,
+      url: "https://github.com/acme/storefront/issues/260",
+    };
+    const brief: ChildBrief = {
+      title: "Add order search",
+      problem: "Add order search to the admin dashboard.",
+      designDecision: null,
+      verifiedCurrentBehavior: "Dashboard.tsx renders four unrelated legacy widgets.",
+      relevantPaths: ["src/admin/Dashboard.tsx"],
+      inScope: ["the order search query"],
+      outOfScope: ["moving the dashboard"],
+      dependencies: [],
+      acceptanceCriteria: ["an admin can search orders by id and see the match", "the search returns no results for an unknown id"],
+      tests: ["src/admin/orders-search.test.ts"],
+    };
+    const body = renderChildIssueBody({ brief, parent, decompositionReason: null, childKey: "k" });
+    expect(body).toContain("## Acceptance criteria");
+    expect(body).toContain("## Verify\n- src/admin/orders-search.test.ts");
+    expect(parseAcceptanceCriteria(body)).toEqual([
+      "an admin can search orders by id and see the match",
+      "the search returns no results for an unknown id",
+    ]);
+  });
+
+  it("does not parse plain bullets or prose under Verify-style headings as criteria", () => {
+    for (const heading of ["## Verify", "## How to verify", "## Verification"]) {
+      expect(
+        parseAcceptanceCriteria(
+          `${heading}\n- src/login.test.ts\n- Run the login test.\nSome prose line.\n- [x] the login test passes.`,
+        ),
+      ).toEqual(["the login test passes."]);
+    }
+    expect(parseAcceptanceCriteria("## Verify\n\n- src/login.test.ts")).toEqual([]);
+  });
+
+  it("does not match Verified current behavior as a Verify section", () => {
+    const body = [
+      "## Verified current behavior",
+      "",
+      "- [ ] Dashboard.tsx renders four unrelated legacy widgets.",
+      "",
+      "## Verify",
+      "",
+      "- [ ] an admin can search orders by id and see the match",
+    ].join("\n");
+    expect(parseAcceptanceCriteria(body)).toEqual(["an admin can search orders by id and see the match"]);
   });
 
   it("compares criteria ignoring case, emphasis, spacing and a trailing stop", () => {

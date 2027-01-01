@@ -103,6 +103,66 @@ describe("buildGroomerSystemPrompt", () => {
     expect(prompt).toContain("Do NOT clobber existing body content");
   });
 
+  it("judges enrichment from human text outside the managed section, not from earlier enrichment", () => {
+    const prompt = buildGroomerSystemPrompt(baseParams);
+    expect(prompt).toContain("<!-- dispatch-groomer:managed:start -->");
+    expect(prompt).toContain("<!-- dispatch-groomer:managed:end -->");
+    expect(prompt).toContain("outside any Dispatch-managed section");
+    expect(prompt).toContain("never count its four parts");
+    expect(prompt).toContain("propose a fresh proposedBody for the current human text even when the managed section still looks complete");
+    expect(prompt).toContain("Dispatch then removes any stale managed section itself");
+  });
+
+  it("does not count acceptance criteria alone as verification", () => {
+    const prompt = buildGroomerSystemPrompt(baseParams);
+    expect(prompt).toContain("Acceptance criteria alone are not verification steps");
+  });
+
+  it("structures enrichment as plain-English Ask, Expected files, Build and Verify sections", () => {
+    const prompt = buildGroomerSystemPrompt(baseParams);
+    expect(prompt).toContain("plain-English");
+    expect(prompt).toContain('"Ask:"');
+    expect(prompt).toContain('"Expected files:"');
+    expect(prompt).toContain('"Build:"');
+    expect(prompt).toContain('"Verify:"');
+    expect(prompt).toContain("one imperative ask");
+    expect(prompt).toContain("verification steps with expected results");
+  });
+
+  it("asks one specific question when two targets are equally plausible", () => {
+    const prompt = buildGroomerSystemPrompt(baseParams);
+    expect(prompt).toContain("equally plausible");
+    expect(prompt).toContain("ask one specific question");
+    const bullet = prompt.split("\n").find((line) => line.includes("equally plausible"));
+    expect(bullet).toContain("needs_info");
+    expect(bullet).toContain("infoGap");
+    expect(bullet).toContain("product_decision");
+    expect(bullet).toContain("ask one specific question");
+  });
+
+  it("never presents a check that was not run as a successful verification", () => {
+    const prompt = buildGroomerSystemPrompt(baseParams);
+    expect(prompt).toContain("Never present a check you did not run");
+  });
+
+  it("maps child brief fields onto the rendered child body sections", () => {
+    const prompt = buildGroomerSystemPrompt(baseParams);
+    expect(prompt).toContain("`problem` as the Ask");
+    expect(prompt).toContain("leading with one imperative sentence");
+    expect(prompt).toContain("`relevantPaths` as Expected files");
+    expect(prompt).toContain("`dependencies` as a separate Dependencies section");
+    expect(prompt).toContain("never build or setup steps");
+    expect(prompt).toContain("no Build section until its own grooming pass");
+    expect(prompt).toContain("`acceptanceCriteria` as a separate Acceptance criteria section");
+    expect(prompt).toContain("`tests` as the Verify checks");
+  });
+
+  it("does not present implementationBrief dependencies as Build setup steps", () => {
+    const prompt = buildGroomerSystemPrompt(baseParams);
+    expect(prompt).toContain("implementationBrief dependencies are blockers to name, not Build setup steps");
+    expect(prompt).toContain("a dependency is never presented as a setup step");
+  });
+
   it("includes comment rules about @mentions", () => {
     const prompt = buildGroomerSystemPrompt(baseParams);
     expect(prompt).toContain("Comment rules:");

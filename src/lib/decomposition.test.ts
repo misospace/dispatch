@@ -19,7 +19,7 @@ const parent: ChildIssueTarget = {
 
 const fullChild: ChildBrief = {
   title: "Add order search to the admin dashboard",
-  problem: "Admins cannot search orders from the dashboard.",
+  problem: "Add order search to the admin dashboard so admins can find orders without leaving the page.",
   designDecision: "Search lives in a dedicated admin sub-route.",
   verifiedCurrentBehavior: "Dashboard.tsx renders four unrelated legacy widgets.",
   relevantPaths: ["src/admin/Dashboard.tsx", "src/admin/routes.ts"],
@@ -110,16 +110,28 @@ describe("renderChildIssueBody", () => {
     const body = renderChildIssueBody({ brief: minimal, parent, decompositionReason: null, childKey: "k" });
     for (const heading of [
       "## Verified current behavior",
-      "## Current relevant code paths",
+      "## Expected files",
       "## Settled design decision",
       "## In scope",
       "## Out of scope",
       "## Dependencies",
-      "## Tests",
+      "## Build",
       "Decomposition reason:",
     ]) {
       expect(body).not.toContain(heading);
     }
+    // Acceptance criteria render separately; with no tests there is no Verify.
+    expect(body).toContain("## Acceptance criteria");
+    expect(body).not.toContain("## Verify");
+  });
+
+  it("renders dependencies separately and no Build section, so the child's grooming pass can supply setup steps", () => {
+    const withDeps = renderChildIssueBody({ brief: { ...fullChild, dependencies: [] }, parent, decompositionReason: null, childKey: "k" });
+    expect(withDeps).not.toContain("## Build");
+    expect(withDeps).not.toContain("## Dependencies");
+    const body = renderChildIssueBody({ brief: fullChild, parent, decompositionReason: null, childKey: "k" });
+    expect(body).toContain("## Dependencies\n- the refund approval queue child");
+    expect(body).not.toContain("## Build");
   });
 
   it("renders a full brief deterministically, with checklist acceptance criteria", () => {
@@ -128,13 +140,13 @@ describe("renderChildIssueBody", () => {
 
 Parent: ${parent.url}
 
-## Problem
-Admins cannot search orders from the dashboard.
+## Ask
+Add order search to the admin dashboard so admins can find orders without leaving the page.
 
 ## Verified current behavior
 Dashboard.tsx renders four unrelated legacy widgets.
 
-## Current relevant code paths
+## Expected files
 - src/admin/Dashboard.tsx
 - src/admin/routes.ts
 
@@ -153,7 +165,7 @@ Search lives in a dedicated admin sub-route.
 ## Acceptance criteria
 - [ ] an admin can search orders by id and see the match
 
-## Tests
+## Verify
 - src/admin/orders-search.test.ts
 
 ## Setup and verification
@@ -246,6 +258,13 @@ This child starts as \`status/backlog\`: it needs its own evidence-backed groomi
     expect(notNeeded).not.toContain("Setup unknown");
     const unknown = renderChildIssueBody({ brief: { ...minimal, setupStatus: "unknown" }, parent, decompositionReason: null, childKey: "k" });
     expect(unknown).toContain("## Setup and verification\nSetup unknown — confirm from repository docs before starting.");
+  });
+
+  it("renders the problem as the Ask section and dependencies as their own section", () => {
+    const body = renderChildIssueBody({ brief: fullChild, parent, decompositionReason: null, childKey: "abc" });
+    expect(body).toContain(`## Ask\n${fullChild.problem}`);
+    expect(body).toContain(`## Dependencies\n- ${fullChild.dependencies[0]}`);
+    expect(body).not.toContain("## Build");
   });
 
   it("neutralizes @-mentions so model text never carries a live mention", () => {

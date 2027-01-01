@@ -315,6 +315,8 @@ function sectionLines(body: string, title: RegExp): string[] {
 
 const EXPECTED_FILES_TITLE = /^(?:expected|affected|target)\s+files?\b/i;
 const ACCEPTANCE_TITLE = /^acceptance(?:\s+criteria)?\b/i;
+const VERIFY_TITLE = /^(?:how\s+to\s+)?verif(?:y|ication)\b/i;
+const CHECKBOX_ITEM = /^\s*(?:[-*+]|\d+[.)])\s+\[[ xX]\]\s+(.*\S)\s*$/;
 
 function uniquePaths(paths: Array<string | null>): string[] {
   return [...new Set(paths.filter((p): p is string => p !== null))];
@@ -350,15 +352,22 @@ export function parseExpectedFiles(body: string | null | undefined): string[] {
 
 /**
  * The issue's acceptance criteria: the list items (checkboxes or bullets) of
- * its "Acceptance criteria" sections. Empty when the issue states none in a
- * form that can be enumerated.
+ * its "Acceptance criteria" sections, plus the checkbox items of its
+ * "Verify" / "How to verify" / "Verification" sections. A child body renders
+ * criteria as checkboxes under its own `## Acceptance criteria` heading and
+ * tests as plain bullets under `## Verify`, so only checkboxes count there;
+ * plain bullets are tests, not criteria. Empty
+ * when the issue states none in a form that can be enumerated.
  */
 export function parseAcceptanceCriteria(body: string | null | undefined): string[] {
   if (!body) return [];
-  const items = sectionLines(body, ACCEPTANCE_TITLE)
+  const acceptanceItems = sectionLines(body, ACCEPTANCE_TITLE)
     .map((line) => LIST_ITEM.exec(line)?.[1]?.trim())
     .filter((item): item is string => !!item);
-  return [...new Set(items)];
+  const verifyItems = sectionLines(body, VERIFY_TITLE)
+    .map((line) => CHECKBOX_ITEM.exec(line)?.[1]?.trim())
+    .filter((item): item is string => !!item);
+  return [...new Set([...acceptanceItems, ...verifyItems])];
 }
 
 /** Criterion text comparison: case, emphasis/backticks, spacing and a trailing stop are ignored. */

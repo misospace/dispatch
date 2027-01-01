@@ -138,11 +138,282 @@ export function shouldRewriteTitle(title: string): boolean {
   return false;
 }
 
-/** A sparse body the groomer may enrich: missing, or under 100 chars once HTML comments are stripped. */
+/**
+ * Whether the body still needs enrichment. Length is not the test: a body
+ * naming files and a change but missing any of the four signals still gets
+ * the missing detail, and a complete body stays unchanged on every later
+ * pass. A signal counts only when its section is populated: a heading needs
+ * a substantive line before the next heading, label line, or horizontal
+ * rule, and a label needs substantive content after the colon or on a
+ * following line (until the next heading, label, or horizontal rule), so a
+ * footer after a separator never stands in for section content. The four
+ * signals are distinct: an
+ * Acceptance criteria section states outcomes, it does not substitute for a
+ * populated Verify section of checks and expected results. Placeholder-only
+ * content (`TBD`, `TODO`, `to be determined`, …) is not populated, in either
+ * form: a heading or label whose only content is a placeholder still needs
+ * enrichment.
+ */
+const ENRICH_HEADING = /^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$/;
+const ENRICH_LABEL_LINE =
+  /^\s*(?:\*\*|__)?([A-Za-z][A-Za-z0-9 /()'-]{0,60}?)\s*(?::\s*(?:\*\*|__)|(?:\*\*|__)\s*:|:)\s*(.*)$/;
+
+function enrichHeadingTitle(line: string): string | null {
+  const match = ENRICH_HEADING.exec(line);
+  return match ? match[1].replace(/[*_`:]/g, "").trim() : null;
+}
+
+function enrichLabel(line: string): { title: string; remainder: string } | null {
+  const match = ENRICH_LABEL_LINE.exec(line.replace(/^\s*[-*+]\s+/, ""));
+  return match ? { title: match[1].trim(), remainder: match[2] } : null;
+}
+
+/** A Markdown horizontal rule (`---`, `***`, `___`): a section boundary, not section content. */
+function isEnrichHorizontalRule(line: string): boolean {
+  return /^([-*_])\s*(?:\1\s*){2,}$/.test(line.trim());
+}
+
+// Whole-content placeholders: a section whose only content is one of these
+// states nothing, however non-empty the line is.
+const ENRICH_PLACEHOLDER_PHRASES = new Set([
+  "tbd",
+  "todo",
+  "tba",
+  "tbc",
+  "n/a",
+  "n.a",
+  "unknown",
+  "unknown yet",
+  "yet unknown",
+  "unspecified",
+  "placeholder",
+  "none",
+  "to be determined",
+  "to be decided",
+  "to be specified",
+  "not yet known",
+  "not yet determined",
+  "not yet specified",
+  "not specified yet",
+  "not known yet",
+  "fill in",
+  "fill me in",
+  "see above",
+  "see below",
+  "as above",
+  "as noted",
+  "ditto",
+]);
+const ENRICH_PLACEHOLDER_TOKENS = new Set(["tbd", "todo", "tba", "tbc", "unknown", "unspecified", "placeholder", "none"]);
+
+function enrichContentIsSubstantive(content: string): boolean {
+  const raw = content
+    .toLowerCase()
+    .replace(/[*_~`]/g, "")
+    .replace(/^\s*(?:[-*+]|\d+[.)])\s*/, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/[.!?:;]+$/, "")
+    .trim();
+  if (!raw) return false;
+  if (ENRICH_PLACEHOLDER_PHRASES.has(raw)) return false;
+  const tokens = raw.replace(/[^a-z0-9\s]/g, " ").split(" ").filter(Boolean);
+  return tokens.length > 0 && !tokens.every((token) => ENRICH_PLACEHOLDER_TOKENS.has(token));
+}
+
+// A Verify line states a check only when it is concrete: a named command,
+// file or path, a check action with a concrete object, or a stated outcome
+// with specific content words. A bare `test`/`tests` token states no check
+// ("Tests need to be determined"), nor does an admission of ignorance
+// ("I don't know how to test this") or generic prose ("check it works"),
+// however substantive it reads; none of these may suppress enrichment.
+const VERIFY_ACTIONS = new Set([
+  "run", "runs", "running", "execute", "executes", "executing", "check", "checks", "checking",
+  "confirm", "confirms", "confirming", "verify", "verifying", "open", "opens", "opening",
+  "navigate", "navigates", "navigating", "click", "clicks", "clicking", "submit", "submits",
+  "submitting", "enter", "enters", "press", "presses", "type", "types", "inspect", "inspects",
+  "observe", "observes", "observing", "expect", "expects", "assert", "asserts", "ensure",
+  "ensures", "validate", "validates", "test", "tests", "lint", "build",
+  // Outcome verbs state an expected result only with a concrete object after
+  // them ("downloads a CSV", "keeps the return URL"); alone they are no check.
+  "download", "downloads", "downloading", "downloaded", "show", "shows", "showing", "shown",
+  "display", "displays", "displaying", "displayed", "render", "renders", "rendering", "rendered",
+  "return", "returns", "returning", "returned", "keep", "keeps", "keeping", "kept",
+  "preserve", "preserves", "preserving", "preserved", "accept", "accepts", "accepting", "accepted",
+  "reject", "rejects", "rejecting", "rejected", "land", "lands", "landing", "landed",
+  "load", "loads", "loading", "loaded", "list", "lists", "listing", "listed",
+  "expose", "exposes", "exposing", "exposed", "export", "exports", "exporting", "exported",
+  "save", "saves", "saving", "saved", "update", "updates", "updating", "updated",
+  "create", "creates", "creating", "created", "delete", "deletes", "deleting", "deleted",
+  "remove", "removes", "removing", "removed", "hide", "hides", "hiding", "hidden",
+  "enable", "enables", "enabling", "enabled", "disable", "disables", "disabling", "disabled",
+]);
+const VERIFY_STOPWORDS = new Set([
+  "the", "a", "an", "and", "or", "to", "of", "in", "on", "at", "for", "with", "by", "it", "its",
+  "they", "them", "their", "we", "our", "you", "your", "he", "she", "his", "her", "him",
+  "this", "that", "these", "those", "is", "are", "was", "were", "be", "been", "should", "must",
+  "will", "would", "can", "could", "if", "then", "when", "so", "as", "from", "into", "over",
+  "under", "all", "any", "some", "works", "working", "fine", "properly", "correctly", "well",
+  "ok", "okay", "good", "bad", "expected", "result", "results",
+]);
+// Bare "make"/"go" are excluded: they are ordinary verbs, so a check naming
+// only them and a test token ("make test") still needs a concrete object.
+const VERIFY_COMMANDS = new Set([
+  "npm", "pnpm", "yarn", "node", "python", "python3", "pytest", "cargo", "docker", "kubectl",
+  "npx", "bun", "deno", "go", "make", "vitest", "jest",
+]);
+// A stated-unavailable or negated check ("npm test is unavailable",
+// "login.test.ts should not pass") states no check to run, however concrete.
+const VERIFY_NEGATED_CHECK =
+  /\b(unavailable|not available|not installed|not present|missing|broken|outdated)\b|\b(cannot|can't|can not|could not|unable to|should not|is not|isn't|does not|do not|never)\s+(?:pass(?:es|ing)?|run|runs|work(?:s|ing)?|be run)\b/;
+const VERIFY_IGNORANCE =
+  /(?:don't know|do not know|didn't know|doesn't know|not sure|no idea|no clue|clueless|no concept|not the slightest|unsure|unclear|unknown how|not known|can't tell|cannot tell|no way to|never tested|not tested|haven'?t tested|have not tested|no checks?|no tests?|figure out how|work out how|still figuring|yet to (?:test|verify|check)|dunno|idk)/;
+// A deferral states no check, however many content words it carries:
+// "Tests need to be determined" names neither a check nor an expected result.
+const VERIFY_DEFERRAL =
+  /(?:need(?:s)?\b[^.]{0,30}\b(?:determined|decided|specified|worked out|figured out)\b|\b(?:to be|will be|are to be|is to be|yet to be|still to be)\s+(?:determined|decided|specified|known)\b|\bnot yet\s+(?:determined|decided|specified|known)\b|\btests?\s+(?:are\s+)?(?:pending|to be determined|yet to be determined)\b|\bverification\s+(?:is\s+)?(?:pending|needed)\b)/;
+// Generic Verify vocabulary: content words, but not specific enough on their
+// own to prove a check ("tests pass", "check the tests").
+const VERIFY_GENERIC_TOKENS = new Set([
+  "test", "tests", "check", "checks", "verify", "verifying", "verification",
+  "passes", "passing", "pass", "fails", "failing", "fail", "passed", "failed",
+  "succeeds", "succeeded", "succeeding",
+  // Process words naming no procedure, object, or expected result.
+  "manual", "testing", "tested",
+  // Generic outcome nouns: "shows no problems" states no concrete result.
+  "problems", "problem",
+]);
+
+/** A content word that proves specificity: not a stopword, generic Verify
+ * vocabulary, placeholder, or check action verb ("confirm all tests pass"
+ * names no specific check). */
+function isSpecificVerifyToken(token: string): boolean {
+  // Adverbs (`manually`, `carefully`) qualify a check; they name no object.
+  return (
+    !VERIFY_STOPWORDS.has(token) &&
+    !VERIFY_GENERIC_TOKENS.has(token) &&
+    !ENRICH_PLACEHOLDER_TOKENS.has(token) &&
+    !VERIFY_ACTIONS.has(token) &&
+    !token.endsWith("ly")
+  );
+}
+
+function verifyContentIsCheck(content: string): boolean {
+  const raw = content
+    .replace(/[’‘]/g, "'")
+    .toLowerCase()
+    .replace(/[*_~`]/g, "")
+    .replace(/^\s*(?:[-*+]|\d+[.)])\s*/, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/[.!?:;]+$/, "")
+    .trim();
+  if (!raw || ENRICH_PLACEHOLDER_PHRASES.has(raw) || VERIFY_IGNORANCE.test(raw) || VERIFY_DEFERRAL.test(raw)) return false;
+  const tokens = raw.replace(/[^a-z0-9\s]/g, " ").split(" ").filter(Boolean);
+  if (tokens.length === 0 || tokens.every((token) => ENRICH_PLACEHOLDER_TOKENS.has(token))) return false;
+  // Word count is on `raw` (bullet stripped): a lone command (`npm`) or
+  // path names no check or expected result, and a bullet is not a word.
+  // An anchor counts only as part of an actionable check: a command
+  // invocation (`npm test`, `pytest tests/login.py`) or a test file with a
+  // stated outcome. A mere mention ("npm is unavailable", "src/... is
+  // mentioned") states no check, however concrete the anchor reads.
+  if (VERIFY_NEGATED_CHECK.test(raw)) return false;
+  const wordCount = raw.split(/\s+/).filter(Boolean).length;
+  const words = raw.split(/\s+/).filter(Boolean);
+  const VERIFY_OUTCOME_TOKENS = new Set(["passes", "passing", "pass", "passed", "fails", "failing", "fail", "failed", "succeeds", "succeeded"]);
+  const VERIFY_INVOCATION_ARGS = new Set(["test", "tests", "run", "lint", "build", "check", "ci", "dev", "exec", "apply"]);
+  const VERIFY_TEST_RUNNERS = new Set(["pytest", "python", "python3", "node", "cargo", "go", "npx", "bun", "deno", "vitest", "jest", "make"]);
+  const anchored =
+    wordCount >= 2 &&
+    (words.some((word, i) => {
+      if (!VERIFY_COMMANDS.has(word) || i + 1 >= words.length) return false;
+      const next = words[i + 1].replace(/[.!?:;]+$/, "");
+      if (next.startsWith("-")) return true;
+      const arg = next.replace(/[^\w-]/g, "");
+      if ((word === "npx" || word === "bun") && VERIFY_TEST_RUNNERS.has(arg)) return true;
+      if (VERIFY_INVOCATION_ARGS.has(arg)) {
+        // `npm run`/`kubectl apply` name a subcommand, not a check,
+        // without a target; `vitest run` is complete on its own.
+        return !(arg === "run" || arg === "apply") || !["npm", "pnpm", "yarn", "kubectl"].includes(word) || (i + 2 < words.length && !VERIFY_STOPWORDS.has(words[i + 2]));
+      }
+      // A path or file target counts only for a test runner, or as a test
+      // file: `npm 8.0` is a version, `npm src/... is mentioned` a mention.
+      return (/[/]/.test(next) || /\.(?:test|spec)\.[a-z]+/i.test(next)) && (VERIFY_TEST_RUNNERS.has(word) || /\.(?:test|spec)\.[a-z]+/i.test(next));
+    }) ||
+      (/\.(?:test|spec)\.[a-z]+/i.test(content) && tokens.some((token) => VERIFY_OUTCOME_TOKENS.has(token))));
+  if (anchored) return true;
+  // A named check with a stated outcome ("The login test passes") is a
+  // check even with only one specific word; generic pass/fail wording
+  // alone ("the tests pass") names no check.
+  if (
+    wordCount >= 2 &&
+    tokens.some((token) => isSpecificVerifyToken(token)) &&
+    tokens.some((token) => token === "test" || token === "tests") &&
+    tokens.some((token) => VERIFY_OUTCOME_TOKENS.has(token))
+  )
+    return true;
+  // No count-only branch: two specific content words do not state a check
+  // ("Manual testing is required before release" is process prose, however
+  // many content words it carries). A check is an action whose first
+  // meaningful token is a concrete object: "run the login test" states a
+  // check, "run the tests" only names the generic token, and "loads before
+  // release" names no object at all. Filler (`required`, `before`, …) is
+  // skipped, so a filler word later in the line cannot stand in for one.
+  const VERIFY_FILLER_TOKENS = new Set([
+    "required", "needed", "necessary", "before", "after", "release", "deployment", "deploy",
+    "tomorrow", "today", "later", "now", "then", "whenever", "always", "never", "next", "first", "no",
+  ]);
+  const VERIFY_FILE_EXTENSIONS = new Set(["ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "json", "md", "css", "html", "go", "rs", "sh"]);
+  for (let i = 0; i < tokens.length; i++) {
+    if (!VERIFY_ACTIONS.has(tokens[i])) continue;
+    for (let j = i + 1; j < tokens.length; j++) {
+      if (VERIFY_STOPWORDS.has(tokens[j]) || VERIFY_FILLER_TOKENS.has(tokens[j])) continue;
+      // A filename component is not an object: "login.test.ts" names no
+      // check beyond the file itself (the test-file outcome branch above
+      // already covers a stated outcome for such a line).
+      if (VERIFY_FILE_EXTENSIONS.has(tokens[j])) break;
+      if (isSpecificVerifyToken(tokens[j])) return true;
+      break;
+    }
+  }
+  return false;
+}
+
+function hasPopulatedEnrichSection(
+  lines: string[],
+  title: RegExp,
+  isContent: (content: string) => boolean = enrichContentIsSubstantive,
+): boolean {
+  for (let i = 0; i < lines.length; i++) {
+    const heading = enrichHeadingTitle(lines[i]);
+    if (heading !== null && title.test(heading)) {
+      for (let j = i + 1; j < lines.length; j++) {
+        if (enrichHeadingTitle(lines[j]) !== null || enrichLabel(lines[j]) !== null || isEnrichHorizontalRule(lines[j])) break;
+        if (isContent(lines[j])) return true;
+      }
+      continue;
+    }
+    const label = enrichLabel(lines[i]);
+    if (label && title.test(label.title)) {
+      if (isContent(label.remainder)) return true;
+      for (let j = i + 1; j < lines.length; j++) {
+        if (enrichHeadingTitle(lines[j]) !== null || enrichLabel(lines[j]) !== null || isEnrichHorizontalRule(lines[j])) break;
+        if (isContent(lines[j])) return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function shouldEnrichBody(body: string | null): boolean {
   if (body === null || body.trim().length === 0) return true;
-  const stripped = body.replace(/<!--[\s\S]*?-->/g, "");
-  return stripped.trim().length < 100;
+  const lines = body.replace(/<!--[\s\S]*?-->/g, "").split(/\r?\n/);
+  return !(
+    hasPopulatedEnrichSection(lines, /^ask\b/i) &&
+    hasPopulatedEnrichSection(lines, /^expected\s+files\b/i) &&
+    hasPopulatedEnrichSection(lines, /^build\b/i) &&
+    hasPopulatedEnrichSection(lines, /^(?:how\s+to\s+)?verif(?:y|ication)\b/i, verifyContentIsCheck)
+  );
 }
 
 // ─── Managed body section ─────────────────────────────────────────────────────
@@ -175,6 +446,16 @@ export function parseManagedBody(body: string | null): ManagedBody {
   const managed = text.slice(start + MANAGED_BODY_START.length, end).trim();
   const human = [before.trim(), after.trim()].filter((part) => part.length > 0).join("\n\n");
   return { ok: true, human, before, after, managed };
+}
+
+/**
+ * The body with the managed section removed. Every byte outside the markers
+ * is kept as written — including leading/trailing whitespace and newline
+ * runs straddling the junction. `parsed.human` is not used here: it trims
+ * both sides and re-joins them, losing exactly that.
+ */
+export function removeManagedSection(parsed: Extract<ManagedBody, { ok: true }>): string {
+  return `${parsed.before}${parsed.after}`;
 }
 
 function managedSection(content: string): string {
@@ -553,23 +834,33 @@ export function computeMutationDiff(input: MutationDiffInput): GroomingMutationD
   let body: string | null = null;
   let bodySkippedReason: string | null = null;
   let renderedBody = live.body ?? "";
-  if (output.proposedBody !== undefined) {
-    const parsed = parseManagedBody(renderedBody);
-    if (!parsed.ok) {
-      bodySkippedReason = parsed.reason;
-    } else if (!shouldEnrichBody(parsed.human)) {
-      bodySkippedReason = "the human-authored body is not sparse";
-    } else {
-      // A marker the model wrote into its enrichment is stripped before it
-      // lands (like the comment's, below): a decomposition marker in
-      // particular would otherwise be parsed as the children step's own
-      // section — an embedded pair would have the model's text between it
-      // replaced, an unpaired one would poison the body into a refusal.
-      const enrichment = neutralizeMentions(output.proposedBody.replace(ANY_GROOMER_MARKER, ""));
-      const rendered = renderManagedBody(parsed, enrichment);
-      if (rendered !== renderedBody) renderedBody = rendered;
-      else bodySkippedReason = "the managed section already holds this content";
+  const parsed = parseManagedBody(live.body);
+  if (!parsed.ok) {
+    if (output.proposedBody !== undefined) bodySkippedReason = parsed.reason;
+  } else if (!shouldEnrichBody(parsed.human)) {
+    // Gate on the human-authored text only: the managed section was
+    // derived from an earlier version of that text, so counting it would
+    // freeze a stale enrichment in place after a human edit. When the
+    // human text now carries all four sections, any managed section is
+    // redundant enrichment for a superseded request: drop it (whether or
+    // not the model proposed a replacement) instead of leaving the old
+    // instructions alongside the complete human request.
+    if (parsed.managed !== null) {
+      const removed = removeManagedSection(parsed);
+      if (removed !== renderedBody) renderedBody = removed;
+    } else if (output.proposedBody !== undefined) {
+      bodySkippedReason = "the body already carries all four implementation-instruction sections";
     }
+  } else if (output.proposedBody !== undefined) {
+    // A marker the model wrote into its enrichment is stripped before it
+    // lands (like the comment's, below): a decomposition marker in
+    // particular would otherwise be parsed as the children step's own
+    // section — an embedded pair would have the model's text between it
+    // replaced, an unpaired one would poison the body into a refusal.
+    const enrichment = neutralizeMentions(output.proposedBody.replace(ANY_GROOMER_MARKER, ""));
+    const rendered = renderManagedBody(parsed, enrichment);
+    if (rendered !== renderedBody) renderedBody = rendered;
+    else bodySkippedReason = "the managed section already holds this content";
   }
 
   // #1992 review: for ordinary implementation work (no decomposition
