@@ -238,6 +238,20 @@ describe("setup/verify grounding (#1992)", () => {
     // An invented command citing a pinned source it never appeared in is not supported.
     expect(stepCommandConfirmed(index, { command: "npm run nonexistent", evidence: ["package.json:scripts.test"] })).toBe(false);
     expect(stepCommandConfirmed(index, { command: "npm test", evidence: ["README.md"] })).toBe(false);
+    // One supported segment never confirms the rest of the instruction: every
+    // script the command invokes must itself be confirmed, by a cited
+    // scripts citation or by pinned package.json content.
+    expect(stepCommandConfirmed(index, { command: "npm test && npm run nonexistent", evidence: ["package.json:scripts.test"] })).toBe(false);
+    expect(stepCommandConfirmed(index, { command: "npm test && npm run check", evidence: ["package.json:scripts.test", "package.json:scripts.check"] })).toBe(true);
+    expect(stepCommandConfirmed(index, { command: "npm test && npm run check", evidence: ["package.json:scripts.test"] })).toBe(true);
+    expect(stepCommandConfirmed(index, { command: "npm test && npm run nonexistent", evidence: ["package.json:scripts.test", "package.json:scripts.check"] })).toBe(false);
+    // The same hole through a non-script suffix citation.
+    expect(stepCommandConfirmed(index, { command: "echo $DISPATCH_URL && npm run nonexistent", evidence: [".env.example:DISPATCH_URL"] })).toBe(false);
+    // Flags and builtins are not script invocations, so they never block a
+    // confirmed sibling segment; a quoted mention is not an invocation.
+    expect(stepCommandConfirmed(index, { command: "npm --version && npm test", evidence: ["package.json:scripts.test"] })).toBe(true);
+    expect(stepCommandConfirmed(index, { command: "npm ci && npm test", evidence: ["package.json:scripts.test"] })).toBe(true);
+    expect(stepCommandConfirmed(index, { command: "echo 'npm test && npm run nonexistent'", evidence: ["package.json:scripts.test"] })).toBe(false);
     // Another suffix must be referenced by the command.
     expect(stepCommandConfirmed(index, { command: "cat .env.example && echo $DISPATCH_URL", evidence: [".env.example:DISPATCH_URL"] })).toBe(true);
     expect(stepCommandConfirmed(index, { command: "npm test", evidence: [".env.example:DISPATCH_URL"] })).toBe(false);
@@ -272,6 +286,9 @@ describe("setup/verify grounding (#1992)", () => {
     expect(stepCommandConfirmed(bareIndex, { command: "gh workflow run ci.yml", evidence: ["repo:.github/workflows/ci.yml"] })).toBe(true);
     expect(stepCommandConfirmed(bareIndex, { command: "rm README.md", evidence: ["README.md"] })).toBe(false);
     expect(stepCommandConfirmed(bareIndex, { command: "npm test", evidence: [".github/workflows/ci.yml"] })).toBe(false);
+    // A bare path confirms the command only when the whole command text is in
+    // the pinned content, compound invocations included.
+    expect(stepCommandConfirmed(bareIndex, { command: "npm test && npm run nonexistent", evidence: ["README.md"] })).toBe(false);
   });
 
   it("confirms a criterion command only from pinned content or a proven script", () => {
@@ -280,6 +297,9 @@ describe("setup/verify grounding (#1992)", () => {
     expect(criterionCommandConfirmed(index, "npm run nonexistent")).toBe(false);
     expect(criterionCommandConfirmed(index, "npm ci")).toBe(false);
     expect(criterionCommandConfirmed(index, "")).toBe(false);
+    // Every script a compound command invokes must be proven, not just one.
+    expect(criterionCommandConfirmed(index, "npm test && npm run nonexistent")).toBe(false);
+    expect(criterionCommandConfirmed(index, "npm test && npm run check")).toBe(true);
   });
 
   it("requires every cited source and command support, not just one confirmed entry", () => {
@@ -290,6 +310,11 @@ describe("setup/verify grounding (#1992)", () => {
     // An invented command citing a pinned source is unconfirmed.
     expect(
       isUngroundedStep({ kind: "verify", text: "t", command: "npm run nonexistent", origin: "found", evidence: ["package.json:scripts.test"] }, index),
+    ).toBe(true);
+    // A compound command whose second script invocation is unsupported is
+    // unconfirmed even though the first segment invokes the cited script.
+    expect(
+      isUngroundedStep({ kind: "verify", text: "t", command: "npm test && npm run nonexistent", origin: "found", evidence: ["package.json:scripts.test"] }, index),
     ).toBe(true);
     // A supported command with all sources confirmed is grounded.
     expect(

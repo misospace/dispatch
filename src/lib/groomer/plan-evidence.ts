@@ -412,8 +412,11 @@ const IMPLICIT_RUNNER_BUILTINS: Record<"npm" | "pnpm" | "yarn", ReadonlySet<stri
  * suffixed citation must have its suffix token referenced by the command; a
  * bare-path citation must contain the command text in its pinned content.
  * Naming the cited file's basename is not support: any verb naming the file
- * (`rm README.md`) would otherwise pass. Fail closed: an invented command
- * citing a pinned file it never appeared in is not source-backed.
+ * (`rm README.md`) would otherwise pass. One supported segment never
+ * confirms the rest of the instruction: every script the command invokes
+ * must itself be confirmed, by a cited scripts citation or by pinned
+ * package.json content. Fail closed: an invented command citing a pinned
+ * file it never appeared in is not source-backed.
  */
 export function stepCommandConfirmed(
   index: StepGroundingIndex,
@@ -425,7 +428,16 @@ export function stepCommandConfirmed(
     .map((entry) => entry.trim())
     .filter((entry) => entry.length > 0);
   if (entries.length === 0) return false;
-  return entries.some((entry) => commandSupportedByCitation(command, entry, index));
+  const citedScripts = new Set<string>();
+  for (const entry of entries) {
+    if (!stepEvidenceConfirmed(index, entry)) continue;
+    const { path, suffix } = splitEvidenceIdentifier(entry);
+    if (path.split("/").pop() === "package.json" && suffix.startsWith("scripts.")) {
+      const name = suffix.slice("scripts.".length);
+      if (name) citedScripts.add(name);
+    }
+  }
+  return entries.some((entry) => commandSupportedByCitation(command, entry, index, citedScripts));
 }
 
 /** Split a shell command at unquoted separators, so `echo 'x;npm test'` is one segment. */
@@ -457,40 +469,65 @@ function shellSegments(command: string): string[] {
   return segments;
 }
 
+/** Split an evidence identifier into its repository path and `:` suffix. */
+function splitEvidenceIdentifier(identifier: string): { path: string; suffix: string } {
+  const trimmed = identifier.trim();
+  const bare = trimmed.startsWith("repo:") ? trimmed.slice("repo:".length) : trimmed;
+  const colon = bare.indexOf(":");
+  return { path: colon === -1 ? bare : bare.slice(0, colon), suffix: colon === -1 ? "" : bare.slice(colon + 1) };
+}
+
 /**
- * Whether the command invokes the named package.json script: the runner must
- * lead a shell command segment (a mention inside another command, like
+ * The package.json script names a command invokes: the runner must lead a
+ * shell command segment (a mention inside another command, like
  * `echo npm test`, does not count), the explicit `run` form always counts,
  * and the implicit form counts only when the name is not a builtin of that
- * runner (bun requires `bun run <name>` for scripts at all).
+ * runner (bun requires `bun run <name>` for scripts at all). A `-`-prefixed
+ * first token is a flag (`npm --version`), not a script name.
  */
-function commandInvokesScript(command: string, name: string): boolean {
+function invokedScripts(command: string): string[] {
+  const names: string[] = [];
   for (const segment of shellSegments(command)) {
     const match = new RegExp(`^(${SCRIPT_RUNNERS})[ \\t]+(run(?:-script)?[ \\t]+)?(\\S+)`).exec(segment.trim());
     if (!match) continue;
     const [, runner, runKeyword, invoked] = match;
+    if (invoked.startsWith("-")) continue;
     if (!runKeyword && (runner === "bun" || IMPLICIT_RUNNER_BUILTINS[runner as "npm" | "pnpm" | "yarn"].has(invoked))) continue;
-    if (invoked === name) return true;
+    names.push(invoked);
+  }
+  return names;
+}
+
+/** Whether pinned content proves `name` a direct key of a pinned package.json's top-level `scripts` object. */
+function pinnedScriptConfirmed(index: StepGroundingIndex, name: string): boolean {
+  for (const [path, roots] of index.pinnedRoots) {
+    if (path.split("/").pop() !== "package.json") continue;
+    for (const segment of roots) {
+      if (topLevelScriptKeys(segment).has(name)) return true;
+    }
   }
   return false;
 }
 
-function commandSupportedByCitation(command: string, identifier: string, index: StepGroundingIndex): boolean {
-  const trimmed = identifier.trim();
-  const bare = trimmed.startsWith("repo:") ? trimmed.slice("repo:".length) : trimmed;
-  const colon = bare.indexOf(":");
-  const path = colon === -1 ? bare : bare.slice(0, colon);
-  const suffix = colon === -1 ? "" : bare.slice(colon + 1);
+function commandSupportedByCitation(
+  command: string,
+  identifier: string,
+  index: StepGroundingIndex,
+  citedScripts: ReadonlySet<string>,
+): boolean {
+  const { path, suffix } = splitEvidenceIdentifier(identifier);
   if (!path || !index.pinnedPaths.has(path)) return false;
   const basename = path.split("/").pop() ?? path;
+  const invoked = invokedScripts(command);
+  const invocationConfirmed = (name: string): boolean => citedScripts.has(name) || pinnedScriptConfirmed(index, name);
   if (basename === "package.json" && suffix.startsWith("scripts.")) {
     const name = suffix.slice("scripts.".length);
     if (!name) return false;
-    return commandInvokesScript(command, name);
+    return invoked.includes(name) && invoked.every((invokedName) => invokedName === name || invocationConfirmed(invokedName));
   }
   if (suffix) {
     const token = new RegExp(`(^|[^A-Za-z0-9_])${escapeRegExp(suffix)}([^A-Za-z0-9_]|$)`);
-    return token.test(command);
+    return token.test(command) && invoked.every(invocationConfirmed);
   }
   const needle = command.replace(/\s+/g, " ").trim().toLowerCase();
   const segments = index.pinnedFiles.get(path) ?? [];
@@ -500,9 +537,10 @@ function commandSupportedByCitation(command: string, identifier: string, index: 
 /**
  * Whether an acceptance criterion's command is supported by pinned
  * repository content, for a brief that carries no citation for it: the
- * command text appears verbatim in a pinned file, or it invokes a script
- * proven to be a direct key of a pinned `package.json`'s top-level
- * `scripts` object. Fail closed without such evidence.
+ * command text appears verbatim in a pinned file, or every script the
+ * command invokes is proven to be a direct key of a pinned `package.json`'s
+ * top-level `scripts` object — one proven segment never confirms an
+ * unsupported sibling invocation. Fail closed without such evidence.
  */
 export function criterionCommandConfirmed(index: StepGroundingIndex, command: string): boolean {
   const trimmed = command.trim();
@@ -511,15 +549,8 @@ export function criterionCommandConfirmed(index: StepGroundingIndex, command: st
   for (const segments of index.pinnedFiles.values()) {
     if (segments.some((segment) => segment.replace(/\s+/g, " ").toLowerCase().includes(needle))) return true;
   }
-  for (const [path, roots] of index.pinnedRoots) {
-    if (path.split("/").pop() !== "package.json") continue;
-    for (const segment of roots) {
-      for (const name of topLevelScriptKeys(segment)) {
-        if (commandInvokesScript(trimmed, name)) return true;
-      }
-    }
-  }
-  return false;
+  const invoked = invokedScripts(trimmed);
+  return invoked.length > 0 && invoked.every((name) => pinnedScriptConfirmed(index, name));
 }
 
 /**
