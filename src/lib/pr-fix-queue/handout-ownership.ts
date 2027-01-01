@@ -392,10 +392,12 @@ function parseClaimantInvalidationPrevious(note: unknown): { claimant: string | 
  * none precedes it — the previous pair of the first claimant write after
  * it (no write intervened between the wait and that entry, so its
  * previous pair was in effect at the wait). Returns the refusal arm when
- * that pair refused the gate AND the earliest recorded previous pair
- * refused too (no eligible pair in the recorded history before the
- * wait), else null. Any unrecoverable claimant-write note, unreadable
- * history surface, or missing wait instant fails closed.
+ * that pair refused the gate AND every pair the recorded history puts in
+ * effect at or before the wait refused too — an eligible intervening pair
+ * means a dispatch could have occurred during it and the wait may be a
+ * genuine cooldown from that dispatch, so the proof fails closed. Any
+ * unrecoverable claimant-write note, unreadable history surface, or
+ * missing wait instant fails closed.
  */
 async function legacyWaitTimeRefusal(
   client: PrFixQueueClient,
@@ -436,7 +438,7 @@ async function legacyWaitTimeRefusal(
         }
       }
     }
-    let earliestPrevious: { claimant: string | null; claimantSource: string | null } | null = null;
+    const preWaitPairs: Array<{ claimant: string | null; claimantSource: string | null }> = [];
     let preWaitNext: { claimant: string | null; claimantSource: string | null } | null = null;
     let postWaitPrevious: { claimant: string | null; claimantSource: string | null } | null = null;
     for (let index = 0; index < entries.length; index++) {
@@ -451,24 +453,31 @@ async function legacyWaitTimeRefusal(
       const previousPair = previousNote
         ? { claimant: previousNote.previousClaimant, claimantSource: previousNote.previousSource }
         : { claimant: invalidatedNote!.claimant, claimantSource: invalidatedNote!.claimantSource };
-      if (!earliestPrevious) earliestPrevious = previousPair;
       if (atMs <= waitMs) {
         const next = parseClaimantWriteNextPair(entry.note);
         if (!next) return null;
+        preWaitPairs.push(previousPair, next);
         preWaitNext = next;
       } else if (!postWaitPrevious) {
         postWaitPrevious = previousPair;
       }
     }
     const pair = preWaitNext ?? postWaitPrevious;
-    if (!pair || !earliestPrevious) return null;
+    if (!pair) return null;
     // Wait-time refusal alone proves nothing: an eligible dispatch whose
     // pair was later replaced by a refused one records the same wait-time
-    // pair as a mismatch wait. Require the recorded history to show no
-    // eligible pair before the wait either — the earliest previous pair
-    // must refuse too. Anything else fails closed to `retryAt`.
-    const earliestDecision = evaluatePrFixHandoutOwnership(gateRow(earliestPrevious.claimant, earliestPrevious.claimantSource), undefined, undefined, { quiet: true });
-    if (earliestDecision.decision !== "refuse") return null;
+    // pair as a mismatch wait. Require every pair the recorded history
+    // puts in effect at or before the wait to refuse — an eligible
+    // intervening pair means a dispatch could have occurred during it and
+    // the wait may be a genuine cooldown from that dispatch. When no write
+    // precedes the wait, the first post-wait entry's previous pair is the
+    // wait-time pair and the only pair the history proves. Anything else
+    // fails closed to `retryAt`.
+    const proofPairs = preWaitPairs.length > 0 ? preWaitPairs : [pair];
+    for (const proof of proofPairs) {
+      const proofDecision = evaluatePrFixHandoutOwnership(gateRow(proof.claimant, proof.claimantSource), undefined, undefined, { quiet: true });
+      if (proofDecision.decision !== "refuse") return null;
+    }
     const decision = evaluatePrFixHandoutOwnership(gateRow(pair.claimant, pair.claimantSource), undefined, undefined, { quiet: true });
     return decision.decision === "refuse" ? decision.refusal : null;
   } catch {

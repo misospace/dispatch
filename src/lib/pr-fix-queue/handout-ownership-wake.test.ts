@@ -320,6 +320,22 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
 
       expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4 });
     });
+
+    it("preserves a legacy wait when an eligible pair intervened between refused pairs before the wait", async () => {
+      // History: refused → eligible → refused before the wait. The wait
+      // was written at disposedAt when the pair was refused (rebase-bot-2),
+      // but the dispatch happened during the eligible window (fix-bot was
+      // claimant between the two writes), so this is a genuine
+      // external_service cooldown — not an ownership refusal. The proof
+      // must check the intervening eligible pair and fail closed.
+      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt, claimant: "rebase-bot-2", claimantSource: "agent-label" })]);
+      seedHistory(fake, '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> fix-bot (provenance "operator").', "2026-12-30T09:00:00.000Z", "h1");
+      seedHistory(fake, '#1695 operator claimant transfer: fix-bot (provenance "operator") -> rebase-bot-2 (provenance "agent-label").', "2026-12-30T09:30:00.000Z", "h2");
+
+      await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+      expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, externalWait: unmarkedService });
+    });
   });
 
   it("fences a late refusal at the old generation when a QUEUED transfer flips the gate", async () => {
