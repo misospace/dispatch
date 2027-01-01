@@ -172,7 +172,10 @@ describe("GET /api/delivery-cohorts", () => {
     expect(res.status).toBe(400);
     expect((await res.json()).error).toMatch(/since must be an ISO datetime/);
 
-    res = await get("?since=2027-01-01T00:00:00.000Z");
+    // Pin `until` explicitly: with no `until` the route defaults it to now,
+    // so a fixed future `since` stops being "before until" once the clock
+    // passes it. The window check must not depend on the run date.
+    res = await get(`?since=2027-01-01T00:00:00.000Z&until=${UNTIL}`);
     expect(res.status).toBe(400);
     expect((await res.json()).error).toMatch(/since must be before until/);
   });
