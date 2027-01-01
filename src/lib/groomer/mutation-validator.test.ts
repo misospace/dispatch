@@ -732,10 +732,22 @@ describe("evaluateDecompositionPolicy", () => {
     expect(evaluateDecompositionPolicy(forged)).toEqual([]);
   });
 
-  it("refuses a forged child with no setupStatus or qualifying verify step", () => {
+  it("applies a pre-#1992 child carrying neither setupStatus nor steps", () => {
     const forged = withChildBrief(plan, { setupStatus: undefined, steps: undefined });
+    expect(evaluateDecompositionPolicy(forged)).toEqual([]);
+  });
+
+  it("refuses a new-contract child with no setupStatus when a sibling carries the new fields", () => {
+    const full = plan.decomposition.childBriefs[0];
+    const forged: GroomingPlan = {
+      ...plan,
+      decomposition: {
+        ...plan.decomposition,
+        childBriefs: [full, { ...full, title: "Child issue B", setupStatus: undefined, steps: undefined }],
+      },
+    };
     expect(evaluateDecompositionPolicy(forged)).toContain(
-      "decomposition.childBriefs[0].setupStatus: a ready brief must declare setupStatus (\"needed\", \"not_needed\" or \"unknown\")",
+      "decomposition.childBriefs[1].setupStatus: a ready brief must declare setupStatus (\"needed\", \"not_needed\" or \"unknown\")",
     );
   });
 

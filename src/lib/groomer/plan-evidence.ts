@@ -441,16 +441,53 @@ export function stepCommandConfirmed(
   return entries.some((entry) => commandSupportedByCitation(command, entry, index, citedScripts));
 }
 
-/** Split a shell command at unquoted separators, so `echo 'x;npm test'` is one segment. */
+/**
+ * Split a shell command at unquoted separators, so `echo 'x;npm test'` is one
+ * segment. `$(...)` and backticks start a new segment even inside double
+ * quotes, where the shell still executes them: a substitution's body is
+ * itself a command (`npm test $(rm -rf build)` is not a single `npm test`
+ * segment), and grounding must judge it. Backslash escapes the next
+ * character outside single quotes, so `foo\(bar\)` is one argument.
+ */
 function shellSegments(command: string): string[] {
   const segments: string[] = [];
   let current = "";
   let quote: string | null = null;
+  let substDepth = 0;
+  const push = () => {
+    segments.push(current);
+    current = "";
+  };
   for (let i = 0; i < command.length; i++) {
     const char = command[i];
     if (quote !== null) {
+      if (quote === '"' && char === "\\" && i + 1 < command.length) {
+        current += char + command[i + 1];
+        i++;
+        continue;
+      }
+      if (quote === '"' && substDepth > 0 && char === ")") {
+        push();
+        substDepth--;
+        continue;
+      }
+      if (quote === '"' && substDepth > 0 && (char === "&" || char === "|" || char === ";" || char === "\n")) {
+        push();
+        if ((char === "&" || char === "|") && command[i + 1] === char) i++;
+        continue;
+      }
+      if (quote === '"' && (char === "`" || (char === "(" && command[i - 1] === "$"))) {
+        push();
+        if (char === "(") substDepth++;
+        continue;
+      }
       current += char;
       if (char === quote) quote = null;
+      continue;
+    }
+    if (char === "\\" && i + 1 < command.length) {
+      current += char + command[i + 1];
+      i++;
       continue;
     }
     if (char === "'" || char === '"') {
@@ -458,16 +495,19 @@ function shellSegments(command: string): string[] {
       current += char;
       continue;
     }
-    if (char === "&" || char === "|" || char === ";" || char === "\n") {
-      segments.push(current);
-      current = "";
+    if (char === "&" || char === "|" || char === ";" || char === "\n" || char === "(" || char === ")" || char === "`") {
+      push();
+      if (char === "(") substDepth++;
+      else if (char === ")") substDepth = Math.max(0, substDepth - 1);
       if ((char === "&" || char === "|") && command[i + 1] === char) i++;
       continue;
     }
     current += char;
   }
   segments.push(current);
-  return segments;
+  // A segment left holding only a quote (the closing quote of a substitution
+  // split) carries no command; drop it so it cannot fail a segment check.
+  return segments.filter((segment) => segment.trim().length > 0 && !/^["']+$/.test(segment.trim()));
 }
 
 /** Split an evidence identifier into its repository path and `:` suffix. */

@@ -591,13 +591,21 @@ export function evaluateDecompositionPolicy(plan: GroomingPlan): string[] {
   plan.verdict.uncertainties.forEach((u, i) => {
     if (u.material) reasons.push(`material uncertainty remains (verdict.uncertainties[${i}]): ${u.question}`);
   });
+  // Child readiness (setupStatus/steps) is enforced by validateGroomingPlan
+  // for new plans. Re-checking it here would revalidate stored plans that
+  // predate the #1992 fields: a decomposition whose children carry neither
+  // `steps` nor `setupStatus` was validated under the previous contract and
+  // must apply as before. Only a decomposition carrying the new fields on
+  // some child is a new-contract plan, and then every child must meet it.
+  const carriesNewContract = plan.decomposition.childBriefs.some(
+    (brief) => brief.setupStatus !== undefined || brief.steps !== undefined,
+  );
   plan.decomposition.childBriefs.forEach((brief, i) => {
     const gaps = childBriefCompletenessGaps(brief);
     if (gaps.length > 0) {
       reasons.push(`child brief[${i}] is not a complete bounded implementation brief (missing: ${gaps.join(", ")})`);
     }
-    // Apply-time re-check of the child readiness validateGroomingPlan enforces.
-    reasons.push(...evaluateChildBriefReadiness(brief, i));
+    if (carriesNewContract) reasons.push(...evaluateChildBriefReadiness(brief, i));
   });
   return reasons;
 }

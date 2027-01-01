@@ -299,17 +299,62 @@ export function isUngroundedStep(step: PlanStep, grounding?: StepGrounding): boo
   });
 }
 
+function escapeForRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Executables that may not lead an unconfirmed step's text or `proves`. */
+const UNCONFIRMED_COMMAND_HEADS: ReadonlySet<string> = new Set([
+  "npm", "pnpm", "yarn", "bun", "npx", "node", "deno", "python", "python3", "pip", "pip3", "rm", "cp", "mv",
+  "chmod", "chown", "chgrp", "git", "curl", "wget", "sh", "bash", "zsh", "fish", "make", "cmake", "go", "cargo",
+  "rustc", "java", "dotnet", "php", "ruby", "perl", "sed", "awk", "grep", "find", "ls", "cat", "head", "tail",
+  "tee", "touch", "mkdir", "rmdir", "sudo", "su", "ssh", "scp", "ps", "kill", "systemctl", "brew", "apt",
+  "apt-get", "yarnpkg", "docker", "kubectl",
+]);
+
+/** Whether sanitized text still reads as a runnable instruction. */
+function looksRunnable(text: string): boolean {
+  if (text.includes("$(")) return true;
+  const parts = text.split(/(&&|\|\||;|\||&)/);
+  return parts.some((part, index) => {
+    if (index % 2 === 1) return false; // separator, not a segment
+    const words = part.trim().split(/\s+/).map((word) => word.replace(/^['"(`]+/, "").toLowerCase());
+    return words.some((word) => UNCONFIRMED_COMMAND_HEADS.has(word));
+  });
+}
+
+/**
+ * Text for an unconfirmed step: the literal command must not ride along in
+ * `text` (or `proves`) to bypass the withholding of the command field, and
+ * backticked code spans are command presentations, so both are stripped.
+ * Anything that still reads as a runnable instruction is replaced with a
+ * neutral placeholder.
+ */
+function unconfirmedStepText(text: string, command?: string | null): string {
+  let sanitized = text;
+  if (command) {
+    const words = command.trim().split(/\s+/).map(escapeForRegex);
+    sanitized = sanitized.replace(new RegExp(words.join("\\s+"), "gi"), "");
+  }
+  sanitized = sanitized.replace(/`[^`]*`/g, "").replace(/\s+/g, " ").trim();
+  if (!sanitized || looksRunnable(sanitized)) return "Unconfirmed step";
+  return sanitized;
+}
+
 export function formatPlanStep(step: PlanStep, index: number, grounding?: StepGrounding): string {
   const ungrounded = isUngroundedStep(step, grounding);
   const marker = ungrounded
     ? "(evidence not confirmed)"
     : `(evidence: ${step.evidence!.map((entry) => entry.trim()).filter(Boolean).join(", ")})`;
-  let line = `${index + 1}. ${step.text}`;
+  let line = `${index + 1}. ${ungrounded ? unconfirmedStepText(step.text, step.command) : step.text}`;
   // Like a command criterion, an unconfirmed step's literal command is
   // withheld rather than published as a runnable instruction.
   if (step.command && !ungrounded) line += ` — ${step.command}${step.cwd ? ` (in ${step.cwd})` : ""}`;
   if (step.manual) line += " — manual procedure";
-  if (step.proves) line += ` (proves: ${step.proves})`;
+  if (step.proves) {
+    const proves = ungrounded ? unconfirmedStepText(step.proves, step.command) : step.proves;
+    if (proves && proves !== "Unconfirmed step") line += ` (proves: ${proves})`;
+  }
   // An unconfirmed step never claims source-backing: the origin tag would
   // contradict the unconfirmed marker. Citation evidence never proves
   // execution and the groomer never runs commands, so only "found" earns a

@@ -270,6 +270,20 @@ describe("setup/verify grounding (#1992)", () => {
     // support, whatever verb names it.
     expect(stepCommandConfirmed(index, { command: "gh workflow run ci.yml", evidence: ["repo:.github/workflows/ci.yml"] })).toBe(false);
     expect(stepCommandConfirmed(index, { command: "rm README.md", evidence: ["README.md"] })).toBe(false);
+    // A substitution or backtick body is its own segment: a destructive
+    // command hidden inside one is not confirmed by a sibling script.
+    expect(stepCommandConfirmed(index, { command: "npm test $(rm -rf build)", evidence: ["package.json:scripts.test"] })).toBe(false);
+    expect(stepCommandConfirmed(index, { command: "npm test `rm -rf build`", evidence: ["package.json:scripts.test"] })).toBe(false);
+    expect(stepCommandConfirmed(index, { command: "echo $DISPATCH_URL $(rm -rf build)", evidence: [".env.example:DISPATCH_URL"] })).toBe(false);
+    expect(criterionCommandConfirmed(index, "npm test $(rm -rf build)")).toBe(false);
+    // Double quotes do not shield a substitution from grounding.
+    expect(stepCommandConfirmed(index, { command: 'npm test "$(rm -rf build)"', evidence: ["package.json:scripts.test"] })).toBe(false);
+    expect(stepCommandConfirmed(index, { command: 'npm test "$(npm run test)"', evidence: ["package.json:scripts.test"] })).toBe(true);
+    expect(stepCommandConfirmed(index, { command: 'npm test "$(npm run test && rm -rf build)"', evidence: ["package.json:scripts.test"] })).toBe(false);
+    expect(criterionCommandConfirmed(index, 'npm test "$(npm run test && rm -rf build)"')).toBe(false);
+    expect(stepCommandConfirmed(index, { command: 'npm test "$(npm run test; rm -rf build)"', evidence: ["package.json:scripts.test"] })).toBe(false);
+    // An escaped parenthesis is an argument, not a subshell.
+    expect(stepCommandConfirmed(index, { command: String.raw`npm test -- --grep=foo\(bar\)`, evidence: ["package.json:scripts.test"] })).toBe(true);
     // No command: nothing to verify. A command with no evidence: unsupported.
     expect(stepCommandConfirmed(index, { command: null, evidence: [] })).toBe(true);
     expect(stepCommandConfirmed(index, { command: "npm test", evidence: [] })).toBe(false);

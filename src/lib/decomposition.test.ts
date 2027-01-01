@@ -189,7 +189,10 @@ This child starts as \`status/backlog\`: it needs its own evidence-backed groomi
     };
     const body = renderChildIssueBody({ brief, parent, decompositionReason: null, childKey: "k" });
     expect(body).toContain("## Setup\n1. npm ci (evidence: package.json:scripts.test)");
-    expect(body).toContain("## Verification\n1. npm test -- login (evidence not confirmed)");
+    // An unconfirmed step whose text is itself the command publishes no
+    // runnable instruction, only the unconfirmed marker.
+    expect(body).toContain("## Verification\n1. Unconfirmed step (evidence not confirmed)");
+    expect(body).not.toContain("npm test -- login");
   });
 
   it("inherits parent steps when the child names none, and prefers the child's own", () => {
@@ -223,7 +226,8 @@ This child starts as \`status/backlog\`: it needs its own evidence-backed groomi
       confirmedSources: confirmed,
     });
     expect(body).toContain("1. npm ci (evidence: package.json:scripts.test)");
-    expect(body).toContain("2. npm run unseen (evidence not confirmed)");
+    expect(body).toContain("2. Unconfirmed step (evidence not confirmed)");
+    expect(body).not.toContain("npm run unseen");
     const fallback = renderChildIssueBody({
       brief: { ...minimal, steps: [] },
       parent,

@@ -803,6 +803,46 @@ describe("GroomingPlan validation failures", () => {
       expect(noEvidence).not.toContain("npm run nonexistent");
     });
 
+    it("does not let an unconfirmed command ride along in step text or proves", () => {
+      const step = {
+        kind: "verify" as const,
+        text: "npm run nonexistent",
+        command: "npm run nonexistent",
+        origin: "found" as const,
+        proves: "run `npm run nonexistent` to prove it",
+        evidence: ["README.md"],
+      };
+      const unconfirmed = formatPlanStep(step, 0, new Set(["package.json"]));
+      expect(unconfirmed).toContain("(evidence not confirmed)");
+      expect(unconfirmed).not.toContain("npm run nonexistent");
+      expect(unconfirmed).toContain("Unconfirmed step");
+      const embedded = formatPlanStep({ ...step, text: "Run npm run nonexistent first" }, 0, new Set(["package.json"]));
+      expect(embedded).not.toContain("npm run nonexistent");
+      expect(embedded).toContain("Run first");
+      const otherCommand = formatPlanStep(
+        { ...step, text: "Run npm run other", command: "npm test", evidence: ["README.md"] },
+        0,
+        new Set(["package.json"]),
+      );
+      expect(otherCommand).not.toContain("npm run other");
+      expect(otherCommand).toContain("Unconfirmed step");
+      const substituted = formatPlanStep(
+        { ...step, text: "npm test $(rm -rf build)", command: "npm test", proves: "rm -rf build", evidence: ["README.md"] },
+        0,
+        new Set(["package.json"]),
+      );
+      expect(substituted).not.toContain("rm -rf build");
+      expect(substituted).toContain("Unconfirmed step");
+      expect(substituted).not.toContain("(proves:");
+      const verbLed = formatPlanStep(
+        { ...step, text: "Run rm -rf build", command: "npm test", proves: "Run rm -rf build", evidence: ["README.md"] },
+        0,
+        new Set(["package.json"]),
+      );
+      expect(verbLed).not.toContain("rm -rf build");
+      expect(verbLed).toContain("Unconfirmed step");
+    });
+
     it("withholds the origin tag on a \"run\" step: citation evidence never claims an execution", () => {
       const step = {
         kind: "verify" as const,
