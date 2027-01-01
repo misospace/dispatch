@@ -372,6 +372,76 @@ describe("shouldEnrichBody", () => {
     }
   });
 
+  it("does not count prose after a horizontal rule as heading-form section content", () => {
+    // The reviewer's example: a placeholder Verify followed by a separator
+    // and an ordinary footer. The footer is not a check.
+    const body = [
+      "## Ask",
+      "Fix the redirect in src/auth/login.ts.",
+      "",
+      "## Expected files",
+      "- src/auth/login.ts",
+      "",
+      "## Build",
+      "- Preserve the session.",
+      "",
+      "## Verify",
+      "TBD",
+      "",
+      "---",
+      "",
+      "Created by the Dispatch hosted groomer. This child needs its own grooming pass.",
+    ].join("\n");
+    expect(shouldEnrichBody(body)).toBe(true);
+    expect(
+      shouldEnrichBody(["Ask: Fix the redirect.", "Expected files: src/auth/login.ts", "Build: Preserve the session.", "Verify:", "TBD", "", "---", "", "Some ordinary footer prose."].join("\n")),
+    ).toBe(true);
+    for (const rule of ["***", "___", "* * *"]) {
+      expect(
+        shouldEnrichBody(["## Ask", "Fix the redirect.", "## Expected files", "- src/auth/login.ts", "## Build", "- Preserve the session.", "## Verify", "TBD", "", rule, "", "Some ordinary footer prose."].join("\n")),
+      ).toBe(true);
+    }
+  });
+
+  it("counts a real check before a horizontal rule, not the footer after it", () => {
+    const body = [
+      "## Ask",
+      "Fix the redirect.",
+      "",
+      "## Expected files",
+      "- src/auth/login.ts",
+      "",
+      "## Build",
+      "- Preserve the session.",
+      "",
+      "## Verify",
+      "- Run the login test and confirm the return URL is kept.",
+      "",
+      "---",
+      "",
+      "Some ordinary footer prose.",
+    ].join("\n");
+    expect(shouldEnrichBody(body)).toBe(false);
+  });
+
+  it("does not count prose under a following label line as heading-form section content", () => {
+    const body = [
+      "## Ask",
+      "Fix the redirect.",
+      "",
+      "## Expected files",
+      "- src/auth/login.ts",
+      "",
+      "## Build",
+      "- Preserve the session.",
+      "",
+      "## Verify",
+      "TBD",
+      "Notes: an ordinary remark, not a check.",
+    ].join("\n");
+    expect(shouldEnrichBody(body)).toBe(true);
+  });
+
   it("counts a real check after a placeholder line in a heading-form section", () => {
     const body = [
       "## Ask",

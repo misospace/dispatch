@@ -103,6 +103,15 @@ describe("buildGroomerSystemPrompt", () => {
     expect(prompt).toContain("Do NOT clobber existing body content");
   });
 
+  it("judges enrichment from human text outside the managed section, not from earlier enrichment", () => {
+    const prompt = buildGroomerSystemPrompt(baseParams);
+    expect(prompt).toContain("<!-- dispatch-groomer:managed:start -->");
+    expect(prompt).toContain("<!-- dispatch-groomer:managed:end -->");
+    expect(prompt).toContain("outside any Dispatch-managed section");
+    expect(prompt).toContain("never count its four parts");
+    expect(prompt).toContain("propose a fresh proposedBody for the current human text even when the managed section still looks complete");
+  });
+
   it("does not count acceptance criteria alone as verification", () => {
     const prompt = buildGroomerSystemPrompt(baseParams);
     expect(prompt).toContain("Acceptance criteria alone are not verification steps");

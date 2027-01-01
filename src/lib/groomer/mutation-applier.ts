@@ -134,9 +134,11 @@ export function shouldRewriteTitle(title: string): boolean {
  * naming files and a change but missing any of the four signals still gets
  * the missing detail, and a complete body stays unchanged on every later
  * pass. A signal counts only when its section is populated: a heading needs
- * a substantive line before the next heading, and a label needs substantive
- * content after the colon or on a following line (until the next heading or
- * label). The four signals are distinct: an
+ * a substantive line before the next heading, label line, or horizontal
+ * rule, and a label needs substantive content after the colon or on a
+ * following line (until the next heading, label, or horizontal rule), so a
+ * footer after a separator never stands in for section content. The four
+ * signals are distinct: an
  * Acceptance criteria section states outcomes, it does not substitute for a
  * populated Verify section of checks and expected results. Placeholder-only
  * content (`TBD`, `TODO`, `to be determined`, …) is not populated, in either
@@ -157,17 +159,9 @@ function enrichLabel(line: string): { title: string; remainder: string } | null 
   return match ? { title: match[1].trim(), remainder: match[2] } : null;
 }
 
-const ENRICH_SIGNAL_TITLES: readonly RegExp[] = [
-  /^ask\b/i,
-  /^expected\s+files\b/i,
-  /^build\b/i,
-  /^(?:how\s+to\s+)?verif(?:y|ication)\b/i,
-  /^acceptance(?:\s+criteria)?\b/i,
-];
-
-function isEnrichSignalLabel(line: string): boolean {
-  const label = enrichLabel(line);
-  return label !== null && ENRICH_SIGNAL_TITLES.some((title) => title.test(label.title));
+/** A Markdown horizontal rule (`---`, `***`, `___`): a section boundary, not section content. */
+function isEnrichHorizontalRule(line: string): boolean {
+  return /^([-*_])\s*(?:\1\s*){2,}$/.test(line.trim());
 }
 
 // Whole-content placeholders: a section whose only content is one of these
@@ -223,7 +217,7 @@ function hasPopulatedEnrichSection(lines: string[], title: RegExp): boolean {
     const heading = enrichHeadingTitle(lines[i]);
     if (heading !== null && title.test(heading)) {
       for (let j = i + 1; j < lines.length; j++) {
-        if (enrichHeadingTitle(lines[j]) !== null || isEnrichSignalLabel(lines[j])) break;
+        if (enrichHeadingTitle(lines[j]) !== null || enrichLabel(lines[j]) !== null || isEnrichHorizontalRule(lines[j])) break;
         if (enrichContentIsSubstantive(lines[j])) return true;
       }
       continue;
@@ -232,7 +226,7 @@ function hasPopulatedEnrichSection(lines: string[], title: RegExp): boolean {
     if (label && title.test(label.title)) {
       if (enrichContentIsSubstantive(label.remainder)) return true;
       for (let j = i + 1; j < lines.length; j++) {
-        if (enrichHeadingTitle(lines[j]) !== null || enrichLabel(lines[j]) !== null) break;
+        if (enrichHeadingTitle(lines[j]) !== null || enrichLabel(lines[j]) !== null || isEnrichHorizontalRule(lines[j])) break;
         if (enrichContentIsSubstantive(lines[j])) return true;
       }
     }
