@@ -219,7 +219,11 @@ describe("setup/verify grounding (#1992)", () => {
     expect(stepCommandConfirmed(index, { command: "npm test", evidence: ["package.json:scripts.test"] })).toBe(true);
     expect(stepCommandConfirmed(index, { command: "npm run check", evidence: ["repo:package.json:scripts.check"] })).toBe(true);
     expect(stepCommandConfirmed(index, { command: "pnpm test -- --watch", evidence: ["package.json:scripts.test"] })).toBe(true);
-    expect(stepCommandConfirmed(index, { command: "cd src && npm test", evidence: ["package.json:scripts.test"] })).toBe(true);
+    // One supported segment never confirms a sibling: a segment that invokes
+    // no script (`cd src`) is not supported by a scripts citation, so the
+    // compound command is withheld even though `npm test` is confirmed.
+    expect(stepCommandConfirmed(index, { command: "cd src && npm test", evidence: ["package.json:scripts.test"] })).toBe(false);
+    expect(stepCommandConfirmed(index, { command: "npm test && rm -rf build", evidence: ["package.json:scripts.test"] })).toBe(false);
     // npm builtins shadow scripts in the implicit form: `npm ci` installs,
     // it never runs a `ci` script. The explicit run form always counts.
     expect(stepCommandConfirmed(index, { command: "npm ci", evidence: ["package.json:scripts.ci"] })).toBe(false);
@@ -247,13 +251,19 @@ describe("setup/verify grounding (#1992)", () => {
     expect(stepCommandConfirmed(index, { command: "npm test && npm run nonexistent", evidence: ["package.json:scripts.test", "package.json:scripts.check"] })).toBe(false);
     // The same hole through a non-script suffix citation.
     expect(stepCommandConfirmed(index, { command: "echo $DISPATCH_URL && npm run nonexistent", evidence: [".env.example:DISPATCH_URL"] })).toBe(false);
-    // Flags and builtins are not script invocations, so they never block a
-    // confirmed sibling segment; a quoted mention is not an invocation.
-    expect(stepCommandConfirmed(index, { command: "npm --version && npm test", evidence: ["package.json:scripts.test"] })).toBe(true);
-    expect(stepCommandConfirmed(index, { command: "npm ci && npm test", evidence: ["package.json:scripts.test"] })).toBe(true);
+    // Flags and builtins invoke no script, so a segment using them is not
+    // supported by a scripts citation either; a quoted mention is not an
+    // invocation.
+    expect(stepCommandConfirmed(index, { command: "npm --version && npm test", evidence: ["package.json:scripts.test"] })).toBe(false);
+    expect(stepCommandConfirmed(index, { command: "npm ci && npm test", evidence: ["package.json:scripts.test"] })).toBe(false);
     expect(stepCommandConfirmed(index, { command: "echo 'npm test && npm run nonexistent'", evidence: ["package.json:scripts.test"] })).toBe(false);
-    // Another suffix must be referenced by the command.
-    expect(stepCommandConfirmed(index, { command: "cat .env.example && echo $DISPATCH_URL", evidence: [".env.example:DISPATCH_URL"] })).toBe(true);
+    // Another suffix must be referenced by every segment of the command.
+    expect(stepCommandConfirmed(index, { command: "cat .env.example && echo $DISPATCH_URL", evidence: [".env.example:DISPATCH_URL"] })).toBe(false);
+    expect(stepCommandConfirmed(index, { command: "echo $DISPATCH_URL && rm -rf build", evidence: [".env.example:DISPATCH_URL"] })).toBe(false);
+    // A segment referencing the token but invoking an unconfirmed script is
+    // still unsupported.
+    expect(stepCommandConfirmed(index, { command: "echo $DISPATCH_URL && npm run nonexistent $DISPATCH_URL", evidence: [".env.example:DISPATCH_URL"] })).toBe(false);
+    expect(stepCommandConfirmed(index, { command: "echo $DISPATCH_URL", evidence: [".env.example:DISPATCH_URL"] })).toBe(true);
     expect(stepCommandConfirmed(index, { command: "npm test", evidence: [".env.example:DISPATCH_URL"] })).toBe(false);
     // A bare pinned path supports the command only when the command text
     // appears in its pinned content: naming the file's basename is not
@@ -297,9 +307,11 @@ describe("setup/verify grounding (#1992)", () => {
     expect(criterionCommandConfirmed(index, "npm run nonexistent")).toBe(false);
     expect(criterionCommandConfirmed(index, "npm ci")).toBe(false);
     expect(criterionCommandConfirmed(index, "")).toBe(false);
-    // Every script a compound command invokes must be proven, not just one.
+    // Every script a compound command invokes must be proven, not just one,
+    // and a segment that invokes no script (`rm -rf build`) is unsupported.
     expect(criterionCommandConfirmed(index, "npm test && npm run nonexistent")).toBe(false);
     expect(criterionCommandConfirmed(index, "npm test && npm run check")).toBe(true);
+    expect(criterionCommandConfirmed(index, "npm test && rm -rf build")).toBe(false);
   });
 
   it("requires every cited source and command support, not just one confirmed entry", () => {
@@ -315,6 +327,10 @@ describe("setup/verify grounding (#1992)", () => {
     // unconfirmed even though the first segment invokes the cited script.
     expect(
       isUngroundedStep({ kind: "verify", text: "t", command: "npm test && npm run nonexistent", origin: "found", evidence: ["package.json:scripts.test"] }, index),
+    ).toBe(true);
+    // The same for a second segment that invokes no script at all.
+    expect(
+      isUngroundedStep({ kind: "verify", text: "t", command: "npm test && rm -rf build", origin: "found", evidence: ["package.json:scripts.test"] }, index),
     ).toBe(true);
     // A supported command with all sources confirmed is grounded.
     expect(

@@ -408,15 +408,16 @@ const IMPLICIT_RUNNER_BUILTINS: Record<"npm" | "pnpm" | "yarn", ReadonlySet<stri
 /**
  * Whether a command-backed step's command is supported by the repository
  * content it cites: a `package.json:scripts.<name>` citation must name a
- * script the command invokes (`npm test`, `npm run test`, …); any other
- * suffixed citation must have its suffix token referenced by the command; a
- * bare-path citation must contain the command text in its pinned content.
- * Naming the cited file's basename is not support: any verb naming the file
- * (`rm README.md`) would otherwise pass. One supported segment never
- * confirms the rest of the instruction: every script the command invokes
- * must itself be confirmed, by a cited scripts citation or by pinned
- * package.json content. Fail closed: an invented command citing a pinned
- * file it never appeared in is not source-backed.
+ * script every command segment invokes (`npm test`, `npm run test`, …); any
+ * other suffixed citation must have its suffix token referenced by every
+ * segment; a bare-path citation must contain the command text in its pinned
+ * content. Naming the cited file's basename is not support: any verb naming
+ * the file (`rm README.md`) would otherwise pass. One supported segment
+ * never confirms the rest of the instruction: every shell segment must be
+ * individually supported, so a segment that invokes no confirmed script or
+ * references no cited token (`npm test && rm -rf build`) is not source-backed
+ * even when a sibling segment is. Fail closed: an invented command citing a
+ * pinned file it never appeared in is not source-backed.
  */
 export function stepCommandConfirmed(
   index: StepGroundingIndex,
@@ -518,29 +519,43 @@ function commandSupportedByCitation(
   const { path, suffix } = splitEvidenceIdentifier(identifier);
   if (!path || !index.pinnedPaths.has(path)) return false;
   const basename = path.split("/").pop() ?? path;
-  const invoked = invokedScripts(command);
   const invocationConfirmed = (name: string): boolean => citedScripts.has(name) || pinnedScriptConfirmed(index, name);
+  const commandSegments = shellSegments(command)
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0);
+  if (commandSegments.length === 0) return false;
   if (basename === "package.json" && suffix.startsWith("scripts.")) {
     const name = suffix.slice("scripts.".length);
     if (!name) return false;
-    return invoked.includes(name) && invoked.every((invokedName) => invokedName === name || invocationConfirmed(invokedName));
+    // Every segment must invoke a confirmed script: the cited script and any
+    // sibling invocation must each be proven, and a segment that invokes no
+    // script (`rm -rf build`, `cd src`, `npm ci`) is not supported by a
+    // scripts citation. One supported segment never confirms a sibling.
+    return commandSegments.every((segment) => {
+      const names = invokedScripts(segment);
+      return names.length === 1 && (names[0] === name || invocationConfirmed(names[0]));
+    });
   }
   if (suffix) {
     const token = new RegExp(`(^|[^A-Za-z0-9_])${escapeRegExp(suffix)}([^A-Za-z0-9_]|$)`);
-    return token.test(command) && invoked.every(invocationConfirmed);
+    // Every segment must reference the cited token and invoke no unconfirmed
+    // script: a segment that does neither (`rm -rf build` beside `echo $VAR`)
+    // or invokes an unconfirmed script beside the token (`npm run x $VAR`)
+    // would ride along ungrounded.
+    return commandSegments.every((segment) => token.test(segment) && invokedScripts(segment).every(invocationConfirmed));
   }
   const needle = command.replace(/\s+/g, " ").trim().toLowerCase();
-  const segments = index.pinnedFiles.get(path) ?? [];
-  return segments.some((segment) => segment.replace(/\s+/g, " ").toLowerCase().includes(needle));
+  const fileSegments = index.pinnedFiles.get(path) ?? [];
+  return fileSegments.some((segment) => segment.replace(/\s+/g, " ").toLowerCase().includes(needle));
 }
 
 /**
  * Whether an acceptance criterion's command is supported by pinned
  * repository content, for a brief that carries no citation for it: the
- * command text appears verbatim in a pinned file, or every script the
- * command invokes is proven to be a direct key of a pinned `package.json`'s
+ * command text appears verbatim in a pinned file, or every shell segment
+ * invokes a script proven to be a direct key of a pinned `package.json`'s
  * top-level `scripts` object — one proven segment never confirms an
- * unsupported sibling invocation. Fail closed without such evidence.
+ * unsupported sibling segment. Fail closed without such evidence.
  */
 export function criterionCommandConfirmed(index: StepGroundingIndex, command: string): boolean {
   const trimmed = command.trim();
@@ -549,8 +564,16 @@ export function criterionCommandConfirmed(index: StepGroundingIndex, command: st
   for (const segments of index.pinnedFiles.values()) {
     if (segments.some((segment) => segment.replace(/\s+/g, " ").toLowerCase().includes(needle))) return true;
   }
-  const invoked = invokedScripts(trimmed);
-  return invoked.length > 0 && invoked.every((name) => pinnedScriptConfirmed(index, name));
+  const commandSegments = shellSegments(trimmed)
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0);
+  return (
+    commandSegments.length > 0 &&
+    commandSegments.every((segment) => {
+      const names = invokedScripts(segment);
+      return names.length === 1 && pinnedScriptConfirmed(index, names[0]);
+    })
+  );
 }
 
 /**
