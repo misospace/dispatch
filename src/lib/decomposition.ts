@@ -100,9 +100,12 @@ export function renderChildIssueBody(input: {
   section("Settled design decision", brief.designDecision === null ? [] : [brief.designDecision]);
   section("In scope", bullets(brief.inScope));
   section("Out of scope", bullets(brief.outOfScope));
-  // `dependencies` may legitimately be empty, but Build is one of the four
-  // instruction sections: state "no prerequisites" rather than omitting it.
-  section("Build", brief.dependencies.length > 0 ? bullets(brief.dependencies) : ["- No prerequisites or dependencies."]);
+  // `dependencies` names sibling/external work, not build or setup steps:
+  // render it under its own heading. No Build section is emitted — the brief
+  // carries no setup instructions, and an empty dependency list does not
+  // establish that none are needed — so the child's own grooming pass stays
+  // eligible to enrich it with one.
+  section("Dependencies", bullets(brief.dependencies));
   // Acceptance criteria state observable outcomes; they stay separate from
   // the Verify section, which holds only the tests/commands to run.
   section("Acceptance criteria", brief.acceptanceCriteria.map((criterion) => `- [ ] ${criterion}`));

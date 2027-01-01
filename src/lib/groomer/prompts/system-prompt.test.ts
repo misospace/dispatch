@@ -150,9 +150,17 @@ describe("buildGroomerSystemPrompt", () => {
     expect(prompt).toContain("`problem` as the Ask");
     expect(prompt).toContain("leading with one imperative sentence");
     expect(prompt).toContain("`relevantPaths` as Expected files");
-    expect(prompt).toContain("`dependencies` as Build prerequisites");
+    expect(prompt).toContain("`dependencies` as a separate Dependencies section");
+    expect(prompt).toContain("never build or setup steps");
+    expect(prompt).toContain("no Build section until its own grooming pass");
     expect(prompt).toContain("`acceptanceCriteria` as a separate Acceptance criteria section");
     expect(prompt).toContain("`tests` as the Verify checks");
+  });
+
+  it("does not present implementationBrief dependencies as Build setup steps", () => {
+    const prompt = buildGroomerSystemPrompt(baseParams);
+    expect(prompt).toContain("implementationBrief dependencies are blockers to name, not Build setup steps");
+    expect(prompt).toContain("a dependency is never presented as a setup step");
   });
 
   it("includes comment rules about @mentions", () => {

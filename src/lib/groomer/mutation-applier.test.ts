@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { createHash } from "crypto";
-import { childBriefKey } from "@/lib/decomposition";
+import { childBriefKey, renderChildIssueBody, type ChildIssueTarget } from "@/lib/decomposition";
 import type { GroomingEvidenceSnapshot } from "./evidence-snapshot";
 import { buildEvidenceCatalog } from "./plan-evidence";
 import { collectPinnedReadContent } from "./close-grounding";
@@ -565,6 +565,32 @@ describe("shouldEnrichBody", () => {
     ]) {
       expect(shouldEnrichBody(four.replace("Verify: run the login test.", verify)), verify).toBe(false);
     }
+  });
+
+  it("enriches a rendered child body: dependencies are not Build steps", () => {
+    const parent: ChildIssueTarget = {
+      repoFullName: "acme/storefront",
+      number: 260,
+      url: "https://github.com/acme/storefront/issues/260",
+    };
+    const child = {
+      title: "Add order search",
+      problem: "Add order search to the admin dashboard.",
+      designDecision: null,
+      verifiedCurrentBehavior: "Dashboard.tsx renders four unrelated legacy widgets.",
+      relevantPaths: ["src/admin/Dashboard.tsx"],
+      inScope: ["the order search query"],
+      outOfScope: ["moving the dashboard"],
+      dependencies: ["the refund approval queue child"],
+      acceptanceCriteria: ["an admin can search orders by id and see the match"],
+      tests: ["src/admin/orders-search.test.ts"],
+    };
+    const body = renderChildIssueBody({ brief: child, parent, decompositionReason: null, childKey: "k" });
+    expect(body).toContain("## Dependencies");
+    expect(body).not.toContain("## Build");
+    // The child carries Ask/Expected files/Verify but no setup steps, so its
+    // own grooming pass must stay eligible to enrich it.
+    expect(shouldEnrichBody(body)).toBe(true);
   });
 
   it("does not count an inline Acceptance criteria label as the Verify signal, list item or not", () => {
