@@ -421,7 +421,8 @@ function commandSupportedByCitation(command: string, identifier: string, index: 
     const token = new RegExp(`(^|[^A-Za-z0-9_])${escapeRegExp(suffix)}([^A-Za-z0-9_]|$)`);
     return token.test(command);
   }
-  if (command.includes(basename)) return true;
+  const token = new RegExp(`(^|[\\s/"'(;|&])${escapeRegExp(basename)}(?=$|[\\s"'\\);|&])`);
+  if (token.test(command)) return true;
   const needle = command.replace(/\s+/g, " ").trim().toLowerCase();
   const segments = index.pinnedFiles.get(path) ?? [];
   return segments.some((segment) => segment.replace(/\s+/g, " ").toLowerCase().includes(needle));

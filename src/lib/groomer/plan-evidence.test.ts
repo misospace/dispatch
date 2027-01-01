@@ -177,6 +177,9 @@ describe("setup/verify grounding (#1992)", () => {
     expect(stepCommandConfirmed(index, { command: "npm test", evidence: [".env.example:DISPATCH_URL"] })).toBe(false);
     // A bare pinned path supports the command when it names the file.
     expect(stepCommandConfirmed(index, { command: "gh workflow run ci.yml", evidence: ["repo:.github/workflows/ci.yml"] })).toBe(true);
+    // Naming the file as a substring of a longer token does not count.
+    expect(stepCommandConfirmed(index, { command: "gh workflow run evilci.yml", evidence: ["repo:.github/workflows/ci.yml"] })).toBe(false);
+    expect(stepCommandConfirmed(index, { command: "gh workflow run ci.yml.bak", evidence: ["repo:.github/workflows/ci.yml"] })).toBe(false);
     // No command: nothing to verify. A command with no evidence: unsupported.
     expect(stepCommandConfirmed(index, { command: null, evidence: [] })).toBe(true);
     expect(stepCommandConfirmed(index, { command: "npm test", evidence: [] })).toBe(false);
