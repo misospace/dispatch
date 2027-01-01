@@ -1549,10 +1549,11 @@ export async function applyGroomingMutations(
               // Refresh only when the live body still equals the body this
               // applier last wrote: a human edit since then — or a legacy
               // claim with no recorded hash, where the last write cannot be
-              // proven — means the live body is not ours to overwrite. An
-              // unreadable live body is treated the same way: the refresh is
-              // refused, never guessed at, and a later retry re-evaluates.
-              const liveBody = await github.fetchIssueBody(repoFullName, existing.childNumber).catch(() => null);
+              // proven — means the live body is not ours to overwrite. A
+              // thrown read fails the step before any decomposition state or
+              // umbrella lands (retryable); a readable null body is not
+              // proven ours, so it refuses like a human edit.
+              const liveBody = await github.fetchIssueBody(repoFullName, existing.childNumber);
               if (liveBody === rendered) {
                 // Already current (a legacy claim whose body was never
                 // hashed): record the hash so later comparisons can prove it.

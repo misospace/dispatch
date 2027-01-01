@@ -5,6 +5,7 @@ import {
   buildStepGrounding,
   catalogConfirmedSources,
   catalogIds,
+  criterionCommandConfirmed,
   renderEvidenceCatalog,
   stepCommandConfirmed,
   stepEvidenceConfirmed,
@@ -240,14 +241,45 @@ describe("setup/verify grounding (#1992)", () => {
     // Another suffix must be referenced by the command.
     expect(stepCommandConfirmed(index, { command: "cat .env.example && echo $DISPATCH_URL", evidence: [".env.example:DISPATCH_URL"] })).toBe(true);
     expect(stepCommandConfirmed(index, { command: "npm test", evidence: [".env.example:DISPATCH_URL"] })).toBe(false);
-    // A bare pinned path supports the command when it names the file.
-    expect(stepCommandConfirmed(index, { command: "gh workflow run ci.yml", evidence: ["repo:.github/workflows/ci.yml"] })).toBe(true);
-    // Naming the file as a substring of a longer token does not count.
-    expect(stepCommandConfirmed(index, { command: "gh workflow run evilci.yml", evidence: ["repo:.github/workflows/ci.yml"] })).toBe(false);
-    expect(stepCommandConfirmed(index, { command: "gh workflow run ci.yml.bak", evidence: ["repo:.github/workflows/ci.yml"] })).toBe(false);
+    // A bare pinned path supports the command only when the command text
+    // appears in its pinned content: naming the file's basename is not
+    // support, whatever verb names it.
+    expect(stepCommandConfirmed(index, { command: "gh workflow run ci.yml", evidence: ["repo:.github/workflows/ci.yml"] })).toBe(false);
+    expect(stepCommandConfirmed(index, { command: "rm README.md", evidence: ["README.md"] })).toBe(false);
     // No command: nothing to verify. A command with no evidence: unsupported.
     expect(stepCommandConfirmed(index, { command: null, evidence: [] })).toBe(true);
     expect(stepCommandConfirmed(index, { command: "npm test", evidence: [] })).toBe(false);
+  });
+
+  it("confirms a bare-path command only from its pinned content", () => {
+    const snap: GroomingEvidenceSnapshot = {
+      ...base,
+      sources: [
+        { path: "README.md", provenance: "repository", via: "read", ref: "abc123def4567890" },
+        { path: ".github/workflows/ci.yml", provenance: "repository", via: "read", ref: "abc123def4567890" },
+      ],
+    };
+    const bareIndex = buildStepGrounding(
+      buildEvidenceCatalog(
+        snap,
+        collectPinnedReadContent("abc123def4567890", [
+          { path: "README.md", ref: "abc123def4567890", content: "# Repo\n\nRun the suite with `npm test`.", startLine: 1, endLine: 3 },
+          { path: ".github/workflows/ci.yml", ref: "abc123def4567890", content: "name: CI\n# trigger: gh workflow run ci.yml", startLine: 1, endLine: 2 },
+        ]),
+      ),
+    );
+    expect(stepCommandConfirmed(bareIndex, { command: "npm test", evidence: ["README.md"] })).toBe(true);
+    expect(stepCommandConfirmed(bareIndex, { command: "gh workflow run ci.yml", evidence: ["repo:.github/workflows/ci.yml"] })).toBe(true);
+    expect(stepCommandConfirmed(bareIndex, { command: "rm README.md", evidence: ["README.md"] })).toBe(false);
+    expect(stepCommandConfirmed(bareIndex, { command: "npm test", evidence: [".github/workflows/ci.yml"] })).toBe(false);
+  });
+
+  it("confirms a criterion command only from pinned content or a proven script", () => {
+    expect(criterionCommandConfirmed(index, "npm test")).toBe(true);
+    expect(criterionCommandConfirmed(index, "npm run check")).toBe(true);
+    expect(criterionCommandConfirmed(index, "npm run nonexistent")).toBe(false);
+    expect(criterionCommandConfirmed(index, "npm ci")).toBe(false);
+    expect(criterionCommandConfirmed(index, "")).toBe(false);
   });
 
   it("requires every cited source and command support, not just one confirmed entry", () => {

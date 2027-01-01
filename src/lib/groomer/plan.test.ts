@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { setLaneConfig } from "@/lib/lane-config";
 import type { GroomingEvidenceSnapshot } from "./evidence-snapshot";
-import { buildEvidenceCatalog, type EvidenceCatalog } from "./plan-evidence";
+import { buildEvidenceCatalog, buildStepGrounding, type EvidenceCatalog } from "./plan-evidence";
 import { collectPinnedReadContent } from "./close-grounding";
 import {
   GROOMING_PLAN_SCHEMA_VERSION,
@@ -727,7 +727,10 @@ describe("GroomingPlan validation failures", () => {
       const section = renderImplementationStepsSection(brief);
       expect(section).toContain("## Acceptance criteria");
       expect(section).toContain("- [ ] tests pass");
-      expect(section).toContain("- [ ] lint is clean — `npm run lint` (in `apps/web`)");
+      // Without a grounding index the criterion command is withheld, not
+      // presented as a verification instruction.
+      expect(section).toContain("- [ ] lint is clean (evidence not confirmed)");
+      expect(section).not.toContain("`npm run lint`");
       expect(section).toContain("## Setup");
       expect(section).toContain("npm ci");
       expect(section).toContain("## Verification");
@@ -738,6 +741,38 @@ describe("GroomingPlan validation failures", () => {
       expect(renderImplementationStepsSection({ ...brief, setupStatus: "unknown" })).toContain("Setup unknown");
       // A brief without any #1992 field renders nothing (historical plans).
       expect(renderImplementationStepsSection({ ...brief, setupStatus: undefined, steps: undefined })).toBe("");
+    });
+
+    it("renders a criterion command only when a grounding index confirms it", () => {
+      const brief = {
+        problem: "p",
+        verifiedCurrentBehavior: { statement: "s", evidenceRefs: [] },
+        relevantPaths: [],
+        filesToCreate: [],
+        invariants: [],
+        inScope: ["x"],
+        outOfScope: [],
+        dependencies: [],
+        acceptanceCriteria: [
+          { criterion: "lint is clean", verification: "command" as const, command: "npm run lint", cwd: "apps/web" },
+          { criterion: "invented check passes", verification: "command" as const, command: "npm run nonexistent" },
+        ],
+        tests: [],
+        setupStatus: "needed" as const,
+        steps: [{ kind: "verify" as const, text: "Run the suite", manual: true, proves: "the suite passes" }],
+      };
+      const catalog = buildEvidenceCatalog(
+        snapshot({
+          sources: [{ path: "package.json", provenance: "repository", via: "read", ref: "abc123def4567890" }],
+        }),
+        collectPinnedReadContent("abc123def4567890", [
+          { path: "package.json", ref: "abc123def4567890", content: '{"scripts": {"lint": "eslint ."}}', startLine: 1, endLine: 1 },
+        ]),
+      );
+      const section = renderImplementationStepsSection(brief, buildStepGrounding(catalog));
+      expect(section).toContain("- [ ] lint is clean — `npm run lint` (in `apps/web`)");
+      expect(section).toContain("- [ ] invented check passes (evidence not confirmed)");
+      expect(section).not.toContain("`npm run nonexistent`");
     });
 
     it("does not claim [found in source] on an unconfirmed step", () => {

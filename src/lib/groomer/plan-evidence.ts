@@ -410,9 +410,10 @@ const IMPLICIT_RUNNER_BUILTINS: Record<"npm" | "pnpm" | "yarn", ReadonlySet<stri
  * content it cites: a `package.json:scripts.<name>` citation must name a
  * script the command invokes (`npm test`, `npm run test`, …); any other
  * suffixed citation must have its suffix token referenced by the command; a
- * bare-path citation must contain the command text in its pinned content or
- * be named by the command itself. Fail closed: an invented command citing a
- * pinned file it never appeared in is not source-backed.
+ * bare-path citation must contain the command text in its pinned content.
+ * Naming the cited file's basename is not support: any verb naming the file
+ * (`rm README.md`) would otherwise pass. Fail closed: an invented command
+ * citing a pinned file it never appeared in is not source-backed.
  */
 export function stepCommandConfirmed(
   index: StepGroundingIndex,
@@ -491,11 +492,34 @@ function commandSupportedByCitation(command: string, identifier: string, index: 
     const token = new RegExp(`(^|[^A-Za-z0-9_])${escapeRegExp(suffix)}([^A-Za-z0-9_]|$)`);
     return token.test(command);
   }
-  const token = new RegExp(`(^|[\\s/"'(;|&])${escapeRegExp(basename)}(?=$|[\\s"'\\);|&])`);
-  if (token.test(command)) return true;
   const needle = command.replace(/\s+/g, " ").trim().toLowerCase();
   const segments = index.pinnedFiles.get(path) ?? [];
   return segments.some((segment) => segment.replace(/\s+/g, " ").toLowerCase().includes(needle));
+}
+
+/**
+ * Whether an acceptance criterion's command is supported by pinned
+ * repository content, for a brief that carries no citation for it: the
+ * command text appears verbatim in a pinned file, or it invokes a script
+ * proven to be a direct key of a pinned `package.json`'s top-level
+ * `scripts` object. Fail closed without such evidence.
+ */
+export function criterionCommandConfirmed(index: StepGroundingIndex, command: string): boolean {
+  const trimmed = command.trim();
+  if (!trimmed) return false;
+  const needle = trimmed.replace(/\s+/g, " ").toLowerCase();
+  for (const segments of index.pinnedFiles.values()) {
+    if (segments.some((segment) => segment.replace(/\s+/g, " ").toLowerCase().includes(needle))) return true;
+  }
+  for (const [path, roots] of index.pinnedRoots) {
+    if (path.split("/").pop() !== "package.json") continue;
+    for (const segment of roots) {
+      for (const name of topLevelScriptKeys(segment)) {
+        if (commandInvokesScript(trimmed, name)) return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**

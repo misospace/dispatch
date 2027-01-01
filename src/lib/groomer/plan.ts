@@ -33,7 +33,7 @@ import type {
   EvidenceSubject,
   GroomingPlanEvidenceBinding,
 } from "./plan-evidence";
-import { ISSUE_EVIDENCE_ID, stepCommandConfirmed, stepEvidenceConfirmed, type StepGroundingIndex } from "./plan-evidence";
+import { ISSUE_EVIDENCE_ID, criterionCommandConfirmed, stepCommandConfirmed, stepEvidenceConfirmed, type StepGroundingIndex } from "./plan-evidence";
 import { evaluateCloseGrounding } from "./close-grounding";
 import type { GroomerOutput } from "./schema";
 import { isObj, type Obj } from "@/lib/json-guards";
@@ -352,10 +352,23 @@ export function renderImplementationStepsSection(brief: ImplementationBrief, gro
   section(
     "Acceptance criteria",
     brief.acceptanceCriteria.map((criterion) => {
+      // A criterion carries no citation, so its command renders only when a
+      // grounding index confirms it against pinned content; otherwise the
+      // command is withheld and the criterion is marked unconfirmed, rather
+      // than presenting an invented literal as a verification instruction.
+      const confirmed =
+        criterion.verification === "command" &&
+        criterion.command !== undefined &&
+        criterion.command !== null &&
+        grounding !== undefined &&
+        isGroundingIndex(grounding) &&
+        criterionCommandConfirmed(grounding, criterion.command);
       const command =
-        criterion.verification === "command" && criterion.command
+        confirmed
           ? ` — \`${criterion.command}\`${criterion.cwd ? ` (in \`${criterion.cwd}\`)` : ""}`
-          : "";
+          : criterion.verification === "command" && criterion.command
+            ? " (evidence not confirmed)"
+            : "";
       return `- [ ] ${criterion.criterion}${command}`;
     }),
   );

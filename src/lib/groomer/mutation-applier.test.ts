@@ -1829,10 +1829,11 @@ describe("applyGroomingMutations → decomposition", () => {
     expect(claim?.bodyHash).not.toBeNull();
   });
 
-  it("refuses to refresh a reused child when the live body cannot be read", async () => {
+  it("fails the children step, before decomposition state or umbrella, when the live body read throws", async () => {
     const store = memoryStore();
     const first = distinctChildGitHub();
     await applyGroomingMutations(applyInput(diffFor(decomposeDraft())), first.github, store);
+    const statesBefore = [...store.decompositionStates];
 
     const base = decomposeDraft();
     const replan: GroomingPlanDraft = {
@@ -1859,10 +1860,15 @@ describe("applyGroomingMutations → decomposition", () => {
       second.github,
       store,
     );
-    expect(result.outcome).toBe("applied");
+    expect(result.outcome).not.toBe("applied");
+    expect(result.steps.children?.status).toBe("failed");
+    expect(result.steps.children?.error).toContain("GitHub read failed");
+    // A transient read failure is retryable: no refresh write, no new
+    // decomposition state, and no umbrella on a stale child.
     const childWrites = (second.github.updateTitleAndBody as ReturnType<typeof vi.fn>).mock.calls.filter((call: any[]) => call[1] === 43);
     expect(childWrites).toHaveLength(0);
-    expect(result.steps.children?.detail).toContain("1 child body refresh refused");
+    expect(second.github.addLabel).not.toHaveBeenCalled();
+    expect(store.decompositionStates).toEqual(statesBefore);
   });
 
   it("refuses to refresh a reused child when the live body read returns nothing", async () => {
