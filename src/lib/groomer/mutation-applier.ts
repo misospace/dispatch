@@ -212,22 +212,78 @@ function enrichContentIsSubstantive(content: string): boolean {
   return tokens.length > 0 && !tokens.every((token) => ENRICH_PLACEHOLDER_TOKENS.has(token));
 }
 
-function hasPopulatedEnrichSection(lines: string[], title: RegExp): boolean {
+// A Verify line states a check only when it is concrete: a test, file or
+// command, a check action with a concrete object, or a stated outcome with
+// enough content words. An admission of ignorance ("I don't know how to
+// test this") or generic prose ("check it works") states no check, however
+// substantive it reads, and must not suppress enrichment.
+const VERIFY_ACTIONS = new Set([
+  "run", "runs", "running", "execute", "executes", "executing", "check", "checks", "checking",
+  "confirm", "confirms", "confirming", "verify", "verifying", "open", "opens", "opening",
+  "navigate", "navigates", "navigating", "click", "clicks", "clicking", "submit", "submits",
+  "submitting", "enter", "enters", "press", "presses", "type", "types", "inspect", "inspects",
+  "observe", "observes", "observing", "expect", "expects", "assert", "asserts", "ensure",
+  "ensures", "validate", "validates", "test", "tests", "lint", "build",
+]);
+const VERIFY_STOPWORDS = new Set([
+  "the", "a", "an", "and", "or", "to", "of", "in", "on", "at", "for", "with", "by", "it", "its",
+  "this", "that", "these", "those", "is", "are", "was", "were", "be", "been", "should", "must",
+  "will", "would", "can", "could", "if", "then", "when", "so", "as", "from", "into", "over",
+  "under", "works", "working", "fine", "properly", "correctly", "well", "ok", "okay", "good",
+  "bad", "expected", "result", "results",
+]);
+// Bare "make"/"go" are excluded: they are ordinary verbs, and "make test" /
+// "go test" are already caught by the test token.
+const VERIFY_COMMANDS = new Set(["npm", "pnpm", "yarn", "node", "python", "python3", "pytest", "cargo", "docker", "kubectl"]);
+const VERIFY_IGNORANCE =
+  /(?:don't know|do not know|didn't know|doesn't know|not sure|no idea|no clue|clueless|no concept|not the slightest|unsure|unclear|unknown how|not known|can't tell|cannot tell|no way to|never tested|not tested|haven'?t tested|have not tested|no checks?|no tests?|figure out how|work out how|still figuring|yet to (?:test|verify|check)|dunno|idk)/;
+
+function verifyContentIsCheck(content: string): boolean {
+  const raw = content
+    .replace(/[’‘]/g, "'")
+    .toLowerCase()
+    .replace(/[*_~`]/g, "")
+    .replace(/^\s*(?:[-*+]|\d+[.)])\s*/, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/[.!?:;]+$/, "")
+    .trim();
+  if (!raw || ENRICH_PLACEHOLDER_PHRASES.has(raw) || VERIFY_IGNORANCE.test(raw)) return false;
+  const tokens = raw.replace(/[^a-z0-9\s]/g, " ").split(" ").filter(Boolean);
+  if (tokens.length === 0 || tokens.every((token) => ENRICH_PLACEHOLDER_TOKENS.has(token))) return false;
+  const strongAnchor =
+    /`[^`]+`/.test(content) ||
+    /\b[\w.-]+\/[\w./-]+\b/.test(content) ||
+    /\.(?:test|spec)\.[a-z]+/i.test(content) ||
+    tokens.some((token) => VERIFY_COMMANDS.has(token) || token === "test" || token === "tests");
+  if (strongAnchor) return true;
+  // A concrete outcome ("Exporting the filter downloads a CSV…") states a
+  // check without an action verb; generic prose has too few content words.
+  if (tokens.filter((token) => !VERIFY_STOPWORDS.has(token)).length >= 3) return true;
+  const firstAction = tokens.findIndex((token) => VERIFY_ACTIONS.has(token));
+  return firstAction >= 0 && tokens.slice(firstAction + 1).some((token) => !VERIFY_STOPWORDS.has(token));
+}
+
+function hasPopulatedEnrichSection(
+  lines: string[],
+  title: RegExp,
+  isContent: (content: string) => boolean = enrichContentIsSubstantive,
+): boolean {
   for (let i = 0; i < lines.length; i++) {
     const heading = enrichHeadingTitle(lines[i]);
     if (heading !== null && title.test(heading)) {
       for (let j = i + 1; j < lines.length; j++) {
         if (enrichHeadingTitle(lines[j]) !== null || enrichLabel(lines[j]) !== null || isEnrichHorizontalRule(lines[j])) break;
-        if (enrichContentIsSubstantive(lines[j])) return true;
+        if (isContent(lines[j])) return true;
       }
       continue;
     }
     const label = enrichLabel(lines[i]);
     if (label && title.test(label.title)) {
-      if (enrichContentIsSubstantive(label.remainder)) return true;
+      if (isContent(label.remainder)) return true;
       for (let j = i + 1; j < lines.length; j++) {
         if (enrichHeadingTitle(lines[j]) !== null || enrichLabel(lines[j]) !== null || isEnrichHorizontalRule(lines[j])) break;
-        if (enrichContentIsSubstantive(lines[j])) return true;
+        if (isContent(lines[j])) return true;
       }
     }
   }
@@ -241,7 +297,7 @@ export function shouldEnrichBody(body: string | null): boolean {
     hasPopulatedEnrichSection(lines, /^ask\b/i) &&
     hasPopulatedEnrichSection(lines, /^expected\s+files\b/i) &&
     hasPopulatedEnrichSection(lines, /^build\b/i) &&
-    hasPopulatedEnrichSection(lines, /^(?:how\s+to\s+)?verif(?:y|ication)\b/i)
+    hasPopulatedEnrichSection(lines, /^(?:how\s+to\s+)?verif(?:y|ication)\b/i, verifyContentIsCheck)
   );
 }
 
@@ -279,20 +335,11 @@ export function parseManagedBody(body: string | null): ManagedBody {
 
 /**
  * The body with the managed section removed. Every byte outside the markers
- * is kept as written — including leading/trailing whitespace — except a
- * newline run straddling the junction, which is capped at one blank line:
- * the section was inserted between blank-line separators, so removing it
- * must not leave the two separators doubled. `parsed.human` is not used
- * here: it trims both sides and re-joins them, losing exactly that.
+ * is kept as written — including leading/trailing whitespace and newline
+ * runs straddling the junction. `parsed.human` is not used here: it trims
+ * both sides and re-joins them, losing exactly that.
  */
 export function removeManagedSection(parsed: Extract<ManagedBody, { ok: true }>): string {
-  const beforeTrail = parsed.before.match(/\n+$/)?.[0] ?? "";
-  const afterLead = parsed.after.match(/^\n+/)?.[0] ?? "";
-  if (beforeTrail && afterLead && beforeTrail.length + afterLead.length > 2) {
-    const before = parsed.before.slice(0, parsed.before.length - beforeTrail.length);
-    const after = parsed.after.slice(afterLead.length);
-    return `${before}\n\n${after}`;
-  }
   return `${parsed.before}${parsed.after}`;
 }
 

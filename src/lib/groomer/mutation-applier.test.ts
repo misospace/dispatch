@@ -461,6 +461,26 @@ describe("shouldEnrichBody", () => {
     expect(shouldEnrichBody(body)).toBe(false);
   });
 
+  it("does not count an ignorance admission or generic prose as a populated Verify section", () => {
+    for (const verify of [
+      "Verify: I don't know how to test this",
+      "Verify: Not sure how to verify this",
+      "Verify: No idea how to test this",
+      "Verify: check it works",
+      "## Verify\nI don't know how to test this",
+      "## Verify\nCheck it works.",
+    ]) {
+      expect(shouldEnrichBody(four.replace("Verify: run the login test.", verify)), verify).toBe(true);
+    }
+    // A specific check after an ignorance line still counts.
+    expect(
+      shouldEnrichBody(["Ask: Fix the redirect.", "Expected files: src/auth/login.ts", "Build: Preserve the session.", "## Verify", "I don't know how to test this", "- Run the login test and confirm the return URL is kept."].join("\n")),
+    ).toBe(false);
+    // Specific checks keep counting.
+    expect(shouldEnrichBody(four.replace("Verify: run the login test.", "Verify: Open the header and confirm the icon sits beside the title."))).toBe(false);
+    expect(shouldEnrichBody(four.replace("Verify: run the login test.", "Verify: Run `npm test`."))).toBe(false);
+  });
+
   it("does not count an inline Acceptance criteria label as the Verify signal, list item or not", () => {
     const others = ["Ask: fix login", "Expected files: src/login.ts", "Build: use existing setup"].join("\n");
     expect(shouldEnrichBody(`${others}\nAcceptance criteria: Some result but no checks`)).toBe(true);
@@ -544,6 +564,21 @@ describe("computeMutationDiff", () => {
     expect(diff.bodySkippedReason).toBe("the body already carries all four implementation-instruction sections");
   });
 
+  it("enriches when the Verify section admits it does not know how to test", () => {
+    const body = [
+      "Ask: Fix the redirect in src/auth/login.ts.",
+      "Expected files: src/auth/login.ts",
+      "Build: Preserve the session.",
+      "Verify: I don't know how to test this",
+    ].join("\n");
+    const proposedBody = "Ask: Fix the redirect.\nExpected files: src/auth/login.ts\nBuild: Preserve the session.\nVerify: Run the login test.";
+    const snap = snapshot({ issue: { ...snapshot().issue, body } });
+    const diff = diffFor(draft({}, { proposedBody }), snap);
+    expect(diff.body).not.toBeNull();
+    expect(diff.body).toContain(proposedBody);
+    expect(diff.bodySkippedReason).toBeNull();
+  });
+
   it("removes a stale managed section when the human text becomes complete", () => {
     const human = [
       "Ask: Fix the redirect in src/auth/login.ts after a password reset.",
@@ -555,7 +590,7 @@ describe("computeMutationDiff", () => {
     const snap = snapshot({ issue: { ...snapshot().issue, body } });
     for (const mutations of [{ proposedBody: "Notes." }, { proposedBody: null }]) {
       const diff = diffFor(draft({}, mutations), snap);
-      expect(diff.body).toBe(`${human}\n\nA human follow-up.`);
+      expect(diff.body).toBe(`${human}\n\n\n\nA human follow-up.`);
       expect(diff.body).not.toContain(MANAGED_BODY_START);
       expect(diff.body).not.toContain("src/old/login.ts");
       expect(diff.bodySkippedReason).toBeNull();
@@ -577,12 +612,12 @@ describe("computeMutationDiff", () => {
     const snap = snapshot({ issue: { ...snapshot().issue, body } });
     const diff = diffFor(draft({}, { proposedBody: null }), snap);
     expect(diff.body).toBe(`\n\n${human}\n\nA human follow-up.\n\n`);
-    // Unit-level: a doubled separator run at the junction collapses to one
-    // blank line, while a single-newline junction is kept as written.
+    // Unit-level: every byte outside the markers is kept, including a
+    // newline run straddling the junction (3 before + 1 after stays 4).
     const parsed = parseManagedBody(`${human}\n\n${MANAGED_BODY_START}\nx\n${MANAGED_BODY_END}\n\nFollow-up.`);
-    expect(parsed.ok && removeManagedSection(parsed)).toBe(`${human}\n\nFollow-up.`);
+    expect(parsed.ok && removeManagedSection(parsed)).toBe(`${human}\n\n\n\nFollow-up.`);
     const asymmetric = parseManagedBody(`${human}\n\n\n${MANAGED_BODY_START}\nx\n${MANAGED_BODY_END}\nFollow-up.`);
-    expect(asymmetric.ok && removeManagedSection(asymmetric)).toBe(`${human}\n\nFollow-up.`);
+    expect(asymmetric.ok && removeManagedSection(asymmetric)).toBe(`${human}\n\n\n\nFollow-up.`);
   });
 
   it("replaces a complete managed section when the human text has changed", () => {
