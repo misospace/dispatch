@@ -277,6 +277,25 @@ export function parseManagedBody(body: string | null): ManagedBody {
   return { ok: true, human, before, after, managed };
 }
 
+/**
+ * The body with the managed section removed. Every byte outside the markers
+ * is kept as written — including leading/trailing whitespace — except a
+ * newline run straddling the junction, which is capped at one blank line:
+ * the section was inserted between blank-line separators, so removing it
+ * must not leave the two separators doubled. `parsed.human` is not used
+ * here: it trims both sides and re-joins them, losing exactly that.
+ */
+export function removeManagedSection(parsed: Extract<ManagedBody, { ok: true }>): string {
+  const beforeTrail = parsed.before.match(/\n+$/)?.[0] ?? "";
+  const afterLead = parsed.after.match(/^\n+/)?.[0] ?? "";
+  if (beforeTrail && afterLead && beforeTrail.length + afterLead.length > 2) {
+    const before = parsed.before.slice(0, parsed.before.length - beforeTrail.length);
+    const after = parsed.after.slice(afterLead.length);
+    return `${before}\n\n${after}`;
+  }
+  return `${parsed.before}${parsed.after}`;
+}
+
 function managedSection(content: string): string {
   const cleaned = content.split(MANAGED_BODY_START).join("").split(MANAGED_BODY_END).join("").trim();
   return `${MANAGED_BODY_START}\n${cleaned}\n${MANAGED_BODY_END}`;
@@ -598,7 +617,8 @@ export function computeMutationDiff(input: MutationDiffInput): GroomingMutationD
     // not the model proposed a replacement) instead of leaving the old
     // instructions alongside the complete human request.
     if (parsed.managed !== null) {
-      if (parsed.human !== (live.body ?? "")) body = parsed.human;
+      const removed = removeManagedSection(parsed);
+      if (removed !== (live.body ?? "")) body = removed;
     } else if (output.proposedBody !== undefined) {
       bodySkippedReason = "the body already carries all four implementation-instruction sections";
     }

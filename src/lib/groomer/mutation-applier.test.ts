@@ -28,6 +28,7 @@ import {
   MAX_GITHUB_BODY_CHARS,
   nextLandingStamp,
   parseManagedBody,
+  removeManagedSection,
   renderManagedBody,
   shouldEnrichBody,
   resolveLatestLandingRunId,
@@ -561,6 +562,27 @@ describe("computeMutationDiff", () => {
     }
     const bareSnap = snapshot({ issue: { ...snapshot().issue, body: human } });
     expect(diffFor(draft({}, { proposedBody: null }), bareSnap).body).toBeNull();
+  });
+
+  it("removes a stale managed section preserving bytes outside the markers", () => {
+    const human = [
+      "Ask: Fix the redirect in src/auth/login.ts after a password reset.",
+      "Expected files: src/auth/login.ts",
+      "Build: Preserve the session so the return URL survives.",
+      "Verify: run the login test and confirm the return URL is kept.",
+    ].join("\n");
+    // Leading/trailing whitespace and a single-newline junction: the trimmed
+    // `human` view would drop the leading and trailing blank lines.
+    const body = `\n\n${human}\n${MANAGED_BODY_START}\nAsk: Fix the redirect.\n${MANAGED_BODY_END}\nA human follow-up.\n\n`;
+    const snap = snapshot({ issue: { ...snapshot().issue, body } });
+    const diff = diffFor(draft({}, { proposedBody: null }), snap);
+    expect(diff.body).toBe(`\n\n${human}\n\nA human follow-up.\n\n`);
+    // Unit-level: a doubled separator run at the junction collapses to one
+    // blank line, while a single-newline junction is kept as written.
+    const parsed = parseManagedBody(`${human}\n\n${MANAGED_BODY_START}\nx\n${MANAGED_BODY_END}\n\nFollow-up.`);
+    expect(parsed.ok && removeManagedSection(parsed)).toBe(`${human}\n\nFollow-up.`);
+    const asymmetric = parseManagedBody(`${human}\n\n\n${MANAGED_BODY_START}\nx\n${MANAGED_BODY_END}\nFollow-up.`);
+    expect(asymmetric.ok && removeManagedSection(asymmetric)).toBe(`${human}\n\nFollow-up.`);
   });
 
   it("replaces a complete managed section when the human text has changed", () => {
