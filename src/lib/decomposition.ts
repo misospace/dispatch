@@ -103,7 +103,10 @@ export function renderChildIssueBody(input: {
   // `dependencies` may legitimately be empty, but Build is one of the four
   // instruction sections: state "no prerequisites" rather than omitting it.
   section("Build", brief.dependencies.length > 0 ? bullets(brief.dependencies) : ["- No prerequisites or dependencies."]);
-  section("Verify", [...brief.acceptanceCriteria.map((criterion) => `- [ ] ${criterion}`), ...bullets(brief.tests)]);
+  // Acceptance criteria state observable outcomes; they stay separate from
+  // the Verify section, which holds only the tests/commands to run.
+  section("Acceptance criteria", brief.acceptanceCriteria.map((criterion) => `- [ ] ${criterion}`));
+  section("Verify", bullets(brief.tests));
 
   const footer: string[] = ["", "---", `Created by the Dispatch hosted groomer when it decomposed ${parent.url}.`];
   if (decompositionReason !== null) footer.push(`Decomposition reason: ${decompositionReason}`);

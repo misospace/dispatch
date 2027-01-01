@@ -121,7 +121,9 @@ describe("renderChildIssueBody", () => {
     // Build is always present: empty dependencies render an explicit
     // no-prerequisites line instead of omitting the section.
     expect(body).toContain("## Build\n- No prerequisites or dependencies.");
-    expect(body).toContain("## Verify");
+    // Acceptance criteria render separately; with no tests there is no Verify.
+    expect(body).toContain("## Acceptance criteria");
+    expect(body).not.toContain("## Verify");
   });
 
   it("renders an explicit no-prerequisites Build section when dependencies are empty", () => {
@@ -157,8 +159,10 @@ Search lives in a dedicated admin sub-route.
 ## Build
 - the refund approval queue child
 
-## Verify
+## Acceptance criteria
 - [ ] an admin can search orders by id and see the match
+
+## Verify
 - src/admin/orders-search.test.ts
 
 ---

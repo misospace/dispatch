@@ -485,6 +485,13 @@ describe("shouldEnrichBody", () => {
       // result, however many content words it carries. No action verb
       // (or only a generic object after one) fails closed.
       "Verify: Manual testing is required",
+      "Verify: Manual testing is required before release",
+      "Verify: Manual testing is required before release and deployment",
+      "Verify: Testing is required before release",
+      "Verify: Tests are required before release",
+      "Verify: Manual checks are required before release",
+      "Verify: The page loads before release",
+      "Verify: Manual testing shows no problems before release",
       "Verify: Testing should be done carefully",
       "Verify: Verify manually",
       "Verify: Run the manual tests",
@@ -513,6 +520,18 @@ describe("shouldEnrichBody", () => {
     // A named check with a stated outcome counts, generic wording does not.
     expect(shouldEnrichBody(four.replace("Verify: run the login test.", "Verify: The login test passes."))).toBe(false);
     expect(shouldEnrichBody(four.replace("Verify: run the login test.", "Verify: The tests pass."))).toBe(true);
+    // A declarative expected result (verb + concrete object) still counts;
+    // process prose with extra content words does not.
+    expect(shouldEnrichBody(four.replace("Verify: run the login test.", "Verify: Exporting the current filter downloads a CSV with the visible columns."))).toBe(false);
+    // Past-tense and passive expected results still count.
+    for (const verify of [
+      "Verify: The form saved the entry.",
+      "Verify: The export downloaded a CSV.",
+      "Verify: The session is preserved after reset.",
+      "Verify: The page displayed the login form.",
+    ]) {
+      expect(shouldEnrichBody(four.replace("Verify: run the login test.", verify)), verify).toBe(false);
+    }
   });
 
   it("does not count an inline Acceptance criteria label as the Verify signal, list item or not", () => {
@@ -634,6 +653,21 @@ describe("computeMutationDiff", () => {
       "Expected files: src/auth/login.ts",
       "Build: Preserve the session.",
       "Verify: Manual testing is required",
+    ].join("\n");
+    const proposedBody = "Ask: Fix the redirect.\nExpected files: src/auth/login.ts\nBuild: Preserve the session.\nVerify: Run the login test.";
+    const snap = snapshot({ issue: { ...snapshot().issue, body } });
+    const diff = diffFor(draft({}, { proposedBody }), snap);
+    expect(diff.body).not.toBeNull();
+    expect(diff.body).toContain(proposedBody);
+    expect(diff.bodySkippedReason).toBeNull();
+  });
+
+  it("enriches when the Verify section only says manual testing is required before release", () => {
+    const body = [
+      "Ask: Fix the redirect in src/auth/login.ts.",
+      "Expected files: src/auth/login.ts",
+      "Build: Preserve the session.",
+      "Verify: Manual testing is required before release",
     ].join("\n");
     const proposedBody = "Ask: Fix the redirect.\nExpected files: src/auth/login.ts\nBuild: Preserve the session.\nVerify: Run the login test.";
     const snap = snapshot({ issue: { ...snapshot().issue, body } });

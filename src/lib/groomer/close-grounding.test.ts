@@ -112,7 +112,7 @@ describe("parseAcceptanceCriteria", () => {
     expect(parseAcceptanceCriteria("## Acceptance criteria\n\nIt should just work.")).toEqual([]);
   });
 
-  it("reads checkbox items of a Verify section rendered by renderChildIssueBody, not its test bullets", () => {
+  it("reads acceptance criteria from renderChildIssueBody's separate Acceptance criteria section, not its Verify test bullets", () => {
     const parent: ChildIssueTarget = {
       repoFullName: "acme/storefront",
       number: 260,
@@ -131,6 +131,8 @@ describe("parseAcceptanceCriteria", () => {
       tests: ["src/admin/orders-search.test.ts"],
     };
     const body = renderChildIssueBody({ brief, parent, decompositionReason: null, childKey: "k" });
+    expect(body).toContain("## Acceptance criteria");
+    expect(body).toContain("## Verify\n- src/admin/orders-search.test.ts");
     expect(parseAcceptanceCriteria(body)).toEqual([
       "an admin can search orders by id and see the match",
       "the search returns no results for an unknown id",

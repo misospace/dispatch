@@ -225,6 +225,19 @@ const VERIFY_ACTIONS = new Set([
   "submitting", "enter", "enters", "press", "presses", "type", "types", "inspect", "inspects",
   "observe", "observes", "observing", "expect", "expects", "assert", "asserts", "ensure",
   "ensures", "validate", "validates", "test", "tests", "lint", "build",
+  // Outcome verbs state an expected result only with a concrete object after
+  // them ("downloads a CSV", "keeps the return URL"); alone they are no check.
+  "download", "downloads", "downloading", "downloaded", "show", "shows", "showing", "shown",
+  "display", "displays", "displaying", "displayed", "render", "renders", "rendering", "rendered",
+  "return", "returns", "returning", "returned", "keep", "keeps", "keeping", "kept",
+  "preserve", "preserves", "preserving", "preserved", "accept", "accepts", "accepting", "accepted",
+  "reject", "rejects", "rejecting", "rejected", "land", "lands", "landing", "landed",
+  "load", "loads", "loading", "loaded", "list", "lists", "listing", "listed",
+  "expose", "exposes", "exposing", "exposed", "export", "exports", "exporting", "exported",
+  "save", "saves", "saving", "saved", "update", "updates", "updating", "updated",
+  "create", "creates", "creating", "created", "delete", "deletes", "deleting", "deleted",
+  "remove", "removes", "removing", "removed", "hide", "hides", "hiding", "hidden",
+  "enable", "enables", "enabling", "enabled", "disable", "disables", "disabling", "disabled",
 ]);
 const VERIFY_STOPWORDS = new Set([
   "the", "a", "an", "and", "or", "to", "of", "in", "on", "at", "for", "with", "by", "it", "its",
@@ -251,6 +264,8 @@ const VERIFY_GENERIC_TOKENS = new Set([
   "succeeds", "succeeded", "succeeding",
   // Process words naming no procedure, object, or expected result.
   "manual", "testing", "tested",
+  // Generic outcome nouns: "shows no problems" states no concrete result.
+  "problems", "problem",
 ]);
 
 /** A content word that proves specificity: not a stopword, generic Verify
@@ -301,16 +316,26 @@ function verifyContentIsCheck(content: string): boolean {
     tokens.some((token) => VERIFY_OUTCOME_TOKENS.has(token))
   )
     return true;
-  // Outcome-only prose states a check only with at least two specific
-  // content words ("Exporting the current filter downloads a CSV…");
-  // one specific word is generic process prose ("Manual testing is
-  // required" leaves only `required` once process words are excluded).
-  const contentTokens = tokens.filter((token) => !VERIFY_STOPWORDS.has(token));
-  if (wordCount >= 2 && contentTokens.filter(isSpecificVerifyToken).length >= 2) return true;
-  const firstAction = tokens.findIndex((token) => VERIFY_ACTIONS.has(token));
-  // The action needs a concrete object: "run the login test" states a
-  // check, "run the tests" only names the generic token.
-  return firstAction >= 0 && tokens.slice(firstAction + 1).some(isSpecificVerifyToken);
+  // No count-only branch: two specific content words do not state a check
+  // ("Manual testing is required before release" is process prose, however
+  // many content words it carries). A check is an action whose first
+  // meaningful token is a concrete object: "run the login test" states a
+  // check, "run the tests" only names the generic token, and "loads before
+  // release" names no object at all. Filler (`required`, `before`, …) is
+  // skipped, so a filler word later in the line cannot stand in for one.
+  const VERIFY_FILLER_TOKENS = new Set([
+    "required", "needed", "necessary", "before", "after", "release", "deployment", "deploy",
+    "tomorrow", "today", "later", "now", "then", "whenever", "always", "never", "next", "first", "no",
+  ]);
+  for (let i = 0; i < tokens.length; i++) {
+    if (!VERIFY_ACTIONS.has(tokens[i])) continue;
+    for (let j = i + 1; j < tokens.length; j++) {
+      if (VERIFY_STOPWORDS.has(tokens[j]) || VERIFY_FILLER_TOKENS.has(tokens[j])) continue;
+      if (isSpecificVerifyToken(tokens[j])) return true;
+      break;
+    }
+  }
+  return false;
 }
 
 function hasPopulatedEnrichSection(

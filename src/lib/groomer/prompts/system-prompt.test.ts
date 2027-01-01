@@ -151,7 +151,8 @@ describe("buildGroomerSystemPrompt", () => {
     expect(prompt).toContain("leading with one imperative sentence");
     expect(prompt).toContain("`relevantPaths` as Expected files");
     expect(prompt).toContain("`dependencies` as Build prerequisites");
-    expect(prompt).toContain("`acceptanceCriteria` plus `tests` as Verify checks");
+    expect(prompt).toContain("`acceptanceCriteria` as a separate Acceptance criteria section");
+    expect(prompt).toContain("`tests` as the Verify checks");
   });
 
   it("includes comment rules about @mentions", () => {

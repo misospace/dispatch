@@ -341,8 +341,9 @@ export function parseExpectedFiles(body: string | null | undefined): string[] {
  * The issue's acceptance criteria: the list items (checkboxes or bullets) of
  * its "Acceptance criteria" sections, plus the checkbox items of its
  * "Verify" / "How to verify" / "Verification" sections. A child body renders
- * criteria as checkboxes and tests as plain bullets under `## Verify`, so
- * only checkboxes count there; plain bullets are tests, not criteria. Empty
+ * criteria as checkboxes under its own `## Acceptance criteria` heading and
+ * tests as plain bullets under `## Verify`, so only checkboxes count there;
+ * plain bullets are tests, not criteria. Empty
  * when the issue states none in a form that can be enumerated.
  */
 export function parseAcceptanceCriteria(body: string | null | undefined): string[] {
