@@ -732,7 +732,12 @@ describe("GroomingPlan validation failures", () => {
       expect(section).toContain("- [ ] lint is clean (evidence not confirmed)");
       expect(section).not.toContain("`npm run lint`");
       expect(section).toContain("## Setup");
-      expect(section).toContain("npm ci");
+      // The setup step carries a command but no evidence, so it is
+      // unconfirmed: like a command criterion, its literal command is
+      // withheld rather than published as a runnable instruction.
+      expect(section).not.toContain("npm ci");
+      expect(section).toContain("Install dependencies");
+      expect(section).toContain("(evidence not confirmed)");
       expect(section).toContain("## Verification");
       expect(section).toContain("manual procedure");
       // "needed" carries no status line; not_needed and unknown do.
@@ -775,7 +780,7 @@ describe("GroomingPlan validation failures", () => {
       expect(section).not.toContain("`npm run nonexistent`");
     });
 
-    it("does not claim [found in source] on an unconfirmed step", () => {
+    it("withholds the command and the origin tag on an unconfirmed step", () => {
       const step = {
         kind: "verify" as const,
         text: "Run the suite",
@@ -787,8 +792,15 @@ describe("GroomingPlan validation failures", () => {
       const unconfirmed = formatPlanStep(step, 0, new Set(["package.json"]));
       expect(unconfirmed).toContain("(evidence not confirmed)");
       expect(unconfirmed).not.toContain("[found in source]");
+      expect(unconfirmed).not.toContain("npm run nonexistent");
       const confirmed = formatPlanStep({ ...step, evidence: ["package.json"] }, 0, new Set(["package.json"]));
       expect(confirmed).toContain("[found in source]");
+      expect(confirmed).toContain("npm run nonexistent");
+      // Without any grounding at all, a command-backed step with no evidence
+      // is unconfirmed too: its command stays withheld.
+      const noEvidence = formatPlanStep({ ...step, evidence: [] }, 0);
+      expect(noEvidence).toContain("(evidence not confirmed)");
+      expect(noEvidence).not.toContain("npm run nonexistent");
     });
 
     it("withholds the origin tag on a \"run\" step: citation evidence never claims an execution", () => {

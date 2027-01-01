@@ -305,7 +305,9 @@ export function formatPlanStep(step: PlanStep, index: number, grounding?: StepGr
     ? "(evidence not confirmed)"
     : `(evidence: ${step.evidence!.map((entry) => entry.trim()).filter(Boolean).join(", ")})`;
   let line = `${index + 1}. ${step.text}`;
-  if (step.command) line += ` — ${step.command}${step.cwd ? ` (in ${step.cwd})` : ""}`;
+  // Like a command criterion, an unconfirmed step's literal command is
+  // withheld rather than published as a runnable instruction.
+  if (step.command && !ungrounded) line += ` — ${step.command}${step.cwd ? ` (in ${step.cwd})` : ""}`;
   if (step.manual) line += " — manual procedure";
   if (step.proves) line += ` (proves: ${step.proves})`;
   // An unconfirmed step never claims source-backing: the origin tag would

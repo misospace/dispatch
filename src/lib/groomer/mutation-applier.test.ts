@@ -969,9 +969,11 @@ describe("computeMutationDiff", () => {
       catalog: catalogFor(snap, [{ path: "README.md", ref: HEAD, content: README }]),
     });
     // The README is pinned, but the command appears nowhere in it: the step
-    // must not render as evidence-backed.
+    // must not render as evidence-backed, and its literal command is
+    // withheld rather than published as a runnable instruction.
     expect(diff.body).toContain("(evidence not confirmed)");
     expect(diff.body).not.toContain("[found in source]");
+    expect(diff.body).not.toContain("npm run nonexistent");
   });
 
   it("renders no steps section for a brief without the #1992 fields or for a non-ready plan", () => {
@@ -2281,8 +2283,13 @@ describe("applyGroomingMutations → decomposition", () => {
     expect(refreshed.steps.children?.detail).toContain("1 child body refreshed");
     const childWrites = (second.github.updateTitleAndBody as ReturnType<typeof vi.fn>).mock.calls.filter((call: any[]) => call[1] === 43);
     expect(childWrites).toHaveLength(1);
-    expect(childWrites[0][2].body).toContain("npm ci");
-    expect(childWrites[0][2].body).toContain("npm test -- child-a");
+    // The replanned steps cite no evidence, so they render unconfirmed and
+    // their literal commands are withheld; the step text is what changed.
+    expect(childWrites[0][2].body).toContain("Install dependencies");
+    expect(childWrites[0][2].body).toContain("Run child A tests");
+    expect(childWrites[0][2].body).toContain("(evidence not confirmed)");
+    expect(childWrites[0][2].body).not.toContain("npm ci");
+    expect(childWrites[0][2].body).not.toContain("npm test -- child-a");
 
     const third = distinctChildGitHub();
     for (const [number, body] of second.bodiesByNumber) third.bodiesByNumber.set(number, body);
