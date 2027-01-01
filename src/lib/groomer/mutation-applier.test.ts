@@ -469,6 +469,18 @@ describe("shouldEnrichBody", () => {
       "Verify: check it works",
       "## Verify\nI don't know how to test this",
       "## Verify\nCheck it works.",
+      // A bare `test`/`tests` token is not a check: no specific check or
+      // expected result, only a deferral or generic suite language.
+      "Verify: Tests need to be determined",
+      "Verify: Tests to be determined",
+      "Verify: Run the tests",
+      "Verify: Check the tests",
+      "Verify: Tests pass",
+      "Verify: Tests TBD",
+      "Verify: Tests passed",
+      "Verify: Confirm all tests pass",
+      "Verify: Run tests and check they pass",
+      "## Verify\nTests need to be determined",
     ]) {
       expect(shouldEnrichBody(four.replace("Verify: run the login test.", verify)), verify).toBe(true);
     }
@@ -479,6 +491,7 @@ describe("shouldEnrichBody", () => {
     // Specific checks keep counting.
     expect(shouldEnrichBody(four.replace("Verify: run the login test.", "Verify: Open the header and confirm the icon sits beside the title."))).toBe(false);
     expect(shouldEnrichBody(four.replace("Verify: run the login test.", "Verify: Run `npm test`."))).toBe(false);
+    expect(shouldEnrichBody(four.replace("Verify: run the login test.", "Verify: Run the unit tests."))).toBe(false);
   });
 
   it("does not count an inline Acceptance criteria label as the Verify signal, list item or not", () => {
@@ -570,6 +583,21 @@ describe("computeMutationDiff", () => {
       "Expected files: src/auth/login.ts",
       "Build: Preserve the session.",
       "Verify: I don't know how to test this",
+    ].join("\n");
+    const proposedBody = "Ask: Fix the redirect.\nExpected files: src/auth/login.ts\nBuild: Preserve the session.\nVerify: Run the login test.";
+    const snap = snapshot({ issue: { ...snapshot().issue, body } });
+    const diff = diffFor(draft({}, { proposedBody }), snap);
+    expect(diff.body).not.toBeNull();
+    expect(diff.body).toContain(proposedBody);
+    expect(diff.bodySkippedReason).toBeNull();
+  });
+
+  it("enriches when the Verify section only defers the tests to be determined", () => {
+    const body = [
+      "Ask: Fix the redirect in src/auth/login.ts.",
+      "Expected files: src/auth/login.ts",
+      "Build: Preserve the session.",
+      "Verify: Tests need to be determined",
     ].join("\n");
     const proposedBody = "Ask: Fix the redirect.\nExpected files: src/auth/login.ts\nBuild: Preserve the session.\nVerify: Run the login test.";
     const snap = snapshot({ issue: { ...snapshot().issue, body } });

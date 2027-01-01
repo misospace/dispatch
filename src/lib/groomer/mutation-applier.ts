@@ -212,11 +212,12 @@ function enrichContentIsSubstantive(content: string): boolean {
   return tokens.length > 0 && !tokens.every((token) => ENRICH_PLACEHOLDER_TOKENS.has(token));
 }
 
-// A Verify line states a check only when it is concrete: a test, file or
-// command, a check action with a concrete object, or a stated outcome with
-// enough content words. An admission of ignorance ("I don't know how to
-// test this") or generic prose ("check it works") states no check, however
-// substantive it reads, and must not suppress enrichment.
+// A Verify line states a check only when it is concrete: a named command,
+// file or path, a check action with a concrete object, or a stated outcome
+// with specific content words. A bare `test`/`tests` token states no check
+// ("Tests need to be determined"), nor does an admission of ignorance
+// ("I don't know how to test this") or generic prose ("check it works"),
+// however substantive it reads; none of these may suppress enrichment.
 const VERIFY_ACTIONS = new Set([
   "run", "runs", "running", "execute", "executes", "executing", "check", "checks", "checking",
   "confirm", "confirms", "confirming", "verify", "verifying", "open", "opens", "opening",
@@ -227,16 +228,40 @@ const VERIFY_ACTIONS = new Set([
 ]);
 const VERIFY_STOPWORDS = new Set([
   "the", "a", "an", "and", "or", "to", "of", "in", "on", "at", "for", "with", "by", "it", "its",
+  "they", "them", "their", "we", "our", "you", "your", "he", "she", "his", "her", "him",
   "this", "that", "these", "those", "is", "are", "was", "were", "be", "been", "should", "must",
   "will", "would", "can", "could", "if", "then", "when", "so", "as", "from", "into", "over",
-  "under", "works", "working", "fine", "properly", "correctly", "well", "ok", "okay", "good",
-  "bad", "expected", "result", "results",
+  "under", "all", "any", "some", "works", "working", "fine", "properly", "correctly", "well",
+  "ok", "okay", "good", "bad", "expected", "result", "results",
 ]);
-// Bare "make"/"go" are excluded: they are ordinary verbs, and "make test" /
-// "go test" are already caught by the test token.
+// Bare "make"/"go" are excluded: they are ordinary verbs, so a check naming
+// only them and a test token ("make test") still needs a concrete object.
 const VERIFY_COMMANDS = new Set(["npm", "pnpm", "yarn", "node", "python", "python3", "pytest", "cargo", "docker", "kubectl"]);
 const VERIFY_IGNORANCE =
   /(?:don't know|do not know|didn't know|doesn't know|not sure|no idea|no clue|clueless|no concept|not the slightest|unsure|unclear|unknown how|not known|can't tell|cannot tell|no way to|never tested|not tested|haven'?t tested|have not tested|no checks?|no tests?|figure out how|work out how|still figuring|yet to (?:test|verify|check)|dunno|idk)/;
+// A deferral states no check, however many content words it carries:
+// "Tests need to be determined" names neither a check nor an expected result.
+const VERIFY_DEFERRAL =
+  /(?:need(?:s)?\b[^.]{0,30}\b(?:determined|decided|specified|worked out|figured out)\b|\b(?:to be|will be|are to be|is to be|yet to be|still to be)\s+(?:determined|decided|specified|known)\b|\bnot yet\s+(?:determined|decided|specified|known)\b|\btests?\s+(?:are\s+)?(?:pending|to be determined|yet to be determined)\b|\bverification\s+(?:is\s+)?(?:pending|needed)\b)/;
+// Generic Verify vocabulary: content words, but not specific enough on their
+// own to prove a check ("tests pass", "check the tests").
+const VERIFY_GENERIC_TOKENS = new Set([
+  "test", "tests", "check", "checks", "verify", "verifying", "verification",
+  "passes", "passing", "pass", "fails", "failing", "fail", "passed", "failed",
+  "succeeds", "succeeded", "succeeding",
+]);
+
+/** A content word that proves specificity: not a stopword, generic Verify
+ * vocabulary, placeholder, or check action verb ("confirm all tests pass"
+ * names no specific check). */
+function isSpecificVerifyToken(token: string): boolean {
+  return (
+    !VERIFY_STOPWORDS.has(token) &&
+    !VERIFY_GENERIC_TOKENS.has(token) &&
+    !ENRICH_PLACEHOLDER_TOKENS.has(token) &&
+    !VERIFY_ACTIONS.has(token)
+  );
+}
 
 function verifyContentIsCheck(content: string): boolean {
   const raw = content
@@ -248,20 +273,23 @@ function verifyContentIsCheck(content: string): boolean {
     .trim()
     .replace(/[.!?:;]+$/, "")
     .trim();
-  if (!raw || ENRICH_PLACEHOLDER_PHRASES.has(raw) || VERIFY_IGNORANCE.test(raw)) return false;
+  if (!raw || ENRICH_PLACEHOLDER_PHRASES.has(raw) || VERIFY_IGNORANCE.test(raw) || VERIFY_DEFERRAL.test(raw)) return false;
   const tokens = raw.replace(/[^a-z0-9\s]/g, " ").split(" ").filter(Boolean);
   if (tokens.length === 0 || tokens.every((token) => ENRICH_PLACEHOLDER_TOKENS.has(token))) return false;
   const strongAnchor =
     /`[^`]+`/.test(content) ||
     /\b[\w.-]+\/[\w./-]+\b/.test(content) ||
     /\.(?:test|spec)\.[a-z]+/i.test(content) ||
-    tokens.some((token) => VERIFY_COMMANDS.has(token) || token === "test" || token === "tests");
+    tokens.some((token) => VERIFY_COMMANDS.has(token));
   if (strongAnchor) return true;
+  const contentTokens = tokens.filter((token) => !VERIFY_STOPWORDS.has(token));
   // A concrete outcome ("Exporting the filter downloads a CSV…") states a
-  // check without an action verb; generic prose has too few content words.
-  if (tokens.filter((token) => !VERIFY_STOPWORDS.has(token)).length >= 3) return true;
+  // check without an action verb; generic prose needs a specific word.
+  if (contentTokens.length >= 3 && contentTokens.some(isSpecificVerifyToken)) return true;
   const firstAction = tokens.findIndex((token) => VERIFY_ACTIONS.has(token));
-  return firstAction >= 0 && tokens.slice(firstAction + 1).some((token) => !VERIFY_STOPWORDS.has(token));
+  // The action needs a concrete object: "run the login test" states a
+  // check, "run the tests" only names the generic token.
+  return firstAction >= 0 && tokens.slice(firstAction + 1).some(isSpecificVerifyToken);
 }
 
 function hasPopulatedEnrichSection(
