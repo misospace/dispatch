@@ -110,6 +110,7 @@ describe("buildGroomerSystemPrompt", () => {
     expect(prompt).toContain("outside any Dispatch-managed section");
     expect(prompt).toContain("never count its four parts");
     expect(prompt).toContain("propose a fresh proposedBody for the current human text even when the managed section still looks complete");
+    expect(prompt).toContain("Dispatch then removes any stale managed section itself");
   });
 
   it("does not count acceptance criteria alone as verification", () => {

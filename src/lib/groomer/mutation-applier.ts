@@ -586,27 +586,32 @@ export function computeMutationDiff(input: MutationDiffInput): GroomingMutationD
 
   let body: string | null = null;
   let bodySkippedReason: string | null = null;
-  if (output.proposedBody !== undefined) {
-    const parsed = parseManagedBody(live.body);
-    if (!parsed.ok) {
-      bodySkippedReason = parsed.reason;
-    } else if (!shouldEnrichBody(parsed.human)) {
-      // Gate on the human-authored text only: the managed section was
-      // derived from an earlier version of that text, so counting it would
-      // freeze a stale enrichment in place after a human edit. A proposed
-      // enrichment that matches the managed section still no-ops below.
+  const parsed = parseManagedBody(live.body);
+  if (!parsed.ok) {
+    if (output.proposedBody !== undefined) bodySkippedReason = parsed.reason;
+  } else if (!shouldEnrichBody(parsed.human)) {
+    // Gate on the human-authored text only: the managed section was
+    // derived from an earlier version of that text, so counting it would
+    // freeze a stale enrichment in place after a human edit. When the
+    // human text now carries all four sections, any managed section is
+    // redundant enrichment for a superseded request: drop it (whether or
+    // not the model proposed a replacement) instead of leaving the old
+    // instructions alongside the complete human request.
+    if (parsed.managed !== null) {
+      if (parsed.human !== (live.body ?? "")) body = parsed.human;
+    } else if (output.proposedBody !== undefined) {
       bodySkippedReason = "the body already carries all four implementation-instruction sections";
-    } else {
-      // A marker the model wrote into its enrichment is stripped before it
-      // lands (like the comment's, below): a decomposition marker in
-      // particular would otherwise be parsed as the children step's own
-      // section — an embedded pair would have the model's text between it
-      // replaced, an unpaired one would poison the body into a refusal.
-      const enrichment = neutralizeMentions(output.proposedBody.replace(ANY_GROOMER_MARKER, ""));
-      const rendered = renderManagedBody(parsed, enrichment);
-      if (rendered !== (live.body ?? "")) body = rendered;
-      else bodySkippedReason = "the managed section already holds this content";
     }
+  } else if (output.proposedBody !== undefined) {
+    // A marker the model wrote into its enrichment is stripped before it
+    // lands (like the comment's, below): a decomposition marker in
+    // particular would otherwise be parsed as the children step's own
+    // section — an embedded pair would have the model's text between it
+    // replaced, an unpaired one would poison the body into a refusal.
+    const enrichment = neutralizeMentions(output.proposedBody.replace(ANY_GROOMER_MARKER, ""));
+    const rendered = renderManagedBody(parsed, enrichment);
+    if (rendered !== (live.body ?? "")) body = rendered;
+    else bodySkippedReason = "the managed section already holds this content";
   }
 
   // The model's text never carries a Dispatch marker of its own.

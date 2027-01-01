@@ -543,6 +543,26 @@ describe("computeMutationDiff", () => {
     expect(diff.bodySkippedReason).toBe("the body already carries all four implementation-instruction sections");
   });
 
+  it("removes a stale managed section when the human text becomes complete", () => {
+    const human = [
+      "Ask: Fix the redirect in src/auth/login.ts after a password reset.",
+      "Expected files: src/auth/login.ts",
+      "Build: Preserve the session so the return URL survives.",
+      "Verify: run the login test and confirm the return URL is kept.",
+    ].join("\n");
+    const body = `${human}\n\n${MANAGED_BODY_START}\nAsk: Fix the redirect.\nExpected files: src/old/login.ts\nBuild: Keep the old flow.\nVerify: Run the old test.\n${MANAGED_BODY_END}\n\nA human follow-up.`;
+    const snap = snapshot({ issue: { ...snapshot().issue, body } });
+    for (const mutations of [{ proposedBody: "Notes." }, { proposedBody: null }]) {
+      const diff = diffFor(draft({}, mutations), snap);
+      expect(diff.body).toBe(`${human}\n\nA human follow-up.`);
+      expect(diff.body).not.toContain(MANAGED_BODY_START);
+      expect(diff.body).not.toContain("src/old/login.ts");
+      expect(diff.bodySkippedReason).toBeNull();
+    }
+    const bareSnap = snapshot({ issue: { ...snapshot().issue, body: human } });
+    expect(diffFor(draft({}, { proposedBody: null }), bareSnap).body).toBeNull();
+  });
+
   it("replaces a complete managed section when the human text has changed", () => {
     const body = `Fix the redirect on the new login page.\n\n${MANAGED_BODY_START}\nAsk: Fix the redirect.\nExpected files: src/auth/login.ts\nBuild: Preserve the session.\nVerify: Run the login test.\n${MANAGED_BODY_END}`;
     const proposedBody = "Ask: Fix the redirect on the new login page.\nExpected files: src/auth/login.ts\nBuild: Preserve the session.\nVerify: Run the new login test.";
