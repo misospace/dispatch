@@ -44,6 +44,7 @@ type Row = {
   dispatchedAt: Date | null;
   dispatchedClaimant: string | null;
   dispatchedClaimantSource: string | null;
+  disposedAt: Date | null;
   postDispatchEvidenceKeys: string[];
   agentHandouts: string[];
   handoutAcks: string[];
@@ -90,6 +91,7 @@ function makeRow(overrides: Partial<Row> = {}): Row {
     dispatchedAt: new Date(),
     dispatchedClaimant: null,
     dispatchedClaimantSource: null,
+    disposedAt: null,
     postDispatchEvidenceKeys: ["evidence-1"],
     agentHandouts: ["worker@4"],
     handoutAcks: ["worker@4"],
@@ -264,6 +266,60 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
     expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, claimant: "fix-bot" });
     expect(fake.rows[0].externalWait).toEqual(cooldownWait);
     expect(fenceHistory(fake.history)).toHaveLength(0);
+  });
+
+  describe("legacy unmarked waits (#1980 history provenance)", () => {
+    const waitAt = new Date("2026-12-30T10:00:00.000Z");
+    const unmarkedService = { ...markedCooldownWait };
+    delete (unmarkedService as { ownershipRefusal?: string }).ownershipRefusal;
+    const seedHistory = (fake: ReturnType<typeof makeClient>, note: string, at: string, id: string) => {
+      fake.history.push({ itemId: "pf1", action: "mark", note, at: new Date(at) } as any);
+    };
+
+    it("wakes a legacy wait whose pre-wait claimant-write history proves a refused wait-time pair", async () => {
+      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt })]);
+      seedHistory(fake, '#1695 operator claimant transfer: rebase-bot-2 (provenance "agent-label") -> rebase-bot (provenance "operator").', "2026-12-30T09:00:00.000Z", "h1");
+
+      const result = await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+      expect(result).toMatchObject({ updated: true });
+      expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, claimant: "fix-bot" });
+    });
+
+    it("wakes a legacy wait when the first post-wait claimant write proves the wait-time pair refused", async () => {
+      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt, claimant: "human-alice", claimantSource: "operator" })]);
+      seedHistory(fake, '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> human-alice (provenance "operator").', "2026-12-30T11:00:00.000Z", "h1");
+
+      await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+      expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5 });
+    });
+
+    it("preserves a legacy wait whose wait-time pair was eligible", async () => {
+      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt })]);
+      seedHistory(fake, '#1695 operator claimant transfer: alice (provenance "agent-label") -> fix-bot (provenance "operator").', "2026-12-30T09:00:00.000Z", "h1");
+
+      await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+      expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, externalWait: unmarkedService });
+    });
+
+    it("preserves a legacy wait with no claimant-write history to prove the wait-time pair", async () => {
+      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt })]);
+
+      await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+      expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4 });
+    });
+
+    it("preserves a legacy wait whose only claimant-write note is unrecoverable", async () => {
+      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt })]);
+      seedHistory(fake, "#1695 operator claimant transfer: garbage", "2026-12-30T11:00:00.000Z", "h1");
+
+      await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+      expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4 });
+    });
   });
 
   it("fences a late refusal at the old generation when a QUEUED transfer flips the gate", async () => {

@@ -99,7 +99,11 @@ export async function reactivateDueExternalWaits(client: PrFixQueueClient, now: 
  * `ownershipRefusal` marker `markPrFixItem` stamped at wait time (or the
  * `staleDispatchRefusal` marker, when the earliest claimant write after
  * the dispatch the wait settles overrode the refused dispatch-time
- * pair), and its trigger must be `cooldown_recheck`. A wait recorded while the gate
+ * pair), and its trigger must be `cooldown_recheck`. Legacy waits
+ * written before the stamps existed are recovered by the claimant-write
+ * fence (`handout-ownership.ts`), which reconstructs the wait-time pair
+ * from claimant-write history and presents this helper with the marker
+ * that proof earns — this helper itself still requires the marker. A wait recorded while the gate
  * authorized the claimant pair names a dependency — a parseable
  * `cooldown_recheck` with an upstream ref proves nothing about the
  * mismatch — so it is preserved, as are live-predicate, `service_ready`,

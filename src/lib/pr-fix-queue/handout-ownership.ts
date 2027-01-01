@@ -1,4 +1,5 @@
 import { ownershipAuthorizesHandout, prFixOwnershipEvidence, claimantIsHumanOwned, type PrFixOwnershipEvidence, resolveIngestionClaimant } from "../pr-fix-ownership";
+import { parseStoredExternalWait } from "../pr-fix-external-wait";
 import { normalizePrFixType } from "@/types";
 import { rebaseExecutorAgentNames, rebaseExecutorClaimantExclusion } from "./lane-admission";
 import { type PrFixQueueClient } from "./client";
@@ -351,6 +352,130 @@ export function parseClaimantWriteNote(note: unknown): { previousClaimant: strin
   };
 }
 
+/** The claimant pair a claimant-write audit note established, parsed from
+ * the exact notes `setPrFixClaimant` / `mutatePrFixClaimant` write. A clear
+ * establishes NULL; a claimant invalidation establishes NULL (it clears
+ * only an `agent-label` pair). */
+export function parseClaimantWriteNextPair(note: unknown): { claimant: string | null; claimantSource: string | null } | null {
+  if (typeof note !== "string") return null;
+  const stamp = /^#1569 operator claimant stamp: \(unset\) -> (.+) \(provenance "([^"]*)"\)\./.exec(note);
+  if (stamp) return { claimant: stamp[1], claimantSource: stamp[2] === "none" ? null : stamp[2] };
+  if (/^#1695 claimant invalidated:/.test(note)) return { claimant: null, claimantSource: null };
+  if (/^#1695 operator claimant clear: (.+?) \(provenance "([^"]*)"\) -> \(unset\)\./.test(note)) return { claimant: null, claimantSource: null };
+  const move = /^#1695 operator claimant transfer: (.+?) \(provenance "([^"]*)"\) -> (.+?) \(provenance "([^"]*)"\)\./.exec(note);
+  if (!move) return null;
+  return { claimant: move[3], claimantSource: move[4] !== "none" ? move[4] : null };
+}
+
+/** Whether a history note belongs to the claimant-write family whose
+ * previous/next pairs the parsers above recover exactly. */
+function isClaimantWriteNote(note: unknown): boolean {
+  return typeof note === "string" &&
+    (/^#1569 operator claimant stamp:/.test(note) || /^#1695 operator claimant (?:transfer|clear):/.test(note) || /^#1695 claimant invalidated:/.test(note));
+}
+
+/** Previous pair of a claimant-invalidation note (mirrors settlement.ts). */
+function parseClaimantInvalidationPrevious(note: unknown): { claimant: string | null; claimantSource: string | null } | null {
+  if (typeof note !== "string") return null;
+  const match = /^#1695 claimant invalidated: agent\/(.+) is no longer on the issue's reconciled labels/.exec(note);
+  return match ? { claimant: match[1], claimantSource: "agent-label" } : null;
+}
+
+/**
+ * #1980 legacy recovery: waits written before the `ownershipRefusal` /
+ * `staleDispatchRefusal` stamps existed carry neither marker, so
+ * `wakeCooldownWaitAfterClaimantChange` alone would hold them until
+ * `retryAt` even after a verified transfer. Reconstruct the claimant pair
+ * in effect when the wait was written (`disposedAt`, stamped atomically
+ * with the wait) from the durable claimant-write audit history: the next
+ * pair of the last claimant write at or before that instant, or — when
+ * none precedes it — the previous pair of the first claimant write after
+ * it (no write intervened between the wait and that entry, so its
+ * previous pair was in effect at the wait). Returns the refusal arm when
+ * that pair refused the gate AND the earliest recorded previous pair
+ * refused too (no eligible pair in the recorded history before the
+ * wait), else null. Any unrecoverable claimant-write note, unreadable
+ * history surface, or missing wait instant fails closed.
+ */
+async function legacyWaitTimeRefusal(
+  client: PrFixQueueClient,
+  row: any,
+  exclude?: { previousClaimant: string | null; previousSource: string | null },
+): Promise<PrFixOwnershipRefusal> {
+  if (!client.prFixHistory?.findMany) return null;
+  if (row.disposedAt == null) return null;
+  const waitMs = new Date(row.disposedAt).getTime();
+  if (Number.isNaN(waitMs)) return null;
+  const gateRow = (claimant: string | null, claimantSource: string | null): PrFixOwnershipRow => ({
+    id: row.id, repo: row.repo, pr: row.pr, generation: row.generation, lane: row.lane ?? null,
+    issue: row.issue ?? null, author: row.author ?? null, claimant, claimantSource,
+    fixType: row.attemptType ?? row.type ?? null,
+  });
+  try {
+    const entries = await client.prFixHistory.findMany({
+      where: { itemId: row.id },
+      orderBy: [{ at: "asc" }, { id: "asc" }],
+      take: 200,
+    });
+    if (!Array.isArray(entries)) return null;
+    // The fence runs after the claimant write commits, so that write's own
+    // audit entry is in the history. Its previous pair is the pre-write
+    // pair, not proof of the wait-time pair (the wait may predate several
+    // writes). Exclude exactly one entry matching the write's previous
+    // pair and the row's current (next) pair — the latest such entry,
+    // which is this write; an earlier identical write still witnesses.
+    let excludedIndex = -1;
+    if (exclude) {
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const prev = parseClaimantWriteNote(entries[i]?.note);
+        const next = parseClaimantWriteNextPair(entries[i]?.note);
+        if (prev && next && prev.previousClaimant === exclude.previousClaimant && prev.previousSource === exclude.previousSource &&
+            next.claimant === (row.claimant ?? null) && next.claimantSource === (row.claimantSource ?? null)) {
+          excludedIndex = i;
+          break;
+        }
+      }
+    }
+    let earliestPrevious: { claimant: string | null; claimantSource: string | null } | null = null;
+    let preWaitNext: { claimant: string | null; claimantSource: string | null } | null = null;
+    let postWaitPrevious: { claimant: string | null; claimantSource: string | null } | null = null;
+    for (let index = 0; index < entries.length; index++) {
+      if (index === excludedIndex) continue;
+      const entry = entries[index];
+      const atMs = new Date(entry?.at).getTime();
+      if (Number.isNaN(atMs)) return null;
+      if (!isClaimantWriteNote(entry?.note)) continue;
+      const previousNote = parseClaimantWriteNote(entry.note);
+      const invalidatedNote = previousNote ? null : parseClaimantInvalidationPrevious(entry.note);
+      if (!previousNote && !invalidatedNote) return null;
+      const previousPair = previousNote
+        ? { claimant: previousNote.previousClaimant, claimantSource: previousNote.previousSource }
+        : { claimant: invalidatedNote!.claimant, claimantSource: invalidatedNote!.claimantSource };
+      if (!earliestPrevious) earliestPrevious = previousPair;
+      if (atMs <= waitMs) {
+        const next = parseClaimantWriteNextPair(entry.note);
+        if (!next) return null;
+        preWaitNext = next;
+      } else if (!postWaitPrevious) {
+        postWaitPrevious = previousPair;
+      }
+    }
+    const pair = preWaitNext ?? postWaitPrevious;
+    if (!pair || !earliestPrevious) return null;
+    // Wait-time refusal alone proves nothing: an eligible dispatch whose
+    // pair was later replaced by a refused one records the same wait-time
+    // pair as a mismatch wait. Require the recorded history to show no
+    // eligible pair before the wait either — the earliest previous pair
+    // must refuse too. Anything else fails closed to `retryAt`.
+    const earliestDecision = evaluatePrFixHandoutOwnership(gateRow(earliestPrevious.claimant, earliestPrevious.claimantSource), undefined, undefined, { quiet: true });
+    if (earliestDecision.decision !== "refuse") return null;
+    const decision = evaluatePrFixHandoutOwnership(gateRow(pair.claimant, pair.claimantSource), undefined, undefined, { quiet: true });
+    return decision.decision === "refuse" ? decision.refusal : null;
+  } catch {
+    return null;
+  }
+}
+
 const FENCE_HISTORY_MARKER = "fencing stale refusals from the previous generation";
 const WAKE_HISTORY_MARKER = "waking the cooldown wait";
 
@@ -405,7 +530,12 @@ async function hasPendingFence(client: PrFixQueueClient, row: any): Promise<bool
  * `wakeCooldownWaitAfterClaimantChange`, which requires the wait to carry
  * the `ownershipRefusal` marker stamped at wait time (or the
  * `staleDispatchRefusal` marker for a claimant write that landed after the
- * wait's dispatch) and a `cooldown_recheck` trigger. Forge-checkable kinds additionally require
+ * wait's dispatch) and a `cooldown_recheck` trigger. A legacy wait written
+ * before the stamps existed carries neither: the fence reconstructs its
+ * wait-time claimant pair from the durable claimant-write history
+ * (`legacyWaitTimeRefusal`) and wakes it only when that pair refused the
+ * gate — an eligible wait-time pair, or an unrecoverable history, is
+ * preserved exactly like a marked eligible wait. Forge-checkable kinds additionally require
  * a satisfied live predicate (merged / closed / check_success);
  * `external_service` names no forge-checkable dependency, so the marker
  * plus current eligibility wakes it. The wake is keyed on the marker and
@@ -471,7 +601,18 @@ async function fenceStaleRefusalsAfterClaimantWrite(
       for (let attempt = 0; attempt < 3; attempt++) {
         if (row.status !== "WAITING_EXTERNAL" || row.generation !== baselineGeneration) return;
         if (evaluatePrFixHandoutOwnership(gateRow(row, row.claimant ?? null, row.claimantSource ?? null), undefined, undefined, { quiet: true }).decision !== "eligible") return;
-        if (await wakeCooldownWaitAfterClaimantChange(client, row)) return;
+        // Legacy waits predate the refusal stamps: reconstruct the
+        // wait-time pair from claimant-write history and, when it refused,
+        // present the wake with the marker that proof earns. The wake's
+        // pins still guard the write, so a pin miss never lands on a
+        // pair the proof did not cover.
+        let wakeRow: any = row;
+        const storedWait = parseStoredExternalWait(row.externalWait);
+        if (storedWait && storedWait.trigger.kind === "cooldown_recheck" && !storedWait.ownershipRefusal && !storedWait.staleDispatchRefusal) {
+          const legacyRefusal = await legacyWaitTimeRefusal(client, row, { previousClaimant: input.previousClaimant, previousSource: input.previousSource });
+          if (legacyRefusal) wakeRow = { ...row, externalWait: { ...storedWait, ownershipRefusal: legacyRefusal } };
+        }
+        if (await wakeCooldownWaitAfterClaimantChange(client, wakeRow)) return;
         const fresh = await readRow();
         if (!fresh || fresh.status !== "WAITING_EXTERNAL" || fresh.generation !== baselineGeneration || !sameWaitState(row, fresh)) return;
         if (fresh.claimant === row.claimant && fresh.claimantSource === row.claimantSource) return;
