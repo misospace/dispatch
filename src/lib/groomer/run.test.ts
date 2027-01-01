@@ -2933,10 +2933,10 @@ describe("runHostedGroomer", () => {
 
   // ─── Body enrichment tests ───
 
-  it("does not enrich a substantial body", async () => {
+  it("does not enrich a complete body carrying all four sections", async () => {
     const goodCandidate = {
       ...mockCandidate,
-      body: "This is a detailed issue description that explains the problem clearly with enough context and detail for developers to understand what needs to be done.",
+      body: "Ask: Make the issue description clear enough for developers.\nExpected files: src/auth/login.ts\nBuild: Use the existing session handling.\nVerify: Run the relevant test suite and confirm the change passes.",
     };
     mocks.selectGroomingCandidate.mockResolvedValue(goodCandidate);
     mocks.callGroomerLLM.mockResolvedValue(planDraft({ mutations: { proposedBody: "Enriched body content." } }));
@@ -2945,6 +2945,20 @@ describe("runHostedGroomer", () => {
 
     expect(result!.mutationPlan?.bodyEnriched).toBe(false);
     expect(mocks.updateIssueTitleAndBody).not.toHaveBeenCalled();
+  });
+
+  it("enriches a substantial body that names paths but lacks the four sections", async () => {
+    const candidate = {
+      ...mockCandidate,
+      body: "Fix the redirect in src/auth/login.ts after a password reset. The return URL is dropped when the session expires and the user signs in again.",
+    };
+    mocks.selectGroomingCandidate.mockResolvedValue(candidate);
+    mocks.callGroomerLLM.mockResolvedValue(planDraft({ mutations: { proposedBody: "Enriched body content." } }));
+
+    const result = await runHostedGroomer();
+
+    expect(result!.mutationPlan?.bodyEnriched).toBe(true);
+    expect(mocks.updateIssueTitleAndBody).toHaveBeenCalled();
   });
 
   it("enriches a sparse body", async () => {

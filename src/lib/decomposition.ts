@@ -94,15 +94,22 @@ export function renderChildIssueBody(input: {
   };
   const bullets = (items: readonly string[]): string[] => items.map((item) => `- ${item}`);
 
-  section("Problem", [brief.problem]);
+  section("Ask", [brief.problem]);
   section("Verified current behavior", brief.verifiedCurrentBehavior === null ? [] : [brief.verifiedCurrentBehavior]);
-  section("Current relevant code paths", bullets(brief.relevantPaths));
+  section("Expected files", bullets(brief.relevantPaths));
   section("Settled design decision", brief.designDecision === null ? [] : [brief.designDecision]);
   section("In scope", bullets(brief.inScope));
   section("Out of scope", bullets(brief.outOfScope));
+  // `dependencies` names sibling/external work, not build or setup steps:
+  // render it under its own heading. No Build section is emitted — the brief
+  // carries no setup instructions, and an empty dependency list does not
+  // establish that none are needed — so the child's own grooming pass stays
+  // eligible to enrich it with one.
   section("Dependencies", bullets(brief.dependencies));
+  // Acceptance criteria state observable outcomes; they stay separate from
+  // the Verify section, which holds only the tests/commands to run.
   section("Acceptance criteria", brief.acceptanceCriteria.map((criterion) => `- [ ] ${criterion}`));
-  section("Tests", bullets(brief.tests));
+  section("Verify", bullets(brief.tests));
 
   const footer: string[] = ["", "---", `Created by the Dispatch hosted groomer when it decomposed ${parent.url}.`];
   if (decompositionReason !== null) footer.push(`Decomposition reason: ${decompositionReason}`);
