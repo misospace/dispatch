@@ -481,6 +481,17 @@ describe("shouldEnrichBody", () => {
       "Verify: Confirm all tests pass",
       "Verify: Run tests and check they pass",
       "## Verify\nTests need to be determined",
+      // Generic process prose states no procedure, object, or expected
+      // result, however many content words it carries. No action verb
+      // (or only a generic object after one) fails closed.
+      "Verify: Manual testing is required",
+      "Verify: Testing should be done carefully",
+      "Verify: Verify manually",
+      "Verify: Run the manual tests",
+      "Verify: Check the results",
+      "Verify: npm",
+      "Verify: src/auth/login.ts",
+      "## Verify\nManual testing is required",
     ]) {
       expect(shouldEnrichBody(four.replace("Verify: run the login test.", verify)), verify).toBe(true);
     }
@@ -492,6 +503,16 @@ describe("shouldEnrichBody", () => {
     expect(shouldEnrichBody(four.replace("Verify: run the login test.", "Verify: Open the header and confirm the icon sits beside the title."))).toBe(false);
     expect(shouldEnrichBody(four.replace("Verify: run the login test.", "Verify: Run `npm test`."))).toBe(false);
     expect(shouldEnrichBody(four.replace("Verify: run the login test.", "Verify: Run the unit tests."))).toBe(false);
+    // A bullet is not a word: heading-form lone anchors fail closed too.
+    for (const verify of ["- src/auth/login.ts", "- npm", "- `npm`"]) {
+      expect(
+        shouldEnrichBody(["Ask: Fix the redirect.", "Expected files: src/auth/login.ts", "Build: Preserve the session.", "## Verify", verify].join("\n")),
+        verify,
+      ).toBe(true);
+    }
+    // A named check with a stated outcome counts, generic wording does not.
+    expect(shouldEnrichBody(four.replace("Verify: run the login test.", "Verify: The login test passes."))).toBe(false);
+    expect(shouldEnrichBody(four.replace("Verify: run the login test.", "Verify: The tests pass."))).toBe(true);
   });
 
   it("does not count an inline Acceptance criteria label as the Verify signal, list item or not", () => {
@@ -598,6 +619,21 @@ describe("computeMutationDiff", () => {
       "Expected files: src/auth/login.ts",
       "Build: Preserve the session.",
       "Verify: Tests need to be determined",
+    ].join("\n");
+    const proposedBody = "Ask: Fix the redirect.\nExpected files: src/auth/login.ts\nBuild: Preserve the session.\nVerify: Run the login test.";
+    const snap = snapshot({ issue: { ...snapshot().issue, body } });
+    const diff = diffFor(draft({}, { proposedBody }), snap);
+    expect(diff.body).not.toBeNull();
+    expect(diff.body).toContain(proposedBody);
+    expect(diff.bodySkippedReason).toBeNull();
+  });
+
+  it("enriches when the Verify section only says manual testing is required", () => {
+    const body = [
+      "Ask: Fix the redirect in src/auth/login.ts.",
+      "Expected files: src/auth/login.ts",
+      "Build: Preserve the session.",
+      "Verify: Manual testing is required",
     ].join("\n");
     const proposedBody = "Ask: Fix the redirect.\nExpected files: src/auth/login.ts\nBuild: Preserve the session.\nVerify: Run the login test.";
     const snap = snapshot({ issue: { ...snapshot().issue, body } });

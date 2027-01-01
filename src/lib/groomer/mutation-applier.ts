@@ -249,17 +249,21 @@ const VERIFY_GENERIC_TOKENS = new Set([
   "test", "tests", "check", "checks", "verify", "verifying", "verification",
   "passes", "passing", "pass", "fails", "failing", "fail", "passed", "failed",
   "succeeds", "succeeded", "succeeding",
+  // Process words naming no procedure, object, or expected result.
+  "manual", "testing", "tested",
 ]);
 
 /** A content word that proves specificity: not a stopword, generic Verify
  * vocabulary, placeholder, or check action verb ("confirm all tests pass"
  * names no specific check). */
 function isSpecificVerifyToken(token: string): boolean {
+  // Adverbs (`manually`, `carefully`) qualify a check; they name no object.
   return (
     !VERIFY_STOPWORDS.has(token) &&
     !VERIFY_GENERIC_TOKENS.has(token) &&
     !ENRICH_PLACEHOLDER_TOKENS.has(token) &&
-    !VERIFY_ACTIONS.has(token)
+    !VERIFY_ACTIONS.has(token) &&
+    !token.endsWith("ly")
   );
 }
 
@@ -276,16 +280,33 @@ function verifyContentIsCheck(content: string): boolean {
   if (!raw || ENRICH_PLACEHOLDER_PHRASES.has(raw) || VERIFY_IGNORANCE.test(raw) || VERIFY_DEFERRAL.test(raw)) return false;
   const tokens = raw.replace(/[^a-z0-9\s]/g, " ").split(" ").filter(Boolean);
   if (tokens.length === 0 || tokens.every((token) => ENRICH_PLACEHOLDER_TOKENS.has(token))) return false;
+  // Word count is on `raw` (bullet stripped): a lone command (`npm`) or
+  // path names no check or expected result, and a bullet is not a word.
+  const wordCount = raw.split(/\s+/).filter(Boolean).length;
   const strongAnchor =
-    /`[^`]+`/.test(content) ||
-    /\b[\w.-]+\/[\w./-]+\b/.test(content) ||
-    /\.(?:test|spec)\.[a-z]+/i.test(content) ||
-    tokens.some((token) => VERIFY_COMMANDS.has(token));
+    wordCount >= 2 &&
+    (/`[^`]+`/.test(content) ||
+      /\b[\w.-]+\/[\w./-]+\b/.test(content) ||
+      /\.(?:test|spec)\.[a-z]+/i.test(content) ||
+      tokens.some((token) => VERIFY_COMMANDS.has(token)));
   if (strongAnchor) return true;
+  // A named check with a stated outcome ("The login test passes") is a
+  // check even with only one specific word; generic pass/fail wording
+  // alone ("the tests pass") names no check.
+  const VERIFY_OUTCOME_TOKENS = new Set(["passes", "passing", "pass", "passed", "fails", "failing", "fail", "failed", "succeeds", "succeeded"]);
+  if (
+    wordCount >= 2 &&
+    tokens.some((token) => isSpecificVerifyToken(token)) &&
+    tokens.some((token) => token === "test" || token === "tests") &&
+    tokens.some((token) => VERIFY_OUTCOME_TOKENS.has(token))
+  )
+    return true;
+  // Outcome-only prose states a check only with at least two specific
+  // content words ("Exporting the current filter downloads a CSV…");
+  // one specific word is generic process prose ("Manual testing is
+  // required" leaves only `required` once process words are excluded).
   const contentTokens = tokens.filter((token) => !VERIFY_STOPWORDS.has(token));
-  // A concrete outcome ("Exporting the filter downloads a CSV…") states a
-  // check without an action verb; generic prose needs a specific word.
-  if (contentTokens.length >= 3 && contentTokens.some(isSpecificVerifyToken)) return true;
+  if (wordCount >= 2 && contentTokens.filter(isSpecificVerifyToken).length >= 2) return true;
   const firstAction = tokens.findIndex((token) => VERIFY_ACTIONS.has(token));
   // The action needs a concrete object: "run the login test" states a
   // check, "run the tests" only names the generic token.
