@@ -281,8 +281,10 @@ function isGroundingIndex(grounding: StepGrounding): grounding is StepGroundingI
  * not confirmed against it. A Set keeps the legacy path-matching behavior
  * (back-compat); a StepGroundingIndex requires every cited entry to be
  * confirmed against pinned repository content and, for a command-backed
- * step, the command to be supported by a cited source. Rendering is advisory; readiness
- * gates verify steps on it when a grounding index is supplied.
+ * step, the command to be supported by a cited source. Rendering is advisory;
+ * readiness gates every command-backed step (setup and verify alike) on it
+ * when a grounding index is supplied, so a ready brief never publishes a
+ * step whose command the renderer would withhold.
  */
 export function isUngroundedStep(step: PlanStep, grounding?: StepGrounding): boolean {
   const entries = (step.evidence ?? []).filter((entry) => typeof entry === "string" && entry.trim().length > 0);
@@ -1076,8 +1078,8 @@ function stepReadinessReasons(
       const entries = (step.evidence ?? []).filter((entry) => typeof entry === "string" && entry.trim().length > 0);
       if (!entries.every((entry) => stepEvidenceConfirmed(grounding, entry))) {
         reasons.push(`${at}.evidence: every cited evidence entry must be confirmed against pinned content`);
-      } else if (step.kind === "verify" && isUngroundedStep(step, grounding)) {
-        reasons.push(`${at}.evidence: a verify step must be grounded against pinned content (every cited identifier confirmed and its command supported)`);
+      } else if (isUngroundedStep(step, grounding)) {
+        reasons.push(`${at}.evidence: a ${step.kind} step must be grounded against pinned content (every cited identifier confirmed and its command supported)`);
       }
     }
     if (step.kind === "verify") reasons.push(...verifyStepReasons(step, at));

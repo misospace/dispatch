@@ -2259,7 +2259,7 @@ describe("applyGroomingMutations → decomposition", () => {
                 ...b,
                 setupStatus: "needed" as const,
                 steps: [
-                  { kind: "setup" as const, text: "Install dependencies", command: "npm ci", origin: "found" as const, evidence: ["repo:src/auth/login.ts"] },
+                  { kind: "setup" as const, text: "Install dependencies", manual: true, proves: "dependencies are installed", evidence: ["repo:src/auth/login.ts"] },
                   { kind: "verify" as const, text: "Run child A tests", manual: true, proves: "Child A works", evidence: ["repo:src/auth/login.ts"] },
                 ],
               }
@@ -2282,14 +2282,8 @@ describe("applyGroomingMutations → decomposition", () => {
     expect(refreshed.steps.children?.detail).toContain("1 child body refreshed");
     const childWrites = (second.github.updateTitleAndBody as ReturnType<typeof vi.fn>).mock.calls.filter((call: any[]) => call[1] === 43);
     expect(childWrites).toHaveLength(1);
-    // The replanned setup step cites confirmed evidence but its command is
-    // not grounded in it, so it renders unconfirmed and its literal command
-    // is withheld; the step text is what changed.
     expect(childWrites[0][2].body).toContain("Install dependencies");
     expect(childWrites[0][2].body).toContain("Run child A tests");
-    expect(childWrites[0][2].body).toContain("(evidence not confirmed)");
-    expect(childWrites[0][2].body).not.toContain("npm ci");
-    expect(childWrites[0][2].body).not.toContain("npm test -- child-a");
 
     const third = distinctChildGitHub();
     for (const [number, body] of second.bodiesByNumber) third.bodiesByNumber.set(number, body);
@@ -2342,6 +2336,97 @@ describe("applyGroomingMutations → decomposition", () => {
     // The claim keeps its old hash, so a later retry re-evaluates the refresh.
     const claim = [...store.children.values()].find((row) => row.childNumber === 43);
     expect(claim?.bodyHash).not.toBeNull();
+  });
+
+  it("refuses the refresh when the live body changes between the first read and the pre-write re-read", async () => {
+    const store = memoryStore();
+    const first = distinctChildGitHub();
+    await applyGroomingMutations(applyInput(diffFor(decomposeDraft())), first.github, store);
+    const claimBefore = [...store.children.values()].find((row) => row.childNumber === 43);
+    const oldBody = first.bodiesByNumber.get(43)!;
+
+    const base = decomposeDraft();
+    const replan: GroomingPlanDraft = {
+      ...base,
+      decomposition: {
+        ...base.decomposition,
+        childBriefs: base.decomposition.childBriefs.map((b, i) =>
+          i === 0
+            ? {
+                ...b,
+                steps: [{ kind: "verify" as const, text: "Run child A tests", manual: true, proves: "Child A works", evidence: ["repo:src/auth/login.ts"] }],
+              }
+            : b,
+        ),
+      },
+    };
+    // A human edit lands after the applier's first read but before its
+    // pre-write re-read: the guard sees the change and refuses to write.
+    let reads = 0;
+    const second = distinctChildGitHub({
+      fetchIssueBody: vi.fn(async (_r, n) => {
+        if (n !== 43) return null;
+        reads += 1;
+        return reads === 1 ? oldBody : "human edit landed mid-refresh";
+      }),
+    });
+    for (const [number, body] of first.bodiesByNumber) second.bodiesByNumber.set(number, body);
+    const result = await applyGroomingMutations(
+      applyInput(diffFor(replan), { applicationKey: "b".repeat(64), groomingRunId: "run-2" }),
+      second.github,
+      store,
+    );
+    expect(result.outcome).toBe("applied");
+    const childWrites = (second.github.updateTitleAndBody as ReturnType<typeof vi.fn>).mock.calls.filter((call: any[]) => call[1] === 43);
+    expect(childWrites).toHaveLength(0);
+    expect(result.steps.children?.detail).toContain("1 child body refresh refused");
+    const claimAfter = [...store.children.values()].find((row) => row.childNumber === 43);
+    expect(claimAfter?.bodyHash).toBe(claimBefore?.bodyHash);
+  });
+
+  it("does not record a new hash when another write lands on top of the applier's refresh write", async () => {
+    const store = memoryStore();
+    const first = distinctChildGitHub();
+    await applyGroomingMutations(applyInput(diffFor(decomposeDraft())), first.github, store);
+    const claimBefore = [...store.children.values()].find((row) => row.childNumber === 43);
+
+    const base = decomposeDraft();
+    const replan: GroomingPlanDraft = {
+      ...base,
+      decomposition: {
+        ...base.decomposition,
+        childBriefs: base.decomposition.childBriefs.map((b, i) =>
+          i === 0
+            ? {
+                ...b,
+                steps: [{ kind: "verify" as const, text: "Run child A tests", manual: true, proves: "Child A works", evidence: ["repo:src/auth/login.ts"] }],
+              }
+            : b,
+        ),
+      },
+    };
+    const second = distinctChildGitHub();
+    for (const [number, body] of first.bodiesByNumber) second.bodiesByNumber.set(number, body);
+    // The applier's PATCH lands, then a concurrent human edit lands on top:
+    // the post-write verification sees a body that is not the applier's, so
+    // the refresh is refused and the new hash is not recorded (fail closed).
+    const defaultUpdate = second.github.updateTitleAndBody;
+    second.github.updateTitleAndBody = vi.fn(async (r, n, fields) => {
+      await defaultUpdate(r, n, fields);
+      if (n === 43 && typeof fields.body === "string") second.bodiesByNumber.set(43, "human edit after our write");
+    });
+    const result = await applyGroomingMutations(
+      applyInput(diffFor(replan), { applicationKey: "b".repeat(64), groomingRunId: "run-2" }),
+      second.github,
+      store,
+    );
+    expect(result.outcome).toBe("applied");
+    const childWrites = (second.github.updateTitleAndBody as ReturnType<typeof vi.fn>).mock.calls.filter((call: any[]) => call[1] === 43);
+    expect(childWrites).toHaveLength(1);
+    expect(result.steps.children?.detail).toContain("1 child body refresh refused");
+    expect(result.steps.children?.detail).not.toContain("child body refreshed");
+    const claimAfter = [...store.children.values()].find((row) => row.childNumber === 43);
+    expect(claimAfter?.bodyHash).toBe(claimBefore?.bodyHash);
   });
 
   it("fails the children step, before decomposition state or umbrella, when the live body read throws", async () => {

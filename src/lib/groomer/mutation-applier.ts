@@ -1843,7 +1843,10 @@ export async function applyGroomingMutations(
               // proven — means the live body is not ours to overwrite. A
               // thrown read fails the step before any decomposition state or
               // umbrella lands (retryable); a readable null body is not
-              // proven ours, so it refuses like a human edit.
+              // proven ours, so it refuses like a human edit. The write is
+              // bracketed by a re-read before it and a verification after
+              // it, so a body changed at any observed point refuses and an
+              // unverified write never records a new hash.
               const liveBody = await github.fetchIssueBody(repoFullName, existing.childNumber);
               if (liveBody === rendered) {
                 // Already current (a legacy claim whose body was never
@@ -1854,9 +1857,30 @@ export async function applyGroomingMutations(
                 liveBody !== null &&
                 childBodyHash(liveBody) === existing.bodyHash
               ) {
-                await github.updateTitleAndBody(repoFullName, existing.childNumber, { body: rendered });
-                await store.saveChild(childKey, { bodyHash: hash });
-                refreshed += 1;
+                // The GitHub issues API offers no conditional update, so the
+                // guard re-reads immediately before the write: a body changed
+                // since the first read refuses instead of being overwritten.
+                // The remaining window is the PATCH call itself, which no
+                // client-side check can close.
+                const liveBeforeWrite = await github.fetchIssueBody(repoFullName, existing.childNumber);
+                if (liveBeforeWrite !== liveBody) {
+                  refused += 1;
+                } else {
+                  await github.updateTitleAndBody(repoFullName, existing.childNumber, { body: rendered });
+                  // Verify the write landed as written: a body that differs
+                  // afterwards was changed by someone else since our write,
+                  // so the new hash is not proven to be the applier's last
+                  // write and is not recorded (fail closed; a later run
+                  // re-checks and refuses or heals). A thrown read fails the
+                  // step retryably, like the first read.
+                  const liveAfterWrite = await github.fetchIssueBody(repoFullName, existing.childNumber);
+                  if (liveAfterWrite === rendered) {
+                    await store.saveChild(childKey, { bodyHash: hash });
+                    refreshed += 1;
+                  } else {
+                    refused += 1;
+                  }
+                }
               } else {
                 refused += 1;
               }

@@ -81,7 +81,7 @@ const catalog = (overrides: Partial<GroomingEvidenceSnapshot> = {}): EvidenceCat
   return buildEvidenceCatalog(
     snapWithPackageJson,
     collectPinnedReadContent(snap.headSha, [
-      { path: "package.json", ref: snap.headSha, content: '{"scripts": {"test": "vitest run"}}', startLine: 1, endLine: 1 },
+      { path: "package.json", ref: snap.headSha, content: '{"scripts": {"test": "vitest run", "setup": "npm ci"}}', startLine: 1, endLine: 1 },
     ]),
   );
 };
@@ -130,7 +130,7 @@ function readyDraft(): GroomingPlanDraft {
       tests: ["src/auth/login.test.ts: reset then login"],
       setupStatus: "needed",
       steps: [
-        { kind: "setup", text: "Install dependencies", command: "npm ci", cwd: ".", origin: "found", evidence: ["package.json:scripts.test"] },
+        { kind: "setup", text: "Install dependencies", command: "npm run setup", cwd: ".", origin: "found", evidence: ["package.json:scripts.setup"] },
         { kind: "verify", text: "Run login tests", command: "npm test -- login", cwd: ".", origin: "found", proves: "a reset-then-login lands on the return URL", evidence: ["package.json:scripts.test"] },
       ],
     },
@@ -618,7 +618,7 @@ describe("GroomingPlan validation failures", () => {
       tests: ["src/admin/orders-search.test.ts"],
       setupStatus: "needed" as const,
       steps: [
-        { kind: "setup" as const, text: "Install dependencies", command: "npm ci", cwd: ".", origin: "found" as const, evidence: ["package.json:scripts.test"] },
+        { kind: "setup" as const, text: "Install dependencies", command: "npm run setup", cwd: ".", origin: "found" as const, evidence: ["package.json:scripts.setup"] },
         { kind: "verify" as const, text: "Run order search tests", command: "npm test -- orders-search", cwd: ".", origin: "found" as const, proves: "an admin can search orders by id", evidence: ["package.json:scripts.test"] },
       ],
     };
@@ -674,7 +674,7 @@ describe("GroomingPlan validation failures", () => {
 
   describe("setup/verify steps (#1992)", () => {
     const steps = [
-      { kind: "setup" as const, text: "Install dependencies", command: "npm ci", cwd: ".", origin: "found" as const, evidence: ["package.json:scripts.test"] },
+      { kind: "setup" as const, text: "Install dependencies", command: "npm run setup", cwd: ".", origin: "found" as const, evidence: ["package.json:scripts.setup"] },
       { kind: "setup" as const, text: "Copy .env.example to .env", manual: true, proves: "the environment is configured from the example file", evidence: ["repo:src/auth/login.ts"] },
       { kind: "verify" as const, text: "Run login tests", command: "npm test -- login", cwd: ".", origin: "found" as const, proves: "a reset-then-login lands on the return URL", evidence: ["package.json:scripts.test"] },
     ];
@@ -686,7 +686,7 @@ describe("GroomingPlan validation failures", () => {
       const plan = validPlan(draft({ implementationBrief: { steps } }));
       expect(plan.implementationBrief?.steps).toEqual(steps);
       expect(plan.readiness.ready).toBe(true);
-      expect(formatPlanStep(steps[0], 0)).toContain("npm ci (in .)");
+      expect(formatPlanStep(steps[0], 0)).toContain("npm run setup (in .)");
       expect(formatPlanStep(steps[0], 0)).toContain("[found in source]");
       expect(formatPlanStep(steps[2], 2)).toContain("(proves: a reset-then-login lands on the return URL)");
     });
@@ -712,12 +712,12 @@ describe("GroomingPlan validation failures", () => {
       expect(setupVerificationSections(ungrounded)).toEqual([
         { heading: "Verification", lines: ["1. Run login tests — manual procedure (proves: the redirect honours the saved return URL) (evidence not confirmed)"] },
       ]);
-      expect(formatPlanStep(steps[0], 0)).toContain("(evidence: package.json:scripts.test)");
+      expect(formatPlanStep(steps[0], 0)).toContain("(evidence: package.json:scripts.setup)");
     });
 
     it("rejects a ready verify step whose command is not grounded in its pinned citation", () => {
       const invented = [
-        { kind: "setup" as const, text: "Install dependencies", command: "npm ci", cwd: ".", origin: "found" as const, evidence: ["package.json:scripts.test"] },
+        { kind: "setup" as const, text: "Install dependencies", command: "npm run setup", cwd: ".", origin: "found" as const, evidence: ["package.json:scripts.setup"] },
         { kind: "verify" as const, text: "Run invented tests", command: "npm run nonexistent", cwd: ".", origin: "found" as const, proves: "the redirect honours the saved return URL", evidence: ["package.json:scripts.test"] },
       ];
       expectInvalid(draft({ implementationBrief: { steps: invented } }), "implementationBrief.steps[1].evidence: a verify step must be grounded");
@@ -769,14 +769,20 @@ describe("GroomingPlan validation failures", () => {
       );
     });
 
-    it("rejects a ready setup step citing unconfirmed evidence, but not npm ci with confirmed evidence", () => {
-      const setup = (evidence: string[]) => [
-        { kind: "setup" as const, text: "Install dependencies", command: "npm ci", cwd: ".", origin: "found" as const, evidence },
+    it("rejects a ready setup step citing unconfirmed evidence, and an ungrounded setup command even with confirmed evidence", () => {
+      const setup = (evidence: string[], command = "npm ci") => [
+        { kind: "setup" as const, text: "Install dependencies", command, cwd: ".", origin: "found" as const, evidence },
         { kind: "verify" as const, text: "Run login tests", command: "npm test -- login", cwd: ".", origin: "found" as const, proves: "a reset-then-login lands on the return URL", evidence: ["package.json:scripts.test"] },
       ];
       expectInvalid(draft({ implementationBrief: { steps: setup(["repo:does-not-exist"]) } }), "implementationBrief.steps[0].evidence: every cited evidence entry must be confirmed");
       expectInvalid(draft({ implementationBrief: { steps: setup(["package.json:scripts.missing"]) } }), "implementationBrief.steps[0].evidence: every cited evidence entry must be confirmed");
-      expect(validPlan(draft({ implementationBrief: { steps: setup(["package.json:scripts.test"]) } })).readiness.ready).toBe(true);
+      // A confirmed citation that does not support the command no longer
+      // satisfies readiness: `npm ci` is a runner builtin, never a script
+      // invocation, so `package.json:scripts.test` cannot ground it — the
+      // renderer would withhold the command from a brief marked ready.
+      expectInvalid(draft({ implementationBrief: { steps: setup(["package.json:scripts.test"]) } }), "implementationBrief.steps[0].evidence: a setup step must be grounded");
+      // A setup command a cited script actually invokes stays ready.
+      expect(validPlan(draft({ implementationBrief: { steps: setup(["package.json:scripts.setup"], "npm run setup") } })).readiness.ready).toBe(true);
     });
 
     it("renders the implementation steps section with criteria, status line and steps", () => {
