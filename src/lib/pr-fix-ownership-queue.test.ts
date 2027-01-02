@@ -845,6 +845,16 @@ describe("backfillPrFixClaimant (#1569)", () => {
     expect(parseClaimantWriteNextPair(client.history[0].note)).toEqual({ claimant: "courier-x", claimantSource: "agent-label" });
   });
 
+  it("writes on a tx client without $transaction (in-transaction hand-out call)", async () => {
+    const row = makeQueueRow({ claimant: null });
+    const client = makeClient(row, { issueRow: { id: "iss-1", labels: ["agent/courier-x"] } });
+    delete (client as any).$transaction;
+    const result = await backfillPrFixClaimant(client, { id: "item-1", repo: "org/repo", issue: 7, author: "bot", claimant: null });
+    expect(result).toEqual({ claimant: "courier-x", claimantSource: "agent-label" });
+    expect(client.row.claimant).toBe("courier-x");
+    expect(client.history).toHaveLength(1);
+  });
+
   it("a recorded claimant short-circuits: no facts read, no write", async () => {
     const row = makeQueueRow({ claimant: "original-owner", claimantSource: "agent-label" });
     const client = makeClient(row, { issueThrows: true });

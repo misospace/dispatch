@@ -286,8 +286,11 @@ export async function backfillPrFixClaimant(
     // The audit entry is written in the same transaction as the claimant
     // change: an unaudited backfill would be invisible to every
     // history-based proof (the legacy-wait fence included), so a
-    // claimant set here must never land without its witness.
-    const { count } = await client.$transaction(async (tx) => {
+    // claimant set here must never land without its witness. A caller
+    // already inside a transaction passes a tx client, which has no
+    // `$transaction` of its own — write on it directly so the outer
+    // transaction still groups the two writes atomically.
+    const writeBackfill = async (tx: PrFixQueueClient) => {
       const result = await tx.prFixQueueItem.updateMany({
         where: { id: row.id, claimant: null },
         data: { claimant: resolution.claimant, claimantSource: resolution.source },
@@ -302,7 +305,8 @@ export async function backfillPrFixClaimant(
         });
       }
       return result;
-    });
+    };
+    const { count } = typeof client.$transaction === "function" ? await client.$transaction(writeBackfill) : await writeBackfill(client);
     if (count === 1) {
       console.info(`[pr-fix-queue] backfilled PR-fix claimant ${resolution.claimant} via ${resolution.source} (${row.repo} ${row.id}) (#1569)`);
       return { claimant: resolution.claimant, claimantSource: resolution.source };
