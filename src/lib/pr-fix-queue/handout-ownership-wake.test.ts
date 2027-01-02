@@ -336,6 +336,68 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
 
       expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, externalWait: unmarkedService });
     });
+
+    it("preserves a legacy wait when an eligible dispatch window sits beyond the first 200 history entries", async () => {
+      // An old, busy row: exactly 200 entries precede the decisive claimant
+      // writes, so a bounded scan of the oldest entries sees only the
+      // refused pair from c1 and would wrongly wake a genuine cooldown from
+      // the eligible window (fix-bot, 08:30-08:45). The complete scan must
+      // see a1/b1 and fail the proof closed.
+      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt, claimant: "rebase-bot-2", claimantSource: "agent-label" })]);
+      for (let i = 0; i < 150; i++) seedHistory(fake, `filler ${i}`, new Date(Date.UTC(2026, 11, 30, 0, i)).toISOString(), `f${i}`);
+      seedHistory(fake, '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> rebase-bot-2 (provenance "agent-label").', "2026-12-30T03:00:00.000Z", "c1");
+      for (let i = 0; i < 49; i++) seedHistory(fake, `filler-b ${i}`, new Date(Date.UTC(2026, 11, 30, 3, i + 1)).toISOString(), `g${i}`);
+      seedHistory(fake, '#1695 operator claimant transfer: rebase-bot-2 (provenance "agent-label") -> fix-bot (provenance "operator").', "2026-12-30T08:30:00.000Z", "a1");
+      seedHistory(fake, '#1695 operator claimant transfer: fix-bot (provenance "operator") -> rebase-bot-2 (provenance "agent-label").', "2026-12-30T08:45:00.000Z", "b1");
+
+      await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+      expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, externalWait: unmarkedService });
+    });
+
+    it("wakes a legacy wait when every pair beyond the first 200 history entries also refuses", async () => {
+      // Same old, busy row shape, but the claimant writes past entry 200
+      // never put an eligible pair in effect: the complete proof still
+      // earns the wake instead of over-preserving the wait.
+      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt, claimant: "rebase-bot-2", claimantSource: "agent-label" })]);
+      for (let i = 0; i < 150; i++) seedHistory(fake, `filler ${i}`, new Date(Date.UTC(2026, 11, 30, 0, i)).toISOString(), `f${i}`);
+      seedHistory(fake, '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> rebase-bot-2 (provenance "agent-label").', "2026-12-30T03:00:00.000Z", "c1");
+      for (let i = 0; i < 49; i++) seedHistory(fake, `filler-b ${i}`, new Date(Date.UTC(2026, 11, 30, 3, i + 1)).toISOString(), `g${i}`);
+      seedHistory(fake, '#1695 operator claimant transfer: rebase-bot-2 (provenance "agent-label") -> rebase-bot (provenance "agent-label").', "2026-12-30T08:30:00.000Z", "a1");
+      seedHistory(fake, '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> rebase-bot-2 (provenance "agent-label").', "2026-12-30T08:45:00.000Z", "b1");
+
+      await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+      expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, claimant: "fix-bot" });
+    });
+
+    it("wakes a legacy wait when the first post-wait claimant write sits beyond the first 200 history entries", async () => {
+      // The wait-time pair is proven by the first post-wait claimant write
+      // (p1), but 250 later entries push it past a bounded oldest-first
+      // scan: the complete scan still recovers the stranded wait.
+      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt, claimant: "human-alice", claimantSource: "operator" })]);
+      for (let i = 0; i < 250; i++) seedHistory(fake, `filler ${i}`, new Date(Date.UTC(2026, 11, 30, 11, i)).toISOString(), `f${i}`);
+      seedHistory(fake, '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> human-alice (provenance "operator").', "2026-12-30T16:00:00.000Z", "p1");
+
+      await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+      expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, claimant: "fix-bot" });
+    });
+
+    it("preserves a legacy wait when an unrecoverable claimant-write note sits beyond the first 200 history entries", async () => {
+      // A malformed claimant-write note past entry 200 is inside the
+      // complete scan and fails the proof closed; a bounded oldest-first
+      // scan would miss it and wake on the refused pairs recorded before it.
+      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt, claimant: "rebase-bot-2", claimantSource: "agent-label" })]);
+      for (let i = 0; i < 150; i++) seedHistory(fake, `filler ${i}`, new Date(Date.UTC(2026, 11, 30, 0, i)).toISOString(), `f${i}`);
+      seedHistory(fake, '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> rebase-bot-2 (provenance "agent-label").', "2026-12-30T03:00:00.000Z", "c1");
+      for (let i = 0; i < 49; i++) seedHistory(fake, `filler-b ${i}`, new Date(Date.UTC(2026, 11, 30, 3, i + 1)).toISOString(), `g${i}`);
+      seedHistory(fake, "#1695 operator claimant transfer: garbage", "2026-12-30T08:30:00.000Z", "a1");
+
+      await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+      expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, externalWait: unmarkedService });
+    });
   });
 
   it("fences a late refusal at the old generation when a QUEUED transfer flips the gate", async () => {

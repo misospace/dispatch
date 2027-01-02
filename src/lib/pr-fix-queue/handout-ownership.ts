@@ -414,10 +414,15 @@ async function legacyWaitTimeRefusal(
     fixType: row.attemptType ?? row.type ?? null,
   });
   try {
+    // The proof needs EVERY claimant pair the history puts in effect at or
+    // before the wait: a bound can cut off an eligible dispatch window on
+    // an old, busy row and wrongly wake a genuine cooldown, or push the
+    // first post-wait write past the scan and strand a real recovery. The
+    // read is therefore unbounded — a single item's history, as in
+    // evidence.ts — and any unrecoverable entry fails closed.
     const entries = await client.prFixHistory.findMany({
       where: { itemId: row.id },
       orderBy: [{ at: "asc" }, { id: "asc" }],
-      take: 200,
     });
     if (!Array.isArray(entries)) return null;
     // The fence runs after the claimant write commits, so that write's own
