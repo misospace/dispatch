@@ -252,14 +252,16 @@ the other stage on its own.
 If discovery is unavailable or incomplete, the run keeps its existing budgets
 and continues. This covers a non-2xx response, a network error, a timeout,
 malformed JSON, and a row with no usable cap. Discovery does not fail the run.
-One exception applies. When discovery cannot resolve the exploration stage
-window for a different exploration model, and no declared cap exists for that
-stage, the run defers with a warning and retries discovery on the next run.
-When the exploration tool loop is disabled, no exploration request is sent, so
-the run proceeds without the exploration stage. A discovery warning names only
-the host/path and the status or error name. A deferral warning names the
-exploration model and the setting that resolves it. With discovery off,
-behavior is unchanged.
+One exception applies to each split stage. When discovery cannot resolve a
+stage window for a different model, and no declared cap exists for that stage,
+the run defers with a warning and retries discovery on the next run. An
+unresolved plan window defers regardless of the tool loop; the plan diagnostic
+names the plan model and `DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS`. When the
+exploration tool loop is disabled, no exploration request is sent, so an
+unresolved exploration window alone does not defer the run. A discovery
+warning names only the host/path and the status or error name. A deferral
+warning names the unresolved stage's model and the setting that resolves it.
+With discovery off, behavior is unchanged.
 
 ## Per-stage reasoning effort (#1972)
 

@@ -4,6 +4,7 @@ import {
   discoverModelLimits,
   explorationWindowUnresolved,
   parseModelLimitsPayload,
+  planningWindowUnresolved,
   type DiscoveredModelLimits,
 } from "./model-discovery";
 import { getHostedGroomerConfig, type HostedGroomerConfig } from "./config";
@@ -416,6 +417,56 @@ describe("explorationWindowUnresolved (#1998)", () => {
     expect(next.exploreWindow.tokens).toBe(8192);
     expect(next.exploreWindow.declaredBy).toBe("DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS");
     expect(explorationWindowUnresolved(next)).toBe(false);
+  });
+});
+
+describe("planningWindowUnresolved", () => {
+  it("is true for a discovery-on split with an undeclared plan window", () => {
+    expect(planningWindowUnresolved(baseConfig())).toBe(true);
+  });
+
+  it("is false when discovery is off", () => {
+    expect(planningWindowUnresolved(baseConfig({ modelLimitDiscovery: { enabled: false, timeoutMs: 5000 } }))).toBe(false);
+  });
+
+  it("is false when both stages use the same model", () => {
+    expect(planningWindowUnresolved(baseConfig({ exploreModel: "plan-model" }))).toBe(false);
+  });
+
+  it("is false when the plan window is explicitly declared", () => {
+    expect(
+      planningWindowUnresolved(
+        baseConfig({
+          planWindow: resolveStageWindow({
+            tokens: 8192,
+            declaredBy: "DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS",
+            legacyContextBytes: 8192,
+            legacyFindingsBytes: MAX_FINDINGS_BYTES,
+            contextShare: PLAN_CONTEXT_SHARE,
+            findingsShare: PLAN_FINDINGS_SHARE,
+          }),
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  it("stays true when discovery only declares the explore window", () => {
+    const next = applyDiscoveredModelLimits(
+      baseConfig(),
+      new Map([["explore-model", limits({ inputTokens: 8192, effectiveTokens: 8192 })]]),
+    );
+    expect(next.exploreWindow.tokens).toBe(8192);
+    expect(next.planWindow.tokens).toBeNull();
+    expect(planningWindowUnresolved(next)).toBe(true);
+  });
+
+  it("becomes false once discovery declares the plan window", () => {
+    const next = applyDiscoveredModelLimits(
+      baseConfig(),
+      new Map([["plan-model", limits({ totalTokens: 4096, effectiveTokens: 4096 })]]),
+    );
+    expect(next.planWindow.tokens).toBe(4096);
+    expect(planningWindowUnresolved(next)).toBe(false);
   });
 });
 

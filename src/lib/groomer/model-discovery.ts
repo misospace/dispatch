@@ -140,6 +140,15 @@ export function explorationWindowUnresolved(config: HostedGroomerConfig): boolea
   );
 }
 
+/** Symmetric to explorationWindowUnresolved: a split planning stage with no declared or discovered window. */
+export function planningWindowUnresolved(config: HostedGroomerConfig): boolean {
+  return (
+    config.modelLimitDiscovery?.enabled === true &&
+    config.exploreModel !== config.model &&
+    config.planWindow.tokens === null
+  );
+}
+
 function tightenedWindow(
   current: StageWindow,
   discovered: number,

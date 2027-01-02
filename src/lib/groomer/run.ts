@@ -17,6 +17,7 @@ import {
   applyDiscoveredModelLimits,
   discoverModelLimits,
   explorationWindowUnresolved,
+  planningWindowUnresolved,
   type DiscoveredModelLimits,
 } from "./model-discovery";
 import {
@@ -277,17 +278,28 @@ async function executeGroomerRun(
   // Model-limit discovery (#1987): after the mode gate (an off run makes no
   // credentialed gateway call) and before candidate selection, so the
   // tightened budgets flow to the ledger and every stage.
-  if (config.modelLimitDiscovery?.enabled && config.llmBaseUrl && config.apiKey) {
-    try {
-      const discovered = await (deps.discoverModelLimits ?? defaultDiscoverModelLimits)(config);
-      config = applyDiscoveredModelLimits(config, discovered);
-    } catch {
-      // Discovery is fail-soft: a broken injected dep must not fail the run.
+  if (config.modelLimitDiscovery?.enabled) {
+    if (config.llmBaseUrl && config.apiKey) {
+      try {
+        const discovered = await (deps.discoverModelLimits ?? defaultDiscoverModelLimits)(config);
+        config = applyDiscoveredModelLimits(config, discovered);
+      } catch {
+        // Discovery is fail-soft: a broken injected dep must not fail the run.
+      }
     }
-    // #1998: discovery ran above but still left a split exploration stage
-    // windowless; defer before candidate selection so no run row or model call
-    // is created, and the next run retries discovery. A disabled tool loop
-    // never calls the exploration model, so plan-only runs proceed.
+    // #1998: discovery ran above (when credentials allow it) but still left
+    // a split stage windowless; defer before candidate selection so no run
+    // row or model call is created, and the next run retries discovery. A
+    // disabled tool loop never calls the exploration model, so plan-only
+    // runs proceed unless the planning window itself is unresolved. The
+    // guards sit outside the credential gate: an injected config without
+    // credentials must not bypass the planning check.
+    if (planningWindowUnresolved(config)) {
+      console.warn(
+        `[groomer] plan model "${config.model}" has no declared window: discovery did not report its limits and DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS is not set. Deferring this run and retrying discovery on the next run. Set DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS or make GET /models report the plan model's limits.`,
+      );
+      return null;
+    }
     if (config.toolLoopEnabled && explorationWindowUnresolved(config)) {
       console.warn(
         `[groomer] exploration model "${config.exploreModel}" has no declared window: discovery did not report its limits and DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS is not set. Deferring this run and retrying discovery on the next run. Set DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS or make GET /models report the exploration model's limits.`,
