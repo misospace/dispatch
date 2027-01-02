@@ -182,18 +182,31 @@ function makeClient(initial: Row[]) {
           matched = matched.filter((entry) => entry.at instanceof Date && entry.at.getTime() > cutoff);
         }
         const specs = Array.isArray(orderBy) ? orderBy : orderBy ? [orderBy] : [];
-        for (const spec of specs) {
-          const [key, dir] = Object.entries(spec)[0] ?? [];
-          if (key && dir) {
-            matched.sort((a: any, b: any) => {
-              const av = a[key] instanceof Date ? a[key].getTime() : a[key];
-              const bv = b[key] instanceof Date ? b[key].getTime() : b[key];
-              const cmp = av < bv ? -1 : av > bv ? 1 : 0;
-              return dir === "desc" ? -cmp : cmp;
-            });
+        // Break `at` ties by insertion order (later insertions are later
+        // writes): the fake stamps history with millisecond `new Date()`,
+        // so rapid successive writes can share a timestamp, and a plain
+        // stable sort would return them in insertion order even for
+        // `desc` scans, hiding the most recent entry behind earlier ones.
+        // Single chained comparator over the specs in order, like Prisma's
+        // multi-key orderBy: later keys break ties of earlier ones, and
+        // insertion order (later insertions are later writes) breaks
+        // remaining ties — the fake stamps history with millisecond
+        // `new Date()`, so rapid successive writes can share a timestamp.
+        const decorated = matched.map((entry, idx) => ({ entry, idx }));
+        decorated.sort((a: any, b: any) => {
+          for (const spec of specs) {
+            const [key, dir] = Object.entries(spec)[0] ?? [];
+            if (!key || !dir) continue;
+            const av = a.entry[key] instanceof Date ? a.entry[key].getTime() : a.entry[key];
+            const bv = b.entry[key] instanceof Date ? b.entry[key].getTime() : b.entry[key];
+            const cmp = av < bv ? -1 : av > bv ? 1 : 0;
+            if (cmp !== 0) return dir === "desc" ? -cmp : cmp;
           }
-        }
-        return typeof take === "number" ? matched.slice(0, take) : matched;
+          const lastDir = specs.length > 0 ? Object.values(specs[specs.length - 1])[0] : "asc";
+          return lastDir === "desc" ? b.idx - a.idx : a.idx - b.idx;
+        });
+        const ordered = decorated.map((decoratedEntry) => decoratedEntry.entry);
+        return typeof take === "number" ? ordered.slice(0, take) : ordered;
       },
     },
     $transaction: async (fn) => fn(client),
@@ -320,9 +333,12 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
     });
 
     it("preserves a legacy external_service wait when the triggering transfer is the only claimant-write history", async () => {
-      // No earlier claimant write witnesses the wait-time pair, and
-      // `external_service` has no forge predicate to re-verify: the
-      // transfer's previous pair alone must not wake the cooldown.
+      // The fixture carries dispatch evidence at the current generation
+      // (dispatchedGeneration 4, handouts/receipts/acks for generation
+      // 4), so the first-witness proof fails on dispatch evidence: an
+      // eligible dispatch may have produced a genuine cooldown. No
+      // anchored proof exists either, so the transfer's previous pair
+      // alone must not wake the cooldown.
       const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt })]);
 
       await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
@@ -331,13 +347,12 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
     });
 
     it("never wakes a legacy external_service wait on a repeated transfer when no earlier claimant-write history exists", async () => {
-      // A legacy external_service wait with no pre-wait claimant-write
-      // history stays held on EVERY transfer. The first transfer's entry is
-      // excluded as the triggering write; on a repeated eligible-to-eligible
-      // transfer that entry would otherwise become the post-wait witness and
-      // its refused previous pair would wake a genuine service cooldown with
-      // no dispatch evidence. `external_service` has no live predicate to
-      // re-verify, so the fence never synthesizes the marker for it.
+      // The fixture carries dispatch evidence at the current generation
+      // (dispatchedGeneration 4, handouts/receipts/acks for generation
+      // 4) throughout, so the first-witness proof fails on dispatch
+      // evidence on both transfers: the earliest entry's refused
+      // previous pair would otherwise wake a genuine service cooldown
+      // on the repeat, when that entry becomes the post-wait witness.
       const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt })]);
 
       await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
@@ -346,6 +361,61 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
       await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "other-fix" });
       expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, externalWait: unmarkedService });
       expect(fenceHistory(fake.history)).toHaveLength(0);
+    });
+
+    it("wakes a legacy external_service wait on a first transfer when no dispatch evidence survives at the current generation", async () => {
+      // No dispatch evidence (as a real post-wait row has) and no seeded
+      // history: the triggering transfer is the earliest claimant-write
+      // entry and the first entry after the wait, its previous pair
+      // refused, so the first-witness proof earns the wake.
+      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt, ...noDispatch })]);
+
+      const result = await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+      expect(result).toMatchObject({ updated: true });
+      expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, claimant: "fix-bot" });
+    });
+
+    it("preserves a legacy external_service wait whose first witness note records no parseable next pair", async () => {
+      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt, ...noDispatch })]);
+      seedHistory(fake, '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> garbage', "2026-12-30T11:00:00.000Z", "h1");
+
+      await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+      expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, externalWait: unmarkedService });
+    });
+
+    it("preserves a legacy external_service wait when a pre-witness prose claimant transition changed the pair", async () => {
+      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt, ...noDispatch })]);
+      seedHistory(fake, ' Claimant transition: rebase-bot (provenance "agent-label") -> fix-bot (provenance "operator"): a rebase-executor claimant cannot own ordinary fix work (#1615).', "2026-12-30T09:00:00.000Z", "h1");
+
+      await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+      expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, externalWait: unmarkedService });
+    });
+
+    it("preserves a legacy external_service wait with no dispatch when a pre-wait claimant write put an eligible pair in effect", async () => {
+      // An eligible window before the wait leaves a pre-wait entry, so
+      // the first-witness proof fails on the no-pre-wait rule and the
+      // anchored proof fails on the eligible next pair.
+      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt, ...noDispatch })]);
+      seedHistory(fake, '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> fix-bot (provenance "operator").', "2026-12-30T09:00:00.000Z", "h1");
+
+      await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+      expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, externalWait: unmarkedService });
+    });
+
+    it("does not double-wake a legacy external_service wait on a second transfer after the first-witness wake", async () => {
+      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt, ...noDispatch })]);
+
+      await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+      expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, claimant: "fix-bot" });
+
+      await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "other-fix" });
+
+      expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, claimant: "other-fix" });
+      expect(fenceHistory(fake.history)).toHaveLength(1);
     });
 
     it("wakes a legacy external_service wait when pre-wait history anchors a refused wait-time pair", async () => {
@@ -895,10 +965,12 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
     expect(fenceHistory(fake.history)).toHaveLength(1);
   });
 
-  it("preserves an external_service cooldown with no dispatch recorded, even when the gate refuses", async () => {
-    // No dispatch-time pair: a wait-time refusal alone does not prove the
-    // refusal caused this wait, so no marker is stamped and a later
-    // eligible transfer does not wake a genuine service cooldown.
+  it("wakes an external_service cooldown with no dispatch recorded when the fence-time first-witness proof earns the marker", async () => {
+    // No dispatch-time pair: mark-time stamping correctly withholds the
+    // marker. The fence-time first-witness proof still earns the wake:
+    // the pair was refused since ingestion, the triggering transfer is
+    // the earliest claimant-write entry after the wait, and no dispatch
+    // evidence survives at the current generation.
     const fake = makeClient([makeRow({ status: "QUEUED", retryAt: null, externalWait: null, ...noDispatch })]);
     expect(gate(fake.rows[0]).decision).toBe("refuse");
     const marked = await markPrFixItem(fake.client, {
@@ -910,12 +982,16 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
     });
     expect(marked.mutated).toBe(true);
     expect(fake.rows[0].externalWait).not.toHaveProperty("ownershipRefusal");
+    // The wait predates the transfer: backdate `disposedAt` so the
+    // triggering entry is unambiguously after it (the fake stamps
+    // history with millisecond `new Date()`, which can share a
+    // millisecond with the mark's stamp).
+    fake.rows[0].disposedAt = new Date("2026-12-30T10:00:00.000Z");
 
     await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
 
-    expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, claimant: "fix-bot" });
-    expect(fake.rows[0].externalWait).not.toHaveProperty("ownershipRefusal");
-    expect(fenceHistory(fake.history)).toHaveLength(0);
+    expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, claimant: "fix-bot", retryAt: null });
+    expect(fenceHistory(fake.history)).toHaveLength(1);
   });
 
   it("preserves a marker-carrying cooldown wait when the transfer still fails the gate", async () => {

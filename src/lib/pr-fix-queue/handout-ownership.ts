@@ -419,11 +419,21 @@ function parseClaimantInvalidationPrevious(note: unknown): { claimant: string | 
  * proof on a claimant write at or before the wait — a proof resting
  * only on the first post-wait entry's previous pair is a witness, not a
  * record (see `fenceStaleRefusalsAfterClaimantWrite`).
+ *
+ * The first-witness fallback (`allowFirstWitness`, `external_service`
+ * only) earns the marker when the anchored proof fails but the earliest
+ * claimant-write entry in the complete history is the first entry after
+ * the wait, no claimant write precedes the wait, its previous pair
+ * refused, and the row carries no dispatch evidence at its current
+ * generation at fence time. A hand-out requires an eligible pair, so a
+ * pair refused since ingestion with no intervening claimant write could
+ * not have dispatched; any eligible window leaves a pre-wait entry or
+ * dispatch evidence, both of which fail this proof.
  */
 export async function legacyWaitTimeRefusal(
   client: PrFixQueueClient,
   row: any,
-  options: { includeTriggeringEntry?: boolean; requirePreWaitAnchor?: boolean; triggeringEntry?: { previousClaimant: string | null; previousSource: string | null } } = {},
+  options: { includeTriggeringEntry?: boolean; requirePreWaitAnchor?: boolean; allowFirstWitness?: boolean; triggeringEntry?: { previousClaimant: string | null; previousSource: string | null } } = {},
 ): Promise<PrFixOwnershipRefusal> {
   if (!client.prFixHistory?.findMany) return null;
   if (row.disposedAt == null) return null;
@@ -446,6 +456,49 @@ export async function legacyWaitTimeRefusal(
       orderBy: [{ at: "asc" }, { id: "asc" }],
     });
     if (!Array.isArray(entries)) return null;
+    // First-witness fallback: the earliest claimant-write entry in the
+    // complete history is itself the first post-wait witness, and no
+    // dispatch evidence survives at the current generation. An unparseable
+    // claimant-write note anywhere fails the fallback closed here; the
+    // normal proof below fails closed on the same history.
+    if (options.allowFirstWitness) {
+      let firstClaimantWrite: { atMs: number; previousPair: { claimant: string | null; claimantSource: string | null } } | null = null;
+      let preWaitClaimantWrites = 0;
+      let firstWitnessFailed = false;
+      for (const entry of entries) {
+        const atMs = new Date(entry?.at).getTime();
+        if (Number.isNaN(atMs)) { firstWitnessFailed = true; break; }
+        // Pair-changing writers outside the claimant-write family
+        // (rebase-transfer, escalation demotion) audit their change in
+        // prose notes, not parseable claimant-write notes: any such entry
+        // before the witness means the pair history is not fully recorded
+        // here, so the fallback fails closed instead of assuming refusal.
+        if (!firstClaimantWrite && typeof entry?.note === "string" && (/Claimant transition:/.test(entry.note) || /; claimant .* -> /.test(entry.note))) {
+          firstWitnessFailed = true;
+          break;
+        }
+        if (!isClaimantWriteNote(entry?.note)) continue;
+        const previousNote = parseClaimantWriteNote(entry.note);
+        const invalidatedNote = previousNote ? null : parseClaimantInvalidationPrevious(entry.note);
+        if (!previousNote && !invalidatedNote) { firstWitnessFailed = true; break; }
+        if (!firstClaimantWrite) {
+          // The witness note must record BOTH pairs exactly: a previous
+          // pair with an unrecoverable next pair is not a witness.
+          if (!parseClaimantWriteNextPair(entry.note)) { firstWitnessFailed = true; break; }
+          firstClaimantWrite = {
+            atMs,
+            previousPair: previousNote
+              ? { claimant: previousNote.previousClaimant, claimantSource: previousNote.previousSource }
+              : { claimant: invalidatedNote!.claimant, claimantSource: invalidatedNote!.claimantSource },
+          };
+        }
+        if (atMs <= waitMs) preWaitClaimantWrites += 1;
+      }
+      if (!firstWitnessFailed && firstClaimantWrite && preWaitClaimantWrites === 0 && firstClaimantWrite.atMs > waitMs && !hasLiveDispatch(row)) {
+        const decision = evaluatePrFixHandoutOwnership(gateRow(firstClaimantWrite.previousPair.claimant, firstClaimantWrite.previousPair.claimantSource), undefined, undefined, { quiet: true });
+        if (decision.decision === "refuse") return decision.refusal;
+      }
+    }
     // The fence runs after the claimant write commits, so that write's own
     // audit entry is in the history. Its previous pair is the pre-write
     // pair, not proof of the wait-time pair (the wait may predate several
@@ -598,14 +651,19 @@ async function hasPendingFence(client: PrFixQueueClient, row: any): Promise<bool
  * the synthesized marker only from an anchored proof: a claimant write
  * at or before the wait durably records every pair in effect then as
  * refused, which means no dispatch was possible and the wait is a
- * refusal artifact. A proof resting only on the first post-wait
- * entry's previous pair is a witness, not a record, and stays held
- * until `reactivateDueExternalWaits` at `retryAt`. The wake is keyed
+ * refusal artifact. When no such anchor exists, a first-witness proof
+ * earns it instead: the earliest claimant-write entry is the first
+ * entry after the wait, its previous pair refused, and no dispatch
+ * evidence survives at the current generation — a pair refused since
+ * ingestion with no intervening claimant write could not have
+ * dispatched. A proof resting only on a later post-wait entry, or
+ * carrying dispatch evidence, stays held until
+ * `reactivateDueExternalWaits` at `retryAt`. The wake is keyed
  * on the marker and the current pair, not on this write's flip, so a
  * retry after a failed wake completes it. Every other wait — recorded
  * while the gate authorized the claimant pair, live-predicate,
- * `service_ready`, or unanchored legacy `external_service` — is
- * preserved until `retryAt`.
+ * `service_ready`, or legacy `external_service` failing both proofs —
+ * is preserved until `retryAt`.
  * A superseding eligible→eligible write that no-ops the wake pin is
  * retried against the fresh pair, as on the QUEUED branch.
  * Only operator stamp/transfer writes run this fence; ingestion backfill
@@ -676,10 +734,10 @@ async function fenceStaleRefusalsAfterClaimantWrite(
         // write at or before the wait durably records every pair in
         // effect then as refused, which means no dispatch was possible
         // and the wait is a refusal artifact, not a service report from
-        // a live dispatch. A proof resting only on the first post-wait
-        // entry's previous pair is a witness, not a record — which
-        // entry serves as witness changes across repeated transfers —
-        // so such waits stay held until `retryAt`.
+        // a live dispatch. Failing that, the first-witness proof earns
+        // it when the earliest claimant-write entry is the first entry
+        // after the wait, its previous pair refused, and no dispatch
+        // evidence survives at the current generation.
         let wakeRow: any = row;
         const storedWait = parseStoredExternalWait(row.externalWait);
         const isExternalService = storedWait?.kind === "external_service";
@@ -689,6 +747,13 @@ async function fenceStaleRefusalsAfterClaimantWrite(
             triggeringEntry,
             ...(isExternalService ? { requirePreWaitAnchor: true } : {}),
           });
+          // First-witness recovery for `external_service`: the witness
+          // is found from the complete history, never the triggering
+          // entry alone, and `includeTriggeringEntry` is never used for
+          // this kind.
+          if (!legacyRefusal && isExternalService) {
+            legacyRefusal = await legacyWaitTimeRefusal(client, row, { triggeringEntry, requirePreWaitAnchor: true, allowFirstWitness: true });
+          }
           // The triggering write may serve as the first post-wait witness
           // when it is the only one: the live predicate re-verifies the
           // dependency at wake. `external_service` never uses this
