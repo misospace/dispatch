@@ -71,7 +71,9 @@ suite("external-wait contract against a real PostgreSQL", () => {
 
     const row = await prisma.prFixQueueItem.findUnique({ where: { repo_pr: { repo: REPO, pr: 1 } } });
     expect(row?.status).toBe("WAITING_EXTERNAL");
-    expect(parseStoredExternalWait(row?.externalWait)).toEqual(CONTRACT);
+    // #1980: the enqueued row names no claimant, so the gate refuses at
+    // wait time and the stored contract carries the refusal marker.
+    expect(parseStoredExternalWait(row?.externalWait)).toEqual({ ...CONTRACT, ownershipRefusal: "unresolved" });
     const stored = await prisma.$queryRaw<{ typeof: string }[]>`SELECT jsonb_typeof("externalWait") AS typeof FROM "PrFixQueueItem" WHERE "repo" = ${REPO} AND "pr" = 1`;
     expect(stored[0].typeof).toBe("object");
   });

@@ -33,6 +33,8 @@ export function freshAttemptGeneration(): {
   attemptType: null;
   dispatchedGeneration: null;
   dispatchedAt: null;
+  dispatchedClaimant: null;
+  dispatchedClaimantSource: null;
   deferredHeadSha: null;
   reviewWaitHeadSha: null;
   completedReviewHeadSha: null;
@@ -82,6 +84,8 @@ export function freshAttemptGeneration(): {
     attemptType: null,
     dispatchedGeneration: null,
     dispatchedAt: null,
+    dispatchedClaimant: null,
+    dispatchedClaimantSource: null,
     deferredHeadSha: null,
     // #1871: a fresh attempt re-earns the review-owned wait on fresh proof —
     // the prior generation's wait record must not carry over.
@@ -357,6 +361,8 @@ export async function releaseAgentHandout(
             ? {
                 dispatchedGeneration: null,
                 dispatchedAt: null,
+                dispatchedClaimant: null,
+                dispatchedClaimantSource: null,
                 attemptEvidenceWatermark: null,
               }
             : {}),

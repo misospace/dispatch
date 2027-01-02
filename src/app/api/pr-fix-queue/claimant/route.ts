@@ -103,6 +103,11 @@ export async function POST(request: Request) {
           ? errorResponse("pr-fix claimant update contended, retry", 503)
           : errorResponse("pr-fix item not found", 404);
       }
+      if (result.fenceFailed) {
+        // Claimant committed; the #1980 stale-refusal fence did not. A
+        // retry recovers the pending fence from the durable history.
+        return errorResponse("pr-fix claimant updated but the stale-refusal fence failed; retry the transfer to complete it", 503);
+      }
       return NextResponse.json({ ok: true, action: "transfer", repo, pr, claimant, previousClaimant: result.previousClaimant, previousSource: result.previousSource });
     }
     // #1569 stamp semantics remain unchanged: only NULL can be stamped.
@@ -115,6 +120,11 @@ export async function POST(request: Request) {
         );
       }
       return errorResponse("pr-fix item not found", 404);
+    }
+    if (result.fenceFailed) {
+      // A stamp cannot be retried (already_set); a transfer to the same
+      // claimant recovers the pending fence from the durable history.
+      return errorResponse("pr-fix claimant stamped but the stale-refusal fence failed; retry with a transfer to the same claimant to complete it", 503);
     }
     return NextResponse.json({ ok: true, updated: true, repo, pr, claimant });
   } catch (error) {

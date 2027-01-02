@@ -871,6 +871,8 @@ describe("legacy fallback and snapshot lifecycle (#1249)", () => {
       attemptType: null,
       dispatchedGeneration: null,
       dispatchedAt: null,
+      dispatchedClaimant: null,
+      dispatchedClaimantSource: null,
       deferredHeadSha: null,
       reviewWaitHeadSha: null,
       completedReviewHeadSha: null,

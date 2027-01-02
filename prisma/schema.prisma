@@ -392,6 +392,9 @@ model PrFixQueueItem {
   // wall-clock of that hand-out.
   dispatchedGeneration     Int?
   dispatchedAt             DateTime?
+  // Gate-evaluated claimant pair recorded at hand-out issuance (#1980); authoritative dispatch-time evidence.
+  dispatchedClaimant       String?
+  dispatchedClaimantSource String?
   // #1256: authoritative per-hand-out receipts. One entry per live hand-out
   // issued by next-task, format "<token>@<agentName>@<generation>" (token is
   // an opaque random value containing no "@"; the agent name may contain "@",

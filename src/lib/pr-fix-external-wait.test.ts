@@ -58,7 +58,9 @@ describe("external prerequisite waits (#1231)", () => {
     expect(row.status).toBe("WAITING_EXTERNAL");
     expect(row.fixAttempts).toBe(5);
     expect(row.retryAt).toBe(deadline);
-    expect(row.externalWait).toEqual(structuredWait);
+    // #1980: the fixture names no claimant, so the gate refuses at wait
+    // time and the stored wait carries the refusal marker.
+    expect(row.externalWait).toEqual({ ...structuredWait, ownershipRefusal: "unresolved" });
     expect(history).toHaveLength(1);
   });
 

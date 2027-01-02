@@ -632,6 +632,8 @@ export async function attemptRequeuePrFixItem(
           handoutReceipts: [],
           dispatchedGeneration: null,
           dispatchedAt: null,
+          dispatchedClaimant: null,
+          dispatchedClaimantSource: null,
           retryAt: null,
           externalWaitBy: null,
           externalWait: Prisma.DbNull,

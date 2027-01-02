@@ -393,6 +393,8 @@ export async function resolvePrFixFromAgentReport(
                 postDispatchEvidenceKeys: [],
                 dispatchedGeneration: null,
                 dispatchedAt: null,
+                dispatchedClaimant: null,
+                dispatchedClaimantSource: null,
                 // #1249: with the last live hand-out gone, the released
                 // generation has no issued snapshot left to bound — drop the
                 // watermark so the next hand-out stamps a fresh one and no
