@@ -359,7 +359,9 @@ export function getHostedGroomerConfig(): HostedGroomerConfig {
   // derived budget with unmeasured rounds — the oversized-cap inheritance
   // for a smaller override that #1789 exists to avoid. Fail closed and
   // name the variables.
-  if (config.exploreModel !== config.model && exploreWindow.tokens === null) {
+  // #1998: discovery can supply the exploration window at run time, so the
+  // throw is deferred to the run guard when discovery is enabled.
+  if (!modelLimitDiscovery.enabled && config.exploreModel !== config.model && exploreWindow.tokens === null) {
     throw new Error(
       "DISPATCH_GROOMER_EXPLORE_MODEL binds a different model than DISPATCH_GROOMER_MODEL: " +
         "set DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS to the exploration model's real " +

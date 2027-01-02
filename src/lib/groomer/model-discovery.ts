@@ -127,6 +127,28 @@ export async function discoverModelLimits(input: {
   }
 }
 
+/**
+ * #1998: a split stage with discovery on and no declared or discovered window
+ * would run the exploration loop on the plan model's derived budget with
+ * unmeasured rounds, so the run defers instead of inheriting that budget.
+ */
+export function explorationWindowUnresolved(config: HostedGroomerConfig): boolean {
+  return (
+    config.modelLimitDiscovery?.enabled === true &&
+    config.exploreModel !== config.model &&
+    config.exploreWindow.tokens === null
+  );
+}
+
+/** Symmetric to explorationWindowUnresolved: a split planning stage with no declared or discovered window. */
+export function planningWindowUnresolved(config: HostedGroomerConfig): boolean {
+  return (
+    config.modelLimitDiscovery?.enabled === true &&
+    config.exploreModel !== config.model &&
+    config.planWindow.tokens === null
+  );
+}
+
 function tightenedWindow(
   current: StageWindow,
   discovered: number,
