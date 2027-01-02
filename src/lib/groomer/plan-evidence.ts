@@ -409,15 +409,18 @@ const IMPLICIT_RUNNER_BUILTINS: Record<"npm" | "pnpm" | "yarn", ReadonlySet<stri
  * Whether a command-backed step's command is supported by the repository
  * content it cites: a `package.json:scripts.<name>` citation must name a
  * script every command segment invokes (`npm test`, `npm run test`, …); any
- * other suffixed citation must have its suffix token referenced by every
- * segment; a bare-path citation must contain the command text in its pinned
- * content. Naming the cited file's basename is not support: any verb naming
- * the file (`rm README.md`) would otherwise pass. One supported segment
- * never confirms the rest of the instruction: every shell segment must be
- * individually supported, so a segment that invokes no confirmed script or
- * references no cited token (`npm test && rm -rf build`) is not source-backed
- * even when a sibling segment is. Fail closed: an invented command citing a
- * pinned file it never appeared in is not source-backed.
+ * other suffixed citation supports only a segment that appears verbatim in
+ * the cited file's pinned content or invokes a proven script — mentioning
+ * the suffix token is not support, since any verb naming it (`rm -rf
+ * $DISPATCH_URL`) would otherwise pass; a bare-path citation must contain
+ * the command text in its pinned content. Naming the cited file's basename
+ * is not support: any verb naming the file (`rm README.md`) would otherwise
+ * pass. One supported segment never confirms the rest of the instruction:
+ * every shell segment must be individually supported, so a segment that
+ * invokes no confirmed script and appears in no cited content (`npm test &&
+ * rm -rf build`) is not source-backed even when a sibling segment is. Fail
+ * closed: an invented command citing a pinned file it never appeared in is
+ * not source-backed.
  */
 export function stepCommandConfirmed(
   index: StepGroundingIndex,
@@ -577,12 +580,20 @@ function commandSupportedByCitation(
     });
   }
   if (suffix) {
-    const token = new RegExp(`(^|[^A-Za-z0-9_])${escapeRegExp(suffix)}([^A-Za-z0-9_]|$)`);
-    // Every segment must reference the cited token and invoke no unconfirmed
-    // script: a segment that does neither (`rm -rf build` beside `echo $VAR`)
-    // or invokes an unconfirmed script beside the token (`npm run x $VAR`)
-    // would ride along ungrounded.
-    return commandSegments.every((segment) => token.test(segment) && invokedScripts(segment).every(invocationConfirmed));
+    // A suffix proves the token exists in the cited file, not that the
+    // command does: every segment must itself appear verbatim in the cited
+    // file's pinned content or invoke exactly one script a citation names.
+    // Mentioning the token is not support — `rm -rf $DISPATCH_URL` would
+    // otherwise pass on a file that only defines the variable, and a script
+    // confirmed only by uncited pinned package.json content is not support
+    // through this citation either.
+    const fileSegments = index.pinnedFiles.get(path) ?? [];
+    return commandSegments.every((segment) => {
+      const names = invokedScripts(segment);
+      if (names.length === 1 && citedScripts.has(names[0])) return true;
+      const needle = segment.replace(/\s+/g, " ").trim().toLowerCase();
+      return fileSegments.some((content) => content.replace(/\s+/g, " ").toLowerCase().includes(needle));
+    });
   }
   const needle = command.replace(/\s+/g, " ").trim().toLowerCase();
   const fileSegments = index.pinnedFiles.get(path) ?? [];

@@ -263,8 +263,19 @@ describe("setup/verify grounding (#1992)", () => {
     // A segment referencing the token but invoking an unconfirmed script is
     // still unsupported.
     expect(stepCommandConfirmed(index, { command: "echo $DISPATCH_URL && npm run nonexistent $DISPATCH_URL", evidence: [".env.example:DISPATCH_URL"] })).toBe(false);
-    expect(stepCommandConfirmed(index, { command: "echo $DISPATCH_URL", evidence: [".env.example:DISPATCH_URL"] })).toBe(true);
+    // A suffix proves the token exists, not the command: mentioning it with
+    // any verb (`rm -rf $DISPATCH_URL`) is not support.
+    expect(stepCommandConfirmed(index, { command: "echo $DISPATCH_URL", evidence: [".env.example:DISPATCH_URL"] })).toBe(false);
+    expect(stepCommandConfirmed(index, { command: "rm -rf $DISPATCH_URL", evidence: [".env.example:DISPATCH_URL"] })).toBe(false);
     expect(stepCommandConfirmed(index, { command: "npm test", evidence: [".env.example:DISPATCH_URL"] })).toBe(false);
+    // A segment invoking a proven script is supported by a suffix citation
+    // whose own identifier is confirmed, and a segment appearing verbatim in
+    // the cited file's pinned content is supported as well.
+    expect(stepCommandConfirmed(index, { command: "npm run check $DISPATCH_URL", evidence: [".env.example:DISPATCH_URL", "package.json:scripts.check"] })).toBe(true);
+    expect(stepCommandConfirmed(index, { command: "DISPATCH_URL=https://example.test", evidence: [".env.example:DISPATCH_URL"] })).toBe(true);
+    // Each segment supported differently: one verbatim in the cited file,
+    // one invoking a cited script — neither segment alone is token support.
+    expect(stepCommandConfirmed(index, { command: "DISPATCH_URL=https://example.test && npm run check", evidence: [".env.example:DISPATCH_URL", "package.json:scripts.check"] })).toBe(true);
     // A bare pinned path supports the command only when the command text
     // appears in its pinned content: naming the file's basename is not
     // support, whatever verb names it.
