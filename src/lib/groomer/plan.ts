@@ -1181,6 +1181,7 @@ export function evaluateReadiness(draft: GroomingPlanDraft, catalog: EvidenceCat
       if (brief.acceptanceCriteria.length === 0) {
         reasons.push("implementationBrief.acceptanceCriteria must not be empty");
       }
+      const grounding = buildStepGrounding(catalog);
       brief.acceptanceCriteria.forEach((a, i) => {
         if (a.verification === "subjective") {
           reasons.push(`implementationBrief.acceptanceCriteria[${i}] is not deterministic (verification: subjective)`);
@@ -1190,10 +1191,12 @@ export function evaluateReadiness(draft: GroomingPlanDraft, catalog: EvidenceCat
             reasons.push(`implementationBrief.acceptanceCriteria[${i}].command: a command verification must carry a literal command`);
           } else if (isGenericCommand(a.command)) {
             reasons.push(`implementationBrief.acceptanceCriteria[${i}].command: "${a.command}" is generic, not a literal command`);
+          } else if (!criterionCommandConfirmed(grounding, a.command)) {
+            reasons.push(`implementationBrief.acceptanceCriteria[${i}].command: "${a.command}" is not confirmed against pinned repository content`);
           }
         }
       });
-      reasons.push(...stepReadinessReasons(brief, "implementationBrief", buildStepGrounding(catalog)));
+      reasons.push(...stepReadinessReasons(brief, "implementationBrief", grounding));
     }
   }
 

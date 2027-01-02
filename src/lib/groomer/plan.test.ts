@@ -968,6 +968,21 @@ describe("GroomingPlan validation failures", () => {
       ).toBe(true);
     });
 
+    it("rejects a ready command criterion whose command is not confirmed against pinned content", () => {
+      // The default catalog pins only package.json's `test` script.
+      expectInvalid(
+        draft({ implementationBrief: { acceptanceCriteria: [{ criterion: "lint is clean", verification: "command", command: "npm run nonexistent" }] } }),
+        "acceptanceCriteria[0].command: \"npm run nonexistent\" is not confirmed against pinned repository content",
+      );
+      expectInvalid(
+        draft({ implementationBrief: { acceptanceCriteria: [{ criterion: "tests and cleanup", verification: "command", command: "npm test && rm -rf build" }] } }),
+        "acceptanceCriteria[0].command: \"npm test && rm -rf build\" is not confirmed against pinned repository content",
+      );
+      expect(
+        validPlan(draft({ implementationBrief: { acceptanceCriteria: [{ criterion: "tests pass", verification: "command", command: "npm test" }] } })).readiness.ready,
+      ).toBe(true);
+    });
+
     it("rejects absolute or escaping cwd values", () => {
       expectInvalid(draft({ implementationBrief: { steps: [{ ...verifyOnly[0], cwd: "/abs" }] } }), "must be a non-empty relative path");
       expectInvalid(draft({ implementationBrief: { steps: [{ ...verifyOnly[0], cwd: "../escape" }] } }), "must be a non-empty relative path");
