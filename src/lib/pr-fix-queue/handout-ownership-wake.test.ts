@@ -348,20 +348,18 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
       expect(fenceHistory(fake.history)).toHaveLength(0);
     });
 
-    it("preserves a legacy external_service wait even when pre-wait history proves a refused wait-time pair", async () => {
-      // The row's dispatch evidence was cleared when the wait was written, so
-      // a history-proven wait-time refusal cannot distinguish a mismatch wait
-      // from a genuine service cooldown recorded under a refused pair, and
-      // `external_service` has no live predicate to re-verify at wake.
-      // Mirroring the no-dispatch stamping rule, the fence never synthesizes
-      // the marker for `external_service`: the wait stays held until
-      // `retryAt`, where reactivation re-checks eligibility at hand-out.
+    it("wakes a legacy external_service wait when pre-wait history anchors a refused wait-time pair", async () => {
+      // A claimant write before the wait durably records every pair in
+      // effect then as refused, so no dispatch was possible and the wait
+      // is a refusal artifact: the anchored proof earns the marker even
+      // though `external_service` has no live predicate to re-verify.
       const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt })]);
       seedHistory(fake, '#1695 operator claimant transfer: rebase-bot-2 (provenance "agent-label") -> rebase-bot (provenance "operator").', "2026-12-30T09:00:00.000Z", "h1");
 
-      await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+      const result = await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
 
-      expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, externalWait: unmarkedService });
+      expect(result).toMatchObject({ updated: true });
+      expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, claimant: "fix-bot" });
     });
 
     it("does not exclude a pre-wait triggering entry whose next pair was eligible at the wait", async () => {
