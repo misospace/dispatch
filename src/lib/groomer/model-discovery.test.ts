@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 import {
   applyDiscoveredModelLimits,
   discoverModelLimits,
+  explorationWindowUnresolved,
   parseModelLimitsPayload,
   type DiscoveredModelLimits,
 } from "./model-discovery";
@@ -322,6 +323,99 @@ describe("applyDiscoveredModelLimits", () => {
     const legacy = baseConfig();
     delete legacy.modelLimitDiscovery;
     expect(applyDiscoveredModelLimits(legacy, new Map([["plan-model", limits({ effectiveTokens: 1024 })]]))).toBe(legacy);
+  });
+});
+
+describe("explorationWindowUnresolved (#1998)", () => {
+  it("is true for a discovery-on split with an undeclared explore window", () => {
+    expect(explorationWindowUnresolved(baseConfig())).toBe(true);
+  });
+
+  it("is false when discovery is off", () => {
+    expect(explorationWindowUnresolved(baseConfig({ modelLimitDiscovery: { enabled: false, timeoutMs: 5000 } }))).toBe(false);
+  });
+
+  it("is false when both stages use the same model", () => {
+    expect(explorationWindowUnresolved(baseConfig({ exploreModel: "plan-model" }))).toBe(false);
+  });
+
+  it("is false when the explore window is explicitly declared", () => {
+    expect(
+      explorationWindowUnresolved(
+        baseConfig({
+          exploreWindow: resolveStageWindow({
+            tokens: 8192,
+            declaredBy: "DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS",
+            legacyContextBytes: 8192,
+            contextShare: EXPLORE_CONTEXT_SHARE,
+          }),
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  it("stays true when discovery only declares the plan window", () => {
+    const next = applyDiscoveredModelLimits(
+      baseConfig(),
+      new Map([["plan-model", limits({ inputTokens: 8192, effectiveTokens: 8192 })]]),
+    );
+    expect(next.planWindow.tokens).toBe(8192);
+    expect(next.exploreWindow.tokens).toBeNull();
+    expect(explorationWindowUnresolved(next)).toBe(true);
+  });
+
+  it("becomes false once discovery declares the explore window", () => {
+    const next = applyDiscoveredModelLimits(
+      baseConfig(),
+      new Map([["explore-model", limits({ totalTokens: 4096, effectiveTokens: 4096 })]]),
+    );
+    expect(next.exploreWindow.tokens).toBe(4096);
+    expect(explorationWindowUnresolved(next)).toBe(false);
+  });
+
+  it("applies a replacement model's own limit, larger or smaller, on a fresh config (#1998)", () => {
+    const first = applyDiscoveredModelLimits(
+      baseConfig(),
+      new Map([["explore-model", limits({ totalTokens: 4096, effectiveTokens: 4096 })]]),
+    );
+    expect(first.exploreWindow.tokens).toBe(4096);
+
+    // A later run rebuilds the config from env with a replacement model. The
+    // fresh config declares no window, so the new model's own limit applies,
+    // larger or smaller than the previous model's. No limit is inherited.
+    const larger = applyDiscoveredModelLimits(
+      baseConfig({ exploreModel: "explore-new" }),
+      new Map([["explore-new", limits({ totalTokens: 131_072, effectiveTokens: 131_072 })]]),
+    );
+    expect(larger.exploreWindow.tokens).toBe(131_072);
+    const smaller = applyDiscoveredModelLimits(
+      baseConfig({ exploreModel: "explore-new" }),
+      new Map([["explore-new", limits({ totalTokens: 2048, effectiveTokens: 2048 })]]),
+    );
+    expect(smaller.exploreWindow.tokens).toBe(2048);
+  });
+
+  it("honors a single explicit cap while discovery resolves the other stage independently", () => {
+    const config = baseConfig({
+      exploreWindow: resolveStageWindow({
+        tokens: 8192,
+        declaredBy: "DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS",
+        legacyContextBytes: 8192,
+        contextShare: EXPLORE_CONTEXT_SHARE,
+      }),
+    });
+    const next = applyDiscoveredModelLimits(
+      config,
+      new Map([
+        ["plan-model", limits({ inputTokens: 4096, effectiveTokens: 4096 })],
+        ["explore-model", limits({ inputTokens: 262_144, effectiveTokens: 262_144 })],
+      ]),
+    );
+    expect(next.planWindow.tokens).toBe(4096);
+    expect(next.planWindow.declaredBy).toBe("DISPATCH_GROOMER_MODEL_LIMIT_DISCOVERY");
+    expect(next.exploreWindow.tokens).toBe(8192);
+    expect(next.exploreWindow.declaredBy).toBe("DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS");
+    expect(explorationWindowUnresolved(next)).toBe(false);
   });
 });
 

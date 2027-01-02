@@ -20,7 +20,7 @@ The feature is disabled by default.
 | `DISPATCH_LLM_BASE_URL` | required when enabled | OpenAI-compatible base URL, without `/chat/completions`. Must be a credential-free http(s) URL: userinfo (`user:pass@`) or a query string fails at config load (#1741). |
 | `DISPATCH_LLM_API_KEY` | required when enabled | LLM provider API key. |
 | `DISPATCH_GROOMER_MODEL` | required when enabled | Model sent to the chat completions API. Must be set explicitly when the hosted groomer is enabled. Also the plan and repair stage's model (#1789). |
-| `DISPATCH_GROOMER_EXPLORE_MODEL` | unset | Optional model for the repository exploration stage only (#1789). Unset or empty means the exploration stage uses `DISPATCH_GROOMER_MODEL`; the plan and repair stages always use `DISPATCH_GROOMER_MODEL`. Both stages share the configured base URL and key. Binding a different model requires `DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS`; the config load fails without it. |
+| `DISPATCH_GROOMER_EXPLORE_MODEL` | unset | Optional model for the repository exploration stage only (#1789). Unset or empty means the exploration stage uses `DISPATCH_GROOMER_MODEL`; the plan and repair stages always use `DISPATCH_GROOMER_MODEL`. Both stages share the configured base URL and key. Binding a different model requires `DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS` unless model-limit discovery is enabled. With discovery enabled, the config load does not fail without it. Discovery can supply the window at run time. See [Model-limit discovery](#model-limit-discovery). |
 | `DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS` | unset | The exploration model's real context window in tokens (#1789). When set, the exploration budget is derived from it instead of `DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS`, so a smaller exploration model never inherits an oversized budget. It is also the ceiling of the exploration tool output, and every exploration round's complete request is measured against it before it is sent. A set but malformed value fails at config load. |
 | `DISPATCH_GROOMER_REASONING_EFFORT` | unset | The reasoning effort sent as `reasoning_effort` on the plan, repair and exploration requests (#1972). Unset or empty omits the parameter, keeping the requests byte-identical to a no-effort call. The value is sent verbatim — there is no Dispatch-side allowlist, because backends differ on which levels they accept; an effort the backend does not support surfaces as the backend's own error, never as a silent retry without the parameter or a downgrade to another level. |
 | `DISPATCH_GROOMER_EXPLORE_REASONING_EFFORT` | unset | The exploration stage's effort override (#1972). Unset or empty falls back to `DISPATCH_GROOMER_REASONING_EFFORT`; the plan and repair stages always use the default. It exists so one model can run its exploration loop at a different effort than its planning call, with no model aliases and no gateway changes. |
@@ -143,10 +143,12 @@ budget instead of inheriting the plan model's oversized cap. A value that is
 set but not a whole number fails at config load, naming the variable, instead
 of silently sizing the loop for the wrong window.
 
-Binding a different model requires declaring that window: the config load
-fails without it, so the exploration stage can never silently run on the plan
-model's derived budget with unmeasured rounds. Binding the same model — or
-leaving the override unset — is no split and needs no window.
+Binding a different model requires declaring that window unless model-limit
+discovery is enabled. Without discovery, the config load fails without it, so
+the exploration stage can never silently run on the plan model's derived
+budget with unmeasured rounds. With discovery enabled, the config load passes
+without it and discovery can supply the window at run time. Binding the same
+model, or leaving the override unset, is no split and needs no window.
 
 The effective exploration binding is recorded on every run under
 `contextSummary.exploration.model`, so a run can be read back afterwards with
@@ -225,9 +227,10 @@ timeout (`DISPATCH_GROOMER_MODEL_LIMIT_DISCOVERY_TIMEOUT_MS`, default 5000ms,
 capped at 30000ms), before candidate selection, and tightens the plan and
 exploration stage budgets from the gateway's reported limits. The plan and
 exploration models are discovered separately, so a smaller exploration model
-never inherits the plan model's limit. Discovery reuses only the existing
-gateway and credentials; it makes no retries and never logs credentials or
-full gateway responses.
+never inherits the plan model's limit. Each stage resolves its own window from
+the reported limits when no explicit cap exists for that stage. Discovery
+reuses only the existing gateway and credentials; it makes no retries and never
+logs credentials or full gateway responses.
 
 Input caps (`max_input_tokens`, `max_prompt_tokens`, `input_token_limit`) and
 total context (`max_model_len`, `context_window`, `max_context_length`,
@@ -240,11 +243,23 @@ declared window or exploration budget smaller than the discovered limit is
 kept, and a discovered limit applies only where it is smaller than what the
 operator already declared.
 
-If discovery is unavailable or incomplete — a non-2xx response, a network
-error, a timeout, malformed JSON, or a row with no usable cap — the run keeps
-its existing budgets and continues; discovery never fails a run. A single
-warning names only the host/path and the status or error name. With discovery
-off, behavior is unchanged.
+When discovery is on, a different exploration model no longer needs
+`DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS` at config load. Discovery can
+declare the exploration window at run time. A stage with an explicit cap keeps
+that cap when it is smaller than the discovered limit, and discovery resolves
+the other stage on its own.
+
+If discovery is unavailable or incomplete, the run keeps its existing budgets
+and continues. This covers a non-2xx response, a network error, a timeout,
+malformed JSON, and a row with no usable cap. Discovery does not fail the run.
+One exception applies. When discovery cannot resolve the exploration stage
+window for a different exploration model, and no declared cap exists for that
+stage, the run defers with a warning and retries discovery on the next run.
+When the exploration tool loop is disabled, no exploration request is sent, so
+the run proceeds without the exploration stage. A discovery warning names only
+the host/path and the status or error name. A deferral warning names the
+exploration model and the setting that resolves it. With discovery off,
+behavior is unchanged.
 
 ## Per-stage reasoning effort (#1972)
 

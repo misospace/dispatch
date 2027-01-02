@@ -30,6 +30,8 @@ const MANAGED_ENV_KEYS = [
   "DISPATCH_GROOMER_MODEL_CONTEXT_TOKENS",
   "DISPATCH_GROOMER_REASONING_EFFORT",
   "DISPATCH_GROOMER_EXPLORE_REASONING_EFFORT",
+  "DISPATCH_GROOMER_MODEL_LIMIT_DISCOVERY",
+  "DISPATCH_GROOMER_MODEL_LIMIT_DISCOVERY_TIMEOUT_MS",
 ];
 
 function clearManagedEnv() {
@@ -553,6 +555,25 @@ describe("groomer stage model bindings (#1789)", () => {
     expect(() => getHostedGroomerConfig()).toThrow(
       /DISPATCH_GROOMER_EXPLORE_MODEL binds a different model/,
     );
+  });
+
+  it("allows a different exploration model without its window when discovery is on (#1998)", () => {
+    process.env.DISPATCH_GROOMER_MODEL_LIMIT_DISCOVERY = "true";
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL = "explore-model";
+    const config = getHostedGroomerConfig();
+    expect(config.exploreModel).toBe("explore-model");
+    expect(config.exploreWindow.tokens).toBeNull();
+    expect(config.modelLimitDiscovery).toEqual({ enabled: true, timeoutMs: 5000 });
+  });
+
+  it("allows model swaps in both directions when discovery is on (#1998)", () => {
+    process.env.DISPATCH_GROOMER_MODEL_LIMIT_DISCOVERY = "true";
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL = "explore-a";
+    expect(getHostedGroomerConfig().exploreModel).toBe("explore-a");
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL = "explore-b";
+    expect(getHostedGroomerConfig().exploreModel).toBe("explore-b");
+    process.env.DISPATCH_GROOMER_EXPLORE_MODEL = "explore-a";
+    expect(getHostedGroomerConfig().exploreModel).toBe("explore-a");
   });
 
   it("allows a different exploration model once its window is declared", () => {

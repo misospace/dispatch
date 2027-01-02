@@ -16,6 +16,7 @@ import { getHostedGroomerConfig, type HostedGroomerConfig } from "./config";
 import {
   applyDiscoveredModelLimits,
   discoverModelLimits,
+  explorationWindowUnresolved,
   type DiscoveredModelLimits,
 } from "./model-discovery";
 import {
@@ -282,6 +283,16 @@ async function executeGroomerRun(
       config = applyDiscoveredModelLimits(config, discovered);
     } catch {
       // Discovery is fail-soft: a broken injected dep must not fail the run.
+    }
+    // #1998: discovery ran above but still left a split exploration stage
+    // windowless; defer before candidate selection so no run row or model call
+    // is created, and the next run retries discovery. A disabled tool loop
+    // never calls the exploration model, so plan-only runs proceed.
+    if (config.toolLoopEnabled && explorationWindowUnresolved(config)) {
+      console.warn(
+        `[groomer] exploration model "${config.exploreModel}" has no declared window: discovery did not report its limits and DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS is not set. Deferring this run and retrying discovery on the next run. Set DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS or make GET /models report the exploration model's limits.`,
+      );
+      return null;
     }
   }
   const observe = mode === "observe";

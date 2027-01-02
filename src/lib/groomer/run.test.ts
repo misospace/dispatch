@@ -1348,6 +1348,151 @@ describe("runHostedGroomer", () => {
         expect(mocks.callGroomerLLM).toHaveBeenCalled();
       });
 
+      it("defers when discovery leaves a split exploration window unresolved (#1998)", async () => {
+        mocks.getHostedGroomerConfig.mockReturnValue({
+          ...mockConfig,
+          dryRun: true,
+          toolLoopEnabled: true,
+          model: "planner-model",
+          exploreModel: "explore-model",
+          modelLimitDiscovery: { enabled: true, timeoutMs: 5000 },
+        });
+        mocks.discoverModelLimits.mockResolvedValue(
+          new Map<string, { inputTokens: number | null; totalTokens: number | null; effectiveTokens: number }>([
+            ["planner-model", { inputTokens: 8192, totalTokens: null, effectiveTokens: 8192 }],
+          ]),
+        );
+        const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+        try {
+          const result = await runHostedGroomer();
+
+          expect(result).toBeNull();
+          expect(mocks.discoverModelLimits).toHaveBeenCalledTimes(1);
+          expect(mocks.selectGroomingCandidate).not.toHaveBeenCalled();
+          expect(warnSpy).toHaveBeenCalled();
+          const logged = JSON.stringify(warnSpy.mock.calls);
+          expect(logged).toContain("explore-model");
+          expect(logged).toContain("discovery did not report its limits");
+          expect(logged).toContain("DISPATCH_GROOMER_EXPLORE_MODEL_CONTEXT_TOKENS");
+          expect(logged).toContain("Deferring");
+          expect(logged).toContain("GET /models");
+        } finally {
+          warnSpy.mockRestore();
+        }
+      });
+
+      it("proceeds when discovery resolves both stage windows (#1998)", async () => {
+        mocks.getHostedGroomerConfig.mockReturnValue({
+          ...mockConfig,
+          dryRun: true,
+          toolLoopEnabled: true,
+          model: "planner-model",
+          exploreModel: "explore-model",
+          modelLimitDiscovery: { enabled: true, timeoutMs: 5000 },
+        });
+        mocks.discoverModelLimits.mockResolvedValue(
+          new Map<string, { inputTokens: number | null; totalTokens: number | null; effectiveTokens: number }>([
+            ["planner-model", { inputTokens: 8192, totalTokens: null, effectiveTokens: 8192 }],
+            ["explore-model", { inputTokens: 4096, totalTokens: null, effectiveTokens: 4096 }],
+          ]),
+        );
+        mocks.exploreRepository.mockResolvedValue(mockExploration);
+
+        const result = await runHostedGroomer();
+
+        expect(result).not.toBeNull();
+        expect(mocks.discoverModelLimits).toHaveBeenCalledTimes(1);
+        expect(mocks.selectGroomingCandidate).toHaveBeenCalled();
+        expect(mocks.exploreRepository).toHaveBeenCalledWith(
+          expect.objectContaining({ stageWindow: expect.objectContaining({ tokens: 4096 }) }),
+        );
+      });
+
+      it("defers when discovery throws and the split exploration window is unresolved (#1998)", async () => {
+        mocks.getHostedGroomerConfig.mockReturnValue({
+          ...mockConfig,
+          dryRun: true,
+          toolLoopEnabled: true,
+          model: "planner-model",
+          exploreModel: "explore-model",
+          modelLimitDiscovery: { enabled: true, timeoutMs: 5000 },
+        });
+        mocks.discoverModelLimits.mockRejectedValue(new Error("gateway down"));
+        const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+        try {
+          const result = await runHostedGroomer();
+
+          expect(result).toBeNull();
+          expect(mocks.discoverModelLimits).toHaveBeenCalledTimes(1);
+          expect(mocks.selectGroomingCandidate).not.toHaveBeenCalled();
+          expect(JSON.stringify(warnSpy.mock.calls)).toContain("Deferring");
+        } finally {
+          warnSpy.mockRestore();
+        }
+      });
+
+      it("proceeds plan-only when the tool loop is disabled and the split window is unresolved (#1998)", async () => {
+        mocks.getHostedGroomerConfig.mockReturnValue({
+          ...mockConfig,
+          dryRun: true,
+          toolLoopEnabled: false,
+          model: "planner-model",
+          exploreModel: "explore-model",
+          modelLimitDiscovery: { enabled: true, timeoutMs: 5000 },
+        });
+        mocks.discoverModelLimits.mockResolvedValue(
+          new Map<string, { inputTokens: number | null; totalTokens: number | null; effectiveTokens: number }>([
+            ["planner-model", { inputTokens: 8192, totalTokens: null, effectiveTokens: 8192 }],
+          ]),
+        );
+
+        const result = await runHostedGroomer();
+
+        expect(result).not.toBeNull();
+        expect(mocks.discoverModelLimits).toHaveBeenCalledTimes(1);
+        expect(mocks.selectGroomingCandidate).toHaveBeenCalled();
+        expect(mocks.exploreRepository).not.toHaveBeenCalled();
+      });
+
+      it("retries discovery on the next run and proceeds once both windows resolve (#1998)", async () => {
+        mocks.getHostedGroomerConfig.mockReturnValue({
+          ...mockConfig,
+          dryRun: true,
+          toolLoopEnabled: true,
+          model: "planner-model",
+          exploreModel: "explore-model",
+          modelLimitDiscovery: { enabled: true, timeoutMs: 5000 },
+        });
+        mocks.discoverModelLimits
+          .mockResolvedValueOnce(
+            new Map<string, { inputTokens: number | null; totalTokens: number | null; effectiveTokens: number }>([
+              ["planner-model", { inputTokens: 8192, totalTokens: null, effectiveTokens: 8192 }],
+            ]),
+          )
+          .mockResolvedValueOnce(
+            new Map<string, { inputTokens: number | null; totalTokens: number | null; effectiveTokens: number }>([
+              ["planner-model", { inputTokens: 8192, totalTokens: null, effectiveTokens: 8192 }],
+              ["explore-model", { inputTokens: 4096, totalTokens: null, effectiveTokens: 4096 }],
+            ]),
+          );
+        mocks.exploreRepository.mockResolvedValue(mockExploration);
+        const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+        try {
+          const first = await runHostedGroomer();
+          expect(first).toBeNull();
+          expect(mocks.selectGroomingCandidate).not.toHaveBeenCalled();
+
+          const second = await runHostedGroomer();
+          expect(second).not.toBeNull();
+          expect(mocks.discoverModelLimits).toHaveBeenCalledTimes(2);
+          expect(mocks.exploreRepository).toHaveBeenCalledWith(
+            expect.objectContaining({ stageWindow: expect.objectContaining({ tokens: 4096 }) }),
+          );
+        } finally {
+          warnSpy.mockRestore();
+        }
+      });
+
       it("does not discover model limits for an off-mode run (#1987)", async () => {
         mocks.getHostedGroomerConfig.mockReturnValue({
           ...mockConfig,
