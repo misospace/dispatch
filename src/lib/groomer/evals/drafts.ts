@@ -49,6 +49,7 @@ export interface BriefOptions {
 }
 
 export function brief(o: BriefOptions): ImplementationBrief {
+  const stepEvidence = o.paths?.find(([ref]) => ref.startsWith("repo:"))?.[0] ?? o.verified.evidence.find((id) => id.startsWith("repo:"));
   return {
     problem: o.problem ?? o.verified.statement,
     verifiedCurrentBehavior: { statement: o.verified.statement, evidenceRefs: o.verified.evidence },
@@ -63,7 +64,7 @@ export function brief(o: BriefOptions): ImplementationBrief {
     ),
     tests: o.tests ?? [],
     setupStatus: "not_needed",
-    steps: [{ kind: "verify", text: "Run the acceptance criteria by hand", manual: true, proves: (o.criteria ?? [["a regression test covers the fix", "automated_test"]])[0][0] }],
+    steps: [{ kind: "verify", text: "Run the acceptance criteria by hand", manual: true, proves: (o.criteria ?? [["a regression test covers the fix", "automated_test"]])[0][0], ...(stepEvidence ? { evidence: [stepEvidence] } : {}) }],
   };
 }
 
@@ -168,6 +169,6 @@ export function children(titles: string[]): ChildBrief[] {
     acceptanceCriteria: [`${title} works end to end`],
     tests: [`${title} is covered by an automated test`],
     setupStatus: "not_needed",
-    steps: [{ kind: "verify", text: `Verify ${title} by hand`, manual: true, proves: `${title} works end to end` }],
+    steps: [{ kind: "verify", text: `Verify ${title} by hand`, manual: true, proves: `${title} works end to end`, evidence: ["repo:src/admin/Dashboard.tsx"] }],
   }));
 }

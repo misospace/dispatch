@@ -26,7 +26,7 @@ import {
   type NegativeSearchRecheckProbe,
 } from "./freshness";
 import { evaluateChildBriefReadiness, evaluateReadiness, type ChildBrief, type GroomingPlan } from "./plan";
-import type { EvidenceCatalog } from "./plan-evidence";
+import { buildStepGrounding, type EvidenceCatalog } from "./plan-evidence";
 import { evaluateCloseGrounding, reopenRegressionReasons } from "./close-grounding";
 import { errorMessage } from "./sanitize";
 
@@ -580,7 +580,7 @@ export function childBriefCompletenessGaps(brief: ChildBrief): string[] {
  * missing fields (see childBriefCompletenessGaps), so the run records
  * exactly which children and which fields are short.
  */
-export function evaluateDecompositionPolicy(plan: GroomingPlan): string[] {
+export function evaluateDecompositionPolicy(plan: GroomingPlan, catalog?: EvidenceCatalog): string[] {
   const reasons: string[] = [];
   if (plan.mutations.close) {
     reasons.push("the plan recommends closing the issue; a decomposed parent is not closed");
@@ -600,12 +600,13 @@ export function evaluateDecompositionPolicy(plan: GroomingPlan): string[] {
   const carriesNewContract = plan.decomposition.childBriefs.some(
     (brief) => brief.setupStatus !== undefined || brief.steps !== undefined,
   );
+  const grounding = catalog ? buildStepGrounding(catalog) : undefined;
   plan.decomposition.childBriefs.forEach((brief, i) => {
     const gaps = childBriefCompletenessGaps(brief);
     if (gaps.length > 0) {
       reasons.push(`child brief[${i}] is not a complete bounded implementation brief (missing: ${gaps.join(", ")})`);
     }
-    if (carriesNewContract) reasons.push(...evaluateChildBriefReadiness(brief, i));
+    if (carriesNewContract) reasons.push(...evaluateChildBriefReadiness(brief, i, grounding));
   });
   return reasons;
 }

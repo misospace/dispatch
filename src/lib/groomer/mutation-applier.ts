@@ -787,7 +787,7 @@ export function computeMutationDiff(input: MutationDiffInput): GroomingMutationD
       ? { briefs: plan.decomposition.childBriefs, reason: plan.decomposition.reason, parentSteps: plan.implementationBrief?.steps, confirmedSources: buildStepGrounding(catalog) }
       : null;
   if (children) {
-    const reasons = evaluateDecompositionPolicy(plan);
+    const reasons = evaluateDecompositionPolicy(plan, catalog);
     if (reasons.length > 0) {
       withheld.decomposition = reasons;
       children = null;

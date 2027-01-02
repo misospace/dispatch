@@ -2,9 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import { createHash } from "crypto";
 import { childBriefKey, renderChildIssueBody, type ChildIssueTarget } from "@/lib/decomposition";
 import type { GroomingEvidenceSnapshot } from "./evidence-snapshot";
-import { buildEvidenceCatalog } from "./plan-evidence";
+import { buildEvidenceCatalog, buildStepGrounding } from "./plan-evidence";
 import { collectPinnedReadContent, type PinnedRead } from "./close-grounding";
-import { validateGroomingPlan, type ChildBrief, type GroomingPlan, type GroomingPlanDraft, type ReleaseSignal } from "./plan";
+import { renderImplementationStepsSection, validateGroomingPlan, type ChildBrief, type GroomingPlan, type GroomingPlanDraft, type ReleaseSignal } from "./plan";
 import type { InfoGap } from "./investigation-gap";
 import type { LiveComment, LiveIssueState } from "./mutation-validator";
 import {
@@ -114,7 +114,7 @@ function draft(patch: Partial<GroomingPlanDraft["verdict"]> = {}, mutations: Par
       acceptanceCriteria: [{ criterion: "test passes", verification: "automated_test" }],
       tests: [],
       setupStatus: "not_needed",
-      steps: [{ kind: "verify", text: "Inspect the redirect", manual: true, proves: "the saved return URL is honoured" }],
+      steps: [{ kind: "verify", text: "Inspect the redirect", manual: true, proves: "the saved return URL is honoured", evidence: ["repo:src/auth/login.ts"] }],
     },
     mutations: {
       labelsToAdd: ["type/bug"],
@@ -162,8 +162,8 @@ function alreadyDone(mutations: Partial<GroomingPlanDraft["mutations"]> = {}): G
   };
 }
 
-function planFor(d: GroomingPlanDraft, snap = snapshot()): GroomingPlan {
-  const result = validateGroomingPlan(d, { catalog: catalogFor(snap) });
+function planFor(d: GroomingPlanDraft, snap = snapshot(), extraReads: PinnedRead[] = []): GroomingPlan {
+  const result = validateGroomingPlan(d, { catalog: catalogFor(snap, extraReads) });
   if (!result.valid) throw new Error(result.errors!.join("; "));
   return result.plan!;
 }
@@ -195,7 +195,7 @@ function decomposeDraft(count = 2): GroomingPlanDraft {
           acceptanceCriteria: [`Child ${l} works`],
           tests: [`Child ${l} is covered by an automated test`],
           setupStatus: "not_needed" as const,
-          steps: [{ kind: "verify" as const, text: `Inspect child ${l}`, manual: true, proves: `Child ${l} works` }],
+          steps: [{ kind: "verify" as const, text: `Inspect child ${l}`, manual: true, proves: `Child ${l} works`, evidence: ["repo:src/auth/login.ts"] }],
         };
       }),
     },
@@ -924,7 +924,7 @@ describe("computeMutationDiff", () => {
       ],
     };
     const diff = computeMutationDiff({
-      plan: planFor(d, snap),
+      plan: planFor(d, snap, [{ path: "package.json", ref: HEAD, content: PKG, startLine: 1, endLine: 1 }]),
       live: live(snap),
       catalog: catalogFor(snap, [{ path: "package.json", ref: HEAD, content: PKG, startLine: 1, endLine: 1 }]),
     });
@@ -963,17 +963,16 @@ describe("computeMutationDiff", () => {
         },
       ],
     };
-    const diff = computeMutationDiff({
-      plan: planFor(d, snap),
-      live: live(snap),
-      catalog: catalogFor(snap, [{ path: "README.md", ref: HEAD, content: README }]),
-    });
-    // The README is pinned, but the command appears nowhere in it: the step
-    // must not render as evidence-backed, and its literal command is
-    // withheld rather than published as a runnable instruction.
-    expect(diff.body).toContain("(evidence not confirmed)");
-    expect(diff.body).not.toContain("[found in source]");
-    expect(diff.body).not.toContain("npm run nonexistent");
+    // Ready validation now rejects an ungrounded verify step; rendering
+    // still marks it unconfirmed and withholds its literal command.
+    expect(() => planFor(d, snap, [{ path: "README.md", ref: HEAD, content: README }])).toThrow("verify step must be grounded");
+    const section = renderImplementationStepsSection(
+      d.implementationBrief!,
+      buildStepGrounding(catalogFor(snap, [{ path: "README.md", ref: HEAD, content: README }])),
+    );
+    expect(section).toContain("(evidence not confirmed)");
+    expect(section).not.toContain("[found in source]");
+    expect(section).not.toContain("npm run nonexistent");
   });
 
   it("renders no steps section for a brief without the #1992 fields or for a non-ready plan", () => {
@@ -2260,8 +2259,8 @@ describe("applyGroomingMutations → decomposition", () => {
                 ...b,
                 setupStatus: "needed" as const,
                 steps: [
-                  { kind: "setup" as const, text: "Install dependencies", command: "npm ci", origin: "found" as const },
-                  { kind: "verify" as const, text: "Run child A tests", command: "npm test -- child-a", origin: "found" as const, proves: "Child A works" },
+                  { kind: "setup" as const, text: "Install dependencies", command: "npm ci", origin: "found" as const, evidence: ["repo:src/auth/login.ts"] },
+                  { kind: "verify" as const, text: "Run child A tests", manual: true, proves: "Child A works", evidence: ["repo:src/auth/login.ts"] },
                 ],
               }
             : b,
@@ -2283,8 +2282,9 @@ describe("applyGroomingMutations → decomposition", () => {
     expect(refreshed.steps.children?.detail).toContain("1 child body refreshed");
     const childWrites = (second.github.updateTitleAndBody as ReturnType<typeof vi.fn>).mock.calls.filter((call: any[]) => call[1] === 43);
     expect(childWrites).toHaveLength(1);
-    // The replanned steps cite no evidence, so they render unconfirmed and
-    // their literal commands are withheld; the step text is what changed.
+    // The replanned setup step cites confirmed evidence but its command is
+    // not grounded in it, so it renders unconfirmed and its literal command
+    // is withheld; the step text is what changed.
     expect(childWrites[0][2].body).toContain("Install dependencies");
     expect(childWrites[0][2].body).toContain("Run child A tests");
     expect(childWrites[0][2].body).toContain("(evidence not confirmed)");
@@ -2321,7 +2321,7 @@ describe("applyGroomingMutations → decomposition", () => {
           i === 0
             ? {
                 ...b,
-                steps: [{ kind: "verify" as const, text: "Run child A tests", command: "npm test -- child-a", origin: "found" as const, proves: "Child A works" }],
+                steps: [{ kind: "verify" as const, text: "Run child A tests", manual: true, proves: "Child A works", evidence: ["repo:src/auth/login.ts"] }],
               }
             : b,
         ),
@@ -2359,7 +2359,7 @@ describe("applyGroomingMutations → decomposition", () => {
           i === 0
             ? {
                 ...b,
-                steps: [{ kind: "verify" as const, text: "Run child A tests", command: "npm test", origin: "found" as const, proves: "Child A works" }],
+                steps: [{ kind: "verify" as const, text: "Run child A tests", manual: true, proves: "Child A works", evidence: ["repo:src/auth/login.ts"] }],
               }
             : b,
         ),
@@ -2400,7 +2400,7 @@ describe("applyGroomingMutations → decomposition", () => {
           i === 0
             ? {
                 ...b,
-                steps: [{ kind: "verify" as const, text: "Run child A tests", command: "npm test", origin: "found" as const, proves: "Child A works" }],
+                steps: [{ kind: "verify" as const, text: "Run child A tests", manual: true, proves: "Child A works", evidence: ["repo:src/auth/login.ts"] }],
               }
             : b,
         ),

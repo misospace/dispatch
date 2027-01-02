@@ -214,7 +214,7 @@ const mockOutput: GroomingPlanDraft = {
     acceptanceCriteria: [{ criterion: "reset-then-login test passes", verification: "automated_test" }],
     tests: ["login after reset"],
     setupStatus: "not_needed",
-    steps: [{ kind: "verify", text: "Inspect the redirect", manual: true, proves: "the saved return URL is honoured" }],
+    steps: [{ kind: "verify", text: "Inspect the redirect", manual: true, proves: "the saved return URL is honoured", evidence: ["repo:src/auth/login.ts"] }],
   },
   mutations: {
     labelsToAdd: [],
@@ -250,8 +250,8 @@ function planDraft(patch: DraftPatch = {}): GroomingPlanDraft {
 
 /**
  * The body a ready plan's apply writes on top of `body`: the Dispatch-rendered
- * steps section appended after it. The mock brief's only step carries no
- * evidence, so the rendering is identical with or without grounding.
+ * steps section appended after it. The mock brief's only step cites the
+ * pinned login source, so the rendering is identical with or without grounding.
  */
 function bodyWithStepsSection(body: string | null, brief: ImplementationBrief = mockOutput.implementationBrief!): string {
   const section = renderImplementationStepsSection(brief);
@@ -5118,7 +5118,7 @@ Investigate session handling in auth module.`;
         acceptanceCriteria: [`Child ${n} works end to end`],
         tests: [`Child ${n} is covered by an automated test`],
         setupStatus: "not_needed" as const,
-        steps: [{ kind: "verify" as const, text: `Inspect child ${n}`, manual: true, proves: `Child ${n} works end to end` }],
+        steps: [{ kind: "verify" as const, text: `Inspect child ${n}`, manual: true, proves: `Child ${n} works end to end`, evidence: ["repo:src/auth/login.ts"] }],
       });
 
       /** A non-ready (backlog) verdict that splits the issue into `count` bounded children. */

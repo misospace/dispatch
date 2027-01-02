@@ -295,6 +295,17 @@ describe("setup/verify grounding (#1992)", () => {
     expect(stepCommandConfirmed(index, { command: 'npm test "$(npm run test; rm -rf build)"', evidence: ["package.json:scripts.test"] })).toBe(false);
     // An escaped parenthesis is an argument, not a subshell.
     expect(stepCommandConfirmed(index, { command: String.raw`npm test -- --grep=foo\(bar\)`, evidence: ["package.json:scripts.test"] })).toBe(true);
+    // An unquoted redirection rewrites the invocation, so a script citation does not confirm it.
+    expect(stepCommandConfirmed(index, { command: "npm test > important-file", evidence: ["package.json:scripts.test"] })).toBe(false);
+    expect(stepCommandConfirmed(index, { command: "npm test >> log", evidence: ["package.json:scripts.test"] })).toBe(false);
+    expect(stepCommandConfirmed(index, { command: "npm test 2>&1", evidence: ["package.json:scripts.test"] })).toBe(false);
+    expect(stepCommandConfirmed(index, { command: "npm test < input", evidence: ["package.json:scripts.test"] })).toBe(false);
+    expect(stepCommandConfirmed(index, { command: "npm run check > out", evidence: [".env.example:DISPATCH_URL", "package.json:scripts.check"] })).toBe(false);
+    expect(stepCommandConfirmed(index, { command: "npm test 2>&1", evidence: [".env.example:DISPATCH_URL"] })).toBe(false);
+    expect(criterionCommandConfirmed(index, "npm test > important-file")).toBe(false);
+    // Quoted or escaped `>` is an argument, not a redirection.
+    expect(stepCommandConfirmed(index, { command: 'npm test -- --grep="a > b"', evidence: ["package.json:scripts.test"] })).toBe(true);
+    expect(stepCommandConfirmed(index, { command: String.raw`npm test -- --grep=a\>b`, evidence: ["package.json:scripts.test"] })).toBe(true);
     // No command: nothing to verify. A command with no evidence: unsupported.
     expect(stepCommandConfirmed(index, { command: null, evidence: [] })).toBe(true);
     expect(stepCommandConfirmed(index, { command: "npm test", evidence: [] })).toBe(false);

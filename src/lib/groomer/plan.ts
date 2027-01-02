@@ -33,7 +33,7 @@ import type {
   EvidenceSubject,
   GroomingPlanEvidenceBinding,
 } from "./plan-evidence";
-import { ISSUE_EVIDENCE_ID, criterionCommandConfirmed, stepCommandConfirmed, stepEvidenceConfirmed, type StepGroundingIndex } from "./plan-evidence";
+import { ISSUE_EVIDENCE_ID, buildStepGrounding, criterionCommandConfirmed, stepCommandConfirmed, stepEvidenceConfirmed, type StepGroundingIndex } from "./plan-evidence";
 import { evaluateCloseGrounding } from "./close-grounding";
 import type { GroomerOutput } from "./schema";
 import { isObj, type Obj } from "@/lib/json-guards";
@@ -281,8 +281,8 @@ function isGroundingIndex(grounding: StepGrounding): grounding is StepGroundingI
  * not confirmed against it. A Set keeps the legacy path-matching behavior
  * (back-compat); a StepGroundingIndex requires every cited entry to be
  * confirmed against pinned repository content and, for a command-backed
- * step, the command to be supported by a cited source. Advisory only; never
- * invalidates a plan.
+ * step, the command to be supported by a cited source. Rendering is advisory; readiness
+ * gates verify steps on it when a grounding index is supplied.
  */
 export function isUngroundedStep(step: PlanStep, grounding?: StepGrounding): boolean {
   const entries = (step.evidence ?? []).filter((entry) => typeof entry === "string" && entry.trim().length > 0);
@@ -1055,6 +1055,7 @@ function setupStepReasons(step: PlanStep, at: string): string[] {
 function stepReadinessReasons(
   brief: { setupStatus?: SetupStatus; steps?: PlanStep[] },
   prefix: string,
+  grounding?: StepGroundingIndex,
 ): string[] {
   const reasons: string[] = [];
   const steps = brief.steps ?? [];
@@ -1066,7 +1067,19 @@ function stepReadinessReasons(
   }
   steps.forEach((step, i) => {
     const at = `${prefix}.steps[${i}]`;
-    if (step.origin === "run" && !stepHasEvidence(step)) reasons.push(`${at}.evidence: a "run" step must cite evidence`);
+    if (grounding && !stepHasEvidence(step)) {
+      reasons.push(`${at}.evidence: a step must cite evidence`);
+    } else if (step.origin === "run" && !stepHasEvidence(step)) {
+      reasons.push(`${at}.evidence: a "run" step must cite evidence`);
+    }
+    if (grounding && stepHasEvidence(step)) {
+      const entries = (step.evidence ?? []).filter((entry) => typeof entry === "string" && entry.trim().length > 0);
+      if (!entries.every((entry) => stepEvidenceConfirmed(grounding, entry))) {
+        reasons.push(`${at}.evidence: every cited evidence entry must be confirmed against pinned content`);
+      } else if (step.kind === "verify" && isUngroundedStep(step, grounding)) {
+        reasons.push(`${at}.evidence: a verify step must be grounded against pinned content (every cited identifier confirmed and its command supported)`);
+      }
+    }
     if (step.kind === "verify") reasons.push(...verifyStepReasons(step, at));
     if (step.kind === "setup") reasons.push(...setupStepReasons(step, at));
   });
@@ -1077,9 +1090,9 @@ function stepReadinessReasons(
 }
 
 /** Readiness for one child of a required decomposition; empty means the child is ready. */
-export function evaluateChildBriefReadiness(brief: ChildBrief, index?: number): string[] {
+export function evaluateChildBriefReadiness(brief: ChildBrief, index?: number, grounding?: StepGroundingIndex): string[] {
   const prefix = index === undefined ? "decomposition.childBriefs[?]" : `decomposition.childBriefs[${index}]`;
-  return stepReadinessReasons(brief, prefix);
+  return stepReadinessReasons(brief, prefix, grounding);
 }
 
 // ─── Readiness invariant ──────────────────────────────────────────────────────
@@ -1180,7 +1193,7 @@ export function evaluateReadiness(draft: GroomingPlanDraft, catalog: EvidenceCat
           }
         }
       });
-      reasons.push(...stepReadinessReasons(brief, "implementationBrief"));
+      reasons.push(...stepReadinessReasons(brief, "implementationBrief", buildStepGrounding(catalog)));
     }
   }
 
@@ -1357,7 +1370,10 @@ export function validateGroomingPlan(data: unknown, context: GroomingPlanValidat
     errors.push("decomposition.childBriefs: required decomposition must describe at least one child");
   }
   if (draft.decomposition.required) {
-    draft.decomposition.childBriefs.forEach((child, i) => errors.push(...evaluateChildBriefReadiness(child, i)));
+    const grounding = buildStepGrounding(catalog);
+    draft.decomposition.childBriefs.forEach((child, i) => {
+      errors.push(...evaluateChildBriefReadiness(child, i, grounding));
+    });
   }
 
   if (errors.length > 0) return { valid: false, errors, resolutions };

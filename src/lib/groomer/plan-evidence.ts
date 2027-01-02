@@ -542,6 +542,23 @@ function invokedScripts(command: string): string[] {
   return names;
 }
 
+/** Whether a shell segment contains an unquoted redirection (`>`, `<`, `2>`, `&>`, …); quoted or escaped operators are arguments. */
+function hasUnquotedRedirection(segment: string): boolean {
+  let quote: string | null = null;
+  for (let i = 0; i < segment.length; i++) {
+    const char = segment[i];
+    if (quote !== null) {
+      if (char === "\\" && quote === '"' && i + 1 < segment.length) i++;
+      else if (char === quote) quote = null;
+      continue;
+    }
+    if (char === "\\" && i + 1 < segment.length) { i++; continue; }
+    if (char === "'" || char === '"') { quote = char; continue; }
+    if (char === ">" || char === "<") return true;
+  }
+  return false;
+}
+
 /** Whether pinned content proves `name` a direct key of a pinned package.json's top-level `scripts` object. */
 function pinnedScriptConfirmed(index: StepGroundingIndex, name: string): boolean {
   for (const [path, roots] of index.pinnedRoots) {
@@ -575,6 +592,7 @@ function commandSupportedByCitation(
     // script (`rm -rf build`, `cd src`, `npm ci`) is not supported by a
     // scripts citation. One supported segment never confirms a sibling.
     return commandSegments.every((segment) => {
+      if (hasUnquotedRedirection(segment)) return false;
       const names = invokedScripts(segment);
       return names.length === 1 && (names[0] === name || invocationConfirmed(names[0]));
     });
@@ -589,6 +607,7 @@ function commandSupportedByCitation(
     // through this citation either.
     const fileSegments = index.pinnedFiles.get(path) ?? [];
     return commandSegments.every((segment) => {
+      if (hasUnquotedRedirection(segment)) return false;
       const names = invokedScripts(segment);
       if (names.length === 1 && citedScripts.has(names[0])) return true;
       const needle = segment.replace(/\s+/g, " ").trim().toLowerCase();
@@ -621,6 +640,7 @@ export function criterionCommandConfirmed(index: StepGroundingIndex, command: st
   return (
     commandSegments.length > 0 &&
     commandSegments.every((segment) => {
+      if (hasUnquotedRedirection(segment)) return false;
       const names = invokedScripts(segment);
       return names.length === 1 && pinnedScriptConfirmed(index, names[0]);
     })

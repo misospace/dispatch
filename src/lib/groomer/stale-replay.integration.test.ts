@@ -110,7 +110,7 @@ const planDraft: GroomingPlanDraft = {
     acceptanceCriteria: [{ criterion: "reset-then-login test passes", verification: "automated_test" }],
     tests: ["login after reset"],
     setupStatus: "not_needed",
-    steps: [{ kind: "verify", text: "Check the redirect by hand", manual: true, proves: "the saved return URL is honoured" }],
+    steps: [{ kind: "verify", text: "Check the redirect by hand", manual: true, proves: "the saved return URL is honoured", evidence: ["repo:src/auth/login.ts"] }],
   },
   mutations: {
     labelsToAdd: [],

@@ -71,8 +71,20 @@ function snapshot(overrides: Partial<GroomingEvidenceSnapshot> = {}): GroomingEv
   };
 }
 
-const catalog = (overrides: Partial<GroomingEvidenceSnapshot> = {}): EvidenceCatalog =>
-  buildEvidenceCatalog(snapshot(overrides));
+const catalog = (overrides: Partial<GroomingEvidenceSnapshot> = {}): EvidenceCatalog => {
+  const snap = snapshot(overrides);
+  if (!snap.headSha) return buildEvidenceCatalog(snap);
+  const hasPackageJson = snap.sources.some((source) => "path" in source && source.path === "package.json");
+  const snapWithPackageJson = hasPackageJson
+    ? snap
+    : { ...snap, sources: [...snap.sources, { path: "package.json", provenance: "repository" as const, via: "read" as const, ref: snap.headSha }] };
+  return buildEvidenceCatalog(
+    snapWithPackageJson,
+    collectPinnedReadContent(snap.headSha, [
+      { path: "package.json", ref: snap.headSha, content: '{"scripts": {"test": "vitest run"}}', startLine: 1, endLine: 1 },
+    ]),
+  );
+};
 
 const LOGIN_TS = "export function redirectAfterLogin(session: Session) {\n  return session.returnTo ?? \"/\";\n}\n";
 const GROUNDED = [
@@ -380,7 +392,7 @@ describe("GroomingPlan readiness invariant", () => {
               acceptanceCriteria: [],
               tests: [],
               setupStatus: "not_needed",
-              steps: [{ kind: "verify", text: "Inspect the redirect", manual: true, proves: "the saved return URL is honoured" }],
+              steps: [{ kind: "verify", text: "Inspect the redirect", manual: true, proves: "the saved return URL is honoured", evidence: ["package.json:scripts.test"] }],
             },
           ],
         },
@@ -663,7 +675,7 @@ describe("GroomingPlan validation failures", () => {
   describe("setup/verify steps (#1992)", () => {
     const steps = [
       { kind: "setup" as const, text: "Install dependencies", command: "npm ci", cwd: ".", origin: "found" as const, evidence: ["package.json:scripts.test"] },
-      { kind: "setup" as const, text: "Copy .env.example to .env", manual: true, proves: "the environment is configured from the example file", evidence: [".env.example"] },
+      { kind: "setup" as const, text: "Copy .env.example to .env", manual: true, proves: "the environment is configured from the example file", evidence: ["repo:src/auth/login.ts"] },
       { kind: "verify" as const, text: "Run login tests", command: "npm test -- login", cwd: ".", origin: "found" as const, proves: "a reset-then-login lands on the return URL", evidence: ["package.json:scripts.test"] },
     ];
     const verifyOnly = [
@@ -694,13 +706,77 @@ describe("GroomingPlan validation failures", () => {
       expect(plan.implementationBrief?.steps).toHaveLength(2);
     });
 
-    it("keeps ungrounded steps and renders them as unconfirmed, without blocking readiness", () => {
-      const plan = validPlan(draft({ implementationBrief: { setupStatus: "not_needed", steps: [{ kind: "verify", text: "Run login tests", manual: true, proves: "the redirect honours the saved return URL" }] } }));
-      expect(plan.readiness.ready).toBe(true);
-      expect(setupVerificationSections(plan.implementationBrief?.steps)).toEqual([
+    it("rejects a ready verify step with no evidence, but still renders it as unconfirmed without grounding", () => {
+      const ungrounded = [{ kind: "verify" as const, text: "Run login tests", manual: true, proves: "the redirect honours the saved return URL" }];
+      expectInvalid(draft({ implementationBrief: { setupStatus: "not_needed", steps: ungrounded } }), "implementationBrief.steps[0].evidence: a step must cite evidence");
+      expect(setupVerificationSections(ungrounded)).toEqual([
         { heading: "Verification", lines: ["1. Run login tests — manual procedure (proves: the redirect honours the saved return URL) (evidence not confirmed)"] },
       ]);
       expect(formatPlanStep(steps[0], 0)).toContain("(evidence: package.json:scripts.test)");
+    });
+
+    it("rejects a ready verify step whose command is not grounded in its pinned citation", () => {
+      const invented = [
+        { kind: "setup" as const, text: "Install dependencies", command: "npm ci", cwd: ".", origin: "found" as const, evidence: ["package.json:scripts.test"] },
+        { kind: "verify" as const, text: "Run invented tests", command: "npm run nonexistent", cwd: ".", origin: "found" as const, proves: "the redirect honours the saved return URL", evidence: ["package.json:scripts.test"] },
+      ];
+      expectInvalid(draft({ implementationBrief: { steps: invented } }), "implementationBrief.steps[1].evidence: a verify step must be grounded");
+    });
+
+    it("rejects a ready setup step with no evidence", () => {
+      const noEvidenceSetup = [
+        { kind: "setup" as const, text: "Install dependencies", command: "npm ci", cwd: ".", origin: "found" as const },
+        { kind: "verify" as const, text: "Run login tests", command: "npm test -- login", cwd: ".", origin: "found" as const, proves: "a reset-then-login lands on the return URL", evidence: ["package.json:scripts.test"] },
+      ];
+      expectInvalid(draft({ implementationBrief: { steps: noEvidenceSetup } }), "implementationBrief.steps[0].evidence: a step must cite evidence");
+    });
+
+    it("applies child grounding for a non-ready decomposition, not just ready plans", () => {
+      const child = {
+        title: "Fix redirect after reset",
+        problem: "p",
+        designDecision: "Search lives in a dedicated admin sub-route.",
+        verifiedCurrentBehavior: "Dashboard.tsx renders four legacy widgets.",
+        relevantPaths: ["src/admin/Dashboard.tsx"],
+        inScope: ["the order search query"],
+        outOfScope: ["moving the dashboard"],
+        dependencies: [],
+        acceptanceCriteria: ["an admin can search orders by id"],
+        tests: ["src/admin/orders-search.test.ts"],
+        setupStatus: "not_needed" as const,
+        steps: [{ kind: "verify" as const, text: "Run login tests", manual: true, proves: "the redirect honours the saved return URL" }],
+      };
+      expectInvalid(
+        notReady("needs_info", { decomposition: { required: true, reason: "umbrella", childBriefs: [child] } }),
+        "decomposition.childBriefs[0].steps[0].evidence: a step must cite evidence",
+      );
+      const groundedChild = {
+        ...child,
+        steps: [
+          {
+            kind: "verify" as const,
+            text: "Run login tests",
+            command: "npm run nonexistent",
+            origin: "found" as const,
+            proves: "the redirect honours the saved return URL",
+            evidence: ["package.json:scripts.test"],
+          },
+        ],
+      };
+      expectInvalid(
+        notReady("backlog", { decomposition: { required: true, reason: "umbrella", childBriefs: [groundedChild] } }),
+        "decomposition.childBriefs[0].steps[0].evidence: a verify step must be grounded",
+      );
+    });
+
+    it("rejects a ready setup step citing unconfirmed evidence, but not npm ci with confirmed evidence", () => {
+      const setup = (evidence: string[]) => [
+        { kind: "setup" as const, text: "Install dependencies", command: "npm ci", cwd: ".", origin: "found" as const, evidence },
+        { kind: "verify" as const, text: "Run login tests", command: "npm test -- login", cwd: ".", origin: "found" as const, proves: "a reset-then-login lands on the return URL", evidence: ["package.json:scripts.test"] },
+      ];
+      expectInvalid(draft({ implementationBrief: { steps: setup(["repo:does-not-exist"]) } }), "implementationBrief.steps[0].evidence: every cited evidence entry must be confirmed");
+      expectInvalid(draft({ implementationBrief: { steps: setup(["package.json:scripts.missing"]) } }), "implementationBrief.steps[0].evidence: every cited evidence entry must be confirmed");
+      expect(validPlan(draft({ implementationBrief: { steps: setup(["package.json:scripts.test"]) } })).readiness.ready).toBe(true);
     });
 
     it("renders the implementation steps section with criteria, status line and steps", () => {
