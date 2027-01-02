@@ -834,6 +834,17 @@ describe("backfillPrFixClaimant (#1569)", () => {
     expect(unresolvedClient.row.claimantSource).toBeNull(); // no churn write
   });
 
+  it("audits a successful backfill with a parseable claimant-write entry", async () => {
+    const { parseClaimantWriteNote, parseClaimantWriteNextPair } = await import("./pr-fix-queue/handout-ownership");
+    const row = makeQueueRow({ claimant: null });
+    const client = makeClient(row, { issueRow: { id: "iss-1", labels: ["agent/courier-x"] } });
+    const result = await backfillPrFixClaimant(client, { id: "item-1", repo: "org/repo", issue: 7, author: "bot", claimant: null });
+    expect(result).toEqual({ claimant: "courier-x", claimantSource: "agent-label" });
+    expect(client.history).toHaveLength(1);
+    expect(parseClaimantWriteNote(client.history[0].note)).toEqual({ previousClaimant: null, previousSource: null });
+    expect(parseClaimantWriteNextPair(client.history[0].note)).toEqual({ claimant: "courier-x", claimantSource: "agent-label" });
+  });
+
   it("a recorded claimant short-circuits: no facts read, no write", async () => {
     const row = makeQueueRow({ claimant: "original-owner", claimantSource: "agent-label" });
     const client = makeClient(row, { issueThrows: true });

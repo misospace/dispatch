@@ -283,9 +283,25 @@ export async function backfillPrFixClaimant(
   );
   if (resolution.state !== "resolved") return { claimant: null, claimantSource: null };
   try {
-    const { count } = await client.prFixQueueItem.updateMany({
-      where: { id: row.id, claimant: null },
-      data: { claimant: resolution.claimant, claimantSource: resolution.source },
+    // The audit entry is written in the same transaction as the claimant
+    // change: an unaudited backfill would be invisible to every
+    // history-based proof (the legacy-wait fence included), so a
+    // claimant set here must never land without its witness.
+    const { count } = await client.$transaction(async (tx) => {
+      const result = await tx.prFixQueueItem.updateMany({
+        where: { id: row.id, claimant: null },
+        data: { claimant: resolution.claimant, claimantSource: resolution.source },
+      });
+      if (result.count === 1) {
+        await tx.prFixHistory.create({
+          data: {
+            itemId: row.id,
+            action: "mark",
+            note: `#1569 claimant backfill: (unset) -> ${resolution.claimant} (provenance "${resolution.source}").`,
+          },
+        });
+      }
+      return result;
     });
     if (count === 1) {
       console.info(`[pr-fix-queue] backfilled PR-fix claimant ${resolution.claimant} via ${resolution.source} (${row.repo} ${row.id}) (#1569)`);
@@ -343,7 +359,7 @@ function hasLiveDispatch(row: any): boolean {
  * lands only on a NULL claimant, so its previous pair is always NULL. */
 export function parseClaimantWriteNote(note: unknown): { previousClaimant: string | null; previousSource: string | null } | null {
   if (typeof note !== "string") return null;
-  if (/^#1569 operator claimant stamp: \(unset\) ->/.test(note)) return { previousClaimant: null, previousSource: null };
+  if (/^#1569 (?:operator claimant stamp|claimant backfill): \(unset\) ->/.test(note)) return { previousClaimant: null, previousSource: null };
   const match = /^#1695 operator claimant (?:transfer|clear): (.+) \(provenance "([^"]*)"\) ->/.exec(note);
   if (!match) return null;
   return {
@@ -358,7 +374,7 @@ export function parseClaimantWriteNote(note: unknown): { previousClaimant: strin
  * only an `agent-label` pair). */
 export function parseClaimantWriteNextPair(note: unknown): { claimant: string | null; claimantSource: string | null } | null {
   if (typeof note !== "string") return null;
-  const stamp = /^#1569 operator claimant stamp: \(unset\) -> (.+) \(provenance "([^"]*)"\)\./.exec(note);
+  const stamp = /^#1569 (?:operator claimant stamp|claimant backfill): \(unset\) -> (.+) \(provenance "([^"]*)"\)\./.exec(note);
   if (stamp) return { claimant: stamp[1], claimantSource: stamp[2] === "none" ? null : stamp[2] };
   if (/^#1695 claimant invalidated:/.test(note)) return { claimant: null, claimantSource: null };
   if (/^#1695 operator claimant clear: (.+?) \(provenance "([^"]*)"\) -> \(unset\)\./.test(note)) return { claimant: null, claimantSource: null };
