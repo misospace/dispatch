@@ -259,6 +259,23 @@ describe("collectPinnedReadContent", () => {
   it("normalises whitespace only", () => {
     expect(normalizeWhitespace("  a\n\t b  c ")).toBe("a b c");
   });
+
+  it("roots keeps only the segments that include the file's first line", () => {
+    const store = collectPinnedReadContent(HEAD, [
+      { path: "a.ts", ref: HEAD, content: "head", startLine: 1, endLine: 10 },
+      { path: "a.ts", ref: HEAD, content: "tail", startLine: 21, endLine: 30 },
+      { path: "a.ts", ref: HEAD, content: "uncoordinated" },
+      { path: "b.ts", ref: HEAD, content: "whole file" },
+    ]);
+    expect([...store.roots.entries()]).toEqual([["a.ts", ["head"]]]);
+    // A merged segment that starts at line 1 stays root.
+    const merged = collectPinnedReadContent(HEAD, [
+      { path: "a.ts", ref: HEAD, content: "head", startLine: 1, endLine: 10 },
+      { path: "a.ts", ref: HEAD, content: "next", startLine: 11, endLine: 20 },
+    ]);
+    expect([...merged.roots.entries()]).toEqual([["a.ts", ["head next"]]]);
+    expect(collectPinnedReadContent(null, [{ path: "a.ts", ref: null, content: "x" }]).roots.size).toBe(0);
+  });
 });
 
 function snapshot(overrides: Partial<GroomingEvidenceSnapshot> = {}): GroomingEvidenceSnapshot {

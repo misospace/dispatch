@@ -225,11 +225,29 @@ describe("buildGroomerSystemPrompt", () => {
     it("makes every child brief field required, matching the apply-time completeness gate (dispatch#1066)", () => {
       const prompt = buildGroomerSystemPrompt(baseParams);
       expect(prompt).toContain("every field is required and non-blank");
-      expect(prompt).toContain("every list except dependencies must hold at least one entry");
-      expect(prompt).toContain("dependencies is the only one that may be empty");
+      expect(prompt).toContain("every list except dependencies and steps must hold at least one entry");
+      expect(prompt).toContain("dependencies and steps are the only ones that may be empty");
       expect(prompt).toContain("designDecision and verifiedCurrentBehavior must not be null");
       expect(prompt).toContain("no design choice; follow the existing pattern");
       expect(prompt).toContain("withholds the whole split");
+    });
+
+    it("asks for grounded, advisory setup/verify steps (#1992)", () => {
+      const prompt = buildGroomerSystemPrompt(baseParams);
+      expect(prompt).toContain("Setup/verification steps:");
+      expect(prompt).toContain("at most 5 setup and 5 verify");
+      expect(prompt).toContain("Never invent a command");
+      expect(prompt).toContain("inherits the parent brief's steps");
+    });
+
+    it("requires setupStatus, literal commands, proves and found-only origin", () => {
+      const prompt = buildGroomerSystemPrompt(baseParams);
+      expect(prompt).toContain('"setupStatus": "needed|not_needed|unknown"');
+      expect(prompt).toContain('origin: "found"');
+      expect(prompt).toContain("never executes commands");
+      expect(prompt).toContain("`manual: true`");
+      expect(prompt).toContain("readiness does not inherit");
+      expect(prompt).toContain('never a generic phrase like "tests pass"');
     });
 
     it("lets unknowns be recorded instead of guessed", () => {

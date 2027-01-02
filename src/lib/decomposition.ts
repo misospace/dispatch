@@ -9,7 +9,13 @@
  */
 
 import { createHash } from "crypto";
-import type { ChildBrief } from "./groomer/plan";
+import {
+  SETUP_VERIFICATION_UNAVAILABLE_NOTE,
+  setupVerificationSections,
+  type ChildBrief,
+  type PlanStep,
+  type StepGrounding,
+} from "./groomer/plan";
 import { neutralizeMentions } from "./groomer/sanitize";
 
 /** Label that marks an issue as an audit/umbrella parent. */
@@ -19,15 +25,14 @@ export const UMBRELLA_LABEL = "umbrella";
 export const CHILD_ISSUE_LABELS: readonly string[] = ["status/backlog"];
 
 /**
- * The brief in canonical hashing form: exactly the ten ChildBrief fields in
- * interface order, strings trimmed, nulls and missing list items kept as
- * null/empty. Missing optional fields therefore hash identically to explicit
- * nulls/empty arrays, so a child stored before the brief was widened keeps
- * its identity (dispatch#1066).
+ * The brief in canonical hashing form: the ChildBrief fields in interface
+ * order, strings trimmed, nulls and missing list items kept as null/empty.
+ * Missing optional fields therefore hash identically to explicit nulls/empty
+ * arrays, so a child stored before the brief was widened keeps its identity
+ * (dispatch#1066). Steps are excluded: a partial-retry re-plan that only
+ * changes steps must reuse the existing child claim, not create a duplicate.
  */
 function canonicalChildBrief(brief: ChildBrief): Record<string, unknown> {
-  // A field stored before the brief was widened is `undefined`, not null;
-  // both canonicalize to null so old briefs keep their identity.
   const text = (value: string | null | undefined): string | null =>
     value === null || value === undefined ? null : String(value).trim();
   const list = (value: readonly string[] | null | undefined): string[] => (value ?? []).map((item) => String(item).trim());
@@ -84,8 +89,13 @@ export function renderChildIssueBody(input: {
   parent: ChildIssueTarget;
   decompositionReason: string | null;
   childKey: string;
+  /** Parent brief's steps, used when the child brief names none of its own. */
+  parentSteps?: PlanStep[];
+  /** Pinned grounding for step evidence; steps citing anything else render unconfirmed. */
+  confirmedSources?: StepGrounding;
 }): string {
   const { brief, parent, decompositionReason, childKey } = input;
+  const steps = brief.steps?.length ? brief.steps : input.parentSteps;
   const lines: string[] = [childBodyMarker(childKey), "", `Parent: ${parent.url}`];
 
   const section = (heading: string, bodyLines: string[]): void => {
@@ -110,6 +120,21 @@ export function renderChildIssueBody(input: {
   // the Verify section, which holds only the tests/commands to run.
   section("Acceptance criteria", brief.acceptanceCriteria.map((criterion) => `- [ ] ${criterion}`));
   section("Verify", bullets(brief.tests));
+  const statusLine =
+    brief.setupStatus === "not_needed"
+      ? "No setup required."
+      : brief.setupStatus === "unknown"
+        ? "Setup unknown — confirm from repository docs before starting."
+        : null;
+  const stepSections = setupVerificationSections(steps, input.confirmedSources);
+  if (stepSections.length > 0) {
+    if (statusLine) section("Setup status", [statusLine]);
+    for (const stepSection of stepSections) section(stepSection.heading, stepSection.lines);
+  } else if (statusLine) {
+    section("Setup and verification", [statusLine]);
+  } else {
+    section("Setup and verification", [SETUP_VERIFICATION_UNAVAILABLE_NOTE]);
+  }
 
   const footer: string[] = ["", "---", `Created by the Dispatch hosted groomer when it decomposed ${parent.url}.`];
   if (decompositionReason !== null) footer.push(`Decomposition reason: ${decompositionReason}`);

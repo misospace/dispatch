@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
 import type { GroomingCandidate } from "./selector";
-import type { GroomingPlanDraft, ReleaseSignal } from "./plan";
-import { clearedReleaseSignalProjection } from "./plan";
-import { undoSnapshotIsConsumable } from "./mutation-applier";
+import type { GroomingPlanDraft, ImplementationBrief, ReleaseSignal } from "./plan";
+import { clearedReleaseSignalProjection, renderImplementationStepsSection } from "./plan";
+import { IMPLEMENTATION_STEPS_BODY_END, IMPLEMENTATION_STEPS_BODY_START, undoSnapshotIsConsumable } from "./mutation-applier";
 import type { HostedGroomerConfig } from "./config";
 import type { ExploreResult, ExploreOptions } from "./explore";
 import type { GroomingEvidenceSnapshot } from "./evidence-snapshot";
@@ -213,6 +213,8 @@ const mockOutput: GroomingPlanDraft = {
     dependencies: [],
     acceptanceCriteria: [{ criterion: "reset-then-login test passes", verification: "automated_test" }],
     tests: ["login after reset"],
+    setupStatus: "not_needed",
+    steps: [{ kind: "verify", text: "Inspect the redirect", manual: true, proves: "the saved return URL is honoured", evidence: ["repo:src/auth/login.ts"] }],
   },
   mutations: {
     labelsToAdd: [],
@@ -244,6 +246,18 @@ function planDraft(patch: DraftPatch = {}): GroomingPlanDraft {
     relatedWork: patch.relatedWork ?? mockOutput.relatedWork,
     releaseSignal: patch.releaseSignal,
   };
+}
+
+/**
+ * The body a ready plan's apply writes on top of `body`: the Dispatch-rendered
+ * steps section appended after it. The mock brief's only step cites the
+ * pinned login source, so the rendering is identical with or without grounding.
+ */
+function bodyWithStepsSection(body: string | null, brief: ImplementationBrief = mockOutput.implementationBrief!): string {
+  const section = renderImplementationStepsSection(brief);
+  const base = body ?? "";
+  if (base.trim().length === 0) return `${IMPLEMENTATION_STEPS_BODY_START}\n${section}\n${IMPLEMENTATION_STEPS_BODY_END}`;
+  return `${base}\n\n${IMPLEMENTATION_STEPS_BODY_START}\n${section}\n${IMPLEMENTATION_STEPS_BODY_END}`;
 }
 
 /** A non-ready draft: the model's verdict parks the issue. */
@@ -1567,8 +1581,13 @@ describe("runHostedGroomer", () => {
   it("records no status_changed for a plan that changed no status label", async () => {
     // Already at the status the plan derives, so the application lands nothing
     // at all: the shared guard must keep a `noop` out of the stream instead of
-    // persisting a row whose from/to are identical.
-    mocks.selectGroomingCandidate.mockResolvedValue({ ...mockCandidate, labels: ["status/ready", "priority/p0"] });
+    // persisting a row whose from/to are identical. The live body already
+    // carries the plan's steps section, so the content step is a fixed point.
+    mocks.selectGroomingCandidate.mockResolvedValue({
+      ...mockCandidate,
+      labels: ["status/ready", "priority/p0"],
+      body: bodyWithStepsSection(mockCandidate.body),
+    });
 
     const result = await runHostedGroomer();
 
@@ -2578,8 +2597,14 @@ describe("runHostedGroomer", () => {
     it("records the lane move even when the application itself lands nothing", async () => {
       // Labels already match the plan: the applier outcome is `noop`. The
       // run's own lane write still lands, so the undo fact still exists —
-      // the case the applier-only recording used to miss.
-      mocks.selectGroomingCandidate.mockResolvedValue({ ...mockCandidate, labels: ["status/ready", "priority/p0"] });
+      // the case the applier-only recording used to miss. The live body
+      // already carries the plan's steps section, so the content step is a
+      // fixed point too.
+      mocks.selectGroomingCandidate.mockResolvedValue({
+        ...mockCandidate,
+        labels: ["status/ready", "priority/p0"],
+        body: bodyWithStepsSection(mockCandidate.body),
+      });
       mocks.issueRow.currentLane = "backlog";
 
       const result = await runHostedGroomer();
@@ -2883,6 +2908,9 @@ describe("runHostedGroomer", () => {
   // ─── Title rewriting tests ───
 
   it("does not rewrite a good title", async () => {
+    // The live body already carries the plan's steps section, so the only
+    // possible write would be the title — which a good title never gets.
+    mocks.selectGroomingCandidate.mockResolvedValue({ ...mockCandidate, body: bodyWithStepsSection(mockCandidate.body) });
     mocks.callGroomerLLM.mockResolvedValue(planDraft({ mutations: { proposedTitle: "Fix the login bug" } }));
 
     const result = await runHostedGroomer();
@@ -2936,7 +2964,12 @@ describe("runHostedGroomer", () => {
   it("does not enrich a complete body carrying all four sections", async () => {
     const goodCandidate = {
       ...mockCandidate,
-      body: "Ask: Make the issue description clear enough for developers.\nExpected files: src/auth/login.ts\nBuild: Use the existing session handling.\nVerify: Run the relevant test suite and confirm the change passes.",
+      // The live body already carries the plan's steps section, so the only
+      // possible write would be the model's enrichment — which a complete
+      // body never gets.
+      body: bodyWithStepsSection(
+        "Ask: Make the issue description clear enough for developers.\nExpected files: src/auth/login.ts\nBuild: Use the existing session handling.\nVerify: Run the relevant test suite and confirm the change passes.",
+      ),
     };
     mocks.selectGroomingCandidate.mockResolvedValue(goodCandidate);
     mocks.callGroomerLLM.mockResolvedValue(planDraft({ mutations: { proposedBody: "Enriched body content." } }));
@@ -2944,6 +2977,7 @@ describe("runHostedGroomer", () => {
     const result = await runHostedGroomer();
 
     expect(result!.mutationPlan?.bodyEnriched).toBe(false);
+    expect(result!.mutationPlan?.bodySkippedReason).toBe("the body already carries all four implementation-instruction sections");
     expect(mocks.updateIssueTitleAndBody).not.toHaveBeenCalled();
   });
 
@@ -2977,9 +3011,10 @@ Investigate session handling in auth module.`;
     const result = await runHostedGroomer();
 
     expect(result!.mutationPlan?.bodyEnriched).toBe(true);
-    // The human text is kept verbatim; the enrichment lands in one managed section.
+    // The human text is kept verbatim; the enrichment lands in one managed
+    // section, and the plan's steps section lands after it.
     expect(mocks.updateIssueTitleAndBody).toHaveBeenCalledWith("org/repo", 42, {
-      body: `Broken.\n\n<!-- dispatch-groomer:managed:start -->\n${enrichedBody}\n<!-- dispatch-groomer:managed:end -->`,
+      body: bodyWithStepsSection(`Broken.\n\n<!-- dispatch-groomer:managed:start -->\n${enrichedBody}\n<!-- dispatch-groomer:managed:end -->`),
     });
     expect(result!.appliedMutations?.bodyUpdated).toBe(true);
   });
@@ -3034,6 +3069,9 @@ Investigate session handling in auth module.`;
   });
 
   it("skips title/body update when LLM does not propose changes", async () => {
+    // The live body already carries the plan's steps section, so with no
+    // proposed title or body there is nothing left to write.
+    mocks.selectGroomingCandidate.mockResolvedValue({ ...mockCandidate, body: bodyWithStepsSection(mockCandidate.body) });
     mocks.callGroomerLLM.mockResolvedValue(planDraft()); // no proposedTitle or proposedBody
 
     await runHostedGroomer();
@@ -3042,7 +3080,7 @@ Investigate session handling in auth module.`;
   });
 
   it("normalizes explicit LLM nulls to undefined in the legacy output view", async () => {
-    const badCandidate = { ...mockCandidate, title: "P0" };
+    const badCandidate = { ...mockCandidate, title: "P0", body: bodyWithStepsSection(mockCandidate.body) };
     mocks.selectGroomingCandidate.mockResolvedValue(badCandidate);
     mocks.callGroomerLLM.mockResolvedValue(planDraft({ mutations: { proposedTitle: null, proposedBody: null } }));
 
@@ -4306,11 +4344,12 @@ Investigate session handling in auth module.`;
         groomingStaleReasons: [],
       });
       expect(data.groomedEvidenceCapturedAt).toBeInstanceOf(Date);
-      // Expected post-apply state: live title/body plus the labels just written.
+      // Expected post-apply state: live title/body (with the plan's steps
+      // section the apply wrote) plus the labels just written.
       expect(data.groomedIssueFingerprint).toBe(
         computeGroomingIssueFingerprint({
           title: mockEvidence.issue.title,
-          body: mockEvidence.issue.body,
+          body: bodyWithStepsSection(mockEvidence.issue.body),
           state: "open",
           labels: ["priority/p0", "status/ready"],
         }),
@@ -5078,6 +5117,8 @@ Investigate session handling in auth module.`;
         dependencies: [],
         acceptanceCriteria: [`Child ${n} works end to end`],
         tests: [`Child ${n} is covered by an automated test`],
+        setupStatus: "not_needed" as const,
+        steps: [{ kind: "verify" as const, text: `Inspect child ${n}`, manual: true, proves: `Child ${n} works end to end`, evidence: ["repo:src/auth/login.ts"] }],
       });
 
       /** A non-ready (backlog) verdict that splits the issue into `count` bounded children. */

@@ -294,7 +294,7 @@ describe("buildRepositoryContext", () => {
       expect(deps.fetchFile).toHaveBeenCalledWith("org/repo", "src/auth.ts", "abc123");
       expect(result.text).toContain("- default branch: main");
       expect(result.text).toContain("- pinned revision: abc123");
-      expect(result.files).toEqual([{ path: "src/auth.ts", ref: "abc123", content: "export const auth = true;" }]);
+      expect(result.files).toEqual([{ path: "src/auth.ts", ref: "abc123", content: "export const auth = true;", startLine: 1, endLine: 1 }]);
     });
 
     it("reads files at the default branch and renders no pinned line when no ref is provided", async () => {

@@ -2,9 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import { createHash } from "crypto";
 import { childBriefKey, renderChildIssueBody, type ChildIssueTarget } from "@/lib/decomposition";
 import type { GroomingEvidenceSnapshot } from "./evidence-snapshot";
-import { buildEvidenceCatalog } from "./plan-evidence";
-import { collectPinnedReadContent } from "./close-grounding";
-import { validateGroomingPlan, type GroomingPlan, type GroomingPlanDraft, type ReleaseSignal } from "./plan";
+import { buildEvidenceCatalog, buildStepGrounding } from "./plan-evidence";
+import { collectPinnedReadContent, type PinnedRead } from "./close-grounding";
+import { renderImplementationStepsSection, validateGroomingPlan, type ChildBrief, type GroomingPlan, type GroomingPlanDraft, type ReleaseSignal } from "./plan";
 import type { InfoGap } from "./investigation-gap";
 import type { LiveComment, LiveIssueState } from "./mutation-validator";
 import {
@@ -12,13 +12,17 @@ import {
   APPLICATION_KEY_VERSION,
   DECOMPOSITION_BODY_END,
   DECOMPOSITION_BODY_START,
+  IMPLEMENTATION_STEPS_BODY_END,
+  IMPLEMENTATION_STEPS_BODY_START,
   MANAGED_BODY_END,
   MANAGED_BODY_START,
   applyGroomingMutations,
   buildUndoSnapshots,
   parseDecompositionBody,
+  parseImplementationStepsBody,
   renderDecompositionBody,
   renderDecompositionSection,
+  renderImplementationStepsBody,
   commentMarker,
   commentMarkerKey,
   computeApplicationKey,
@@ -78,8 +82,11 @@ function snapshot(overrides: Partial<GroomingEvidenceSnapshot> = {}): GroomingEv
 const LOGIN_TS = "export function redirectAfterLogin(session: Session) {\n  return session.returnTo ?? \"/\";\n}\n";
 
 /** The run's catalog, with login.ts as read at the pinned head (dispatch#1099). */
-function catalogFor(snap: GroomingEvidenceSnapshot) {
-  return buildEvidenceCatalog(snap, collectPinnedReadContent(HEAD, [{ path: "src/auth/login.ts", ref: HEAD, content: LOGIN_TS }]));
+function catalogFor(snap: GroomingEvidenceSnapshot, extraReads: PinnedRead[] = []) {
+  return buildEvidenceCatalog(
+    snap,
+    collectPinnedReadContent(HEAD, [{ path: "src/auth/login.ts", ref: HEAD, content: LOGIN_TS }, ...extraReads]),
+  );
 }
 
 function draft(patch: Partial<GroomingPlanDraft["verdict"]> = {}, mutations: Partial<GroomingPlanDraft["mutations"]> = {}): GroomingPlanDraft {
@@ -106,6 +113,8 @@ function draft(patch: Partial<GroomingPlanDraft["verdict"]> = {}, mutations: Par
       dependencies: [],
       acceptanceCriteria: [{ criterion: "test passes", verification: "automated_test" }],
       tests: [],
+      setupStatus: "not_needed",
+      steps: [{ kind: "verify", text: "Inspect the redirect", manual: true, proves: "the saved return URL is honoured", evidence: ["repo:src/auth/login.ts"] }],
     },
     mutations: {
       labelsToAdd: ["type/bug"],
@@ -119,6 +128,15 @@ function draft(patch: Partial<GroomingPlanDraft["verdict"]> = {}, mutations: Par
     decomposition: { required: false, reason: null, childBriefs: [] },
     relatedWork: [],
   };
+}
+
+/** A non-ready draft whose implementation brief predates the #1992 fields (no setupStatus/steps). */
+function historicalBriefDraft(mutations: Partial<GroomingPlanDraft["mutations"]> = {}): GroomingPlanDraft {
+  const d = draft({ actionability: "backlog", lane: { id: "backlog", confidence: "high", reason: "bounded" } }, mutations);
+  if (d.implementationBrief) {
+    d.implementationBrief = { ...d.implementationBrief, setupStatus: undefined, steps: undefined };
+  }
+  return d;
 }
 
 function alreadyDone(mutations: Partial<GroomingPlanDraft["mutations"]> = {}): GroomingPlanDraft {
@@ -144,8 +162,8 @@ function alreadyDone(mutations: Partial<GroomingPlanDraft["mutations"]> = {}): G
   };
 }
 
-function planFor(d: GroomingPlanDraft, snap = snapshot()): GroomingPlan {
-  const result = validateGroomingPlan(d, { catalog: catalogFor(snap) });
+function planFor(d: GroomingPlanDraft, snap = snapshot(), extraReads: PinnedRead[] = []): GroomingPlan {
+  const result = validateGroomingPlan(d, { catalog: catalogFor(snap, extraReads) });
   if (!result.valid) throw new Error(result.errors!.join("; "));
   return result.plan!;
 }
@@ -176,6 +194,8 @@ function decomposeDraft(count = 2): GroomingPlanDraft {
           dependencies: [],
           acceptanceCriteria: [`Child ${l} works`],
           tests: [`Child ${l} is covered by an automated test`],
+          setupStatus: "not_needed" as const,
+          steps: [{ kind: "verify" as const, text: `Inspect child ${l}`, manual: true, proves: `Child ${l} works`, evidence: ["repo:src/auth/login.ts"] }],
         };
       }),
     },
@@ -612,6 +632,13 @@ describe("computeMutationDiff", () => {
     expect(diff.labelsStep).toEqual(diff.labelsAfter);
   });
 
+  it("carries the parent brief's steps as the decomposition intent's parentSteps (#1992)", () => {
+    const steps = [{ kind: "setup" as const, text: "npm ci", evidence: ["package.json:scripts.test"] }];
+    const d = { ...decomposeDraft(1), implementationBrief: { ...draft().implementationBrief!, steps } };
+    expect(diffFor(d).children?.parentSteps).toEqual(steps);
+    expect(diffFor(decomposeDraft(1)).children?.parentSteps).toBeUndefined();
+  });
+
   it("defers status/done to after the close", () => {
     const diff = diffFor(alreadyDone());
     expect(diff.close).toBe(true);
@@ -671,7 +698,7 @@ describe("computeMutationDiff", () => {
       "Verify: run the login test and confirm the return URL is kept.",
     ].join("\n");
     const snap = snapshot({ issue: { ...snapshot().issue, body } });
-    const diff = diffFor(draft({}, { proposedBody: "Notes." }), snap);
+    const diff = diffFor(historicalBriefDraft({ proposedBody: "Notes." }), snap);
     expect(diff.body).toBeNull();
     expect(diff.bodySkippedReason).toBe("the body already carries all four implementation-instruction sections");
   });
@@ -746,14 +773,14 @@ describe("computeMutationDiff", () => {
     const body = `${human}\n\n${MANAGED_BODY_START}\nAsk: Fix the redirect.\nExpected files: src/old/login.ts\nBuild: Keep the old flow.\nVerify: Run the old test.\n${MANAGED_BODY_END}\n\nA human follow-up.`;
     const snap = snapshot({ issue: { ...snapshot().issue, body } });
     for (const mutations of [{ proposedBody: "Notes." }, { proposedBody: null }]) {
-      const diff = diffFor(draft({}, mutations), snap);
+      const diff = diffFor(historicalBriefDraft(mutations), snap);
       expect(diff.body).toBe(`${human}\n\n\n\nA human follow-up.`);
       expect(diff.body).not.toContain(MANAGED_BODY_START);
       expect(diff.body).not.toContain("src/old/login.ts");
       expect(diff.bodySkippedReason).toBeNull();
     }
     const bareSnap = snapshot({ issue: { ...snapshot().issue, body: human } });
-    expect(diffFor(draft({}, { proposedBody: null }), bareSnap).body).toBeNull();
+    expect(diffFor(historicalBriefDraft({ proposedBody: null }), bareSnap).body).toBeNull();
   });
 
   it("removes a stale managed section preserving bytes outside the markers", () => {
@@ -767,7 +794,7 @@ describe("computeMutationDiff", () => {
     // `human` view would drop the leading and trailing blank lines.
     const body = `\n\n${human}\n${MANAGED_BODY_START}\nAsk: Fix the redirect.\n${MANAGED_BODY_END}\nA human follow-up.\n\n`;
     const snap = snapshot({ issue: { ...snapshot().issue, body } });
-    const diff = diffFor(draft({}, { proposedBody: null }), snap);
+    const diff = diffFor(historicalBriefDraft({ proposedBody: null }), snap);
     expect(diff.body).toBe(`\n\n${human}\n\nA human follow-up.\n\n`);
     // Unit-level: every byte outside the markers is kept, including a
     // newline run straddling the junction (3 before + 1 after stays 4).
@@ -823,22 +850,161 @@ describe("computeMutationDiff", () => {
     ]) {
       const body = `${others}\n${verifyForm}`;
       const snap = snapshot({ issue: { ...snapshot().issue, body } });
-      const diff = diffFor(draft({}, { proposedBody: "Notes." }), snap);
+      const diff = diffFor(historicalBriefDraft({ proposedBody: "Notes." }), snap);
       expect(diff.body, verifyForm).toBeNull();
       expect(diff.bodySkippedReason).toBe("the body already carries all four implementation-instruction sections");
     }
     // Acceptance criteria state outcomes; they are not a Verify section.
     const acceptanceBody = `${others}\n## Acceptance criteria\n- [ ] The login test passes and the return URL is kept.`;
     const acceptanceSnap = snapshot({ issue: { ...snapshot().issue, body: acceptanceBody } });
-    expect(diffFor(draft({}, { proposedBody: "Notes." }), acceptanceSnap).body).not.toBeNull();
+    expect(diffFor(historicalBriefDraft({ proposedBody: "Notes." }), acceptanceSnap).body).not.toBeNull();
+  });
+
+  it("withholds the model enrichment on a complete body but still lands the plan's steps section", () => {
+    const complete = [
+      "Ask: Fix the redirect in src/auth/login.ts after a password reset.",
+      "Expected files: src/auth/login.ts",
+      "Build: Preserve the session so the return URL survives.",
+      "Verify: run the login test and confirm the return URL is kept.",
+    ].join("\n");
+    const snap = snapshot({ issue: { ...snapshot().issue, body: complete } });
+    const diff = diffFor(draft({}, { proposedBody: "Notes." }), snap);
+    expect(diff.body).not.toBeNull();
+    expect(diff.body!.startsWith(complete)).toBe(true);
+    expect(diff.body).not.toContain("Notes.");
+    expect(diff.bodySkippedReason).toBe("the body already carries all four implementation-instruction sections");
+    expect(diff.body).toContain(IMPLEMENTATION_STEPS_BODY_START);
+    expect(diff.body).toContain("## Acceptance criteria");
+    expect(diff.body).toContain("## Verification");
   });
 
   it("does not rewrite the managed section when it already holds the proposed content", () => {
     const body = `Broken.\n\n${MANAGED_BODY_START}\nNotes.\n${MANAGED_BODY_END}`;
     const snap = snapshot({ issue: { ...snapshot().issue, body } });
-    const diff = diffFor(draft({}, { proposedBody: "Notes." }), snap);
+    const diff = diffFor(historicalBriefDraft({ proposedBody: "Notes." }), snap);
     expect(diff.body).toBeNull();
     expect(diff.bodySkippedReason).toBe("the managed section already holds this content");
+  });
+
+  it("adds the steps section next to an existing managed section without rewriting either", () => {
+    const body = `Broken.\n\n${MANAGED_BODY_START}\nNotes.\n${MANAGED_BODY_END}`;
+    const snap = snapshot({ issue: { ...snapshot().issue, body } });
+    const diff = diffFor(draft({}, { proposedBody: "Notes." }), snap);
+    expect(diff.body).not.toBeNull();
+    expect(diff.body).toContain(`${MANAGED_BODY_START}\nNotes.\n${MANAGED_BODY_END}`);
+    expect(diff.body).toContain(IMPLEMENTATION_STEPS_BODY_START);
+  });
+
+  it("renders the brief's acceptance criteria with commands and its steps, confirmed against pinned content", () => {
+    const PKG = '{"name":"repo","scripts":{"test":"vitest run","ci":"eslint ."}}';
+    const snap = snapshot({
+      sources: [
+        { path: "src/auth/login.ts", provenance: "repository", via: "read", ref: HEAD },
+        { path: "package.json", provenance: "repository", via: "read", ref: HEAD },
+      ],
+    });
+    const d = draft();
+    d.implementationBrief = {
+      ...d.implementationBrief!,
+      acceptanceCriteria: [
+        { criterion: "test passes", verification: "automated_test" as const },
+        { criterion: "lint is clean", verification: "command" as const, command: "npm run ci" },
+      ],
+      setupStatus: "needed" as const,
+      steps: [
+        { kind: "setup" as const, text: "Install dependencies", command: "npm run ci", origin: "found" as const, evidence: ["package.json:scripts.ci"] },
+        {
+          kind: "verify" as const,
+          text: "Run the suite",
+          command: "npm test",
+          origin: "found" as const,
+          proves: "the suite passes",
+          evidence: ["package.json:scripts.test"],
+        },
+      ],
+    };
+    const diff = computeMutationDiff({
+      plan: planFor(d, snap, [{ path: "package.json", ref: HEAD, content: PKG, startLine: 1, endLine: 1 }]),
+      live: live(snap),
+      catalog: catalogFor(snap, [{ path: "package.json", ref: HEAD, content: PKG, startLine: 1, endLine: 1 }]),
+    });
+    expect(diff.body).toContain("## Acceptance criteria");
+    expect(diff.body).toContain("- [ ] lint is clean — `npm run ci`");
+    expect(diff.body).toContain("## Setup");
+    expect(diff.body).toContain("npm run ci");
+    expect(diff.body).toContain("## Verification");
+    // Both commands are invoked by the scripts their citations name, so the
+    // steps render as evidence-backed rather than unconfirmed.
+    expect(diff.body).toContain("(evidence: package.json:scripts.ci)");
+    expect(diff.body).toContain("(evidence: package.json:scripts.test)");
+    expect(diff.body).not.toContain("(evidence not confirmed)");
+  });
+
+  it("renders an invented command citing a pinned file as unconfirmed", () => {
+    const README = "# Repo\n\nRun the suite with the test runner.";
+    const snap = snapshot({
+      sources: [
+        { path: "src/auth/login.ts", provenance: "repository", via: "read", ref: HEAD },
+        { path: "README.md", provenance: "repository", via: "read", ref: HEAD },
+      ],
+    });
+    const d = draft();
+    d.implementationBrief = {
+      ...d.implementationBrief!,
+      setupStatus: "not_needed" as const,
+      steps: [
+        {
+          kind: "verify" as const,
+          text: "Run the suite",
+          command: "npm run nonexistent",
+          origin: "found" as const,
+          proves: "the suite passes",
+          evidence: ["README.md"],
+        },
+      ],
+    };
+    // Ready validation now rejects an ungrounded verify step; rendering
+    // still marks it unconfirmed and withholds its literal command.
+    expect(() => planFor(d, snap, [{ path: "README.md", ref: HEAD, content: README }])).toThrow("verify step must be grounded");
+    const section = renderImplementationStepsSection(
+      d.implementationBrief!,
+      buildStepGrounding(catalogFor(snap, [{ path: "README.md", ref: HEAD, content: README }])),
+    );
+    expect(section).toContain("(evidence not confirmed)");
+    expect(section).not.toContain("[found in source]");
+    expect(section).not.toContain("npm run nonexistent");
+  });
+
+  it("renders no steps section for a brief without the #1992 fields or for a non-ready plan", () => {
+    expect(diffFor(historicalBriefDraft()).body).toBeNull();
+    const backlog = draft({ actionability: "backlog", lane: { id: "backlog", confidence: "high", reason: "bounded" } });
+    expect(diffFor(backlog).body).toBeNull();
+  });
+
+  it("refuses the steps section when a human edit broke its markers", () => {
+    const body = `Broken.\n\n${IMPLEMENTATION_STEPS_BODY_START}\nold\n${IMPLEMENTATION_STEPS_BODY_START}\nrepeated`;
+    const snap = snapshot({ issue: { ...snapshot().issue, body } });
+    const diff = diffFor(draft(), snap);
+    expect(diff.body).toBeNull();
+    expect(diff.bodySkippedReason).toContain("implementation steps section");
+  });
+
+  it("refuses the steps section when the body would exceed the GitHub cap", () => {
+    const snap = snapshot({ issue: { ...snapshot().issue, body: "A".repeat(MAX_GITHUB_BODY_CHARS - 10) } });
+    const diff = diffFor(draft(), snap);
+    expect(diff.body).toBeNull();
+    expect(diff.bodySkippedReason).toContain("implementation steps section write refused");
+    expect(diff.bodySkippedReason).toContain(String(MAX_GITHUB_BODY_CHARS));
+  });
+
+  it("combines refusal reasons when both body sections are refused", () => {
+    const body = `Broken.\n\n${MANAGED_BODY_START}\nold\n${MANAGED_BODY_START}\nrepeated\n\n${IMPLEMENTATION_STEPS_BODY_START}\nold\n${IMPLEMENTATION_STEPS_BODY_START}\nrepeated`;
+    const snap = snapshot({ issue: { ...snapshot().issue, body } });
+    const diff = diffFor(draft({}, { proposedBody: "Notes." }), snap);
+    expect(diff.body).toBeNull();
+    expect(diff.bodySkippedReason).toContain("the managed section markers are unpaired or repeated");
+    expect(diff.bodySkippedReason).toContain("the implementation steps section write refused");
+    expect(diff.bodySkippedReason).toContain("; ");
   });
 
   it("withholds a close the close policy rejects, landing it as backlog with nothing else", () => {
@@ -1157,6 +1323,23 @@ function v3ApplicationKey(input: {
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
 }
 
+/** Hash of the body the applier renders for a child, as a seeded claim would carry. */
+function seededBodyHash(diff: GroomingMutationDiff, brief: ChildBrief) {
+  if (!diff.children) throw new Error("no children in diff");
+  return createHash("sha256")
+    .update(
+      renderChildIssueBody({
+        brief,
+        parent: { repoFullName: "org/repo", number: 42, url: "https://github.com/org/repo/issues/42" },
+        decompositionReason: diff.children.reason,
+        childKey: childBriefKey("org/repo", 42, brief),
+        parentSteps: diff.children.parentSteps,
+        confirmedSources: diff.children.confirmedSources,
+      }),
+    )
+    .digest("hex");
+}
+
 function memoryStore(initial?: ApplicationRecord): ApplicationStore & {
   rows: Map<string, ApplicationRecord>;
   children: Map<string, ChildClaimRecord>;
@@ -1232,14 +1415,16 @@ function memoryStore(initial?: ApplicationRecord): ApplicationStore & {
           childUrl: null,
           applicationKey: input.applicationKey,
           updatedAt: new Date(),
+          bodyHash: null,
         });
       }
       return { existing: existing ? { ...existing } : null };
     },
     saveChild: async (childKey, data) => {
       const row = children.get(childKey)!;
-      row.childNumber = data.childNumber;
-      row.childUrl = data.childUrl;
+      if (data.childNumber !== undefined) row.childNumber = data.childNumber;
+      if (data.childUrl !== undefined) row.childUrl = data.childUrl;
+      if (data.bodyHash !== undefined) row.bodyHash = data.bodyHash;
     },
     // The shared helper's persistence is exercised by the route and
     // integration tests; the in-memory fake records the call only.
@@ -1261,6 +1446,7 @@ function memoryStore(initial?: ApplicationRecord): ApplicationStore & {
 function fakeGitHub(overrides: Partial<ApplierGitHub> = {}) {
   const calls: string[] = [];
   const bodies: string[] = [];
+  const bodiesByNumber = new Map<number, string>();
   const github: ApplierGitHub = {
     updateLabels: vi.fn(async (_r, _n, labels: string[]) => {
       calls.push(`labels:${labels.filter((l) => l.startsWith("status/")).join(",")}`);
@@ -1272,21 +1458,26 @@ function fakeGitHub(overrides: Partial<ApplierGitHub> = {}) {
       calls.push("comment");
       return { url: "https://github.com/org/repo/issues/42#issuecomment-1" };
     }),
-    updateTitleAndBody: vi.fn(async (_r, _n, fields) => {
+    updateTitleAndBody: vi.fn(async (_r, n, fields) => {
       calls.push(`content:${Object.keys(fields).join("+")}`);
-      if (typeof fields.body === "string") bodies.push(fields.body);
+      if (typeof fields.body === "string") {
+        bodies.push(fields.body);
+        bodiesByNumber.set(n, fields.body);
+      }
     }),
     closeIssue: vi.fn(async () => {
       calls.push("close");
     }),
     createIssue: vi.fn(async (_r, input) => {
       calls.push(`child:${input.title}`);
+      bodiesByNumber.set(43, input.body);
       return { number: 43, url: "https://github.com/org/repo/issues/43" };
     }),
+    fetchIssueBody: vi.fn(async (_r, n) => bodiesByNumber.get(n) ?? null),
     fetchRecentComments: vi.fn(async () => []),
     ...overrides,
   };
-  return { github, calls, bodies };
+  return { github, calls, bodies, bodiesByNumber };
 }
 
 /**
@@ -1297,12 +1488,13 @@ function fakeGitHub(overrides: Partial<ApplierGitHub> = {}) {
 function distinctChildGitHub(overrides: Partial<ApplierGitHub> = {}) {
   const base = fakeGitHub(overrides);
   const numbers: Record<string, number> = { "Child issue A": 43, "Child issue B": 44, "Child issue C": 45 };
-  const createIssue = vi.fn(async (r: string, input: { title: string }) => {
+  const createIssue = vi.fn(async (r: string, input: { title: string; body: string }) => {
     base.calls.push(`child:${input.title}`);
     const number = numbers[input.title] ?? 43;
+    base.bodiesByNumber.set(number, input.body);
     return { number, url: `https://github.com/org/repo/issues/${number}` };
   });
-  return { github: { ...base.github, createIssue } as ApplierGitHub, calls: base.calls, bodies: base.bodies, createIssue };
+  return { github: { ...base.github, createIssue } as ApplierGitHub, calls: base.calls, bodies: base.bodies, bodiesByNumber: base.bodiesByNumber, createIssue };
 }
 
 function applyInput(diff: GroomingMutationDiff, overrides: Partial<ApplyInput> = {}): ApplyInput {
@@ -1730,11 +1922,17 @@ describe("applyGroomingMutations", () => {
   });
 
   it("writes nothing when live state already matches the plan", async () => {
-    const snap = snapshot({ issue: { ...snapshot().issue, labels: ["priority/p1", "status/ready", "type/bug"] } });
+    // The live body already carries the same Dispatch-rendered steps section,
+    // so the content step is a fixed point too.
+    const baseline = diffFor(draft());
+    const snap = snapshot({
+      issue: { ...snapshot().issue, body: baseline.body ?? snapshot().issue.body, labels: ["priority/p1", "status/ready", "type/bug"] },
+    });
     const { github } = fakeGitHub();
     const result = await applyGroomingMutations(applyInput(diffFor(draft(), snap)), github, memoryStore());
     expect(result.outcome).toBe("noop");
     expect(github.updateLabels).not.toHaveBeenCalled();
+    expect(github.updateTitleAndBody).not.toHaveBeenCalled();
     expect(result.steps.labels).toMatchObject({ status: "noop" });
   });
 });
@@ -2043,6 +2241,268 @@ describe("applyGroomingMutations → decomposition", () => {
     expect(second.github.addLabel).toHaveBeenCalledTimes(1);
   });
 
+  it("refreshes a reused child's body when only its steps/setupStatus changed, then leaves it alone", async () => {
+    const store = memoryStore();
+    const first = distinctChildGitHub();
+    const applied = await applyGroomingMutations(applyInput(diffFor(decomposeDraft())), first.github, store);
+    expect(applied.outcome).toBe("applied");
+    expect(first.github.createIssue).toHaveBeenCalledTimes(2);
+
+    const base = decomposeDraft();
+    const replan: GroomingPlanDraft = {
+      ...base,
+      decomposition: {
+        ...base.decomposition,
+        childBriefs: base.decomposition.childBriefs.map((b, i) =>
+          i === 0
+            ? {
+                ...b,
+                setupStatus: "needed" as const,
+                steps: [
+                  { kind: "setup" as const, text: "Install dependencies", manual: true, proves: "dependencies are installed", evidence: ["repo:src/auth/login.ts"] },
+                  { kind: "verify" as const, text: "Run child A tests", manual: true, proves: "Child A works", evidence: ["repo:src/auth/login.ts"] },
+                ],
+              }
+            : b,
+        ),
+      },
+    };
+    expect(childBriefKey("org/repo", 42, replan.decomposition.childBriefs[0])).toBe(childBriefKey("org/repo", 42, base.decomposition.childBriefs[0]));
+    // The live GitHub state (the children's bodies) persists across applies.
+    const second = distinctChildGitHub();
+    for (const [number, body] of first.bodiesByNumber) second.bodiesByNumber.set(number, body);
+    const refreshed = await applyGroomingMutations(
+      applyInput(diffFor(replan), { applicationKey: "b".repeat(64), groomingRunId: "run-2" }),
+      second.github,
+      store,
+    );
+    expect(refreshed.outcome).toBe("applied");
+    expect(second.github.createIssue).not.toHaveBeenCalled();
+    expect(refreshed.steps.children?.children?.reused).toHaveLength(2);
+    expect(refreshed.steps.children?.detail).toContain("1 child body refreshed");
+    const childWrites = (second.github.updateTitleAndBody as ReturnType<typeof vi.fn>).mock.calls.filter((call: any[]) => call[1] === 43);
+    expect(childWrites).toHaveLength(1);
+    expect(childWrites[0][2].body).toContain("Install dependencies");
+    expect(childWrites[0][2].body).toContain("Run child A tests");
+
+    const third = distinctChildGitHub();
+    for (const [number, body] of second.bodiesByNumber) third.bodiesByNumber.set(number, body);
+    const unchanged = await applyGroomingMutations(
+      applyInput(diffFor(replan), { applicationKey: "c".repeat(64), groomingRunId: "run-3" }),
+      third.github,
+      store,
+    );
+    expect(unchanged.outcome).toBe("applied");
+    expect(third.github.createIssue).not.toHaveBeenCalled();
+    expect((third.github.updateTitleAndBody as ReturnType<typeof vi.fn>).mock.calls.filter((call: any[]) => call[1] === 43)).toHaveLength(0);
+  });
+
+  it("refuses to refresh a reused child whose live body was edited since the last write", async () => {
+    const store = memoryStore();
+    const first = distinctChildGitHub();
+    await applyGroomingMutations(applyInput(diffFor(decomposeDraft())), first.github, store);
+
+    // A human edited child A's body after the applier wrote it.
+    const second = distinctChildGitHub();
+    for (const [number, body] of first.bodiesByNumber) second.bodiesByNumber.set(number, body);
+    second.bodiesByNumber.set(43, "human notes: I own this child now");
+    const base = decomposeDraft();
+    const replan: GroomingPlanDraft = {
+      ...base,
+      decomposition: {
+        ...base.decomposition,
+        childBriefs: base.decomposition.childBriefs.map((b, i) =>
+          i === 0
+            ? {
+                ...b,
+                steps: [{ kind: "verify" as const, text: "Run child A tests", manual: true, proves: "Child A works", evidence: ["repo:src/auth/login.ts"] }],
+              }
+            : b,
+        ),
+      },
+    };
+    const result = await applyGroomingMutations(
+      applyInput(diffFor(replan), { applicationKey: "b".repeat(64), groomingRunId: "run-2" }),
+      second.github,
+      store,
+    );
+    expect(result.outcome).toBe("applied");
+    expect(second.github.createIssue).not.toHaveBeenCalled();
+    // The human-authored body is preserved: no write to child 43, and the
+    // refusal is recorded on the step detail.
+    const childWrites = (second.github.updateTitleAndBody as ReturnType<typeof vi.fn>).mock.calls.filter((call: any[]) => call[1] === 43);
+    expect(childWrites).toHaveLength(0);
+    expect(result.steps.children?.detail).toContain("1 child body refresh refused");
+    // The claim keeps its old hash, so a later retry re-evaluates the refresh.
+    const claim = [...store.children.values()].find((row) => row.childNumber === 43);
+    expect(claim?.bodyHash).not.toBeNull();
+  });
+
+  it("refuses the refresh when the live body changes between the first read and the pre-write re-read", async () => {
+    const store = memoryStore();
+    const first = distinctChildGitHub();
+    await applyGroomingMutations(applyInput(diffFor(decomposeDraft())), first.github, store);
+    const claimBefore = [...store.children.values()].find((row) => row.childNumber === 43);
+    const oldBody = first.bodiesByNumber.get(43)!;
+
+    const base = decomposeDraft();
+    const replan: GroomingPlanDraft = {
+      ...base,
+      decomposition: {
+        ...base.decomposition,
+        childBriefs: base.decomposition.childBriefs.map((b, i) =>
+          i === 0
+            ? {
+                ...b,
+                steps: [{ kind: "verify" as const, text: "Run child A tests", manual: true, proves: "Child A works", evidence: ["repo:src/auth/login.ts"] }],
+              }
+            : b,
+        ),
+      },
+    };
+    // A human edit lands after the applier's first read but before its
+    // pre-write re-read: the guard sees the change and refuses to write.
+    let reads = 0;
+    const second = distinctChildGitHub({
+      fetchIssueBody: vi.fn(async (_r, n) => {
+        if (n !== 43) return null;
+        reads += 1;
+        return reads === 1 ? oldBody : "human edit landed mid-refresh";
+      }),
+    });
+    for (const [number, body] of first.bodiesByNumber) second.bodiesByNumber.set(number, body);
+    const result = await applyGroomingMutations(
+      applyInput(diffFor(replan), { applicationKey: "b".repeat(64), groomingRunId: "run-2" }),
+      second.github,
+      store,
+    );
+    expect(result.outcome).toBe("applied");
+    const childWrites = (second.github.updateTitleAndBody as ReturnType<typeof vi.fn>).mock.calls.filter((call: any[]) => call[1] === 43);
+    expect(childWrites).toHaveLength(0);
+    expect(result.steps.children?.detail).toContain("1 child body refresh refused");
+    const claimAfter = [...store.children.values()].find((row) => row.childNumber === 43);
+    expect(claimAfter?.bodyHash).toBe(claimBefore?.bodyHash);
+  });
+
+  it("does not record a new hash when another write lands on top of the applier's refresh write", async () => {
+    const store = memoryStore();
+    const first = distinctChildGitHub();
+    await applyGroomingMutations(applyInput(diffFor(decomposeDraft())), first.github, store);
+    const claimBefore = [...store.children.values()].find((row) => row.childNumber === 43);
+
+    const base = decomposeDraft();
+    const replan: GroomingPlanDraft = {
+      ...base,
+      decomposition: {
+        ...base.decomposition,
+        childBriefs: base.decomposition.childBriefs.map((b, i) =>
+          i === 0
+            ? {
+                ...b,
+                steps: [{ kind: "verify" as const, text: "Run child A tests", manual: true, proves: "Child A works", evidence: ["repo:src/auth/login.ts"] }],
+              }
+            : b,
+        ),
+      },
+    };
+    const second = distinctChildGitHub();
+    for (const [number, body] of first.bodiesByNumber) second.bodiesByNumber.set(number, body);
+    // The applier's PATCH lands, then a concurrent human edit lands on top:
+    // the post-write verification sees a body that is not the applier's, so
+    // the refresh is refused and the new hash is not recorded (fail closed).
+    const defaultUpdate = second.github.updateTitleAndBody;
+    second.github.updateTitleAndBody = vi.fn(async (r, n, fields) => {
+      await defaultUpdate(r, n, fields);
+      if (n === 43 && typeof fields.body === "string") second.bodiesByNumber.set(43, "human edit after our write");
+    });
+    const result = await applyGroomingMutations(
+      applyInput(diffFor(replan), { applicationKey: "b".repeat(64), groomingRunId: "run-2" }),
+      second.github,
+      store,
+    );
+    expect(result.outcome).toBe("applied");
+    const childWrites = (second.github.updateTitleAndBody as ReturnType<typeof vi.fn>).mock.calls.filter((call: any[]) => call[1] === 43);
+    expect(childWrites).toHaveLength(1);
+    expect(result.steps.children?.detail).toContain("1 child body refresh refused");
+    expect(result.steps.children?.detail).not.toContain("child body refreshed");
+    const claimAfter = [...store.children.values()].find((row) => row.childNumber === 43);
+    expect(claimAfter?.bodyHash).toBe(claimBefore?.bodyHash);
+  });
+
+  it("fails the children step, before decomposition state or umbrella, when the live body read throws", async () => {
+    const store = memoryStore();
+    const first = distinctChildGitHub();
+    await applyGroomingMutations(applyInput(diffFor(decomposeDraft())), first.github, store);
+    const statesBefore = [...store.decompositionStates];
+
+    const base = decomposeDraft();
+    const replan: GroomingPlanDraft = {
+      ...base,
+      decomposition: {
+        ...base.decomposition,
+        childBriefs: base.decomposition.childBriefs.map((b, i) =>
+          i === 0
+            ? {
+                ...b,
+                steps: [{ kind: "verify" as const, text: "Run child A tests", manual: true, proves: "Child A works", evidence: ["repo:src/auth/login.ts"] }],
+              }
+            : b,
+        ),
+      },
+    };
+    const second = distinctChildGitHub({
+      fetchIssueBody: vi.fn(async () => {
+        throw new Error("GitHub read failed");
+      }),
+    });
+    const result = await applyGroomingMutations(
+      applyInput(diffFor(replan), { applicationKey: "b".repeat(64), groomingRunId: "run-2" }),
+      second.github,
+      store,
+    );
+    expect(result.outcome).not.toBe("applied");
+    expect(result.steps.children?.status).toBe("failed");
+    expect(result.steps.children?.error).toContain("GitHub read failed");
+    // A transient read failure is retryable: no refresh write, no new
+    // decomposition state, and no umbrella on a stale child.
+    const childWrites = (second.github.updateTitleAndBody as ReturnType<typeof vi.fn>).mock.calls.filter((call: any[]) => call[1] === 43);
+    expect(childWrites).toHaveLength(0);
+    expect(second.github.addLabel).not.toHaveBeenCalled();
+    expect(store.decompositionStates).toEqual(statesBefore);
+  });
+
+  it("refuses to refresh a reused child when the live body read returns nothing", async () => {
+    const store = memoryStore();
+    const first = distinctChildGitHub();
+    await applyGroomingMutations(applyInput(diffFor(decomposeDraft())), first.github, store);
+
+    const base = decomposeDraft();
+    const replan: GroomingPlanDraft = {
+      ...base,
+      decomposition: {
+        ...base.decomposition,
+        childBriefs: base.decomposition.childBriefs.map((b, i) =>
+          i === 0
+            ? {
+                ...b,
+                steps: [{ kind: "verify" as const, text: "Run child A tests", manual: true, proves: "Child A works", evidence: ["repo:src/auth/login.ts"] }],
+              }
+            : b,
+        ),
+      },
+    };
+    const second = distinctChildGitHub({ fetchIssueBody: vi.fn(async () => null) });
+    const result = await applyGroomingMutations(
+      applyInput(diffFor(replan), { applicationKey: "b".repeat(64), groomingRunId: "run-2" }),
+      second.github,
+      store,
+    );
+    expect(result.outcome).toBe("applied");
+    const childWrites = (second.github.updateTitleAndBody as ReturnType<typeof vi.fn>).mock.calls.filter((call: any[]) => call[1] === 43);
+    expect(childWrites).toHaveLength(0);
+    expect(result.steps.children?.detail).toContain("1 child body refresh refused");
+  });
+
   it("computes an identical application key for the same children in a different brief order", () => {
     const base = decomposeDraft();
     const keyA = computeApplicationKey({
@@ -2154,19 +2614,20 @@ describe("applyGroomingMutations → decomposition body section", () => {
       { key: childBriefKey("org/repo", 42, briefs[0]), number: 99, url: "https://github.com/org/repo/issues/99" },
       { key: childBriefKey("org/repo", 42, briefs[1]), number: 100, url: "https://github.com/org/repo/issues/100" },
     ];
-    for (const link of links) {
-      store.children.set(link.key, {
-        childKey: link.key,
-        childNumber: link.number,
-        childUrl: link.url,
-        applicationKey: KEY,
-      });
-    }
     // The live body already carries the section rendered from those same links.
     const parsed = parseDecompositionBody("Broken.");
     if (!parsed.ok) throw new Error("unreachable");
     const liveBody = renderDecompositionBody(parsed, renderDecompositionSection(links));
     const diff = diffFor(decomposeDraft(), snapshot({ issue: { ...snapshot().issue, body: liveBody } }));
+    for (const [index, link] of links.entries()) {
+      store.children.set(link.key, {
+        childKey: link.key,
+        childNumber: link.number,
+        childUrl: link.url,
+        applicationKey: KEY,
+        bodyHash: seededBodyHash(diff, briefs[index]),
+      });
+    }
     const result = await applyGroomingMutations(applyInput(diff), github, store);
     expect(result.outcome).toBe("applied");
     // Re-rendering the same section is a fixed point: no body write at all.
@@ -2180,6 +2641,65 @@ describe("applyGroomingMutations → decomposition body section", () => {
     expect(store.decompositionStates).toHaveLength(1);
     expect(store.decompositionStates[0].followUpUrls).toEqual(["https://github.com/org/repo/issues/99", "https://github.com/org/repo/issues/100"]);
     expect(github.addLabel).toHaveBeenCalledWith("org/repo", 42, "umbrella");
+  });
+
+  it("refuses to refresh reused children whose claim predates bodyHash (null hash, live body unproven)", async () => {
+    const store = memoryStore();
+    const briefs = decomposeDraft().decomposition.childBriefs;
+    const links = [
+      { key: childBriefKey("org/repo", 42, briefs[0]), number: 99, url: "https://github.com/org/repo/issues/99" },
+      { key: childBriefKey("org/repo", 42, briefs[1]), number: 100, url: "https://github.com/org/repo/issues/100" },
+    ];
+    const parsed = parseDecompositionBody("Broken.");
+    if (!parsed.ok) throw new Error("unreachable");
+    const liveBody = renderDecompositionBody(parsed, renderDecompositionSection(links));
+    const diff = diffFor(decomposeDraft(), snapshot({ issue: { ...snapshot().issue, body: liveBody } }));
+    for (const link of links) {
+      store.children.set(link.key, {
+        childKey: link.key,
+        childNumber: link.number,
+        childUrl: link.url,
+        applicationKey: KEY,
+        bodyHash: null,
+      });
+    }
+    const first = distinctChildGitHub();
+    const result = await applyGroomingMutations(applyInput(diff), first.github, store);
+    expect(result.outcome).toBe("applied");
+    expect(first.github.createIssue).not.toHaveBeenCalled();
+    // A legacy claim records no hash, so the applier cannot prove the live
+    // body is its own: the refresh is refused rather than guessed at.
+    expect(result.steps.children?.detail).toContain("2 child body refresh refused");
+    const childWrites = (first.github.updateTitleAndBody as ReturnType<typeof vi.fn>).mock.calls.filter(
+      (call: unknown[]) => call[1] === 99 || call[1] === 100,
+    );
+    expect(childWrites).toHaveLength(0);
+  });
+
+  it("heals a legacy null bodyHash without a write when the live body already matches the rendered body", async () => {
+    const store = memoryStore();
+    const first = distinctChildGitHub();
+    await applyGroomingMutations(applyInput(diffFor(decomposeDraft())), first.github, store);
+    // Simulate a legacy claim row: the child exists with the applier's body,
+    // but the row predates the bodyHash column.
+    for (const row of store.children.values()) row.bodyHash = null;
+
+    const second = distinctChildGitHub();
+    for (const [number, body] of first.bodiesByNumber) second.bodiesByNumber.set(number, body);
+    const result = await applyGroomingMutations(
+      applyInput(diffFor(decomposeDraft()), { applicationKey: "b".repeat(64), groomingRunId: "run-2" }),
+      second.github,
+      store,
+    );
+    expect(result.outcome).toBe("applied");
+    // No child write: the live body already is the rendered body; the hash is
+    // recorded so later comparisons can prove it.
+    const childWrites = (second.github.updateTitleAndBody as ReturnType<typeof vi.fn>).mock.calls.filter(
+      (call: unknown[]) => call[1] === 43 || call[1] === 44,
+    );
+    expect(childWrites).toHaveLength(0);
+    expect(result.steps.children?.detail).not.toContain("refused");
+    for (const row of store.children.values()) expect(row.bodyHash).toBeTruthy();
   });
 
   it("refuses a malformed section (two start markers): no body write, the umbrella still lands, and the detail says so", async () => {
@@ -2223,23 +2743,21 @@ describe("applyGroomingMutations → decomposition body section", () => {
       { key: childBriefKey("org/repo", 42, briefs[0]), number: 99, url: "https://github.com/org/repo/issues/99" },
       { key: childBriefKey("org/repo", 42, briefs[1]), number: 100, url: "https://github.com/org/repo/issues/100" },
     ];
-    for (const link of links) {
+    const parsed = parseDecompositionBody("Broken.");
+    if (!parsed.ok) throw new Error("unreachable");
+    const liveBody = renderDecompositionBody(parsed, renderDecompositionSection(links));
+    const snap = snapshot({ issue: { ...snapshot().issue, body: liveBody } });
+    const diff = diffFor(decomposeDraft(), snap);
+    for (const [index, link] of links.entries()) {
       store.children.set(link.key, {
         childKey: link.key,
         childNumber: link.number,
         childUrl: link.url,
         applicationKey: KEY,
+        bodyHash: seededBodyHash(diff, briefs[index]),
       });
     }
-    const parsed = parseDecompositionBody("Broken.");
-    if (!parsed.ok) throw new Error("unreachable");
-    const liveBody = renderDecompositionBody(parsed, renderDecompositionSection(links));
-    const snap = snapshot({ issue: { ...snapshot().issue, body: liveBody } });
-    const unchanged = await applyGroomingMutations(
-      applyInput(diffFor(decomposeDraft(), snap)),
-      distinctChildGitHub().github,
-      store,
-    );
+    const unchanged = await applyGroomingMutations(applyInput(diff), distinctChildGitHub().github, store);
     expect(unchanged.steps.children?.detail).toBe("0 created, 2 reused; decomposition section unchanged");
     // Refused: malformed markers in the live body.
     const broken = `${DECOMPOSITION_BODY_START}\nx\n${DECOMPOSITION_BODY_START}\ny`;
@@ -2384,7 +2902,11 @@ describe("applyGroomingMutations → ApplyResult.body", () => {
   });
 
   it("is null when neither the content nor the children step wrote a body", async () => {
-    const snap = snapshot({ issue: { ...snapshot().issue, labels: ["priority/p1", "status/ready", "type/bug"] } });
+    // The live body already carries the same Dispatch-rendered steps section.
+    const baseline = diffFor(draft());
+    const snap = snapshot({
+      issue: { ...snapshot().issue, body: baseline.body ?? snapshot().issue.body, labels: ["priority/p1", "status/ready", "type/bug"] },
+    });
     const { github, bodies } = fakeGitHub();
     const result = await applyGroomingMutations(applyInput(diffFor(draft(), snap)), github, memoryStore());
     expect(result.outcome).toBe("noop");

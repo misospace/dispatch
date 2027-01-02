@@ -47,6 +47,14 @@ export interface PinnedReadContent {
    * separate.
    */
   files: ReadonlyMap<string, string[]>;
+  /**
+   * The segments that include the file's first line (startLine 1), keyed by
+   * path. Only these prove the file's top level, so structural checks such
+   * as a package.json `scripts` object consult them; a segment that may
+   * start mid-file (a ranged read from a later line, or a read with no
+   * coordinates) is not root.
+   */
+  roots: ReadonlyMap<string, string[]>;
 }
 
 export interface PinnedRead {
@@ -66,7 +74,7 @@ export interface PinnedRead {
 /** Hard cap on pinned content retained per run, after normalisation. */
 export const MAX_PINNED_CONTENT_BYTES = 1_000_000;
 
-export const EMPTY_PINNED_CONTENT: PinnedReadContent = { headSha: null, files: new Map() };
+export const EMPTY_PINNED_CONTENT: PinnedReadContent = { headSha: null, files: new Map(), roots: new Map() };
 
 /**
  * Whitespace normalisation for excerpt matching: every run of whitespace
@@ -164,7 +172,7 @@ export function collectPinnedReadContent(
   maxBytes = MAX_PINNED_CONTENT_BYTES,
 ): PinnedReadContent {
   const stored = new Map<string, PinnedSegment[]>();
-  if (!headSha) return { headSha: null, files: new Map() };
+  if (!headSha) return { headSha: null, files: new Map(), roots: new Map() };
   let total = 0;
   for (const read of reads) {
     if (read.ref !== headSha || !read.path || !read.content) continue;
@@ -186,8 +194,13 @@ export function collectPinnedReadContent(
     total += after - before;
   }
   const files = new Map<string, string[]>();
-  for (const [path, segments] of stored) files.set(path, segments.map((segment) => segment.text));
-  return { headSha, files };
+  const roots = new Map<string, string[]>();
+  for (const [path, segments] of stored) {
+    files.set(path, segments.map((segment) => segment.text));
+    const rootSegments = segments.filter((segment) => segment.start === 1).map((segment) => segment.text);
+    if (rootSegments.length > 0) roots.set(path, rootSegments);
+  }
+  return { headSha, files, roots };
 }
 
 // ─── Parsing the issue body ───────────────────────────────────────────────────

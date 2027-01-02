@@ -236,6 +236,417 @@ export function typedVerdictDependencyKeys(plan: GroomingPlan, catalog: Evidence
   return keys;
 }
 
+/** The repository path an evidence identifier names, e.g. `package.json:scripts.test` -> `package.json`. */
+export function evidencePath(identifier: string): string {
+  const trimmed = identifier.trim();
+  const repo = trimmed.startsWith("repo:") ? trimmed.slice("repo:".length) : trimmed;
+  return repo.split(":")[0] ?? "";
+}
+
+/** Only pinned repository sources: the ids and bare paths a step may cite. */
+export function catalogConfirmedSources(catalog: EvidenceCatalog): Set<string> {
+  const sources = new Set<string>();
+  for (const entry of catalog.entries) {
+    if (entry.subject !== "repository" || !entry.pinned) continue;
+    sources.add(entry.id);
+    const path = evidencePath(entry.id);
+    if (path) sources.add(path);
+  }
+  return sources;
+}
+
+export interface StepGroundingIndex {
+  /** `repo:<path>` ids and bare paths of repository entries read at the pinned head. */
+  pinnedPaths: Set<string>;
+  /** Path to the pinned-content segments read at the pinned head. */
+  pinnedFiles: Map<string, string[]>;
+  /** Path to the segments that include the file's first line; only these prove a file's top level. */
+  pinnedRoots: Map<string, string[]>;
+}
+
+export function buildStepGrounding(catalog: EvidenceCatalog): StepGroundingIndex {
+  return {
+    pinnedPaths: catalogConfirmedSources(catalog),
+    pinnedFiles: new Map(catalog.grounding.pinnedContent.files),
+    pinnedRoots: new Map(catalog.grounding.pinnedContent.roots),
+  };
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Direct keys of the `scripts` object a package.json segment shows at its
+ * top level. The scan is string- and bracket-aware, so a dependency or
+ * config key that merely shares a script's name never confirms
+ * `package.json:scripts.<name>`; only keys the segment actually shows are
+ * collected, and a segment that never opens the file's top-level object
+ * collects nothing.
+ */
+function topLevelScriptKeys(segment: string): ReadonlySet<string> {
+  const keys = new Set<string>();
+  let depth = 0;
+  let scriptsKeyDepth = 0;
+  let collecting = false;
+  let i = 0;
+  while (i < segment.length) {
+    const char = segment[i];
+    if (char === '"') {
+      let value = "";
+      let j = i + 1;
+      let closed = false;
+      while (j < segment.length) {
+        const c = segment[j];
+        if (c === "\\") {
+          value += segment[j + 1] ?? "";
+          j += 2;
+          continue;
+        }
+        if (c === '"') {
+          closed = true;
+          j++;
+          break;
+        }
+        value += c;
+        j++;
+      }
+      if (!closed) return keys;
+      let k = j;
+      while (k < segment.length && /\s/.test(segment[k])) k++;
+      const isKey = segment[k] === ":";
+      if (isKey && depth === 1 && value === "scripts") {
+        let m = k + 1;
+        while (m < segment.length && /\s/.test(segment[m])) m++;
+        if (segment[m] === "{") {
+          // A duplicate top-level `scripts` key is last-wins, as JSON.parse.
+          keys.clear();
+          collecting = true;
+          scriptsKeyDepth = depth + 1;
+        }
+      } else if (isKey && collecting && depth === scriptsKeyDepth) {
+        keys.add(value);
+      }
+      i = j;
+      continue;
+    }
+    if (char === "{" || char === "[") depth++;
+    else if (char === "}" || char === "]") {
+      depth--;
+      if (collecting && depth < scriptsKeyDepth) collecting = false;
+    }
+    i++;
+  }
+  return keys;
+}
+
+/**
+ * Whether an evidence identifier is confirmed against pinned repository
+ * content: the path must be pinned, and a `:<suffix>` must be present in the
+ * pinned file's content (`package.json:scripts.<name>` needs the script key
+ * as a direct key of the file's top-level `scripts` object, proven only from
+ * content that includes the file's first line; `.env.example:<VAR>` needs the
+ * variable token). Fail closed without content.
+ */
+export function stepEvidenceConfirmed(index: StepGroundingIndex, identifier: string): boolean {
+  const trimmed = identifier.trim();
+  if (!trimmed) return false;
+  const bare = trimmed.startsWith("repo:") ? trimmed.slice("repo:".length) : trimmed;
+  const colon = bare.indexOf(":");
+  const path = colon === -1 ? bare : bare.slice(0, colon);
+  const suffix = colon === -1 ? "" : bare.slice(colon + 1);
+  if (!path || !index.pinnedPaths.has(path) || !index.pinnedPaths.has(`repo:${path}`)) return false;
+  if (!suffix) return true;
+  const segments = index.pinnedFiles.get(path);
+  if (!segments || segments.length === 0) return false;
+  if (path.split("/").pop() === "package.json" && suffix.startsWith("scripts.")) {
+    const name = suffix.slice("scripts.".length);
+    if (!name) return false;
+    // A segment that may start mid-file cannot prove the file's top level.
+    const roots = index.pinnedRoots.get(path) ?? [];
+    return roots.some((segment) => topLevelScriptKeys(segment).has(name));
+  }
+  if (path.endsWith(".env.example")) {
+    const token = new RegExp(`(^|[^A-Za-z0-9_])${escapeRegExp(suffix)}([^A-Za-z0-9_]|$)`);
+    return segments.some((segment) => token.test(segment));
+  }
+  const needle = suffix.toLowerCase();
+  return segments.some((segment) => segment.toLowerCase().includes(needle));
+}
+
+/** Package-manager runners that can invoke a package.json script by name. */
+const SCRIPT_RUNNERS = "npm|pnpm|yarn|bun";
+
+/**
+ * CLI builtin commands that shadow package.json scripts in the implicit
+ * `<runner> <name>` form (`npm ci` installs dependencies, it never runs a
+ * `ci` script; `bun test` is bun's test runner, not the `test` script).
+ * Lists err toward inclusion: a gap here is a false positive, and grounding
+ * is advisory rendering only. The explicit `run` form always runs a script.
+ */
+const IMPLICIT_RUNNER_BUILTINS: Record<"npm" | "pnpm" | "yarn", ReadonlySet<string>> = {
+  npm: new Set([
+    "access", "add", "adduser", "audit", "bin", "bugs", "c", "cache", "ci", "completion", "config", "dedupe", "deprecate",
+    "diff", "dist-tag", "docs", "doctor", "edit", "exec", "explore", "fund", "get", "help", "hook", "i", "init", "install",
+    "link", "ll", "list", "login", "logout", "ls", "outdated", "owner", "pack", "ping", "prefix", "profile", "prune",
+    "publish", "query", "rebuild", "remove", "repo", "restart", "rm", "root", "run", "run-script", "show", "search", "set",
+    "star", "stars", "uninstall", "unlink", "unpublish", "unstar", "update", "upgrade", "version", "view", "whoami",
+  ]),
+  pnpm: new Set([
+    "add", "audit", "cache", "config", "create", "dedupe", "deploy", "dlx", "exec", "filter", "i", "import", "init",
+    "install", "link", "list", "login", "logout", "ls", "outdated", "patch", "patch-commit", "publish", "rebuild",
+    "recursive", "remove", "rm", "root", "run", "show", "store", "sync", "unlink", "uninstall", "update", "upgrade",
+    "view", "why", "workspace", "whoami", "info",
+  ]),
+  yarn: new Set([
+    "add", "audit", "cache", "clean", "config", "create", "dlx", "errors", "exec", "import", "info", "init", "install",
+    "link", "list", "login", "logout", "ls", "outdated", "plugin", "policies", "publish", "remove", "run", "set", "show",
+    "telemetry", "unlink", "uninstall", "upgrade", "version", "view", "why", "workspace", "workspaces", "whoami",
+  ]),
+};
+
+/**
+ * Whether a command-backed step's command is supported by the repository
+ * content it cites: a `package.json:scripts.<name>` citation must name a
+ * script every command segment invokes (`npm test`, `npm run test`, …); any
+ * other suffixed citation supports only a segment that appears verbatim in
+ * the cited file's pinned content or invokes a proven script — mentioning
+ * the suffix token is not support, since any verb naming it (`rm -rf
+ * $DISPATCH_URL`) would otherwise pass; a bare-path citation must contain
+ * the command text in its pinned content. Naming the cited file's basename
+ * is not support: any verb naming the file (`rm README.md`) would otherwise
+ * pass. One supported segment never confirms the rest of the instruction:
+ * every shell segment must be individually supported, so a segment that
+ * invokes no confirmed script and appears in no cited content (`npm test &&
+ * rm -rf build`) is not source-backed even when a sibling segment is. Fail
+ * closed: an invented command citing a pinned file it never appeared in is
+ * not source-backed.
+ */
+export function stepCommandConfirmed(
+  index: StepGroundingIndex,
+  step: { command?: string | null; evidence?: string[] },
+): boolean {
+  const command = step.command?.trim();
+  if (!command) return true;
+  const entries = (step.evidence ?? [])
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  if (entries.length === 0) return false;
+  const citedScripts = new Set<string>();
+  for (const entry of entries) {
+    if (!stepEvidenceConfirmed(index, entry)) continue;
+    const { path, suffix } = splitEvidenceIdentifier(entry);
+    if (path.split("/").pop() === "package.json" && suffix.startsWith("scripts.")) {
+      const name = suffix.slice("scripts.".length);
+      if (name) citedScripts.add(name);
+    }
+  }
+  return entries.some((entry) => commandSupportedByCitation(command, entry, index, citedScripts));
+}
+
+/**
+ * Split a shell command at unquoted separators, so `echo 'x;npm test'` is one
+ * segment. `$(...)` and backticks start a new segment even inside double
+ * quotes, where the shell still executes them: a substitution's body is
+ * itself a command (`npm test $(rm -rf build)` is not a single `npm test`
+ * segment), and grounding must judge it. Backslash escapes the next
+ * character outside single quotes, so `foo\(bar\)` is one argument.
+ */
+function shellSegments(command: string): string[] {
+  const segments: string[] = [];
+  let current = "";
+  let quote: string | null = null;
+  let substDepth = 0;
+  const push = () => {
+    segments.push(current);
+    current = "";
+  };
+  for (let i = 0; i < command.length; i++) {
+    const char = command[i];
+    if (quote !== null) {
+      if (quote === '"' && char === "\\" && i + 1 < command.length) {
+        current += char + command[i + 1];
+        i++;
+        continue;
+      }
+      if (quote === '"' && substDepth > 0 && char === ")") {
+        push();
+        substDepth--;
+        continue;
+      }
+      if (quote === '"' && substDepth > 0 && (char === "&" || char === "|" || char === ";" || char === "\n")) {
+        push();
+        if ((char === "&" || char === "|") && command[i + 1] === char) i++;
+        continue;
+      }
+      if (quote === '"' && (char === "`" || (char === "(" && command[i - 1] === "$"))) {
+        push();
+        if (char === "(") substDepth++;
+        continue;
+      }
+      current += char;
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (char === "\\" && i + 1 < command.length) {
+      current += char + command[i + 1];
+      i++;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      current += char;
+      continue;
+    }
+    if (char === "&" || char === "|" || char === ";" || char === "\n" || char === "(" || char === ")" || char === "`") {
+      push();
+      if (char === "(") substDepth++;
+      else if (char === ")") substDepth = Math.max(0, substDepth - 1);
+      if ((char === "&" || char === "|") && command[i + 1] === char) i++;
+      continue;
+    }
+    current += char;
+  }
+  segments.push(current);
+  // A segment left holding only a quote (the closing quote of a substitution
+  // split) carries no command; drop it so it cannot fail a segment check.
+  return segments.filter((segment) => segment.trim().length > 0 && !/^["']+$/.test(segment.trim()));
+}
+
+/** Split an evidence identifier into its repository path and `:` suffix. */
+function splitEvidenceIdentifier(identifier: string): { path: string; suffix: string } {
+  const trimmed = identifier.trim();
+  const bare = trimmed.startsWith("repo:") ? trimmed.slice("repo:".length) : trimmed;
+  const colon = bare.indexOf(":");
+  return { path: colon === -1 ? bare : bare.slice(0, colon), suffix: colon === -1 ? "" : bare.slice(colon + 1) };
+}
+
+/**
+ * The package.json script names a command invokes: the runner must lead a
+ * shell command segment (a mention inside another command, like
+ * `echo npm test`, does not count), the explicit `run` form always counts,
+ * and the implicit form counts only when the name is not a builtin of that
+ * runner (bun requires `bun run <name>` for scripts at all). A `-`-prefixed
+ * first token is a flag (`npm --version`), not a script name.
+ */
+function invokedScripts(command: string): string[] {
+  const names: string[] = [];
+  for (const segment of shellSegments(command)) {
+    const match = new RegExp(`^(${SCRIPT_RUNNERS})[ \\t]+(run(?:-script)?[ \\t]+)?(\\S+)`).exec(segment.trim());
+    if (!match) continue;
+    const [, runner, runKeyword, invoked] = match;
+    if (invoked.startsWith("-")) continue;
+    if (!runKeyword && (runner === "bun" || IMPLICIT_RUNNER_BUILTINS[runner as "npm" | "pnpm" | "yarn"].has(invoked))) continue;
+    names.push(invoked);
+  }
+  return names;
+}
+
+/** Whether a shell segment contains an unquoted redirection (`>`, `<`, `2>`, `&>`, …); quoted or escaped operators are arguments. */
+function hasUnquotedRedirection(segment: string): boolean {
+  let quote: string | null = null;
+  for (let i = 0; i < segment.length; i++) {
+    const char = segment[i];
+    if (quote !== null) {
+      if (char === "\\" && quote === '"' && i + 1 < segment.length) i++;
+      else if (char === quote) quote = null;
+      continue;
+    }
+    if (char === "\\" && i + 1 < segment.length) { i++; continue; }
+    if (char === "'" || char === '"') { quote = char; continue; }
+    if (char === ">" || char === "<") return true;
+  }
+  return false;
+}
+
+/** Whether pinned content proves `name` a direct key of a pinned package.json's top-level `scripts` object. */
+function pinnedScriptConfirmed(index: StepGroundingIndex, name: string): boolean {
+  for (const [path, roots] of index.pinnedRoots) {
+    if (path.split("/").pop() !== "package.json") continue;
+    for (const segment of roots) {
+      if (topLevelScriptKeys(segment).has(name)) return true;
+    }
+  }
+  return false;
+}
+
+function commandSupportedByCitation(
+  command: string,
+  identifier: string,
+  index: StepGroundingIndex,
+  citedScripts: ReadonlySet<string>,
+): boolean {
+  const { path, suffix } = splitEvidenceIdentifier(identifier);
+  if (!path || !index.pinnedPaths.has(path)) return false;
+  const basename = path.split("/").pop() ?? path;
+  const invocationConfirmed = (name: string): boolean => citedScripts.has(name) || pinnedScriptConfirmed(index, name);
+  const commandSegments = shellSegments(command)
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0);
+  if (commandSegments.length === 0) return false;
+  if (basename === "package.json" && suffix.startsWith("scripts.")) {
+    const name = suffix.slice("scripts.".length);
+    if (!name) return false;
+    // Every segment must invoke a confirmed script: the cited script and any
+    // sibling invocation must each be proven, and a segment that invokes no
+    // script (`rm -rf build`, `cd src`, `npm ci`) is not supported by a
+    // scripts citation. One supported segment never confirms a sibling.
+    return commandSegments.every((segment) => {
+      if (hasUnquotedRedirection(segment)) return false;
+      const names = invokedScripts(segment);
+      return names.length === 1 && (names[0] === name || invocationConfirmed(names[0]));
+    });
+  }
+  if (suffix) {
+    // A suffix proves the token exists in the cited file, not that the
+    // command does: every segment must itself appear verbatim in the cited
+    // file's pinned content or invoke exactly one script a citation names.
+    // Mentioning the token is not support — `rm -rf $DISPATCH_URL` would
+    // otherwise pass on a file that only defines the variable, and a script
+    // confirmed only by uncited pinned package.json content is not support
+    // through this citation either.
+    const fileSegments = index.pinnedFiles.get(path) ?? [];
+    return commandSegments.every((segment) => {
+      if (hasUnquotedRedirection(segment)) return false;
+      const names = invokedScripts(segment);
+      if (names.length === 1 && citedScripts.has(names[0])) return true;
+      const needle = segment.replace(/\s+/g, " ").trim().toLowerCase();
+      return fileSegments.some((content) => content.replace(/\s+/g, " ").toLowerCase().includes(needle));
+    });
+  }
+  const needle = command.replace(/\s+/g, " ").trim().toLowerCase();
+  const fileSegments = index.pinnedFiles.get(path) ?? [];
+  return fileSegments.some((segment) => segment.replace(/\s+/g, " ").toLowerCase().includes(needle));
+}
+
+/**
+ * Whether an acceptance criterion's command is supported by pinned
+ * repository content, for a brief that carries no citation for it: the
+ * command text appears verbatim in a pinned file, or every shell segment
+ * invokes a script proven to be a direct key of a pinned `package.json`'s
+ * top-level `scripts` object — one proven segment never confirms an
+ * unsupported sibling segment. Fail closed without such evidence.
+ */
+export function criterionCommandConfirmed(index: StepGroundingIndex, command: string): boolean {
+  const trimmed = command.trim();
+  if (!trimmed) return false;
+  const needle = trimmed.replace(/\s+/g, " ").toLowerCase();
+  for (const segments of index.pinnedFiles.values()) {
+    if (segments.some((segment) => segment.replace(/\s+/g, " ").toLowerCase().includes(needle))) return true;
+  }
+  const commandSegments = shellSegments(trimmed)
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0);
+  return (
+    commandSegments.length > 0 &&
+    commandSegments.every((segment) => {
+      if (hasUnquotedRedirection(segment)) return false;
+      const names = invokedScripts(segment);
+      return names.length === 1 && pinnedScriptConfirmed(index, names[0]);
+    })
+  );
+}
+
 /**
  * Render the catalog for the grooming prompt. Bounded by the catalog itself
  * (the snapshot caps sources and comments), one line per entry.

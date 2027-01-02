@@ -25,8 +25,8 @@ import {
   type ExplorationToolCallLike,
   type NegativeSearchRecheckProbe,
 } from "./freshness";
-import { evaluateReadiness, type ChildBrief, type GroomingPlan } from "./plan";
-import type { EvidenceCatalog } from "./plan-evidence";
+import { evaluateChildBriefReadiness, evaluateReadiness, type ChildBrief, type GroomingPlan } from "./plan";
+import { buildStepGrounding, type EvidenceCatalog } from "./plan-evidence";
 import { evaluateCloseGrounding, reopenRegressionReasons } from "./close-grounding";
 import { errorMessage } from "./sanitize";
 
@@ -580,7 +580,7 @@ export function childBriefCompletenessGaps(brief: ChildBrief): string[] {
  * missing fields (see childBriefCompletenessGaps), so the run records
  * exactly which children and which fields are short.
  */
-export function evaluateDecompositionPolicy(plan: GroomingPlan): string[] {
+export function evaluateDecompositionPolicy(plan: GroomingPlan, catalog?: EvidenceCatalog): string[] {
   const reasons: string[] = [];
   if (plan.mutations.close) {
     reasons.push("the plan recommends closing the issue; a decomposed parent is not closed");
@@ -591,11 +591,22 @@ export function evaluateDecompositionPolicy(plan: GroomingPlan): string[] {
   plan.verdict.uncertainties.forEach((u, i) => {
     if (u.material) reasons.push(`material uncertainty remains (verdict.uncertainties[${i}]): ${u.question}`);
   });
+  // Child readiness (setupStatus/steps) is enforced by validateGroomingPlan
+  // for new plans. Re-checking it here would revalidate stored plans that
+  // predate the #1992 fields: a decomposition whose children carry neither
+  // `steps` nor `setupStatus` was validated under the previous contract and
+  // must apply as before. Only a decomposition carrying the new fields on
+  // some child is a new-contract plan, and then every child must meet it.
+  const carriesNewContract = plan.decomposition.childBriefs.some(
+    (brief) => brief.setupStatus !== undefined || brief.steps !== undefined,
+  );
+  const grounding = catalog ? buildStepGrounding(catalog) : undefined;
   plan.decomposition.childBriefs.forEach((brief, i) => {
     const gaps = childBriefCompletenessGaps(brief);
     if (gaps.length > 0) {
       reasons.push(`child brief[${i}] is not a complete bounded implementation brief (missing: ${gaps.join(", ")})`);
     }
+    if (carriesNewContract) reasons.push(...evaluateChildBriefReadiness(brief, i, grounding));
   });
   return reasons;
 }

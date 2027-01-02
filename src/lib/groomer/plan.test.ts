@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { setLaneConfig } from "@/lib/lane-config";
 import type { GroomingEvidenceSnapshot } from "./evidence-snapshot";
-import { buildEvidenceCatalog, type EvidenceCatalog } from "./plan-evidence";
+import { buildEvidenceCatalog, buildStepGrounding, type EvidenceCatalog } from "./plan-evidence";
 import { collectPinnedReadContent } from "./close-grounding";
 import {
   GROOMING_PLAN_SCHEMA_VERSION,
@@ -9,7 +9,10 @@ import {
   RELEASE_SIGNAL_KIND_VALUES,
   clearedReleaseSignalProjection,
   evaluateReadiness,
+  formatPlanStep,
   isClearedReleaseSignalProjection,
+  renderImplementationStepsSection,
+  setupVerificationSections,
   normalizeStoredReleaseSignal,
   toGroomerOutput,
   validateGroomingPlan,
@@ -68,8 +71,20 @@ function snapshot(overrides: Partial<GroomingEvidenceSnapshot> = {}): GroomingEv
   };
 }
 
-const catalog = (overrides: Partial<GroomingEvidenceSnapshot> = {}): EvidenceCatalog =>
-  buildEvidenceCatalog(snapshot(overrides));
+const catalog = (overrides: Partial<GroomingEvidenceSnapshot> = {}): EvidenceCatalog => {
+  const snap = snapshot(overrides);
+  if (!snap.headSha) return buildEvidenceCatalog(snap);
+  const hasPackageJson = snap.sources.some((source) => "path" in source && source.path === "package.json");
+  const snapWithPackageJson = hasPackageJson
+    ? snap
+    : { ...snap, sources: [...snap.sources, { path: "package.json", provenance: "repository" as const, via: "read" as const, ref: snap.headSha }] };
+  return buildEvidenceCatalog(
+    snapWithPackageJson,
+    collectPinnedReadContent(snap.headSha, [
+      { path: "package.json", ref: snap.headSha, content: '{"scripts": {"test": "vitest run", "setup": "npm ci"}}', startLine: 1, endLine: 1 },
+    ]),
+  );
+};
 
 const LOGIN_TS = "export function redirectAfterLogin(session: Session) {\n  return session.returnTo ?? \"/\";\n}\n";
 const GROUNDED = [
@@ -113,6 +128,11 @@ function readyDraft(): GroomingPlanDraft {
         { criterion: "a reset-then-login test lands on the return URL", verification: "automated_test" },
       ],
       tests: ["src/auth/login.test.ts: reset then login"],
+      setupStatus: "needed",
+      steps: [
+        { kind: "setup", text: "Install dependencies", command: "npm run setup", cwd: ".", origin: "found", evidence: ["package.json:scripts.setup"] },
+        { kind: "verify", text: "Run login tests", command: "npm test -- login", cwd: ".", origin: "found", proves: "a reset-then-login lands on the return URL", evidence: ["package.json:scripts.test"] },
+      ],
     },
     mutations: {
       labelsToAdd: ["type/bug"],
@@ -371,6 +391,8 @@ describe("GroomingPlan readiness invariant", () => {
               dependencies: [],
               acceptanceCriteria: [],
               tests: [],
+              setupStatus: "not_needed",
+              steps: [{ kind: "verify", text: "Inspect the redirect", manual: true, proves: "the saved return URL is honoured", evidence: ["package.json:scripts.test"] }],
             },
           ],
         },
@@ -594,6 +616,11 @@ describe("GroomingPlan validation failures", () => {
       dependencies: ["the refund approval queue child"],
       acceptanceCriteria: ["an admin can search orders by id and see the match"],
       tests: ["src/admin/orders-search.test.ts"],
+      setupStatus: "needed" as const,
+      steps: [
+        { kind: "setup" as const, text: "Install dependencies", command: "npm run setup", cwd: ".", origin: "found" as const, evidence: ["package.json:scripts.setup"] },
+        { kind: "verify" as const, text: "Run order search tests", command: "npm test -- orders-search", cwd: ".", origin: "found" as const, proves: "an admin can search orders by id", evidence: ["package.json:scripts.test"] },
+      ],
     };
 
     it("round-trips every field of a full child brief", () => {
@@ -604,10 +631,12 @@ describe("GroomingPlan validation failures", () => {
     });
 
     it("parses an old three-field brief with the new fields defaulted to null/empty", () => {
+      // Non-required decomposition: old briefs without setupStatus/steps parse
+      // (child readiness applies only when decomposition is required).
       const old = {
         ...notReady("backlog"),
         decomposition: {
-          required: true,
+          required: false,
           reason: "umbrella",
           childBriefs: [{ title: "Fix redirect after reset", problem: "p", acceptanceCriteria: ["a reset-then-login test passes"] }],
         },
@@ -639,6 +668,409 @@ describe("GroomingPlan validation failures", () => {
       expectInvalid(
         notReady("backlog", { decomposition: { required: true, reason: "umbrella", childBriefs: [overText] } }),
         `decomposition.childBriefs[0].designDecision: must be at most ${PLAN_LIMITS.text} characters`,
+      );
+    });
+  });
+
+  describe("setup/verify steps (#1992)", () => {
+    const steps = [
+      { kind: "setup" as const, text: "Install dependencies", command: "npm run setup", cwd: ".", origin: "found" as const, evidence: ["package.json:scripts.setup"] },
+      { kind: "setup" as const, text: "Copy .env.example to .env", manual: true, proves: "the environment is configured from the example file", evidence: ["repo:src/auth/login.ts"] },
+      { kind: "verify" as const, text: "Run login tests", command: "npm test -- login", cwd: ".", origin: "found" as const, proves: "a reset-then-login lands on the return URL", evidence: ["package.json:scripts.test"] },
+    ];
+    const verifyOnly = [
+      { kind: "verify" as const, text: "Run login tests", command: "npm test -- login", cwd: ".", origin: "found" as const, proves: "a reset-then-login lands on the return URL" },
+    ];
+
+    it("preserves grounded setup/verify steps in order", () => {
+      const plan = validPlan(draft({ implementationBrief: { steps } }));
+      expect(plan.implementationBrief?.steps).toEqual(steps);
+      expect(plan.readiness.ready).toBe(true);
+      expect(formatPlanStep(steps[0], 0)).toContain("npm run setup (in .)");
+      expect(formatPlanStep(steps[0], 0)).toContain("[found in source]");
+      expect(formatPlanStep(steps[2], 2)).toContain("(proves: a reset-then-login lands on the return URL)");
+    });
+
+    it("parses old step shapes on non-ready plans", () => {
+      const plan = validPlan(
+        notReady("backlog", {
+          implementationBrief: {
+            steps: [
+              { kind: "setup" as const, text: "npm ci", evidence: ["package.json:scripts.test"] },
+              { kind: "verify" as const, text: "npm test -- login", evidence: ["package.json:scripts.test"] },
+            ],
+          },
+        }),
+      );
+      expect(plan.readiness.ready).toBe(false);
+      expect(plan.implementationBrief?.steps).toHaveLength(2);
+    });
+
+    it("rejects a ready verify step with no evidence, but still renders it as unconfirmed without grounding", () => {
+      const ungrounded = [{ kind: "verify" as const, text: "Run login tests", manual: true, proves: "the redirect honours the saved return URL" }];
+      expectInvalid(draft({ implementationBrief: { setupStatus: "not_needed", steps: ungrounded } }), "implementationBrief.steps[0].evidence: a step must cite evidence");
+      expect(setupVerificationSections(ungrounded)).toEqual([
+        { heading: "Verification", lines: ["1. Run login tests — manual procedure (proves: the redirect honours the saved return URL) (evidence not confirmed)"] },
+      ]);
+      expect(formatPlanStep(steps[0], 0)).toContain("(evidence: package.json:scripts.setup)");
+    });
+
+    it("rejects a ready verify step whose command is not grounded in its pinned citation", () => {
+      const invented = [
+        { kind: "setup" as const, text: "Install dependencies", command: "npm run setup", cwd: ".", origin: "found" as const, evidence: ["package.json:scripts.setup"] },
+        { kind: "verify" as const, text: "Run invented tests", command: "npm run nonexistent", cwd: ".", origin: "found" as const, proves: "the redirect honours the saved return URL", evidence: ["package.json:scripts.test"] },
+      ];
+      expectInvalid(draft({ implementationBrief: { steps: invented } }), "implementationBrief.steps[1].evidence: a verify step must be grounded");
+    });
+
+    it("rejects a ready setup step with no evidence", () => {
+      const noEvidenceSetup = [
+        { kind: "setup" as const, text: "Install dependencies", command: "npm ci", cwd: ".", origin: "found" as const },
+        { kind: "verify" as const, text: "Run login tests", command: "npm test -- login", cwd: ".", origin: "found" as const, proves: "a reset-then-login lands on the return URL", evidence: ["package.json:scripts.test"] },
+      ];
+      expectInvalid(draft({ implementationBrief: { steps: noEvidenceSetup } }), "implementationBrief.steps[0].evidence: a step must cite evidence");
+    });
+
+    it("applies child grounding for a non-ready decomposition, not just ready plans", () => {
+      const child = {
+        title: "Fix redirect after reset",
+        problem: "p",
+        designDecision: "Search lives in a dedicated admin sub-route.",
+        verifiedCurrentBehavior: "Dashboard.tsx renders four legacy widgets.",
+        relevantPaths: ["src/admin/Dashboard.tsx"],
+        inScope: ["the order search query"],
+        outOfScope: ["moving the dashboard"],
+        dependencies: [],
+        acceptanceCriteria: ["an admin can search orders by id"],
+        tests: ["src/admin/orders-search.test.ts"],
+        setupStatus: "not_needed" as const,
+        steps: [{ kind: "verify" as const, text: "Run login tests", manual: true, proves: "the redirect honours the saved return URL" }],
+      };
+      expectInvalid(
+        notReady("needs_info", { decomposition: { required: true, reason: "umbrella", childBriefs: [child] } }),
+        "decomposition.childBriefs[0].steps[0].evidence: a step must cite evidence",
+      );
+      const groundedChild = {
+        ...child,
+        steps: [
+          {
+            kind: "verify" as const,
+            text: "Run login tests",
+            command: "npm run nonexistent",
+            origin: "found" as const,
+            proves: "the redirect honours the saved return URL",
+            evidence: ["package.json:scripts.test"],
+          },
+        ],
+      };
+      expectInvalid(
+        notReady("backlog", { decomposition: { required: true, reason: "umbrella", childBriefs: [groundedChild] } }),
+        "decomposition.childBriefs[0].steps[0].evidence: a verify step must be grounded",
+      );
+    });
+
+    it("rejects a ready setup step citing unconfirmed evidence, and an ungrounded setup command even with confirmed evidence", () => {
+      const setup = (evidence: string[], command = "npm ci") => [
+        { kind: "setup" as const, text: "Install dependencies", command, cwd: ".", origin: "found" as const, evidence },
+        { kind: "verify" as const, text: "Run login tests", command: "npm test -- login", cwd: ".", origin: "found" as const, proves: "a reset-then-login lands on the return URL", evidence: ["package.json:scripts.test"] },
+      ];
+      expectInvalid(draft({ implementationBrief: { steps: setup(["repo:does-not-exist"]) } }), "implementationBrief.steps[0].evidence: every cited evidence entry must be confirmed");
+      expectInvalid(draft({ implementationBrief: { steps: setup(["package.json:scripts.missing"]) } }), "implementationBrief.steps[0].evidence: every cited evidence entry must be confirmed");
+      // A confirmed citation that does not support the command no longer
+      // satisfies readiness: `npm ci` is a runner builtin, never a script
+      // invocation, so `package.json:scripts.test` cannot ground it — the
+      // renderer would withhold the command from a brief marked ready.
+      expectInvalid(draft({ implementationBrief: { steps: setup(["package.json:scripts.test"]) } }), "implementationBrief.steps[0].evidence: a setup step must be grounded");
+      // A setup command a cited script actually invokes stays ready.
+      expect(validPlan(draft({ implementationBrief: { steps: setup(["package.json:scripts.setup"], "npm run setup") } })).readiness.ready).toBe(true);
+    });
+
+    it("renders the implementation steps section with criteria, status line and steps", () => {
+      const brief = {
+        problem: "p",
+        verifiedCurrentBehavior: { statement: "s", evidenceRefs: [] },
+        relevantPaths: [],
+        filesToCreate: [],
+        invariants: [],
+        inScope: ["x"],
+        outOfScope: [],
+        dependencies: [],
+        acceptanceCriteria: [
+          { criterion: "tests pass", verification: "automated_test" as const },
+          { criterion: "lint is clean", verification: "command" as const, command: "npm run lint", cwd: "apps/web" },
+        ],
+        tests: [],
+        setupStatus: "needed" as const,
+        steps: [
+          { kind: "setup" as const, text: "Install dependencies", command: "npm ci", origin: "found" as const },
+          { kind: "verify" as const, text: "Run the suite", manual: true, proves: "the suite passes" },
+        ],
+      };
+      const section = renderImplementationStepsSection(brief);
+      expect(section).toContain("## Acceptance criteria");
+      expect(section).toContain("- [ ] tests pass");
+      // Without a grounding index the criterion command is withheld, not
+      // presented as a verification instruction.
+      expect(section).toContain("- [ ] lint is clean (evidence not confirmed)");
+      expect(section).not.toContain("`npm run lint`");
+      expect(section).toContain("## Setup");
+      // The setup step carries a command but no evidence, so it is
+      // unconfirmed: like a command criterion, its literal command is
+      // withheld rather than published as a runnable instruction.
+      expect(section).not.toContain("npm ci");
+      expect(section).toContain("Install dependencies");
+      expect(section).toContain("(evidence not confirmed)");
+      expect(section).toContain("## Verification");
+      expect(section).toContain("manual procedure");
+      // "needed" carries no status line; not_needed and unknown do.
+      expect(section).not.toContain("## Setup status");
+      expect(renderImplementationStepsSection({ ...brief, setupStatus: "not_needed" })).toContain("No setup required.");
+      expect(renderImplementationStepsSection({ ...brief, setupStatus: "unknown" })).toContain("Setup unknown");
+      // A brief without any #1992 field renders nothing (historical plans).
+      expect(renderImplementationStepsSection({ ...brief, setupStatus: undefined, steps: undefined })).toBe("");
+    });
+
+    it("renders a criterion command only when a grounding index confirms it", () => {
+      const brief = {
+        problem: "p",
+        verifiedCurrentBehavior: { statement: "s", evidenceRefs: [] },
+        relevantPaths: [],
+        filesToCreate: [],
+        invariants: [],
+        inScope: ["x"],
+        outOfScope: [],
+        dependencies: [],
+        acceptanceCriteria: [
+          { criterion: "lint is clean", verification: "command" as const, command: "npm run lint", cwd: "apps/web" },
+          { criterion: "invented check passes", verification: "command" as const, command: "npm run nonexistent" },
+        ],
+        tests: [],
+        setupStatus: "needed" as const,
+        steps: [{ kind: "verify" as const, text: "Run the suite", manual: true, proves: "the suite passes" }],
+      };
+      const catalog = buildEvidenceCatalog(
+        snapshot({
+          sources: [{ path: "package.json", provenance: "repository", via: "read", ref: "abc123def4567890" }],
+        }),
+        collectPinnedReadContent("abc123def4567890", [
+          { path: "package.json", ref: "abc123def4567890", content: '{"scripts": {"lint": "eslint ."}}', startLine: 1, endLine: 1 },
+        ]),
+      );
+      const section = renderImplementationStepsSection(brief, buildStepGrounding(catalog));
+      expect(section).toContain("- [ ] lint is clean — `npm run lint` (in `apps/web`)");
+      expect(section).toContain("- [ ] invented check passes (evidence not confirmed)");
+      expect(section).not.toContain("`npm run nonexistent`");
+    });
+
+    it("withholds the command and the origin tag on an unconfirmed step", () => {
+      const step = {
+        kind: "verify" as const,
+        text: "Run the suite",
+        command: "npm run nonexistent",
+        origin: "found" as const,
+        proves: "the suite passes",
+        evidence: ["README.md"],
+      };
+      const unconfirmed = formatPlanStep(step, 0, new Set(["package.json"]));
+      expect(unconfirmed).toContain("(evidence not confirmed)");
+      expect(unconfirmed).not.toContain("[found in source]");
+      expect(unconfirmed).not.toContain("npm run nonexistent");
+      const confirmed = formatPlanStep({ ...step, evidence: ["package.json"] }, 0, new Set(["package.json"]));
+      expect(confirmed).toContain("[found in source]");
+      expect(confirmed).toContain("npm run nonexistent");
+      // Without any grounding at all, a command-backed step with no evidence
+      // is unconfirmed too: its command stays withheld.
+      const noEvidence = formatPlanStep({ ...step, evidence: [] }, 0);
+      expect(noEvidence).toContain("(evidence not confirmed)");
+      expect(noEvidence).not.toContain("npm run nonexistent");
+    });
+
+    it("does not let an unconfirmed command ride along in step text or proves", () => {
+      const step = {
+        kind: "verify" as const,
+        text: "npm run nonexistent",
+        command: "npm run nonexistent",
+        origin: "found" as const,
+        proves: "run `npm run nonexistent` to prove it",
+        evidence: ["README.md"],
+      };
+      const unconfirmed = formatPlanStep(step, 0, new Set(["package.json"]));
+      expect(unconfirmed).toContain("(evidence not confirmed)");
+      expect(unconfirmed).not.toContain("npm run nonexistent");
+      expect(unconfirmed).toContain("Unconfirmed step");
+      const embedded = formatPlanStep({ ...step, text: "Run npm run nonexistent first" }, 0, new Set(["package.json"]));
+      expect(embedded).not.toContain("npm run nonexistent");
+      expect(embedded).toContain("Run first");
+      const otherCommand = formatPlanStep(
+        { ...step, text: "Run npm run other", command: "npm test", evidence: ["README.md"] },
+        0,
+        new Set(["package.json"]),
+      );
+      expect(otherCommand).not.toContain("npm run other");
+      expect(otherCommand).toContain("Unconfirmed step");
+      const substituted = formatPlanStep(
+        { ...step, text: "npm test $(rm -rf build)", command: "npm test", proves: "rm -rf build", evidence: ["README.md"] },
+        0,
+        new Set(["package.json"]),
+      );
+      expect(substituted).not.toContain("rm -rf build");
+      expect(substituted).toContain("Unconfirmed step");
+      expect(substituted).not.toContain("(proves:");
+      const verbLed = formatPlanStep(
+        { ...step, text: "Run rm -rf build", command: "npm test", proves: "Run rm -rf build", evidence: ["README.md"] },
+        0,
+        new Set(["package.json"]),
+      );
+      expect(verbLed).not.toContain("rm -rf build");
+      expect(verbLed).toContain("Unconfirmed step");
+    });
+
+    it("withholds the origin tag on a \"run\" step: citation evidence never claims an execution", () => {
+      const step = {
+        kind: "verify" as const,
+        text: "Run the suite",
+        command: "npm test",
+        origin: "run" as const,
+        proves: "the suite passes",
+        evidence: ["package.json"],
+      };
+      const rendered = formatPlanStep(step, 0, new Set(["package.json"]));
+      expect(rendered).toContain("(evidence: package.json)");
+      expect(rendered).not.toContain("[run]");
+      expect(rendered).not.toContain("[found in source]");
+    });
+
+    it("rejects a ready plan without steps, and a setupStatus/steps mismatch", () => {
+      expectInvalid(draft({ implementationBrief: { steps: undefined, setupStatus: "needed" } }), "implementationBrief.steps: at least one verify step is required");
+      expectInvalid(draft({ implementationBrief: { steps: verifyOnly, setupStatus: "needed" } }), 'setupStatus "needed" requires at least one setup step');
+      expectInvalid(draft({ implementationBrief: { steps, setupStatus: "not_needed" } }), 'setupStatus "not_needed" forbids setup steps');
+      expectInvalid(draft({ implementationBrief: { steps, setupStatus: "unknown" } }), 'setupStatus "unknown" forbids setup steps');
+    });
+
+    it("rejects command verify steps without origin/proves and text-only verify steps", () => {
+      expectInvalid(draft({ implementationBrief: { steps: [{ kind: "verify", text: "tests pass" }] } }), "implementationBrief.steps[0].command");
+      expectInvalid(draft({ implementationBrief: { steps: [{ kind: "verify", text: "Run tests", command: "npm test" }] } }), "implementationBrief.steps[0].proves");
+      expectInvalid(draft({ implementationBrief: { steps: [{ kind: "verify", text: "Run tests", command: "npm test", proves: "login works" }] } }), "implementationBrief.steps[0].origin");
+      expectInvalid(draft({ implementationBrief: { steps: [{ kind: "verify", text: "Run tests", command: "tests pass", proves: "login works", origin: "found" }] } }), "is generic, not a literal command");
+    });
+
+    it("rejects text-only setup steps, even with setupStatus needed and a valid verify", () => {
+      const textOnly = { kind: "setup" as const, text: "Copy .env.example to .env", evidence: [".env.example"] };
+      expectInvalid(draft({ implementationBrief: { steps: [textOnly] } }), "implementationBrief.steps[0].command: a setup step must carry a literal command or be manual with proves");
+      expectInvalid(draft({ implementationBrief: { steps: [textOnly, ...verifyOnly], setupStatus: "needed" } }), "implementationBrief.steps[0].command: a setup step must carry a literal command or be manual with proves");
+    });
+
+    it("rejects manual setup without proves, command setup without origin, and generic-command setup", () => {
+      expectInvalid(draft({ implementationBrief: { steps: [{ kind: "setup", text: "Copy .env.example to .env", manual: true }, ...verifyOnly] } }), "implementationBrief.steps[0].proves");
+      expectInvalid(draft({ implementationBrief: { steps: [{ kind: "setup", text: "Install dependencies", command: "npm ci" }, ...verifyOnly] } }), "implementationBrief.steps[0].origin");
+      expectInvalid(draft({ implementationBrief: { steps: [{ kind: "setup", text: "Run tests", command: "tests pass", origin: "found" }, ...verifyOnly] } }), "is generic, not a literal command");
+    });
+
+    it("requires a literal command on command criteria and rejects generic phrases", () => {
+      expectInvalid(draft({ implementationBrief: { acceptanceCriteria: [{ criterion: "login works", verification: "command" }] } }), "acceptanceCriteria[0].command: a command verification must carry a literal command");
+      expectInvalid(draft({ implementationBrief: { acceptanceCriteria: [{ criterion: "login works", verification: "command", command: "tests pass" }] } }), "is generic, not a literal command");
+      expect(
+        validPlan(draft({ implementationBrief: { acceptanceCriteria: [{ criterion: "login works", verification: "command", command: "npm test", cwd: "." }] } })).readiness.ready,
+      ).toBe(true);
+    });
+
+    it("rejects a ready command criterion whose command is not confirmed against pinned content", () => {
+      // The default catalog pins only package.json's `test` script.
+      expectInvalid(
+        draft({ implementationBrief: { acceptanceCriteria: [{ criterion: "lint is clean", verification: "command", command: "npm run nonexistent" }] } }),
+        "acceptanceCriteria[0].command: \"npm run nonexistent\" is not confirmed against pinned repository content",
+      );
+      expectInvalid(
+        draft({ implementationBrief: { acceptanceCriteria: [{ criterion: "tests and cleanup", verification: "command", command: "npm test && rm -rf build" }] } }),
+        "acceptanceCriteria[0].command: \"npm test && rm -rf build\" is not confirmed against pinned repository content",
+      );
+      expect(
+        validPlan(draft({ implementationBrief: { acceptanceCriteria: [{ criterion: "tests pass", verification: "command", command: "npm test" }] } })).readiness.ready,
+      ).toBe(true);
+    });
+
+    it("rejects absolute or escaping cwd values", () => {
+      expectInvalid(draft({ implementationBrief: { steps: [{ ...verifyOnly[0], cwd: "/abs" }] } }), "must be a non-empty relative path");
+      expectInvalid(draft({ implementationBrief: { steps: [{ ...verifyOnly[0], cwd: "../escape" }] } }), "must be a non-empty relative path");
+    });
+
+    it("rejects empty text, bad kinds and non-string evidence", () => {
+      expectInvalid(draft({ implementationBrief: { steps: [{ kind: "setup", text: "  " }] } }), "implementationBrief.steps[0].text: must not be empty");
+      expectInvalid(draft({ implementationBrief: { steps: [{ kind: "run", text: "npm test" }] as never } }), "implementationBrief.steps[0].kind: must be one of setup|verify");
+      expectInvalid(draft({ implementationBrief: { steps: [{ kind: "setup", text: "npm ci", evidence: [42] }] as never } }), "implementationBrief.steps[0].evidence[0]: must be a string");
+    });
+
+    it("bounds steps at five per kind", () => {
+      const tooManySetup = Array.from({ length: 6 }, (_, i) => ({ kind: "setup" as const, text: `setup ${i}` }));
+      expectInvalid(draft({ implementationBrief: { steps: tooManySetup } }), "at most 5 setup steps");
+      const tooManyVerify = Array.from({ length: 6 }, (_, i) => ({ kind: "verify" as const, text: `verify ${i}` }));
+      expectInvalid(draft({ implementationBrief: { steps: tooManyVerify } }), "at most 5 verify steps");
+    });
+
+    it("parses child brief steps and defaults them to undefined", () => {
+      const child = {
+        title: "Add order search to the admin dashboard",
+        problem: "Admins cannot search orders from the dashboard.",
+        designDecision: "Search lives in a dedicated admin sub-route.",
+        verifiedCurrentBehavior: "Dashboard.tsx renders four legacy widgets.",
+        relevantPaths: ["src/admin/Dashboard.tsx"],
+        inScope: ["the order search query"],
+        outOfScope: ["moving the dashboard"],
+        dependencies: [],
+        acceptanceCriteria: ["an admin can search orders by id"],
+        tests: ["src/admin/orders-search.test.ts"],
+        setupStatus: "needed" as const,
+        steps,
+      };
+      const plan = validPlan(notReady("backlog", { decomposition: { required: true, reason: "umbrella", childBriefs: [child] } }));
+      expect(plan.decomposition.childBriefs[0].setupStatus).toBe("needed");
+      expect(plan.decomposition.childBriefs[0].steps).toEqual(steps);
+    });
+
+    it("rejects a required child without its own setupStatus/steps", () => {
+      const child = {
+        title: "Add order search to the admin dashboard",
+        problem: "Admins cannot search orders from the dashboard.",
+        designDecision: "Search lives in a dedicated admin sub-route.",
+        verifiedCurrentBehavior: "Dashboard.tsx renders four legacy widgets.",
+        relevantPaths: ["src/admin/Dashboard.tsx"],
+        inScope: ["the order search query"],
+        outOfScope: ["moving the dashboard"],
+        dependencies: [],
+        acceptanceCriteria: ["an admin can search orders by id"],
+        tests: ["src/admin/orders-search.test.ts"],
+      };
+      expectInvalid(
+        notReady("backlog", { decomposition: { required: true, reason: "umbrella", childBriefs: [child] } }),
+        "decomposition.childBriefs[0].setupStatus",
+      );
+      expectInvalid(
+        notReady("backlog", { decomposition: { required: true, reason: "umbrella", childBriefs: [{ ...child, setupStatus: "not_needed" }] } }),
+        "decomposition.childBriefs[0].steps: at least one verify step is required",
+      );
+    });
+
+    it("rejects a required child whose setup step is text-only", () => {
+      const child = {
+        title: "Add order search to the admin dashboard",
+        problem: "Admins cannot search orders from the dashboard.",
+        designDecision: "Search lives in a dedicated admin sub-route.",
+        verifiedCurrentBehavior: "Dashboard.tsx renders four legacy widgets.",
+        relevantPaths: ["src/admin/Dashboard.tsx"],
+        inScope: ["the order search query"],
+        outOfScope: ["moving the dashboard"],
+        dependencies: [],
+        acceptanceCriteria: ["an admin can search orders by id"],
+        tests: ["src/admin/orders-search.test.ts"],
+        setupStatus: "needed" as const,
+        steps: [
+          { kind: "setup" as const, text: "Install dependencies", evidence: ["package.json:scripts.test"] },
+          { kind: "verify" as const, text: "Run order search tests", command: "npm test -- orders-search", origin: "found" as const, proves: "an admin can search orders by id" },
+        ],
+      };
+      expectInvalid(
+        notReady("backlog", { decomposition: { required: true, reason: "umbrella", childBriefs: [child] } }),
+        "decomposition.childBriefs[0].steps[0].command: a setup step must carry a literal command or be manual with proves",
       );
     });
   });

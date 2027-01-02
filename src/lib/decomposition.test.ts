@@ -168,12 +168,100 @@ Search lives in a dedicated admin sub-route.
 ## Verify
 - src/admin/orders-search.test.ts
 
+## Setup and verification
+Setup/verification evidence unavailable — confirm from repository docs before starting.
+
 ---
 Created by the Dispatch hosted groomer when it decomposed ${parent.url}.
 Decomposition reason: The dashboard bundles four independent features.
 This child starts as \`status/backlog\`: it needs its own evidence-backed grooming pass before it is worker-ready. Do not implement it directly from this brief.`;
     expect(renderChildIssueBody(input)).toBe(expected);
     expect(renderChildIssueBody(input)).toBe(expected);
+  });
+
+  it("renders grounded setup/verify steps and flags ungrounded ones", () => {
+    const brief: ChildBrief = {
+      ...minimal,
+      steps: [
+        { kind: "setup", text: "npm ci", evidence: ["package.json:scripts.test"] },
+        { kind: "verify", text: "npm test -- login" },
+      ],
+    };
+    const body = renderChildIssueBody({ brief, parent, decompositionReason: null, childKey: "k" });
+    expect(body).toContain("## Setup\n1. npm ci (evidence: package.json:scripts.test)");
+    // An unconfirmed step whose text is itself the command publishes no
+    // runnable instruction, only the unconfirmed marker.
+    expect(body).toContain("## Verification\n1. Unconfirmed step (evidence not confirmed)");
+    expect(body).not.toContain("npm test -- login");
+  });
+
+  it("inherits parent steps when the child names none, and prefers the child's own", () => {
+    const parentSteps = [{ kind: "setup" as const, text: "npm ci", evidence: ["package.json:scripts.test"] }];
+    const inherited = renderChildIssueBody({ brief: minimal, parent, decompositionReason: null, childKey: "k", parentSteps });
+    expect(inherited).toContain("## Setup\n1. npm ci (evidence: package.json:scripts.test)");
+    const own = renderChildIssueBody({
+      brief: { ...minimal, steps: [{ kind: "verify", text: "npm run check", evidence: ["package.json:scripts.test"] }] },
+      parent,
+      decompositionReason: null,
+      childKey: "k",
+      parentSteps,
+    });
+    expect(own).toContain("## Verification\n1. npm run check (evidence: package.json:scripts.test)");
+    expect(own).not.toContain("npm ci");
+  });
+
+  it("flags steps citing sources the catalog did not confirm, and falls back on empty steps", () => {
+    const confirmed = new Set(["repo:package.json", "package.json"]);
+    const body = renderChildIssueBody({
+      brief: {
+        ...minimal,
+        steps: [
+          { kind: "setup", text: "npm ci", evidence: ["package.json:scripts.test"] },
+          { kind: "setup", text: "npm run unseen", evidence: ["README.md"] },
+        ],
+      },
+      parent,
+      decompositionReason: null,
+      childKey: "k",
+      confirmedSources: confirmed,
+    });
+    expect(body).toContain("1. npm ci (evidence: package.json:scripts.test)");
+    expect(body).toContain("2. Unconfirmed step (evidence not confirmed)");
+    expect(body).not.toContain("npm run unseen");
+    const fallback = renderChildIssueBody({
+      brief: { ...minimal, steps: [] },
+      parent,
+      decompositionReason: null,
+      childKey: "k",
+      parentSteps: [{ kind: "setup", text: "npm ci", evidence: ["package.json:scripts.test"] }],
+    });
+    expect(fallback).toContain("1. npm ci (evidence: package.json:scripts.test)");
+  });
+
+  it("renders the ungrounded note when neither child nor parent names steps", () => {
+    const body = renderChildIssueBody({ brief: minimal, parent, decompositionReason: null, childKey: "k" });
+    expect(body).toContain(
+      "## Setup and verification\nSetup/verification evidence unavailable — confirm from repository docs before starting.",
+    );
+  });
+
+  it("keys children identically across step changes, so a re-plan reuses the claim", () => {
+    const withSteps: ChildBrief = { ...minimal, steps: [{ kind: "setup", text: "npm ci", evidence: ["package.json:scripts.test"] }] };
+    const withOtherSteps: ChildBrief = { ...minimal, steps: [{ kind: "verify", text: "npm test", command: "npm test", origin: "found", proves: "login works" }] };
+    expect(childBriefKey(parent.repoFullName, parent.number, withSteps)).toBe(
+      childBriefKey(parent.repoFullName, parent.number, minimal),
+    );
+    expect(childBriefKey(parent.repoFullName, parent.number, withOtherSteps)).toBe(
+      childBriefKey(parent.repoFullName, parent.number, minimal),
+    );
+  });
+
+  it("renders setupStatus not_needed and unknown distinctly", () => {
+    const notNeeded = renderChildIssueBody({ brief: { ...minimal, setupStatus: "not_needed" }, parent, decompositionReason: null, childKey: "k" });
+    expect(notNeeded).toContain("## Setup and verification\nNo setup required.");
+    expect(notNeeded).not.toContain("Setup unknown");
+    const unknown = renderChildIssueBody({ brief: { ...minimal, setupStatus: "unknown" }, parent, decompositionReason: null, childKey: "k" });
+    expect(unknown).toContain("## Setup and verification\nSetup unknown — confirm from repository docs before starting.");
   });
 
   it("renders the problem as the Ask section and dependencies as their own section", () => {

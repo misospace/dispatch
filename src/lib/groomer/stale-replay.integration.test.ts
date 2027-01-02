@@ -16,7 +16,8 @@ import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { prisma } from "@/lib/prisma";
 import { selectGroomingCandidate } from "./selector";
 import { runHostedGroomer, type GroomerDeps } from "./run";
-import { validateGroomingPlan, type GroomingPlanDraft } from "./plan";
+import { validateGroomingPlan, renderImplementationStepsSection, type GroomingPlanDraft } from "./plan";
+import { parseImplementationStepsBody, renderImplementationStepsBody } from "./mutation-applier";
 import { computeGroomingIssueFingerprint } from "./freshness";
 import type { GroomingEvidenceSnapshot } from "./evidence-snapshot";
 import type { HostedGroomerConfig } from "./config";
@@ -108,6 +109,8 @@ const planDraft: GroomingPlanDraft = {
     dependencies: [],
     acceptanceCriteria: [{ criterion: "reset-then-login test passes", verification: "automated_test" }],
     tests: ["login after reset"],
+    setupStatus: "not_needed",
+    steps: [{ kind: "verify", text: "Check the redirect by hand", manual: true, proves: "the saved return URL is honoured", evidence: ["repo:src/auth/login.ts"] }],
   },
   mutations: {
     labelsToAdd: [],
@@ -121,6 +124,15 @@ const planDraft: GroomingPlanDraft = {
   relatedWork: [],
 };
 
+// The issue a ready plan renders under the #1992 contract already carries the
+// Dispatch steps section, so re-grooming it is a fixed point and the apply
+// stays a noop — the behavior this test asserts on. Built with the same
+// renderers the applier uses; the brief's only step is manual (no command),
+// which renders identically with or without a grounding index.
+const baseBody = parseImplementationStepsBody(BODY);
+if (!baseBody.ok) throw new Error(baseBody.reason);
+const SEED_BODY = renderImplementationStepsBody(baseBody, renderImplementationStepsSection(planDraft.implementationBrief!));
+
 function evidenceSnapshot(): GroomingEvidenceSnapshot {
   return {
     capturedAt: new Date().toISOString(),
@@ -131,7 +143,7 @@ function evidenceSnapshot(): GroomingEvidenceSnapshot {
     issue: {
       number: ISSUE_NUMBER,
       title: TITLE,
-      body: BODY,
+      body: SEED_BODY,
       labels: [...LABELS],
       state: "open",
       stateReason: null,
@@ -141,7 +153,7 @@ function evidenceSnapshot(): GroomingEvidenceSnapshot {
       updatedAt: new Date().toISOString(),
       url: `https://github.com/${REPO}/issues/${ISSUE_NUMBER}`,
     },
-    issueFingerprint: computeGroomingIssueFingerprint({ title: TITLE, body: BODY, state: "open", labels: LABELS }),
+    issueFingerprint: computeGroomingIssueFingerprint({ title: TITLE, body: SEED_BODY, state: "open", labels: LABELS }),
     comments: [],
     evidenceDigest: "digest",
     warnings: [],
@@ -201,7 +213,7 @@ suite("replayed application and the stale mark against a real PostgreSQL", () =>
         number: ISSUE_NUMBER,
         repositoryId,
         title: TITLE,
-        body: BODY,
+        body: SEED_BODY,
         state: "open",
         url: `https://github.com/${REPO}/issues/${ISSUE_NUMBER}`,
         labels: [...LABELS],

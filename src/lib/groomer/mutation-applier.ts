@@ -33,8 +33,17 @@ import { getBacklogLane } from "@/lib/lane-config";
 import { isUniqueViolation } from "@/lib/prisma-errors";
 import { isAutomationAuthor } from "./context";
 import { errorMessage, neutralizeMentions } from "./sanitize";
-import { inFlightStatus, toGroomerOutput, type ChildBrief, type GroomingPlan, type ReleaseSignal } from "./plan";
-import type { EvidenceCatalog } from "./plan-evidence";
+import {
+  inFlightStatus,
+  renderImplementationStepsSection,
+  toGroomerOutput,
+  type ChildBrief,
+  type GroomingPlan,
+  type PlanStep,
+  type ReleaseSignal,
+  type StepGrounding,
+} from "./plan";
+import { buildStepGrounding, type EvidenceCatalog } from "./plan-evidence";
 import type { GroomerOutput } from "./schema";
 import {
   evaluateClosePolicy,
@@ -540,6 +549,68 @@ export function renderDecompositionSection(children: ChildIssueLink[]): string {
   ].join("\n");
 }
 
+// ─── Implementation steps section ─────────────────────────────────────────────
+
+export const IMPLEMENTATION_STEPS_BODY_START = "<!-- dispatch-groomer:steps:start -->";
+export const IMPLEMENTATION_STEPS_BODY_END = "<!-- dispatch-groomer:steps:end -->";
+
+export type ImplementationStepsBody =
+  | { ok: true; human: string; before: string; after: string; steps: string | null }
+  | { ok: false; reason: string };
+
+/**
+ * Split an issue body around its one Dispatch-rendered implementation steps
+ * section, if present: the acceptance criteria, setup status and
+ * setup/verification steps the content step renders from a ready plan's
+ * implementation brief (#1992 review). The same marker discipline as the
+ * managed and decomposition sections — malformed markers (unpaired,
+ * repeated, or out of order) are reported rather than guessed at, so a
+ * human edit that broke them never makes the groomer rewrite text it does
+ * not own.
+ */
+export function parseImplementationStepsBody(body: string | null): ImplementationStepsBody {
+  const text = body ?? "";
+  const starts = text.split(IMPLEMENTATION_STEPS_BODY_START).length - 1;
+  const ends = text.split(IMPLEMENTATION_STEPS_BODY_END).length - 1;
+  if (starts === 0 && ends === 0) return { ok: true, human: text, before: text, after: "", steps: null };
+  if (starts !== 1 || ends !== 1) return { ok: false, reason: "the implementation steps section markers are unpaired or repeated" };
+  const start = text.indexOf(IMPLEMENTATION_STEPS_BODY_START);
+  const end = text.indexOf(IMPLEMENTATION_STEPS_BODY_END);
+  if (end < start) return { ok: false, reason: "the implementation steps section end marker precedes its start" };
+  const before = text.slice(0, start);
+  const after = text.slice(end + IMPLEMENTATION_STEPS_BODY_END.length);
+  const steps = text.slice(start + IMPLEMENTATION_STEPS_BODY_START.length, end).trim();
+  const human = [before.trim(), after.trim()].filter((part) => part.length > 0).join("\n\n");
+  return { ok: true, human, before, after, steps };
+}
+
+function implementationStepsSection(content: string): string {
+  const cleaned = content
+    .split(IMPLEMENTATION_STEPS_BODY_START)
+    .join("")
+    .split(IMPLEMENTATION_STEPS_BODY_END)
+    .join("")
+    .trim();
+  return `${IMPLEMENTATION_STEPS_BODY_START}\n${cleaned}\n${IMPLEMENTATION_STEPS_BODY_END}`;
+}
+
+/**
+ * The body with `content` as its one implementation steps section. An
+ * existing section is replaced in place; otherwise the section is appended
+ * after the text that precedes it. Everything outside the section — the
+ * human body, the managed enrichment section and the decomposition section
+ * alike — is kept byte for byte, so re-rendering the same content is a
+ * fixed point.
+ */
+export function renderImplementationStepsBody(parsed: Extract<ImplementationStepsBody, { ok: true }>, content: string): string {
+  const section = implementationStepsSection(content);
+  if (parsed.steps !== null) return `${parsed.before}${section}${parsed.after}`;
+  const human = parsed.before;
+  if (human.trim().length === 0) return section;
+  const separator = human.endsWith("\n\n") ? "" : human.endsWith("\n") ? "\n" : "\n\n";
+  return `${human}${separator}${section}`;
+}
+
 // ─── Comment marker ───────────────────────────────────────────────────────────
 
 /** Only the marker Dispatch appends counts: it must end the comment. */
@@ -575,6 +646,10 @@ export function groomerCommentKey(comment: Pick<LiveComment, "author" | "body">)
 export interface DecompositionIntent {
   briefs: ChildBrief[];
   reason: string | null;
+  /** Parent implementation brief's steps, inherited by children that name none (#1992). */
+  parentSteps?: PlanStep[];
+  /** Pinned grounding for step evidence (#1992). */
+  confirmedSources?: StepGrounding;
 }
 
 export interface GroomingMutationDiff {
@@ -709,10 +784,10 @@ export function computeMutationDiff(input: MutationDiffInput): GroomingMutationD
   // close or ready policy did.
   let children: DecompositionIntent | null =
     plan.decomposition.required && plan.decomposition.childBriefs.length > 0
-      ? { briefs: plan.decomposition.childBriefs, reason: plan.decomposition.reason }
+      ? { briefs: plan.decomposition.childBriefs, reason: plan.decomposition.reason, parentSteps: plan.implementationBrief?.steps, confirmedSources: buildStepGrounding(catalog) }
       : null;
   if (children) {
-    const reasons = evaluateDecompositionPolicy(plan);
+    const reasons = evaluateDecompositionPolicy(plan, catalog);
     if (reasons.length > 0) {
       withheld.decomposition = reasons;
       children = null;
@@ -758,6 +833,7 @@ export function computeMutationDiff(input: MutationDiffInput): GroomingMutationD
 
   let body: string | null = null;
   let bodySkippedReason: string | null = null;
+  let renderedBody = live.body ?? "";
   const parsed = parseManagedBody(live.body);
   if (!parsed.ok) {
     if (output.proposedBody !== undefined) bodySkippedReason = parsed.reason;
@@ -771,7 +847,7 @@ export function computeMutationDiff(input: MutationDiffInput): GroomingMutationD
     // instructions alongside the complete human request.
     if (parsed.managed !== null) {
       const removed = removeManagedSection(parsed);
-      if (removed !== (live.body ?? "")) body = removed;
+      if (removed !== renderedBody) renderedBody = removed;
     } else if (output.proposedBody !== undefined) {
       bodySkippedReason = "the body already carries all four implementation-instruction sections";
     }
@@ -783,9 +859,41 @@ export function computeMutationDiff(input: MutationDiffInput): GroomingMutationD
     // replaced, an unpaired one would poison the body into a refusal.
     const enrichment = neutralizeMentions(output.proposedBody.replace(ANY_GROOMER_MARKER, ""));
     const rendered = renderManagedBody(parsed, enrichment);
-    if (rendered !== (live.body ?? "")) body = rendered;
+    if (rendered !== renderedBody) renderedBody = rendered;
     else bodySkippedReason = "the managed section already holds this content";
   }
+
+  // #1992 review: for ordinary implementation work (no decomposition
+  // intent), the plan's acceptance criteria and setup/verification steps
+  // must reach the issue a worker picks up — child rendering was their only
+  // production consumer before. The section is Dispatch-rendered from the
+  // validated plan like the decomposition section, so it lands regardless
+  // of the human body's sparseness; the model's own enrichment above keeps
+  // its sparseness gate. A brief without any #1992 field (a plan validated
+  // under the previous contract) renders nothing, preserving its body.
+  const stepsBrief = children === null && effective.verdict.actionability === "ready" ? effective.implementationBrief : null;
+  const stepsMarkdown =
+    stepsBrief && (stepsBrief.steps !== undefined || stepsBrief.setupStatus !== undefined)
+      ? neutralizeMentions(renderImplementationStepsSection(stepsBrief, buildStepGrounding(catalog)).replace(ANY_GROOMER_MARKER, ""))
+      : "";
+  if (stepsMarkdown) {
+    const parsedSteps = parseImplementationStepsBody(renderedBody);
+    if (!parsedSteps.ok) {
+      bodySkippedReason = [bodySkippedReason, `the implementation steps section write refused: ${parsedSteps.reason}`].filter(Boolean).join("; ");
+    } else {
+      const rendered = renderImplementationStepsBody(parsedSteps, stepsMarkdown);
+      if (rendered !== renderedBody) {
+        if (rendered.length > MAX_GITHUB_BODY_CHARS) {
+          bodySkippedReason = [bodySkippedReason, `the implementation steps section write refused: body would exceed ${MAX_GITHUB_BODY_CHARS} characters`]
+            .filter(Boolean)
+            .join("; ");
+        } else {
+          renderedBody = rendered;
+        }
+      }
+    }
+  }
+  if (renderedBody !== (live.body ?? "")) body = renderedBody;
 
   // The model's text never carries a Dispatch marker of its own.
   const rawComment = output.githubComment?.replace(ANY_GROOMER_MARKER, "").trim();
@@ -1003,6 +1111,7 @@ export interface ChildClaimRecord {
   applicationKey: string | null;
   /** When the claim row was last written; the prisma store returns it. */
   updatedAt?: Date | string | null;
+  bodyHash?: string | null;
 }
 
 /** The three mutually exclusive persisted-reason columns on `Issue`. */
@@ -1250,8 +1359,8 @@ export interface ApplicationStore {
     title: string;
     applicationKey: string;
   }): Promise<{ existing: ChildClaimRecord | null }>;
-  /** Record the created child's number and URL on its claim. */
-  saveChild(childKey: string, data: { childNumber: number; childUrl: string }): Promise<void>;
+  /** Record the created child's number/URL, or refresh its body hash, on its claim. */
+  saveChild(childKey: string, data: { childNumber?: number; childUrl?: string; bodyHash?: string }): Promise<void>;
   /**
    * Persist a parent's decomposition state and its audit entry (dispatch#1066),
    * sharing the operator route's persistence path.
@@ -1291,6 +1400,8 @@ export interface ApplierGitHub {
   fetchRecentComments(repoFullName: string, issueNumber: number, max: number): Promise<LiveComment[]>;
   /** Open a new issue (a decomposition child); returns its number and URL. */
   createIssue(repoFullName: string, input: { title: string; body: string; labels?: string[] }): Promise<{ number: number; url: string }>;
+  /** The live body of an issue, for comparing before overwriting a reused child's body. */
+  fetchIssueBody(repoFullName: string, issueNumber: number): Promise<string | null>;
   /** Add a single label to the issue (the children step's umbrella). */
   addLabel(repoFullName: string, issueNumber: number, label: string): Promise<void>;
 }
@@ -1484,6 +1595,10 @@ export function buildUndoSnapshots(
       labelsAfter: [...landedLabels],
     },
   ];
+}
+
+function childBodyHash(body: string): string {
+  return createHash("sha256").update(body).digest("hex");
 }
 
 /**
@@ -1693,6 +1808,8 @@ export async function applyGroomingMutations(
       const parentTarget: ChildIssueTarget = { repoFullName, number: issueNumber, url: input.parentUrl };
       const created: ChildIssueLink[] = [];
       const reused: ChildIssueLink[] = [];
+      let refreshed = 0;
+      let refused = 0;
       const links: ChildIssueLink[] = [];
       try {
         for (const brief of children.briefs) {
@@ -1710,6 +1827,64 @@ export async function applyGroomingMutations(
             const link: ChildIssueLink = { key: childKey, number: existing.childNumber, url: existing.childUrl };
             reused.push(link);
             links.push(link);
+            const rendered = renderChildIssueBody({
+              brief,
+              parent: parentTarget,
+              decompositionReason: children.reason,
+              childKey,
+              parentSteps: children.parentSteps,
+              confirmedSources: children.confirmedSources,
+            });
+            const hash = childBodyHash(rendered);
+            if (existing.bodyHash !== hash) {
+              // Refresh only when the live body still equals the body this
+              // applier last wrote: a human edit since then — or a legacy
+              // claim with no recorded hash, where the last write cannot be
+              // proven — means the live body is not ours to overwrite. A
+              // thrown read fails the step before any decomposition state or
+              // umbrella lands (retryable); a readable null body is not
+              // proven ours, so it refuses like a human edit. The write is
+              // bracketed by a re-read before it and a verification after
+              // it, so a body changed at any observed point refuses and an
+              // unverified write never records a new hash.
+              const liveBody = await github.fetchIssueBody(repoFullName, existing.childNumber);
+              if (liveBody === rendered) {
+                // Already current (a legacy claim whose body was never
+                // hashed): record the hash so later comparisons can prove it.
+                await store.saveChild(childKey, { bodyHash: hash });
+              } else if (
+                typeof existing.bodyHash === "string" &&
+                liveBody !== null &&
+                childBodyHash(liveBody) === existing.bodyHash
+              ) {
+                // The GitHub issues API offers no conditional update, so the
+                // guard re-reads immediately before the write: a body changed
+                // since the first read refuses instead of being overwritten.
+                // The remaining window is the PATCH call itself, which no
+                // client-side check can close.
+                const liveBeforeWrite = await github.fetchIssueBody(repoFullName, existing.childNumber);
+                if (liveBeforeWrite !== liveBody) {
+                  refused += 1;
+                } else {
+                  await github.updateTitleAndBody(repoFullName, existing.childNumber, { body: rendered });
+                  // Verify the write landed as written: a body that differs
+                  // afterwards was changed by someone else since our write,
+                  // so the new hash is not proven to be the applier's last
+                  // write and is not recorded (fail closed; a later run
+                  // re-checks and refuses or heals). A thrown read fails the
+                  // step retryably, like the first read.
+                  const liveAfterWrite = await github.fetchIssueBody(repoFullName, existing.childNumber);
+                  if (liveAfterWrite === rendered) {
+                    await store.saveChild(childKey, { bodyHash: hash });
+                    refreshed += 1;
+                  } else {
+                    refused += 1;
+                  }
+                }
+              } else {
+                refused += 1;
+              }
+            }
           } else {
             // A null claim under a DIFFERENT application key with a fresh
             // updatedAt is held by another in-flight attempt claiming the same
@@ -1737,13 +1912,15 @@ export async function applyGroomingMutations(
               parent: parentTarget,
               decompositionReason: children.reason,
               childKey,
+              parentSteps: children.parentSteps,
+              confirmedSources: children.confirmedSources,
             });
             const issue = await github.createIssue(repoFullName, {
               title: brief.title,
               body,
               labels: [...CHILD_ISSUE_LABELS],
             });
-            await store.saveChild(childKey, { childNumber: issue.number, childUrl: issue.url });
+            await store.saveChild(childKey, { childNumber: issue.number, childUrl: issue.url, bodyHash: childBodyHash(body) });
             const link: ChildIssueLink = { key: childKey, number: issue.number, url: issue.url };
             created.push(link);
             links.push(link);
@@ -1786,6 +1963,8 @@ export async function applyGroomingMutations(
         // so the run record shows what the body write did without re-reading
         // the issue.
         let detail = `${created.length} created, ${reused.length} reused`;
+        if (refreshed > 0) detail += `; ${refreshed} child body refreshed`;
+        if (refused > 0) detail += `; ${refused} child body refresh refused (live body not proven to be the applier's last write)`;
         const parsedSection = parseDecompositionBody(baseBody);
         if (!parsedSection.ok) {
           detail += `; decomposition section write refused: ${parsedSection.reason}`;

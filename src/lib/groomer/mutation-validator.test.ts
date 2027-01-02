@@ -86,6 +86,8 @@ function readyDraft(): GroomingPlanDraft {
       dependencies: [],
       acceptanceCriteria: [{ criterion: "reset-then-login test passes", verification: "automated_test" }],
       tests: [],
+      setupStatus: "not_needed",
+      steps: [{ kind: "verify", text: "Inspect the redirect", manual: true, proves: "the saved return URL is honoured", evidence: ["repo:src/auth/login.ts"] }],
     },
     mutations: { labelsToAdd: [], labelsToRemove: [], proposedTitle: null, proposedBody: null, githubComment: null, close: null },
     decomposition: { required: false, reason: null, childBriefs: [] },
@@ -139,6 +141,8 @@ function decomposeDraft(): GroomingPlanDraft {
           dependencies: ["child B: the migration"],
           acceptanceCriteria: ["A works"],
           tests: ["reset-then-login test"],
+          setupStatus: "not_needed",
+          steps: [{ kind: "verify", text: "Inspect child A", manual: true, proves: "A works", evidence: ["repo:src/auth/login.ts"] }],
         },
       ],
     },
@@ -667,6 +671,47 @@ describe("evaluateDecompositionPolicy", () => {
     expect(evaluateDecompositionPolicy(plan)).toEqual([]);
   });
 
+  it("rejects an ungrounded new-contract child only when a catalog is supplied", () => {
+    const catalog = buildEvidenceCatalog(
+      snapshot({ sources: [{ path: "package.json", provenance: "repository", via: "read", ref: HEAD }] }),
+      collectPinnedReadContent(HEAD, [
+        { path: "package.json", ref: HEAD, content: '{"scripts": {"test": "vitest run"}}', startLine: 1, endLine: 1 },
+      ]),
+    );
+    const invented = withChildBrief(plan, {
+      steps: [
+        {
+          kind: "verify",
+          text: "Run invented tests",
+          command: "npm run nonexistent",
+          origin: "found",
+          proves: "child works",
+          evidence: ["package.json:scripts.test"],
+        },
+      ],
+    });
+    expect(evaluateDecompositionPolicy(invented)).toEqual([]);
+    expect(evaluateDecompositionPolicy(invented, catalog)).toContain(
+      "decomposition.childBriefs[0].steps[0].evidence: a verify step must be grounded against pinned content (every cited identifier confirmed and its command supported)",
+    );
+    const unconfirmed = withChildBrief(plan, {
+      steps: [
+        {
+          kind: "verify",
+          text: "Run child tests",
+          command: "npm test",
+          origin: "found",
+          proves: "child works",
+          evidence: ["package.json:scripts.missing"],
+        },
+      ],
+    });
+    expect(evaluateDecompositionPolicy(unconfirmed)).toEqual([]);
+    expect(evaluateDecompositionPolicy(unconfirmed, catalog)).toContain(
+      "decomposition.childBriefs[0].steps[0].evidence: every cited evidence entry must be confirmed against pinned content",
+    );
+  });
+
   it("refuses a decomposition the plan also recommends closing for", () => {
     const forged: GroomingPlan = {
       ...plan,
@@ -726,6 +771,25 @@ describe("evaluateDecompositionPolicy", () => {
   it("does not treat empty dependencies as a gap", () => {
     const forged = withChildBrief(plan, { dependencies: [] });
     expect(evaluateDecompositionPolicy(forged)).toEqual([]);
+  });
+
+  it("applies a pre-#1992 child carrying neither setupStatus nor steps", () => {
+    const forged = withChildBrief(plan, { setupStatus: undefined, steps: undefined });
+    expect(evaluateDecompositionPolicy(forged)).toEqual([]);
+  });
+
+  it("refuses a new-contract child with no setupStatus when a sibling carries the new fields", () => {
+    const full = plan.decomposition.childBriefs[0];
+    const forged: GroomingPlan = {
+      ...plan,
+      decomposition: {
+        ...plan.decomposition,
+        childBriefs: [full, { ...full, title: "Child issue B", setupStatus: undefined, steps: undefined }],
+      },
+    };
+    expect(evaluateDecompositionPolicy(forged)).toContain(
+      "decomposition.childBriefs[1].setupStatus: a ready brief must declare setupStatus (\"needed\", \"not_needed\" or \"unknown\")",
+    );
   });
 
   it("treats whitespace-only entries as absent", () => {

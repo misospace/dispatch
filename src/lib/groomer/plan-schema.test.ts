@@ -97,6 +97,8 @@ describe("buildGroomingPlanResponseSchema", () => {
       "dependencies",
       "acceptanceCriteria",
       "tests",
+      "setupStatus",
+      "steps",
     ]);
     const props = childBriefs.items.properties;
     expect(props.title).toMatchObject({ type: "string", minLength: 10, maxLength: 200 });
@@ -107,6 +109,22 @@ describe("buildGroomingPlanResponseSchema", () => {
       expect(props[key], key).toMatchObject({ type: "array", maxItems: 12, items: { type: "string", maxLength: 300 } });
     }
     expect(props.acceptanceCriteria).toMatchObject({ type: "array", maxItems: 8, items: { type: "string", maxLength: 300 } });
+    expect(props.setupStatus).toMatchObject({ anyOf: [{ type: "null" }, { type: "string", enum: ["needed", "not_needed", "unknown"] }] });
+    expect(props.steps).toMatchObject({ type: "array", maxItems: 10 });
+    expect(props.steps.items.properties.kind.enum).toEqual(["setup", "verify"]);
+    expect(props.steps.items.properties.evidence.maxItems).toBe(4);
+    expect(props.steps.items.properties.command).toMatchObject({ anyOf: [{ type: "null" }, { type: "string", maxLength: 300 }] });
+    expect(props.steps.items.properties.cwd).toMatchObject({ anyOf: [{ type: "null" }, { type: "string", maxLength: 300 }] });
+    expect(props.steps.items.properties.origin).toMatchObject({ anyOf: [{ type: "null" }, { type: "string", enum: ["found", "run"] }] });
+    expect(props.steps.items.properties.proves).toMatchObject({ anyOf: [{ type: "null" }, { type: "string", maxLength: 300 }] });
+    expect(props.steps.items.properties.manual).toMatchObject({ anyOf: [{ type: "null" }, { type: "boolean" }] });
+    const brief = schema.properties.implementationBrief.anyOf[1];
+    expect(brief.required).toContain("steps");
+    expect(brief.required).toContain("setupStatus");
+    expect(brief.properties.setupStatus).toMatchObject({ anyOf: [{ type: "null" }, { type: "string", enum: ["needed", "not_needed", "unknown"] }] });
+    expect(brief.properties.steps.maxItems).toBe(10);
+    expect(brief.properties.acceptanceCriteria.items.properties.command).toMatchObject({ anyOf: [{ type: "null" }, { type: "string", maxLength: 300 }] });
+    expect(brief.properties.acceptanceCriteria.items.properties.cwd).toMatchObject({ anyOf: [{ type: "null" }, { type: "string", maxLength: 300 }] });
   });
 
   it("forces arrays empty when the catalog has no ids of the needed kind", () => {

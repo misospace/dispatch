@@ -11,7 +11,9 @@ import {
   PLAN_LIMITS as L,
   RELATION_VALUES,
   RELEASE_SIGNAL_KIND_VALUES,
+  PLAN_STEP_ORIGIN_VALUES,
   RELEASE_SIGNAL_SIGNIFICANCE_VALUES,
+  SETUP_STATUS_VALUES,
   UNCERTAINTY_KIND_VALUES,
   VERIFICATION_VALUES,
   WORK_TYPE_VALUES,
@@ -61,6 +63,20 @@ export function buildGroomingPlanResponseSchema(catalog?: EvidenceCatalog): Sche
   const ref = (ids: string[] | null) => (ids ? enumOf(ids) : str(L.shortText));
   const confidence = enumOf(CONFIDENCE_VALUES);
   const labels = list(enumOf(PLAN_LABELS), L.labels);
+  const steps = list(
+    obj({
+      kind: enumOf(["setup", "verify"]),
+      text: str(L.shortText),
+      command: nullable(str(L.shortText)),
+      cwd: nullable(str(L.shortText)),
+      origin: nullable(enumOf(PLAN_STEP_ORIGIN_VALUES)),
+      proves: nullable(str(L.shortText)),
+      manual: nullable({ type: "boolean" }),
+      evidence: list(str(L.shortText), L.stepEvidence),
+    }),
+    L.planSteps,
+  );
+  const setupStatus = nullable(enumOf(SETUP_STATUS_VALUES));
 
   return obj({
     verdict: obj({
@@ -116,10 +132,17 @@ export function buildGroomingPlanResponseSchema(catalog?: EvidenceCatalog): Sche
           L.dependencies,
         ),
         acceptanceCriteria: list(
-          obj({ criterion: str(L.shortText), verification: enumOf(VERIFICATION_VALUES) }),
+          obj({
+            criterion: str(L.shortText),
+            verification: enumOf(VERIFICATION_VALUES),
+            command: nullable(str(L.shortText)),
+            cwd: nullable(str(L.shortText)),
+          }),
           L.listItems,
         ),
         tests: list(str(L.shortText), L.listItems),
+        setupStatus,
+        steps,
       }),
     ),
     mutations: obj({
@@ -160,6 +183,8 @@ export function buildGroomingPlanResponseSchema(catalog?: EvidenceCatalog): Sche
           dependencies: list(str(L.shortText), L.listItems),
           acceptanceCriteria: list(str(L.shortText), L.childCriteria),
           tests: list(str(L.shortText), L.listItems),
+          setupStatus,
+          steps,
         }),
         L.childBriefs,
       ),
