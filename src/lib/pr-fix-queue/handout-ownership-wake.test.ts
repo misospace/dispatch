@@ -8,6 +8,7 @@ import {
 } from "@/lib/pr-fix-queue";
 import { legacyWaitTimeRefusal } from "./handout-ownership";
 import { wakeCooldownWaitAfterClaimantChange } from "@/lib/pr-fix-queue/external-wait";
+import { fetchPullRequestState } from "../github-prs";
 
 vi.mock("../pr-fix-surfacing", () => ({
   surfacePrFixBlocked: vi.fn().mockResolvedValue({ labelApplied: false, commentPosted: false, errors: [] }),
@@ -215,6 +216,13 @@ function gate(row: Row) {
   });
 }
 
+/** Report the upstream PR merged so a forge-checkable wait's live
+ * predicate evaluates `satisfied` at wake (the module mock defaults to
+ * `state: null`, which evaluates `unknown` and preserves the wait). */
+function satisfyUpstreamPrPredicate() {
+  vi.mocked(fetchPullRequestState).mockResolvedValue({ state: "merged", mergedAt: "2026-12-30T00:00:00.000Z" });
+}
+
 const fenceHistory = (history: Array<{ note?: string | null }>) => history.filter((entry) => entry.note?.includes("#1980"));
 
 beforeEach(() => {
@@ -226,6 +234,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllEnvs();
+  vi.mocked(fetchPullRequestState).mockImplementation(async () => ({ state: null, mergedAt: null }));
 });
 
 describe("#1980 claimant transfer preserves waits and fences stale refusals", () => {
@@ -277,8 +286,12 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
       fake.history.push({ itemId: "pf1", action: "mark", note, at: new Date(at) } as any);
     };
 
-    it("wakes a legacy wait whose pre-wait claimant-write history proves a refused wait-time pair", async () => {
-      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt })]);
+    it("wakes a legacy forge-checkable wait whose pre-wait claimant-write history proves a refused wait-time pair", async () => {
+      // `upstream_pr` re-verifies its live predicate (merged) at wake, so the
+      // history proof may earn the marker; the mocked forge read reports the
+      // PR merged.
+      satisfyUpstreamPrPredicate();
+      const fake = makeClient([makeRow({ externalWait: cooldownWait, disposedAt: waitAt })]);
       seedHistory(fake, '#1695 operator claimant transfer: rebase-bot-2 (provenance "agent-label") -> rebase-bot (provenance "operator").', "2026-12-30T09:00:00.000Z", "h1");
 
       const result = await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
@@ -287,8 +300,9 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
       expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, claimant: "fix-bot" });
     });
 
-    it("wakes a legacy wait when the first post-wait claimant write proves the wait-time pair refused", async () => {
-      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt, claimant: "human-alice", claimantSource: "operator" })]);
+    it("wakes a legacy forge-checkable wait when the first post-wait claimant write proves the wait-time pair refused", async () => {
+      satisfyUpstreamPrPredicate();
+      const fake = makeClient([makeRow({ externalWait: cooldownWait, disposedAt: waitAt, claimant: "human-alice", claimantSource: "operator" })]);
       seedHistory(fake, '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> human-alice (provenance "operator").', "2026-12-30T11:00:00.000Z", "h1");
 
       await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
@@ -310,6 +324,40 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
       // `external_service` has no forge predicate to re-verify: the
       // transfer's previous pair alone must not wake the cooldown.
       const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt })]);
+
+      await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+      expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, externalWait: unmarkedService });
+    });
+
+    it("never wakes a legacy external_service wait on a repeated transfer when no earlier claimant-write history exists", async () => {
+      // A legacy external_service wait with no pre-wait claimant-write
+      // history stays held on EVERY transfer. The first transfer's entry is
+      // excluded as the triggering write; on a repeated eligible-to-eligible
+      // transfer that entry would otherwise become the post-wait witness and
+      // its refused previous pair would wake a genuine service cooldown with
+      // no dispatch evidence. `external_service` has no live predicate to
+      // re-verify, so the fence never synthesizes the marker for it.
+      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt })]);
+
+      await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+      expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, externalWait: unmarkedService });
+
+      await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "other-fix" });
+      expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, externalWait: unmarkedService });
+      expect(fenceHistory(fake.history)).toHaveLength(0);
+    });
+
+    it("preserves a legacy external_service wait even when pre-wait history proves a refused wait-time pair", async () => {
+      // The row's dispatch evidence was cleared when the wait was written, so
+      // a history-proven wait-time refusal cannot distinguish a mismatch wait
+      // from a genuine service cooldown recorded under a refused pair, and
+      // `external_service` has no live predicate to re-verify at wake.
+      // Mirroring the no-dispatch stamping rule, the fence never synthesizes
+      // the marker for `external_service`: the wait stays held until
+      // `retryAt`, where reactivation re-checks eligibility at hand-out.
+      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt })]);
+      seedHistory(fake, '#1695 operator claimant transfer: rebase-bot-2 (provenance "agent-label") -> rebase-bot (provenance "operator").', "2026-12-30T09:00:00.000Z", "h1");
 
       await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
 
@@ -418,11 +466,13 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
       expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, externalWait: unmarkedService });
     });
 
-    it("wakes a legacy wait when every pair beyond the first 200 history entries also refuses", async () => {
+    it("wakes a legacy forge-checkable wait when every pair beyond the first 200 history entries also refuses", async () => {
       // Same old, busy row shape, but the claimant writes past entry 200
       // never put an eligible pair in effect: the complete proof still
-      // earns the wake instead of over-preserving the wait.
-      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt, claimant: "rebase-bot-2", claimantSource: "agent-label" })]);
+      // earns the wake instead of over-preserving the wait. `upstream_pr`
+      // re-verifies its live predicate (merged) at wake.
+      satisfyUpstreamPrPredicate();
+      const fake = makeClient([makeRow({ externalWait: cooldownWait, disposedAt: waitAt, claimant: "rebase-bot-2", claimantSource: "agent-label" })]);
       for (let i = 0; i < 150; i++) seedHistory(fake, `filler ${i}`, new Date(Date.UTC(2026, 11, 30, 0, i)).toISOString(), `f${i}`);
       seedHistory(fake, '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> rebase-bot-2 (provenance "agent-label").', "2026-12-30T03:00:00.000Z", "c1");
       for (let i = 0; i < 49; i++) seedHistory(fake, `filler-b ${i}`, new Date(Date.UTC(2026, 11, 30, 3, i + 1)).toISOString(), `g${i}`);
@@ -434,11 +484,13 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
       expect(fake.rows[0]).toMatchObject({ status: "QUEUED", generation: 5, claimant: "fix-bot" });
     });
 
-    it("wakes a legacy wait when the first post-wait claimant write sits beyond the first 200 history entries", async () => {
+    it("wakes a legacy forge-checkable wait when the first post-wait claimant write sits beyond the first 200 history entries", async () => {
       // The wait-time pair is proven by the first post-wait claimant write
       // (p1), but 250 later entries push it past a bounded oldest-first
       // scan: the complete scan still recovers the stranded wait.
-      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt, claimant: "human-alice", claimantSource: "operator" })]);
+      // `upstream_pr` re-verifies its live predicate (merged) at wake.
+      satisfyUpstreamPrPredicate();
+      const fake = makeClient([makeRow({ externalWait: cooldownWait, disposedAt: waitAt, claimant: "human-alice", claimantSource: "operator" })]);
       for (let i = 0; i < 250; i++) seedHistory(fake, `filler ${i}`, new Date(Date.UTC(2026, 11, 30, 11, i)).toISOString(), `f${i}`);
       seedHistory(fake, '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> human-alice (provenance "operator").', "2026-12-30T16:00:00.000Z", "p1");
 

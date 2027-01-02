@@ -397,7 +397,10 @@ function parseClaimantInvalidationPrevious(note: unknown): { claimant: string | 
  * means a dispatch could have occurred during it and the wait may be a
  * genuine cooldown from that dispatch, so the proof fails closed. Any
  * unrecoverable claimant-write note, unreadable history surface, or
- * missing wait instant fails closed.
+ * missing wait instant fails closed. The fence presents the earned marker
+ * only for forge-checkable kinds, whose wake re-verifies the live
+ * predicate; an `external_service` wait is preserved regardless of the
+ * proof outcome (see `fenceStaleRefusalsAfterClaimantWrite`).
  */
 export async function legacyWaitTimeRefusal(
   client: PrFixQueueClient,
@@ -501,6 +504,13 @@ export async function legacyWaitTimeRefusal(
 const FENCE_HISTORY_MARKER = "fencing stale refusals from the previous generation";
 const WAKE_HISTORY_MARKER = "waking the cooldown wait";
 
+/** Wait kinds whose wake independently proves the dependency through a live
+ * forge predicate (merged / closed / check_success). Only these kinds may
+ * earn a synthesized `ownershipRefusal` marker from the legacy history
+ * proof: the predicate is the authoritative check at wake, so the proof's
+ * strength no longer decides whether a genuine cooldown is discarded. */
+const FORGE_CHECKABLE_WAIT_KINDS: ReadonlySet<string> = new Set(["upstream_pr", "upstream_issue", "ci_check"]);
+
 /** Whether a refuse→eligible claimant write is still waiting on a fence
  * that never landed (e.g. a transient fence-write failure after the
  * claimant commit). Durable: `PrFixHistory` is the witness, so a later
@@ -553,18 +563,24 @@ async function hasPendingFence(client: PrFixQueueClient, row: any): Promise<bool
  * the `ownershipRefusal` marker stamped at wait time (or the
  * `staleDispatchRefusal` marker for a claimant write that landed after the
  * wait's dispatch) and a `cooldown_recheck` trigger. A legacy wait written
- * before the stamps existed carries neither: the fence reconstructs its
- * wait-time claimant pair from the durable claimant-write history
- * (`legacyWaitTimeRefusal`) and wakes it only when that pair refused the
- * gate — an eligible wait-time pair, or an unrecoverable history, is
- * preserved exactly like a marked eligible wait. Forge-checkable kinds additionally require
- * a satisfied live predicate (merged / closed / check_success);
- * `external_service` names no forge-checkable dependency, so the marker
- * plus current eligibility wakes it. The wake is keyed on the marker and
- * the current pair, not on this write's flip, so a retry after a failed
- * wake completes it. Every other wait — recorded while the gate
- * authorized the claimant pair, live-predicate, `service_ready`,
- * legacy — is preserved until `reactivateDueExternalWaits` at `retryAt`.
+ * before the stamps existed carries neither: for forge-checkable kinds the
+ * fence reconstructs its wait-time claimant pair from the durable
+ * claimant-write history (`legacyWaitTimeRefusal`) and wakes it only when
+ * that pair refused the gate — an eligible wait-time pair, or an
+ * unrecoverable history, is preserved exactly like a marked eligible
+ * wait. The wake then re-verifies the live predicate (merged / closed /
+ * check_success) before landing, so the history proof is safe there.
+ * `external_service` names no forge-checkable dependency and the row's
+ * dispatch evidence was cleared when the wait was written, so a
+ * history-proven wait-time refusal cannot prove the wait was a mismatch
+ * wait rather than a genuine service cooldown recorded under a refused
+ * pair: the fence never synthesizes the marker for it, and the wait stays
+ * held until `reactivateDueExternalWaits` at `retryAt` — the same rule
+ * `markPrFixItem` applies when stamping a no-dispatch wait. The wake is
+ * keyed on the marker and the current pair, not on this write's flip, so a
+ * retry after a failed wake completes it. Every other wait — recorded while
+ * the gate authorized the claimant pair, live-predicate, `service_ready`,
+ * legacy `external_service` — is preserved until `retryAt`.
  * A superseding eligible→eligible write that no-ops the wake pin is
  * retried against the fresh pair, as on the QUEUED branch.
  * Only operator stamp/transfer writes run this fence; ingestion backfill
@@ -623,23 +639,29 @@ async function fenceStaleRefusalsAfterClaimantWrite(
       for (let attempt = 0; attempt < 3; attempt++) {
         if (row.status !== "WAITING_EXTERNAL" || row.generation !== baselineGeneration) return;
         if (evaluatePrFixHandoutOwnership(gateRow(row, row.claimant ?? null, row.claimantSource ?? null), undefined, undefined, { quiet: true }).decision !== "eligible") return;
-        // Legacy waits predate the refusal stamps: reconstruct the
-        // wait-time pair from claimant-write history and, when it refused,
-        // present the wake with the marker that proof earns. The wake's
-        // pins still guard the write, so a pin miss never lands on a
-        // pair the proof did not cover.
+        // Legacy waits predate the refusal stamps: for forge-checkable
+        // kinds only, reconstruct the wait-time pair from claimant-write
+        // history and, when it refused, present the wake with the marker
+        // that proof earns. The wake's live predicate then independently
+        // proves the dependency, so the history proof — including the
+        // triggering write as first post-wait witness — is safe, and the
+        // wake's pins still guard the write. `external_service` has no live
+        // predicate, and the row's dispatch evidence was cleared when the
+        // wait was written, so a history-proven wait-time refusal cannot
+        // distinguish a mismatch wait from a genuine service cooldown
+        // recorded under a refused pair — and which post-wait entry serves
+        // as the witness changes across repeated transfers. Mirroring the
+        // no-dispatch stamping rule, the fence never synthesizes the marker
+        // for `external_service`: the wait stays held until `retryAt`.
         let wakeRow: any = row;
         const storedWait = parseStoredExternalWait(row.externalWait);
-        if (storedWait && storedWait.trigger.kind === "cooldown_recheck" && !storedWait.ownershipRefusal && !storedWait.staleDispatchRefusal) {
+        if (storedWait && storedWait.trigger.kind === "cooldown_recheck" && !storedWait.ownershipRefusal && !storedWait.staleDispatchRefusal && FORGE_CHECKABLE_WAIT_KINDS.has(storedWait.kind)) {
           const triggeringEntry = { previousClaimant: input.previousClaimant, previousSource: input.previousSource };
           let legacyRefusal = await legacyWaitTimeRefusal(client, row, { triggeringEntry });
-          // Forge-checkable kinds re-verify their live predicate at wake,
-          // so the triggering write may serve as the first post-wait
-          // witness when it is the only one. `external_service` has no
-          // predicate: its sole witness must be an earlier claimant write,
-          // or a no-dispatch service cooldown recorded while the pair
-          // refused would wake on the flip alone.
-          if (!legacyRefusal && ["upstream_pr", "upstream_issue", "ci_check"].includes(storedWait.kind)) {
+          // The triggering write may serve as the first post-wait witness
+          // when it is the only one: the live predicate re-verifies the
+          // dependency at wake.
+          if (!legacyRefusal) {
             legacyRefusal = await legacyWaitTimeRefusal(client, row, { triggeringEntry, includeTriggeringEntry: true });
           }
           if (legacyRefusal) wakeRow = { ...row, externalWait: { ...storedWait, ownershipRefusal: legacyRefusal } };
