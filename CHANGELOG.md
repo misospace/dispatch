@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.5.83](https://github.com/misospace/dispatch/compare/v0.5.82...v0.5.83) (2027-01-02)
+
+
+### Features
+
+* **groomer:** discover both stage model limits without token variables ([#1998](https://github.com/misospace/dispatch/issues/1998)) ([#1999](https://github.com/misospace/dispatch/issues/1999)) ([712e42b](https://github.com/misospace/dispatch/commit/712e42b48272d201abf0b0b737a7935525d2e071))
+
+
+### Bug Fixes
+
+* **pr-fix:** wake only refusal-marked waits, fence without clearing live dispatches ([#1980](https://github.com/misospace/dispatch/issues/1980)) ([#1984](https://github.com/misospace/dispatch/issues/1984)) ([6054818](https://github.com/misospace/dispatch/commit/6054818cf4be5dcb8f078fb8e7d0e7f1897aa046))
+
 ## [0.5.82](https://github.com/misospace/dispatch/compare/v0.5.81...v0.5.82) (2027-01-01)
 
 
