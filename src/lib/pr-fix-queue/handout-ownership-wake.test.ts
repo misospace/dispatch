@@ -6,6 +6,7 @@ import {
   transferPrFixClaimant,
   type PrFixQueueClient,
 } from "@/lib/pr-fix-queue";
+import { legacyWaitTimeRefusal } from "./handout-ownership";
 import { wakeCooldownWaitAfterClaimantChange } from "@/lib/pr-fix-queue/external-wait";
 
 vi.mock("../pr-fix-surfacing", () => ({
@@ -304,12 +305,74 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
       expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, externalWait: unmarkedService });
     });
 
-    it("preserves a legacy wait with no claimant-write history to prove the wait-time pair", async () => {
+    it("preserves a legacy external_service wait when the triggering transfer is the only claimant-write history", async () => {
+      // No earlier claimant write witnesses the wait-time pair, and
+      // `external_service` has no forge predicate to re-verify: the
+      // transfer's previous pair alone must not wake the cooldown.
       const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt })]);
 
       await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
 
-      expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4 });
+      expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, externalWait: unmarkedService });
+    });
+
+    it("does not exclude a pre-wait triggering entry whose next pair was eligible at the wait", async () => {
+      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt, claimant: "fix-bot", claimantSource: "operator" })]);
+      fake.history.push(
+        {
+          itemId: "pf1",
+          action: "mark",
+          note: '#1695 operator claimant transfer: rebase-bot-2 (provenance "agent-label") -> rebase-bot (provenance "agent-label").',
+          at: new Date("2026-12-30T08:00:00.000Z"),
+        } as any,
+        {
+          itemId: "pf1",
+          action: "mark",
+          note: '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> fix-bot (provenance "operator").',
+          at: new Date("2026-12-30T09:00:00.000Z"),
+        } as any,
+      );
+
+      const refusal = await legacyWaitTimeRefusal(fake.client, fake.rows[0], {
+        triggeringEntry: { previousClaimant: "rebase-bot", previousSource: "agent-label" },
+      });
+      expect(refusal).toBeNull();
+    });
+
+    it("proves a refused wait-time pair from the triggering entry only when it is included", async () => {
+      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt, claimant: "fix-bot", claimantSource: "operator" })]);
+      fake.history.push({
+        itemId: "pf1",
+        action: "mark",
+        note: '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> fix-bot (provenance "operator").',
+        at: new Date("2026-12-30T11:00:00.000Z"),
+      } as any);
+
+      const excluded = await legacyWaitTimeRefusal(fake.client, fake.rows[0], {
+        triggeringEntry: { previousClaimant: "rebase-bot", previousSource: "agent-label" },
+      });
+      expect(excluded).toBeNull();
+      const included = await legacyWaitTimeRefusal(fake.client, fake.rows[0], {
+        triggeringEntry: { previousClaimant: "rebase-bot", previousSource: "agent-label" },
+        includeTriggeringEntry: true,
+      });
+      expect(included).toBe("rebase-executor-claimant");
+    });
+
+    it("preserves a legacy wait when the triggering transfer's previous pair was eligible", async () => {
+      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt, claimant: "fix-bot", claimantSource: "operator" })]);
+
+      await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "other-fix" });
+
+      expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, externalWait: unmarkedService });
+    });
+
+    it("preserves a legacy wait written after the triggering transfer, under the eligible pair it established", async () => {
+      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: new Date("2030-01-01T00:00:00.000Z") })]);
+
+      await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+      expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, externalWait: unmarkedService });
     });
 
     it("preserves a legacy wait whose only claimant-write note is unrecoverable", async () => {

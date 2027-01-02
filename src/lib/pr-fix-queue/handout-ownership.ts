@@ -399,10 +399,10 @@ function parseClaimantInvalidationPrevious(note: unknown): { claimant: string | 
  * unrecoverable claimant-write note, unreadable history surface, or
  * missing wait instant fails closed.
  */
-async function legacyWaitTimeRefusal(
+export async function legacyWaitTimeRefusal(
   client: PrFixQueueClient,
   row: any,
-  exclude?: { previousClaimant: string | null; previousSource: string | null },
+  options: { includeTriggeringEntry?: boolean; triggeringEntry?: { previousClaimant: string | null; previousSource: string | null } } = {},
 ): Promise<PrFixOwnershipRefusal> {
   if (!client.prFixHistory?.findMany) return null;
   if (row.disposedAt == null) return null;
@@ -428,15 +428,23 @@ async function legacyWaitTimeRefusal(
     // The fence runs after the claimant write commits, so that write's own
     // audit entry is in the history. Its previous pair is the pre-write
     // pair, not proof of the wait-time pair (the wait may predate several
-    // writes). Exclude exactly one entry matching the write's previous
-    // pair and the row's current (next) pair — the latest such entry,
-    // which is this write; an earlier identical write still witnesses.
+    // writes), so by default exclude exactly one entry matching the
+    // write's previous pair and the row's current (next) pair — the latest
+    // such entry, which is this write; an earlier identical write still
+    // witnesses. The forge-checkable fallback passes
+    // `includeTriggeringEntry` instead: for those kinds the wake
+    // re-verifies the live predicate, so the triggering entry may serve
+    // as the first post-wait witness when it is the only one.
     let excludedIndex = -1;
-    if (exclude) {
+    if (!options.includeTriggeringEntry && options.triggeringEntry) {
       for (let i = entries.length - 1; i >= 0; i--) {
+        // Only a post-wait entry is the triggering write's own audit row;
+        // a pre-wait entry with the same pairs is a genuine witness that
+        // its next pair was in effect at the wait and must not be dropped.
+        if (!(entries[i]?.at instanceof Date) || entries[i].at.getTime() <= waitMs) continue;
         const prev = parseClaimantWriteNote(entries[i]?.note);
         const next = parseClaimantWriteNextPair(entries[i]?.note);
-        if (prev && next && prev.previousClaimant === exclude.previousClaimant && prev.previousSource === exclude.previousSource &&
+        if (prev && next && prev.previousClaimant === options.triggeringEntry.previousClaimant && prev.previousSource === options.triggeringEntry.previousSource &&
             next.claimant === (row.claimant ?? null) && next.claimantSource === (row.claimantSource ?? null)) {
           excludedIndex = i;
           break;
@@ -623,7 +631,17 @@ async function fenceStaleRefusalsAfterClaimantWrite(
         let wakeRow: any = row;
         const storedWait = parseStoredExternalWait(row.externalWait);
         if (storedWait && storedWait.trigger.kind === "cooldown_recheck" && !storedWait.ownershipRefusal && !storedWait.staleDispatchRefusal) {
-          const legacyRefusal = await legacyWaitTimeRefusal(client, row, { previousClaimant: input.previousClaimant, previousSource: input.previousSource });
+          const triggeringEntry = { previousClaimant: input.previousClaimant, previousSource: input.previousSource };
+          let legacyRefusal = await legacyWaitTimeRefusal(client, row, { triggeringEntry });
+          // Forge-checkable kinds re-verify their live predicate at wake,
+          // so the triggering write may serve as the first post-wait
+          // witness when it is the only one. `external_service` has no
+          // predicate: its sole witness must be an earlier claimant write,
+          // or a no-dispatch service cooldown recorded while the pair
+          // refused would wake on the flip alone.
+          if (!legacyRefusal && ["upstream_pr", "upstream_issue", "ci_check"].includes(storedWait.kind)) {
+            legacyRefusal = await legacyWaitTimeRefusal(client, row, { triggeringEntry, includeTriggeringEntry: true });
+          }
           if (legacyRefusal) wakeRow = { ...row, externalWait: { ...storedWait, ownershipRefusal: legacyRefusal } };
         }
         if (await wakeCooldownWaitAfterClaimantChange(client, wakeRow)) return;
