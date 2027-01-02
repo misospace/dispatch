@@ -394,6 +394,72 @@ describe("#1980 claimant transfer preserves waits and fences stale refusals", ()
       expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, externalWait: unmarkedService });
     });
 
+    it("preserves a legacy external_service wait when a pre-wait escalation-demotion prose transition put an eligible pair in effect", async () => {
+      // Anchored refused pairs (rebase-bot-2 -> rebase-bot, both refused)
+      // alone would wake, but the pre-wait demotion prose transition to
+      // the eligible fix-bot is unaccounted by the claimant-write parsers:
+      // a dispatch during that window could have recorded a genuine
+      // cooldown, so the proof fails closed.
+      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt })]);
+      seedHistory(fake, '#1695 operator claimant transfer: rebase-bot-2 (provenance "agent-label") -> rebase-bot (provenance "operator").', "2026-12-30T09:00:00.000Z", "h1");
+      seedHistory(fake, '#1713 demotion: org/repo#90 design settled on an open, non-draft, published PR. Escalation lane -> default; claimant rebase-bot (provenance "agent-label") -> fix-bot (provenance "operator"). Linked issue #42 re-classified frontier -> default.', "2026-12-30T09:30:00.000Z", "h2");
+
+      await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "fix-bot" });
+
+      expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, externalWait: unmarkedService });
+    });
+
+    it("fails the legacy proof closed when a prose transition intervenes before the first post-wait claimant write", async () => {
+      // No pre-wait anchor: the first post-wait claimant write reports
+      // rebase-bot as its previous pair, but a prose transition changed
+      // the pair from the eligible fix-bot to rebase-bot before that
+      // write, so the wait-time pair was eligible, not refused.
+      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt, claimant: "rebase-bot-2", claimantSource: "agent-label" })]);
+      seedHistory(fake, ' Claimant transition: fix-bot (provenance "operator") -> rebase-bot (provenance "agent-label"): a rebase-executor claimant cannot own ordinary fix work (#1615).', "2026-12-30T11:00:00.000Z", "h1");
+      seedHistory(fake, '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> rebase-bot-2 (provenance "agent-label").', "2026-12-30T12:00:00.000Z", "h2");
+
+      expect(await legacyWaitTimeRefusal(fake.client, fake.rows[0])).toBeNull();
+    });
+
+    it("still proves a refused wait-time pair when a prose transition follows the first post-wait claimant write", async () => {
+      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt, claimant: "rebase-bot-2", claimantSource: "agent-label" })]);
+      seedHistory(fake, '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> rebase-bot-2 (provenance "agent-label").', "2026-12-30T11:00:00.000Z", "h1");
+      seedHistory(fake, ' Claimant transition: rebase-bot-2 (provenance "agent-label") -> fix-bot (provenance "operator"): a rebase-executor claimant cannot own ordinary fix work (#1615).', "2026-12-30T12:00:00.000Z", "h2");
+
+      expect(await legacyWaitTimeRefusal(fake.client, fake.rows[0])).toBe("rebase-executor-claimant");
+    });
+
+    it("preserves a legacy external_service wait when a pre-wait claimant backfill put an eligible pair in effect", async () => {
+      // The clear's next pair (NULL) refuses, but the pre-wait backfill's
+      // next pair (fix-bot) is eligible: the backfill note is part of the
+      // claimant-write family and its pairs must be checked.
+      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt, claimant: "fix-bot", claimantSource: "operator" })]);
+      seedHistory(fake, '#1695 operator claimant clear: rebase-bot (provenance "agent-label") -> (unset).', "2026-12-30T09:00:00.000Z", "h1");
+      seedHistory(fake, '#1569 claimant backfill: (unset) -> fix-bot (provenance "operator").', "2026-12-30T09:30:00.000Z", "h2");
+
+      await transferPrFixClaimant(fake.client, { repo: "org/repo", pr: 90, claimant: "other-fix" });
+
+      expect(fake.rows[0]).toMatchObject({ status: "WAITING_EXTERNAL", generation: 4, externalWait: unmarkedService });
+    });
+
+    it("fails the legacy proof closed when a prose transition shares the first post-wait claimant write's timestamp", async () => {
+      // Same `at`: (at, id) ordering cannot prove the claimant write
+      // preceded the prose transition, so the witness is untrusted.
+      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt, claimant: "rebase-bot-2", claimantSource: "agent-label" })]);
+      seedHistory(fake, '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> rebase-bot-2 (provenance "agent-label").', "2026-12-30T11:00:00.000Z", "h1");
+      seedHistory(fake, ' Claimant transition: fix-bot (provenance "operator") -> rebase-bot (provenance "agent-label"): a rebase-executor claimant cannot own ordinary fix work (#1615).', "2026-12-30T11:00:00.000Z", "h2");
+
+      expect(await legacyWaitTimeRefusal(fake.client, fake.rows[0])).toBeNull();
+    });
+
+    it("fails the first-witness proof closed when a prose transition shares the first claimant write's timestamp", async () => {
+      const fake = makeClient([makeRow({ externalWait: unmarkedService, disposedAt: waitAt, claimant: "human-alice", claimantSource: "operator", ...noDispatch })]);
+      seedHistory(fake, '#1695 operator claimant transfer: rebase-bot (provenance "agent-label") -> human-alice (provenance "operator").', "2026-12-30T11:00:00.000Z", "h1");
+      seedHistory(fake, ' Claimant transition: fix-bot (provenance "operator") -> rebase-bot (provenance "agent-label"): a rebase-executor claimant cannot own ordinary fix work (#1615).', "2026-12-30T11:00:00.000Z", "h2");
+
+      expect(await legacyWaitTimeRefusal(fake.client, fake.rows[0], { allowFirstWitness: true, requirePreWaitAnchor: true })).toBeNull();
+    });
+
     it("preserves a legacy external_service wait with no dispatch when a pre-wait claimant write put an eligible pair in effect", async () => {
       // An eligible window before the wait leaves a pre-wait entry, so
       // the first-witness proof fails on the no-pre-wait rule and the

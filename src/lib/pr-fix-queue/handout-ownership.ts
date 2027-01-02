@@ -391,7 +391,17 @@ export function parseClaimantWriteNextPair(note: unknown): { claimant: string | 
  * previous/next pairs the parsers above recover exactly. */
 function isClaimantWriteNote(note: unknown): boolean {
   return typeof note === "string" &&
-    (/^#1569 operator claimant stamp:/.test(note) || /^#1695 operator claimant (?:transfer|clear):/.test(note) || /^#1695 claimant invalidated:/.test(note));
+    (/^#1569 (?:operator claimant stamp|claimant backfill):/.test(note) || /^#1695 operator claimant (?:transfer|clear):/.test(note) || /^#1695 claimant invalidated:/.test(note));
+}
+
+/** Whether a history note audits a claimant-pair change in prose rather
+ * than in the claimant-write family whose pairs the parsers above recover
+ * exactly (rebase-transfer `Claimant transition:` notes and escalation
+ * demotion `; claimant … -> …` tails). Such a note changes the pair the
+ * history proof must account for, but its pairs are not parsed here. */
+function isUnaccountedPairChangeNote(note: unknown): boolean {
+  return typeof note === "string" &&
+    (/Claimant transition:/.test(note) || /; claimant .* -> /.test(note));
 }
 
 /** Previous pair of a claimant-invalidation note (mirrors settlement.ts). */
@@ -417,7 +427,11 @@ function parseClaimantInvalidationPrevious(note: unknown): { claimant: string | 
  * means a dispatch could have occurred during it and the wait may be a
  * genuine cooldown from that dispatch, so the proof fails closed. Any
  * unrecoverable claimant-write note, unreadable history surface, or
- * missing wait instant fails closed. The fence presents the earned marker
+ * missing wait instant fails closed. Pair-changing prose notes from
+ * writers outside the claimant-write family (rebase-transfer, escalation
+ * demotion) are likewise unaccounted: one at or before the wait, or
+ * intervening before the first post-wait claimant write when no pre-wait
+ * anchor exists, fails the proof closed. The fence presents the earned marker
  * for forge-checkable kinds, whose wake re-verifies the live predicate,
  * and for `external_service` only when `requirePreWaitAnchor` holds the
  * proof on a claimant write at or before the wait — a proof resting
@@ -466,6 +480,15 @@ export async function legacyWaitTimeRefusal(
     // claimant-write note anywhere fails the fallback closed here; the
     // normal proof below fails closed on the same history.
     if (options.allowFirstWitness) {
+      // `at` defaults to `now()` and `id` is a cuid, so two entries in the
+      // same millisecond order ambiguously under (at, id): a prose
+      // transition sharing the first claimant write's timestamp must fail
+      // the fallback closed even when it sorts after that write.
+      let firstClaimantWriteAt: number | null = null;
+      for (const entry of entries) {
+        const atMs = new Date(entry?.at).getTime();
+        if (!Number.isNaN(atMs) && isClaimantWriteNote(entry?.note)) { firstClaimantWriteAt = atMs; break; }
+      }
       let firstClaimantWrite: { atMs: number; previousPair: { claimant: string | null; claimantSource: string | null } } | null = null;
       let preWaitClaimantWrites = 0;
       let firstWitnessFailed = false;
@@ -477,7 +500,7 @@ export async function legacyWaitTimeRefusal(
         // prose notes, not parseable claimant-write notes: any such entry
         // before the witness means the pair history is not fully recorded
         // here, so the fallback fails closed instead of assuming refusal.
-        if (!firstClaimantWrite && typeof entry?.note === "string" && (/Claimant transition:/.test(entry.note) || /; claimant .* -> /.test(entry.note))) {
+        if ((!firstClaimantWrite || atMs === firstClaimantWriteAt) && isUnaccountedPairChangeNote(entry?.note)) {
           firstWitnessFailed = true;
           break;
         }
@@ -532,11 +555,28 @@ export async function legacyWaitTimeRefusal(
     const preWaitPairs: Array<{ claimant: string | null; claimantSource: string | null }> = [];
     let preWaitNext: { claimant: string | null; claimantSource: string | null } | null = null;
     let postWaitPrevious: { claimant: string | null; claimantSource: string | null } | null = null;
+    // Same-millisecond tie guard: a prose transition sharing the first
+    // post-wait claimant write's `at` orders ambiguously against it, so
+    // the witness cannot be trusted to precede the transition.
+    let firstPostWaitClaimantWriteAt: number | null = null;
+    for (let i = 0; i < entries.length; i++) {
+      if (i === excludedIndex) continue;
+      const atMs = new Date(entries[i]?.at).getTime();
+      if (!Number.isNaN(atMs) && atMs > waitMs && isClaimantWriteNote(entries[i]?.note)) { firstPostWaitClaimantWriteAt = atMs; break; }
+    }
     for (let index = 0; index < entries.length; index++) {
       if (index === excludedIndex) continue;
       const entry = entries[index];
       const atMs = new Date(entry?.at).getTime();
       if (Number.isNaN(atMs)) return null;
+      // A pair-changing prose note (rebase-transfer, escalation demotion)
+      // is unaccounted by the claimant-write parsers: at or before the
+      // wait it may have put an eligible pair in effect that the recorded
+      // pairs miss, and before the first post-wait claimant write it may
+      // have changed the pair that write's previous pair reports. Fail
+      // closed on either; a prose change after the witness is established
+      // (or after a pre-wait anchor) cannot affect the wait-time proof.
+      if (isUnaccountedPairChangeNote(entry?.note) && (atMs <= waitMs || (preWaitPairs.length === 0 && (postWaitPrevious === null || atMs === firstPostWaitClaimantWriteAt)))) return null;
       if (!isClaimantWriteNote(entry?.note)) continue;
       const previousNote = parseClaimantWriteNote(entry.note);
       const invalidatedNote = previousNote ? null : parseClaimantInvalidationPrevious(entry.note);
