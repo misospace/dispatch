@@ -1,7 +1,7 @@
 {
   "name": "dispatch",
   "license": "AGPL-3.0-only",
-  "version": "0.5.82",
+  "version": "0.5.83",
   "private": true,
   "engines": {
     "node": ">=26"
